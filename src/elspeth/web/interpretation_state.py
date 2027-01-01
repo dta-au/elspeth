@@ -14,7 +14,7 @@ from __future__ import annotations
 import heapq
 import json
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from difflib import get_close_matches
 from hashlib import sha256
@@ -32,8 +32,10 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.field_spelling import header_spelling_canonical
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import is_lower_sha256_hex, stable_hash
-from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
+from elspeth.contracts.open_mappings import PluginOptions
+from elspeth.contracts.plugin_capabilities import ControlMode, ControlRole, PluginCapability
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
+from elspeth.core.config import ElspethSettings
 from elspeth.core.prompt_artifact import approved_prompt_artifact_hash
 from elspeth.core.templates import TemplateSourceRefusedError, extract_jinja2_field_usage, template_uses_whole_row
 from elspeth.plugins.infrastructure.manager import untrusted_content_transform_names
@@ -43,11 +45,13 @@ from elspeth.plugins.transforms.llm.image_inputs import ImageInputConfig
 from elspeth.plugins.transforms.llm.multi_query import OutputFieldConfig
 from elspeth.web.composer.source_demand import (
     SOURCE_DATA_CONTRACT_USER_TERM,
+    SOURCE_DEMAND_LIMIT_MESSAGE,
     SourceDemandAnalysisLimitError,
     backtraced_source_demand,
     parse_source_data_contract_accepted_fields,
     source_data_contract_artifact_hash,
     source_data_contract_fields_for_demand_recompute,
+    stamp_source_options_with_guarantees,
 )
 
 # ``SOURCE_AUTHORING_KEY`` is re-exported in the explicit ``X as X`` form on
@@ -66,6 +70,8 @@ from elspeth.web.composer.state import (
     NodeSpec,
     PipelineMetadata,
     SourceSpec,
+    ValidationEntry,
+    ValidationSummary,
     _coalesce_branch_names,
     _well_formed_query_entries,
     llm_common_prompt_supplied,
@@ -75,6 +81,7 @@ from elspeth.web.plugin_policy.coverage import (
     InputControlGap,
     _connection_name,
     declared_control_scan_scopes,
+    llm_sends_images,
     node_has_blocking_control,
     node_has_capability,
     producers_into,
@@ -88,9 +95,10 @@ from elspeth.web.plugin_policy.coverage import (
 from elspeth.web.plugin_policy.coverage import (
     build_output_stream_graph as _output_stream_graph,
 )
+from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId
 from elspeth.web.validation import INTERPRETATION_PLACEHOLDER_RE
 
-INTERPRETATION_REQUIREMENTS_KEY = "interpretation_requirements"
+INTERPRETATION_REQUIREMENTS_KEY: Final = "interpretation_requirements"
 DISPLAY_TITLE_MAX_LENGTH: Final[int] = 200
 PROMPT_TEMPLATE_PARTS_KEY = "prompt_template_parts"
 SOURCE_COMPONENT_ID = "source"
@@ -187,45 +195,11 @@ def composer_pipeline_decision_user_term_error(*, user_term: str, context: str) 
     )
 
 
-PROMPT_SHIELD_WARNING_DRAFT: Final[str] = (
-    "Recommend inserting a prompt-injection shield transform "
-    "between the untrusted-content producer and this LLM. The current draft routes "
-    "untrusted or externally controlled upstream content directly into the LLM without that shield, "
-    "which is a prompt-injection exposure, but continuing without it is allowed. "
-)
-PROMPT_SHIELD_AVAILABLE_DRAFT: Final[str] = (
-    "An authorized prompt-injection shield IS available in this deployment. Wire "
-    "it between the untrusted-content producer and this LLM: untrusted or externally "
-    "controlled upstream content routed straight into the LLM is a prompt-injection exposure, and the "
-    "shield is configured and ready to use. Wiring it in is strongly recommended, "
-    "but you may proceed without it. "
-)
-# Provenance-honest siblings for an LLM with no declared untrusted-content
-# producer upstream. The constants above describe a declared producer; staged
-# verbatim onto an operator-supplied-data pipeline that claim would be false
-# for the graph. Every draft-choosing site therefore selects by the closed
-# ContentTrust declaration: untrusted producers present -> the constants
-# above; none -> these.
+PROMPT_SHIELD_WARNING_DRAFT: Final[str] = "the writer could steer the model, but you can go on."
 PROMPT_SHIELD_LOCAL_CONTENT_WARNING_DRAFT: Final[str] = (
-    "This pipeline has no declared untrusted-content producer upstream. "
-    "Operator-supplied or uploaded data is not necessarily trusted. "
-    "If this LLM consumes untrusted or externally controlled text, stage the required "
-    "prompt-injection-shield recommendation decision card. "
-    "Shield installation is optional and may be declined by the user. "
-    "Trusted internal-only values do not require this recommendation. "
-    "Continue authoring while review is pending; pending review does not approve or execute the pipeline. "
+    "whoever wrote the text, even in an upload, could steer the model, but you can go on."
 )
-PROMPT_SHIELD_LOCAL_CONTENT_AVAILABLE_DRAFT: Final[str] = (
-    "An authorized prompt-injection shield IS available in this deployment and is strongly recommended "
-    "for untrusted or externally controlled text. "
-    "No upstream producer is declared untrusted in this pipeline. "
-    "Operator-supplied or uploaded data is not necessarily trusted. "
-    "If this LLM consumes untrusted or externally controlled text, stage the required "
-    "prompt-injection-shield recommendation decision card. "
-    "Shield installation is optional and may be declined by the user. "
-    "Trusted internal-only values do not require this recommendation. "
-    "Continue authoring while review is pending; pending review does not approve or execute the pipeline. "
-)
+
 
 # A pending vague_term requirement with no resolvable prompt wiring stages a
 # review the operator can approve but never resolve: the resolver dead-ends
@@ -291,21 +265,38 @@ PLANNER_CONTEXT_INTERPRETATION_REQUIREMENT_FIELDS: Final[tuple[str, ...]] = (
 )
 
 
-def project_planner_context_interpretation_requirement(requirement: Mapping[str, Any]) -> dict[str, Any]:
-    """Project review facts without exposing resolver authority for authoring.
+class PlannerReview(TypedDict):
+    id: str
+    kind: str
+    user_term: str
+    status: Literal["pending", "resolved"]
+    draft: NotRequired[str | None]
+    historical_draft: NotRequired[str | None]
+    display_title: NotRequired[str]
 
-    Exact echoes are compared against this same view before reducing to the
-    original author shell. Historical read-view keys never enter stored rows
-    or the authored-field admission vocabulary. Old reduced resolved rows using
-    ``draft`` no longer match: re-inspect the current view before retrying.
-    Pending projections and exact full saved-row echoes remain supported.
-    """
-    resolved = "status" in requirement and requirement["status"] == "resolved"
-    return {
-        "historical_draft" if resolved and field == "draft" else field: deep_thaw(requirement[field])
-        for field in PLANNER_CONTEXT_INTERPRETATION_REQUIREMENT_FIELDS
-        if field in requirement
-    }
+
+def project_planner_context_interpretation_requirement(requirement: InterpretationRequirement) -> PlannerReview:
+    """Project editable or historical wording in the same field order as the planner's echo."""
+    # Keep the wording before status on the wire.
+    if requirement["status"] == "resolved":
+        result: PlannerReview = {
+            "id": requirement["id"],
+            "kind": requirement["kind"],
+            "user_term": requirement["user_term"],
+            "historical_draft": requirement["draft"],
+            "status": requirement["status"],
+        }
+    else:
+        result = {
+            "id": requirement["id"],
+            "kind": requirement["kind"],
+            "user_term": requirement["user_term"],
+            "draft": requirement["draft"],
+            "status": requirement["status"],
+        }
+    if "display_title" in requirement:
+        result["display_title"] = requirement["display_title"]
+    return result
 
 
 def source_component_id(source_name: str) -> str:
@@ -334,6 +325,16 @@ class InterpretationRequirement(TypedDict):
     accepted_value: str | None
     accepted_artifact_hash: str | None
     resolved_prompt_template_hash: str | None
+    settled_by_opt_out: NotRequired[bool]
+    display_title: NotRequired[str]
+
+
+class AuthoredReviewRow(TypedDict):
+    """The part of a review row that its author writes; the server fills in the rest."""
+
+    kind: str
+    user_term: str
+    draft: str | None
     display_title: NotRequired[str]
 
 
@@ -490,22 +491,16 @@ class InterpretationReviewCapacityError(ValueError):
         self.kind = kind
 
 
-# The one public answer for a session an earlier release recorded: the 409
-# detail code and message every route uses, whichever stored data refused it.
-EARLIER_RELEASE_SESSION_CODE: Final = "session_conversation_earlier_release"
-EARLIER_RELEASE_SESSION_MESSAGE: Final = "This session was recorded by an earlier release. Start a new session to continue in this release."
+# Refuse only the affected session when its stored evidence is inconsistent.
+INCONSISTENT_SESSION_CODE: Final = "session_conversation_inconsistent"
+INCONSISTENT_SESSION_MESSAGE: Final = "This session contains inconsistent records. Start a new session to continue."
 
 
-class EarlierReleaseStoredDataError(Exception):
-    """The current release cannot use this session's stored data.
+class InconsistentSessionDataError(Exception):
+    """Inconsistent stored evidence has its own session-level refusal."""
 
-    ValueError is translated into live tool refusals, InterpretationResolveError
-    can retire a review, and AuditIntegrityError answers 500. Earlier-release
-    refusals have their own session-level response.
-    """
-
-    code: ClassVar[str] = EARLIER_RELEASE_SESSION_CODE
-    public_message: ClassVar[str] = EARLIER_RELEASE_SESSION_MESSAGE
+    code: ClassVar[str] = INCONSISTENT_SESSION_CODE
+    public_message: ClassVar[str] = INCONSISTENT_SESSION_MESSAGE
 
     @classmethod
     def http_detail(cls) -> dict[str, str]:
@@ -513,20 +508,12 @@ class EarlierReleaseStoredDataError(Exception):
         return {"code": cls.code, "message": cls.public_message}
 
 
-class EarlierReleasePlannerContractError(EarlierReleaseStoredDataError):
-    """A stored planner plugin contract has the previous release's shape."""
-
-
-class UnregisteredStoredDecisionReviewError(EarlierReleaseStoredDataError):
+class UnregisteredStoredDecisionReviewError(InconsistentSessionDataError):
     """A STORED pipeline-decision review names a user term this release does not register.
 
-    An earlier release could store a ``pipeline_decision`` review (a row in a
-    component's ``interpretation_requirements``, or an ``interpretation_events``
-    row) whose user term is not in :data:`REGISTERED_PIPELINE_DECISION_USER_TERMS`.
-    This release can neither resolve, re-hash, carry forward nor retire such a
-    review honestly, so every reader that meets one in stored data raises this
-    error, and the session is refused as recorded by an earlier release. No
-    reader skips, drops or reinterprets the review.
+    A stored decision term must belong to :data:`REGISTERED_PIPELINE_DECISION_USER_TERMS`.
+    Refuse the affected session before resolving, re-hashing, carrying forward
+    or retiring a review with an unknown term.
 
     Only stored data takes this error. A term the planner proposes now is a
     model mistake and keeps its ordinary admission refusal.
@@ -560,32 +547,19 @@ class StoredDecisionReviewRef:
     user_term: str
 
 
-@observation_boundary(
-    tier=3,
-    source="interpretation_requirements rows inside stored component options: a stored NodeSpec or SourceSpec, or raw stored JSON",
-    source_param="options",
-    suppresses=("R1", "R5"),
-    invariant=(
-        "returns one StoredDecisionReviewRef per pipeline_decision row with a text user term, in row order; options "
-        "that are not a mapping, rows that are not a list, and a row that is not a mapping or has no kind and "
-        "user_term are left to their own readers; never raises"
-    ),
-)
-def stored_decision_review_refs(options: object, *, component_id: str | None) -> tuple[StoredDecisionReviewRef, ...]:
-    """Parse stored review rows into owned references to their pipeline_decision reviews."""
-    if not isinstance(options, Mapping) or INTERPRETATION_REQUIREMENTS_KEY not in options:
-        return ()
-    rows = options[INTERPRETATION_REQUIREMENTS_KEY]
-    if not isinstance(rows, (list, tuple)):
-        return ()
+def stored_decision_review_refs(component: SourceSpec | NodeSpec, *, component_id: str | None) -> tuple[StoredDecisionReviewRef, ...]:
+    """Read decision terms only after admitting all review metadata on the component."""
+    options = component.options
+    try:
+        if isinstance(component, SourceSpec):
+            _source_authoring_metadata(options)
+        rows = _requirements(options)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Malformed stored interpretation review") from exc
     return tuple(
         StoredDecisionReviewRef(component_id=component_id, user_term=row["user_term"])
-        for row in rows
-        if isinstance(row, Mapping)
-        and "kind" in row
-        and "user_term" in row
-        and row["kind"] == InterpretationKind.PIPELINE_DECISION.value
-        and isinstance(row["user_term"], str)
+        for row in rows or ()
+        if row["kind"] == InterpretationKind.PIPELINE_DECISION.value
     )
 
 
@@ -604,53 +578,84 @@ def refuse_unregistered_stored_decision_reviews(state: CompositionState) -> None
     read as the previous state, never on a state built from a planner proposal.
     """
     for source_name, source in state.sources.items():
-        refuse_unregistered_stored_decision_review_refs(
-            stored_decision_review_refs(source.options, component_id=source_component_id(source_name))
-        )
+        refuse_unregistered_stored_decision_review_refs(stored_decision_review_refs(source, component_id=source_component_id(source_name)))
     for node in state.nodes:
-        refuse_unregistered_stored_decision_review_refs(stored_decision_review_refs(node.options, component_id=node.id))
+        refuse_unregistered_stored_decision_review_refs(stored_decision_review_refs(node, component_id=node.id))
 
 
-@observation_boundary(
-    tier=3,
-    source=(
-        "stored pipeline components as raw JSON: a composition proposal's set_pipeline arguments or owned-state "
-        "projection, or the raw nodes and sources of a stored composition state record"
-    ),
-    source_param="pipeline",
-    suppresses=("R1", "R5"),
-    invariant=(
-        "returns a StoredDecisionReviewRef for every pipeline_decision row across nodes, source and sources; a "
-        "pipeline or component that is not a mapping is left to the candidate builder; never raises"
-    ),
-)
-def _stored_pipeline_decision_review_refs(pipeline: object) -> tuple[StoredDecisionReviewRef, ...]:
-    """Parse raw stored pipeline JSON into owned references to its pipeline_decision reviews."""
-    if not isinstance(pipeline, Mapping):
+class _ProposalReviewOptions(TypedDict, total=False):
+    interpretation_requirements: list[AuthoredReviewRow | PlannerReview | InterpretationRequirement]
+
+
+class _ProposalReviewComponent(TypedDict, total=False):
+    options: _ProposalReviewOptions
+
+
+class _ProposalReviewNode(_ProposalReviewComponent):
+    id: str
+
+
+class ProposalReviews(TypedDict, total=False):
+    """Only the parts of a stored set_pipeline argument that can name a decision."""
+
+    source: _ProposalReviewComponent | None
+    sources: dict[str, _ProposalReviewComponent] | None
+    nodes: list[_ProposalReviewNode]
+
+
+def _proposal_decisions(component: _ProposalReviewComponent, *, component_id: str) -> tuple[StoredDecisionReviewRef, ...]:
+    """Proposal authority can contain compact authored rows, planner echoes or saved rows."""
+    if "options" not in component:
         return ()
-    components: list[tuple[str | None, object]] = []
-    nodes = pipeline["nodes"] if "nodes" in pipeline else None
-    if isinstance(nodes, (list, tuple)):
-        for node in nodes:
-            node_id = node["id"] if isinstance(node, Mapping) and "id" in node and isinstance(node["id"], str) else None
-            components.append((node_id, node))
-    if "source" in pipeline:
-        components.append((SOURCE_COMPONENT_ID, pipeline["source"]))
-    sources = pipeline["sources"] if "sources" in pipeline else None
-    if isinstance(sources, Mapping):
-        for name, spec in sources.items():
-            if isinstance(name, str):
-                components.append((source_component_id(name), spec))
+    options = component["options"]
+    if not isinstance(options, Mapping):
+        raise ValueError("Invalid stored component options")
+    if INTERPRETATION_REQUIREMENTS_KEY not in options:
+        return ()
+    rows = options[INTERPRETATION_REQUIREMENTS_KEY]
+    if not isinstance(rows, (list, tuple)):
+        raise ValueError("Invalid stored interpretation requirements")
     refs: list[StoredDecisionReviewRef] = []
-    for component_id, component in components:
-        if isinstance(component, Mapping) and "options" in component:
-            refs.extend(stored_decision_review_refs(component["options"], component_id=component_id))
+    for row in rows:
+        if not isinstance(row, Mapping) or "kind" not in row or "user_term" not in row:
+            raise ValueError("Invalid stored interpretation requirement")
+        kind = row["kind"]
+        term = row["user_term"]
+        if not isinstance(kind, str) or not isinstance(term, str) or not term.strip():
+            raise ValueError("Invalid stored interpretation requirement")
+        if InterpretationKind(kind) is InterpretationKind.PIPELINE_DECISION:
+            refs.append(StoredDecisionReviewRef(component_id=component_id, user_term=term))
     return tuple(refs)
 
 
-def refuse_unregistered_stored_decision_pipeline(pipeline: object) -> None:
-    """Refuse stored pipeline JSON (a proposal, or a state record's raw nodes and sources) holding an unregistered decision term."""
-    refuse_unregistered_stored_decision_review_refs(_stored_pipeline_decision_review_refs(pipeline))
+def refuse_unregistered_stored_decision_pipeline(pipeline: ProposalReviews) -> None:
+    """Admit the parts of a stored set_pipeline argument that can name a decision, before the candidate builder reads it."""
+    try:
+        if not isinstance(pipeline, Mapping):
+            raise ValueError("Invalid stored pipeline")
+        if "nodes" in pipeline:
+            nodes = pipeline["nodes"]
+            if not isinstance(nodes, (list, tuple)):
+                raise ValueError("Invalid stored nodes")
+            for node in nodes:
+                if not isinstance(node, Mapping) or "id" not in node or not isinstance(node["id"], str):
+                    raise ValueError("Invalid stored node")
+                refuse_unregistered_stored_decision_review_refs(_proposal_decisions(node, component_id=node["id"]))
+        if "source" in pipeline and pipeline["source"] is not None:
+            source = pipeline["source"]
+            if not isinstance(source, Mapping):
+                raise ValueError("Invalid stored source")
+            refuse_unregistered_stored_decision_review_refs(_proposal_decisions(source, component_id=SOURCE_COMPONENT_ID))
+        if "sources" in pipeline and pipeline["sources"] is not None:
+            sources = pipeline["sources"]
+            if not isinstance(sources, Mapping):
+                raise ValueError("Invalid stored sources")
+            for name, spec in sources.items():
+                if not isinstance(name, str) or not isinstance(spec, Mapping):
+                    raise ValueError("Invalid stored named source")
+                refuse_unregistered_stored_decision_review_refs(_proposal_decisions(spec, component_id=source_component_id(name)))
+    except ValueError as exc:
+        raise AuditIntegrityError("Malformed stored proposal reviews", damaged_session_state=True) from exc
 
 
 def strip_authoring_options(options: Mapping[str, Any]) -> dict[str, Any]:
@@ -717,7 +722,7 @@ def validate_pipeline_decision_semantics(
             f"{context}: pipeline_decision user_term {user_term!r} is not a registered decision kind; "
             f"registered kinds: {sorted(REGISTERED_PIPELINE_DECISION_USER_TERMS)}. Novel decisions cannot "
             "be reviewed or resolved — drop the requirement and record the rationale in "
-            "metadata.description, or use an llm_prompt_template review for prompt-shaped decisions."
+            "metadata.description."
         )
     if _is_gate_condition_authored_decision(user_term=user_term):
         if node_type != "gate":
@@ -758,7 +763,7 @@ def validate_pipeline_decision_semantics(
         return
 
     if user_term == PROMPT_SHIELD_USER_TERM:
-        if not transform_plugin_has_capability(plugin, PluginCapability.LLM):
+        if plugin != "azure_content_understanding" and not transform_plugin_has_capability(plugin, PluginCapability.LLM):
             raise ValueError(
                 f"{context}: prompt-shield decision must stand on the LLM step that runs without the shield; "
                 f"node {node_id!r} is no LLM step"
@@ -870,7 +875,7 @@ def composition_review_contract_error(state: CompositionState) -> ReviewContract
 
     Only blocking contracts are aggregated here. The prompt-injection-shield
     recommendation is advisory, not blocking (see
-    :func:`prompt_shield_recommendation_warning_pairs`): an unshielded
+    :func:`prompt_shield_recommendation_warning_groups`): an unshielded
     LLM-over-untrusted-content composition surfaces a warning rather than
     failing the contract. Composition is therefore gated on the
     raw-HTML-cleanup review contract and on every staged pending
@@ -1058,46 +1063,56 @@ def _stored_review_preservation_outcome(previous: CompositionState, proposed: Co
     return None
 
 
-def prompt_shield_recommendation_warning_pairs(
-    state: CompositionState,
-    *,
-    shield_available: bool | None = None,
-) -> tuple[tuple[str, str], ...]:
-    """Return always-on advisory warnings for unshielded LLM nodes.
-
-    The review is now ALWAYS-ON per LLM node, decoupled from whether an
-    untrusted-content producer is upstream:
-
-    - **State A** (the shield covers the prompt on every input path) — silent, no warning.
-    - **State B** (``shield_available is True``) — an authorized shield IS
-      configured for this deployment; strong "wire it in" advisory.
-    - **State C** (``shield_available`` is ``False`` or ``None``) — no shield
-      available, or availability is undeterminable; high-risk "reconsider"
-      advisory. ``None`` is the FAIL-SAFE default because the pure
-      :meth:`CompositionState.validate` caller has no deployment/secret context
-      to distinguish B from C.
-
-    Advisory only — the caller appends these at "medium" severity into the
-    ``warnings`` list and they are excluded from the blocking contract.
-    """
-
-    return tuple(
-        (f"node:{finding.node_id}", _prompt_shield_warning_message((finding.node_id,), finding.producer_names, finding.draft))
-        for finding in _prompt_shield_findings(state, shield_available=shield_available)
+def prompt_shield_advice_state(config: ElspethSettings) -> CompositionState:
+    """Project validated input routes for standalone YAML validation."""
+    sources = {name: SourceSpec(src.plugin, src.on_success, {}, "discard") for name, src in config.sources.items()}
+    nodes = [
+        NodeSpec(t.name, "transform", t.plugin, t.input, t.on_success, t.on_error, t.options, None, None, None, None, None, None)
+        for t in config.transforms
+    ]
+    nodes.extend(
+        NodeSpec(a.name, "aggregation", a.plugin, a.input, a.on_success, a.on_error, a.options, None, None, None, None, None, None)
+        for a in config.aggregations
     )
+    nodes.extend(
+        NodeSpec(c.name, "collector", c.plugin, c.input, c.on_success, None, c.options, None, None, None, None, None, None)
+        for c in config.collectors
+    )
+    nodes.extend(
+        NodeSpec(g.name, "gate", None, g.input, None, g.on_error, {}, g.condition, g.routes, tuple(g.fork_to or ()), None, None, None)
+        for g in config.gates
+    )
+    nodes.extend(
+        NodeSpec(j.name, "coalesce", None, "", j.on_success, None, {}, None, None, None, j.branches, j.policy, j.merge)
+        for j in config.coalesce
+    )
+    nodes.extend(
+        NodeSpec(u.name, "row_union", None, "", u.on_success, None, {}, None, None, None, u.branches, None, None) for u in config.row_unions
+    )
+    nodes.extend(NodeSpec(q, "queue", None, "", None, None, {}, None, None, None, None, None, None) for q in config.queues)
+    return CompositionState(sources=sources, nodes=tuple(nodes), edges=(), outputs=(), metadata=PipelineMetadata(), version=1)
+
+
+def with_card_advisories(state: CompositionState, validation: ValidationSummary) -> ValidationSummary:
+    """MCP cannot display cards, so include the corresponding warnings in its preview."""
+    extra = tuple(
+        ValidationEntry(component, message, "medium")
+        for component, message in prompt_shield_recommendation_warning_groups(state, has_card=True)
+    )
+    return replace(validation, warnings=(*validation.warnings, *extra)) if extra else validation
 
 
 def prompt_shield_recommendation_warning_groups(
     state: CompositionState,
     *,
-    shield_available: bool | None = None,
+    has_card: bool | None = False,
 ) -> tuple[tuple[str, str], ...]:
     """Return the prompt-shield advisory once per distinct text, naming every node.
 
-    :func:`prompt_shield_recommendation_warning_pairs` yields one near-identical
-    entry per unshielded LLM node, so a 25-LLM graph carried 13 KB of repeats
-    on every tool result and turn-start message. Here findings sharing the same
-    producer set and draft collapse into one entry:
+    Web validation names only steps without cards. MCP adds the complement
+    because it cannot show cards. Standalone YAML names both sets together.
+
+    Findings sharing the same subject, producer set and draft form one entry.
 
     - a group of ONE node keeps the per-node entry exactly (``node:<id>`` and
       the same message bytes);
@@ -1110,16 +1125,16 @@ def prompt_shield_recommendation_warning_groups(
     same graph yields the same bytes whatever order its nodes were inserted in.
     """
 
-    grouped: dict[tuple[tuple[str, ...] | None, str], list[str]] = {}
-    for finding in _prompt_shield_findings(state, shield_available=shield_available):
-        grouped.setdefault((finding.producer_names, finding.draft), []).append(finding.node_id)
+    grouped: dict[tuple[tuple[str, ...] | None, str, str], list[str]] = {}
+    for finding in _prompt_shield_findings(state, has_card=has_card):
+        grouped.setdefault((finding.producer_names, finding.draft, finding.subject), []).append(finding.node_id)
     groups = sorted(((tuple(sorted(node_ids)), key) for key, node_ids in grouped.items()), key=lambda group: group[0])
     return tuple(
         (
             f"node:{node_ids[0]}" if len(node_ids) == 1 else "pipeline",
-            _prompt_shield_warning_message(node_ids, producer_names, draft),
+            _prompt_shield_warning_message(node_ids, producer_names, draft, subject),
         )
-        for node_ids, (producer_names, draft) in groups
+        for node_ids, (producer_names, draft, subject) in groups
     )
 
 
@@ -1130,62 +1145,147 @@ class _PromptShieldFinding:
     node_id: str
     producer_names: tuple[str, ...] | None
     draft: str
+    subject: str = "the text"
+
+
+def _document_model(node: NodeSpec) -> bool:
+    return node.plugin == "azure_content_understanding" and _node_str_option(node, "analyzer_id") not in (
+        "prebuilt-read",
+        "prebuilt-layout",
+    )
+
+
+def _shield_subject(node: NodeSpec, walk: _ShieldWalk) -> str:
+    if _document_model(node):
+        return "the document"
+    if llm_sends_images(node):
+        return "the image" if walk.shielded else "the text or image"
+    return "the text"
+
+
+def _shield_risk(subject: str) -> str:
+    if subject == "the text":
+        return "Whoever writes the text could steer the model toward a decision that benefits them."
+    if subject == "the text or image":
+        return f"The text is unchecked and a shield cannot read the image, so whoever supplies {subject} could steer the model for their own gain."
+    medium = "document" if subject == "the document" else "image"
+    return f"A shield cannot read the {medium}, so whoever supplies {subject} could steer the model toward a decision that benefits them."
+
+
+def with_prompt_shield_reviews(
+    state: CompositionState, snapshot: PluginAvailabilitySnapshot, *, accepted_from: CompositionState | None = None
+) -> CompositionState:
+    """Fill missing Web decisions after reconciliation, before validation and event preparation."""
+    if (PluginCapability.PROMPT_SHIELD, ControlMode.REQUIRED) in snapshot.control_modes:
+        return state
+    available = any(cap is PluginCapability.PROMPT_SHIELD and plugin is not None for cap, plugin in snapshot.selected)
+    reader = any(
+        PluginId("transform", name) in snapshot.available
+        for name in (
+            "azure_content_understanding",
+            "azure_document_intelligence",
+            "aws_textract_document_analysis",
+            "aws_textract_inline_analysis",
+        )
+    )
+    findings = {f.node_id: f for f in _prompt_shield_findings(state, has_card=None)}
+    changed: dict[str, NodeSpec] = {}
+    for node in state.nodes:
+        if node.id not in findings and (
+            not _decision_applies(node, user_term=PROMPT_SHIELD_USER_TERM) or not _llm_has_shield_recommendation(node)
+        ):
+            continue
+        rows = list(_requirements(node.options) or ())
+        existing = next((r for r in rows if r["kind"] == "pipeline_decision" and r["user_term"].strip() == PROMPT_SHIELD_USER_TERM), None)
+        if node.id not in findings:
+            if existing is None:
+                continue
+            rows.remove(existing)
+        else:
+            if existing is not None and (
+                existing["status"] == "resolved"
+                or (existing["draft"] and existing["draft"].strip() and existing["draft"] != NO_LLM_TEXT_DRAFT)
+            ):
+                continue
+            row = _open_decision_row(node.id, PROMPT_SHIELD_USER_TERM) if existing is None else existing.copy()
+            subject = findings[node.id].subject
+            advice = "You can go on."
+            if available and subject == "the text":
+                advice = "You can add a prompt shield before this step or go on."
+            elif available and reader:
+                advice = (
+                    "Read the text with prebuilt-read or prebuilt-layout, check it, and give it to the model step."
+                    if _document_model(node) and PluginId("transform", "azure_content_understanding") in snapshot.available
+                    else "Read the text out with a document step, check it, and give the text to the model step."
+                )
+            row["draft"] = f"{_shield_risk(subject)} {advice}"
+            if existing is None:
+                rows.append(row)
+            else:
+                rows[rows.index(existing)] = row
+        options = dict(node.options)
+        if rows:
+            options[INTERPRETATION_REQUIREMENTS_KEY] = rows
+        else:
+            del options[INTERPRETATION_REQUIREMENTS_KEY]
+        changed[node.id] = replace(node, options=options)
+    reviewed = replace(state, nodes=tuple(changed[n.id] if n.id in changed else n for n in state.nodes)) if changed else state
+    if accepted_from is not None and findings:
+        return keep_matching_shield_decisions(accepted_from, reviewed)
+    return reviewed
 
 
 def _prompt_shield_findings(
     state: CompositionState,
     *,
-    shield_available: bool | None,
+    has_card: bool | None = False,
 ) -> tuple[_PromptShieldFinding, ...]:
     graph = _output_stream_graph(state.nodes, state.sources)
     findings: list[_PromptShieldFinding] = []
     for node in state.nodes:
-        if not node_has_capability(node, PluginCapability.LLM):
+        document = _document_model(node)
+        if not document and not node_has_capability(node, PluginCapability.LLM):
             continue
-        if _llm_has_shield_recommendation(node):
-            continue  # review already staged on this node
+        if has_card is not None and _llm_has_shield_recommendation(node) != has_card:
+            continue
         walk = _shield_upstream(node, graph)
+        subject = _shield_subject(node, walk)
+        if subject != "the text":
+            medium = "document" if document else "image"
+            draft = f"a shield cannot read the {medium}, so whoever supplies {subject} could steer the model, but you can go on."
+            findings.append(_PromptShieldFinding(node.id, None, draft, subject))
+            continue
         if walk.shielded:
-            continue  # State A — already shielded, silent
+            continue
         producer_names = tuple(sorted(walk.untrusted_plugins))
         detail = _shield_scope_detail(walk)
-        if detail and not producer_names:
-            if shield_available is True:
-                detail = f"An authorized shield is available and recommended. {detail}"
-            findings.append(_PromptShieldFinding(node.id, None, detail))
+        draft = PROMPT_SHIELD_WARNING_DRAFT if producer_names else PROMPT_SHIELD_LOCAL_CONTENT_WARNING_DRAFT
+        if detail:
+            findings.append(_PromptShieldFinding(node.id, None, f"{detail}, so {draft}"))
             continue
-        if producer_names:
-            draft = PROMPT_SHIELD_AVAILABLE_DRAFT if shield_available is True else PROMPT_SHIELD_WARNING_DRAFT
-            if detail:
-                draft = f"{detail} {draft}"
-        else:
-            # Provenance-honest draft: no declared untrusted producer exists in
-            # this graph, so the producer-specific constants would be false —
-            # and the staged review card carries the DRAFT alone, discarding
-            # the computed lead, so the draft itself must tell the truth.
-            draft = PROMPT_SHIELD_LOCAL_CONTENT_AVAILABLE_DRAFT if shield_available is True else PROMPT_SHIELD_LOCAL_CONTENT_WARNING_DRAFT
         findings.append(_PromptShieldFinding(node_id=node.id, producer_names=producer_names, draft=draft))
     return tuple(findings)
 
 
-def _prompt_shield_warning_message(node_ids: Sequence[str], producer_names: tuple[str, ...] | None, draft: str) -> str:
+def _prompt_shield_warning_message(node_ids: Sequence[str], producer_names: tuple[str, ...] | None, draft: str, medium: str) -> str:
     """Lead naming every node in ``node_ids``, then the draft; one id keeps the per-node wording."""
 
+    model = "Azure Content Understanding" if medium == "the document" else "LLM"
     if len(node_ids) == 1:
-        subject = f"LLM node {node_ids[0]!r}"
+        subject = f"{model} node {node_ids[0]!r}"
         consumes, has, it = "consumes", "has", "it"
     else:
-        subject = "LLM nodes " + ", ".join(repr(node_id) for node_id in node_ids)
+        subject = f"{model} nodes " + ", ".join(repr(node_id) for node_id in node_ids)
         consumes, has, it = "consume", "have", "them"
     if producer_names is None:
-        lead = f"{subject} {has} incomplete prompt-injection shield coverage. "
+        lead = f"{subject} {has} incomplete prompt-injection shield coverage — "
     elif producer_names:
         lead = (
             f"{subject} {consumes} untrusted or externally controlled upstream content "
-            f"produced by {' and '.join(producer_names)} without an authorized prompt-injection shield between them. "
+            f"produced by {' and '.join(producer_names)} without an authorized prompt-injection shield between them — "
         )
     else:
-        lead = f"{subject} {has} no authorized prompt-injection shield in front of {it}. "
+        lead = f"{subject} {has} no authorized prompt-injection shield in front of {it} — "
     return f"{lead}{draft}"
 
 
@@ -1205,26 +1305,27 @@ class _ShieldWalk:
 
 
 def _shield_scope_detail(walk: _ShieldWalk) -> str:
-    """Explain partial coverage without changing the steps and links a decision binds."""
+    """Explain the same adjacent-coverage result used by REQUIRED policy."""
     gap = walk.gap
     if gap is None or not walk.shielding_steps:
         return ""
     if gap.unchecked_fields:
         names = ", ".join(repr(field) for field in gap.unchecked_fields)
-        reason = f"Shield {gap.step_id!r} does not check {names}. Include these fields in the check."
+        reason = f"shield {gap.step_id!r} does not check {names}"
     elif gap.step_id in walk.shielding_steps:
-        reason = f"Shield {gap.step_id!r} cannot be confirmed to cover this prompt. Set it to check every field."
-    elif gap.written_fields:
-        names = ", ".join(repr(field) for field in gap.written_fields)
-        reason = f"Step {gap.step_id!r} writes {names}. Check the text after that step."
+        reason = (
+            f"shield {gap.step_id!r} must check every field if it supports that scope; otherwise name every row field the prompt reads "
+            "in required_input_fields and put the same fields in the shield"
+        )
     elif walk.untrusted_plugins:
         # The producer-specific advisory already names the source of the new text.
         return ""
-    elif gap.step_id is not None:
-        reason = f"Composer cannot confirm that step {gap.step_id!r} preserves the checked text. Check it after that step."
+    elif gap.neighbor_steps:
+        names = ", ".join(repr(step) for step in gap.neighbor_steps)
+        reason = f"the shield needs to stand directly before the model step after {names}"
     else:
-        reason = "Composer cannot confirm a check on every input path. Check the text on each path."
-    return f"{reason} The shield is optional. You can continue without it."
+        reason = "the shield does not stand directly before the model step on every input path"
+    return reason
 
 
 def _shield_upstream(node: NodeSpec, graph: _OutputStreamGraph) -> _ShieldWalk:
@@ -1251,87 +1352,10 @@ def _shield_upstream(node: NodeSpec, graph: _OutputStreamGraph) -> _ShieldWalk:
 
 
 def _llm_has_authorized_shield_upstream(node: NodeSpec, graph: _OutputStreamGraph) -> bool:
-    """State A requires an effective prompt shield on every way in."""
-    return node_has_capability(node, PluginCapability.LLM) and prompt_shield_input_gap(node, graph) is None
-
-
-def prompt_shield_state_for_node(
-    node: NodeSpec,
-    state: CompositionState,
-    *,
-    shield_available: bool,
-) -> str:
-    """Return the prompt-shield review state for ``node``: ``"A"`` / ``"B"`` / ``"C"``.
-
-    - ``"A"`` — every way in passes an authorized shield (silent).
-    - ``"B"`` — incomplete coverage, but an authorized shield IS available in this
-      deployment (``shield_available is True``): strong "wire it in" advisory.
-    - ``"C"`` — incomplete coverage and no shield available (``shield_available is
-      False``): high-risk "reconsider" advisory.
-
-    The caller resolves ``shield_available`` from the principal's frozen plugin
-    snapshot; the contract default when availability is undeterminable is
-    ``False`` (State C, fail-safe).
-    """
-
-    if not node_has_capability(node, PluginCapability.LLM):
-        return "A"
-    graph = _output_stream_graph(state.nodes, state.sources)
-    if _llm_has_authorized_shield_upstream(node, graph):
-        return "A"
-    return "B" if shield_available else "C"
-
-
-@trust_boundary(
-    tier=3,
-    source="warnings, a Sequence[Mapping[str, Any]] of already-serialised confirm_wiring wire-turn "
-    "payload entries authored by the composer LLM tool call",
-    source_param="warnings",
-    suppresses=("R5",),
-    invariant="a non-string 'message' entry passes through unmodified rather than raising; this is a "
-    "cosmetic wording-refinement pass, not a security gate, so a malformed entry is inert",
-    non_raising=True,
-)
-def refine_prompt_shield_warnings_for_availability(
-    warnings: Sequence[Mapping[str, Any]],
-    *,
-    shield_available: bool,
-) -> list[dict[str, Any]]:
-    """Post-process already-serialised wire-turn warnings for B-vs-C shield state.
-
-    ``validate()`` always emits State-C wording (``PROMPT_SHIELD_WARNING_DRAFT``)
-    because it is called without deployment context.  This function upgrades
-    those entries to State-B wording (``PROMPT_SHIELD_AVAILABLE_DRAFT``) when the
-    route layer has confirmed that the authorized shield is present.
-
-    Non-shield warnings and the ``severity`` / ``component`` fields are
-    passed through unchanged.  The input sequence is not mutated.
-
-    Args:
-        warnings: Sequence of already-serialised warning dicts
-            (``{"component": str, "message": str, "severity": str}``).
-        shield_available: ``True`` iff the request snapshot selected a usable
-            prompt-shield implementation.
-    """
-    result: list[dict[str, Any]] = [dict(entry) for entry in warnings]
-    if not shield_available:
-        return result
-    # C->B upgrades per provenance variant; the replace pairs must stay
-    # variant-aligned so a local-content warning never acquires the
-    # producer-specific untrusted-content claim.
-    upgrades = (
-        (PROMPT_SHIELD_WARNING_DRAFT, PROMPT_SHIELD_AVAILABLE_DRAFT),
-        (PROMPT_SHIELD_LOCAL_CONTENT_WARNING_DRAFT, PROMPT_SHIELD_LOCAL_CONTENT_AVAILABLE_DRAFT),
-    )
-    for entry in result:
-        message = entry["message"] if "message" in entry else None
-        if not isinstance(message, str):
-            continue
-        for c_draft, b_draft in upgrades:
-            if c_draft in message:
-                entry["message"] = message.replace(c_draft, b_draft)
-                break
-    return result
+    """Check whether the proposed graph satisfies the adjacent prompt-shield proof used in REQUIRED mode."""
+    if node.plugin == "azure_content_understanding":
+        return not _document_model(node)
+    return node_has_capability(node, PluginCapability.LLM) and not llm_sends_images(node) and prompt_shield_input_gap(node, graph) is None
 
 
 def _llm_has_shield_recommendation(node: NodeSpec) -> bool:
@@ -1646,6 +1670,36 @@ def pending_execution_interpretation_sites(
     )
 
 
+def open_decisions(state: CompositionState) -> list[str]:
+    advice: dict[str, str] = {
+        InterpretationKind.VAGUE_TERM: "replace the placeholder for {} with your own words before running or importing this file",
+        InterpretationKind.LLM_PROMPT_TEMPLATE: "review the prompt when asked after import",
+        InterpretationKind.LLM_MODEL_CHOICE: "review the model when asked after import",
+        InterpretationKind.SOURCE_DATA_CONTRACT: "check the source fields when asked after import",
+        InterpretationKind.INVENTED_SOURCE: "check the generated source before import because Composer will not ask again",
+        GATE_CONDITION_AUTHORED_USER_TERM: "check the gate condition before import because Composer will not ask again",
+        WEB_SCRAPE_HTTP_IDENTITY_USER_TERM: "check the web request identity before import because Composer will not ask again",
+        RAW_HTML_CLEANUP_USER_TERM: "review raw HTML removal in Composer because import can refuse this step",
+        PROMPT_SHIELD_USER_TERM: "review the prompt shield if asked after import",
+    }
+    lines = []
+    for site in pending_execution_interpretation_sites(state):
+        key = site.user_term if site.kind is InterpretationKind.PIPELINE_DECISION else site.kind
+        lines.append(f"Open decision for {json.dumps(site.component_id)} — {advice[key].format(json.dumps(site.user_term))}.")
+    return lines
+
+
+def source_demand_refusal(state: CompositionState, validation: ValidationSummary) -> str | None:
+    """Use the same review enumeration as the turn writer, including accepted contracts."""
+    if state.sources:
+        try:
+            reviewed = open_unfit_reviews(state)
+            _pending_source_data_contract_sites(reviewed, validation=validation if reviewed is state else None)
+        except InterpretationReviewCapacityError:
+            return SOURCE_DEMAND_LIMIT_MESSAGE
+    return None
+
+
 def materialize_state_for_execution(
     state: CompositionState,
     *,
@@ -1904,7 +1958,9 @@ def _source_data_contract_evidence_is_current(
     return acknowledged_fields is not None and guaranteed_fields is not None and frozenset(acknowledged_fields) <= guaranteed_fields
 
 
-def current_source_data_contract_demand(state: CompositionState, source_name: str) -> tuple[str, ...]:
+def current_source_data_contract_demand(
+    state: CompositionState, source_name: str, *, validation: ValidationSummary | None = None
+) -> tuple[str, ...]:
     """Requirement-aware demand backtrace for one source.
 
     The single derivation shared by the pending-site enumerator, the
@@ -1936,7 +1992,7 @@ def current_source_data_contract_demand(state: CompositionState, source_name: st
         )
         disregard = frozenset(acknowledged)
     try:
-        return backtraced_source_demand(state, source_name, disregard_fields=disregard)
+        return backtraced_source_demand(state, source_name, disregard_fields=disregard, validation=validation)
     except SourceDemandAnalysisLimitError as exc:
         raise InterpretationReviewCapacityError(
             "source data-contract demand exceeds the bounded analysis limit",
@@ -1946,7 +2002,9 @@ def current_source_data_contract_demand(state: CompositionState, source_name: st
         ) from exc
 
 
-def _pending_source_data_contract_sites(state: CompositionState) -> tuple[InterpretationReviewSite, ...]:
+def _pending_source_data_contract_sites(
+    state: CompositionState, *, validation: ValidationSummary | None = None
+) -> tuple[InterpretationReviewSite, ...]:
     """Enumerate unacknowledged (or drifted) data-contract sites per source.
 
     Derived, not staged (elspeth-da68332faf work item 2): the site exists
@@ -1986,7 +2044,7 @@ def _pending_source_data_contract_sites(state: CompositionState) -> tuple[Interp
                 )
             )
             continue
-        demand = current_source_data_contract_demand(state, source_name)
+        demand = current_source_data_contract_demand(state, source_name, validation=validation)
         if not demand:
             continue
         if (
@@ -2165,9 +2223,7 @@ def _missing_model_choice_review_sites(node: NodeSpec) -> tuple[InterpretationRe
     Parallel to :func:`_missing_prompt_template_review_sites` for the
     ``llm_model_choice`` review kind. The mutation-time auto-stager
     (:func:`_options_with_default_model_choice_review`) catches new
-    options-mutations; this enumerator catches pre-existing state that
-    pre-dates the auto-stager (e.g. composition rows loaded from
-    ``sessions.db`` before the gate was added). Together they guarantee
+    option changes. Together the stager and this check guarantee
     that no LLM node with a non-empty ``options.model`` ever reaches a
     runnable state without a surfaced model-choice review.
     """
@@ -2233,9 +2289,9 @@ def _requirements_by_id(options: Mapping[str, Any]) -> dict[str, InterpretationR
     test_fingerprint="c545bfa9b28f31378cf25bc76e022cd8d17239dedbf922fb4b36892b1e60a4c7",
 )
 def _requirements(options: Mapping[str, Any]) -> tuple[InterpretationRequirement, ...] | None:
-    value = options[INTERPRETATION_REQUIREMENTS_KEY] if INTERPRETATION_REQUIREMENTS_KEY in options else None
-    if value is None:
+    if INTERPRETATION_REQUIREMENTS_KEY not in options:
         return None
+    value = options[INTERPRETATION_REQUIREMENTS_KEY]
     if not isinstance(value, (tuple, list)):
         raise TypeError("interpretation_requirements must be a list")
     requirements: list[InterpretationRequirement] = []
@@ -2246,10 +2302,12 @@ def _requirements(options: Mapping[str, Any]) -> tuple[InterpretationRequirement
     return tuple(requirements)
 
 
-def parse_interpretation_requirements(options: Mapping[str, Any]) -> tuple[InterpretationRequirement, ...] | None:
+def parse_interpretation_requirements(
+    options: Mapping[str, Any], *, refusal: type[ValueError] | None = None
+) -> tuple[InterpretationRequirement, ...] | None:
     """Public validated accessor for ``options.interpretation_requirements``.
 
-    Returns ``None`` when the key is absent or null; otherwise every row is
+    Returns ``None`` when the key is absent; otherwise every row is
     coerced through the same per-field validation this module applies before
     enumerating review sites (``KeyError`` / ``TypeError`` / ``ValueError``
     on any malformed row). External writers that need to read requirement
@@ -2258,7 +2316,12 @@ def parse_interpretation_requirements(options: Mapping[str, Any]) -> tuple[Inter
     hand-walking the raw list, so a row that this module would reject at the
     run gate can never be silently half-read upstream.
     """
-    return _requirements(options)
+    try:
+        return _requirements(options)
+    except (KeyError, ValueError, TypeError) as exc:
+        if refusal is None:
+            raise
+        raise refusal("Invalid stored interpretation requirements") from exc
 
 
 @trust_boundary(
@@ -2279,32 +2342,34 @@ def _coerce_requirement(value: Mapping[str, Any]) -> InterpretationRequirement:
     requirement_id = value["id"]
     user_term = value["user_term"]
     status = value["status"]
-    kind_value = value["kind"] if "kind" in value else InterpretationKind.VAGUE_TERM.value
     if not isinstance(requirement_id, str) or not requirement_id.strip():
         raise TypeError("interpretation requirement id must be a non-empty string")
     if not isinstance(user_term, str) or not user_term.strip():
         raise TypeError("interpretation requirement user_term must be a non-empty string")
     if status not in ("pending", "resolved"):
         raise ValueError(f"unknown interpretation requirement status {status!r}")
+    kind_value = value["kind"]
     if not isinstance(kind_value, str):
         raise TypeError("interpretation requirement kind must be a string")
     try:
         kind = InterpretationKind(kind_value)
     except ValueError as exc:
         raise ValueError(f"unknown interpretation requirement kind {kind_value!r}") from exc
-    accepted_value = value["accepted_value"] if "accepted_value" in value else None
+    accepted_value = value["accepted_value"]
     if status == "resolved" and not isinstance(accepted_value, str):
         raise TypeError("resolved interpretation requirement must carry accepted_value")
-    accepted_artifact_hash = value["accepted_artifact_hash"] if "accepted_artifact_hash" in value else None
+    if accepted_value is not None and not isinstance(accepted_value, str):
+        raise TypeError("interpretation requirement accepted_value must be a string or None")
+    accepted_artifact_hash = value["accepted_artifact_hash"]
     if accepted_artifact_hash is not None and not isinstance(accepted_artifact_hash, str):
         raise TypeError("interpretation requirement accepted_artifact_hash must be a string or None")
-    resolved_prompt_template_hash = value["resolved_prompt_template_hash"] if "resolved_prompt_template_hash" in value else None
+    resolved_prompt_template_hash = value["resolved_prompt_template_hash"]
     if resolved_prompt_template_hash is not None and not isinstance(resolved_prompt_template_hash, str):
         raise TypeError("interpretation requirement resolved_prompt_template_hash must be a string or None")
-    draft = value["draft"] if "draft" in value else None
+    draft = value["draft"]
     if draft is not None and not isinstance(draft, str):
         raise TypeError("interpretation requirement draft must be a string or None")
-    event_id = value["event_id"] if "event_id" in value else None
+    event_id = value["event_id"]
     if event_id is not None and not isinstance(event_id, str):
         raise TypeError("interpretation requirement event_id must be a string or None")
     requirement = InterpretationRequirement(
@@ -2318,6 +2383,13 @@ def _coerce_requirement(value: Mapping[str, Any]) -> InterpretationRequirement:
         accepted_artifact_hash=accepted_artifact_hash,
         resolved_prompt_template_hash=resolved_prompt_template_hash,
     )
+    if kind is InterpretationKind.SOURCE_DATA_CONTRACT and status == "resolved":
+        automatic = value["settled_by_opt_out"]
+        if type(automatic) is not bool:
+            raise TypeError("A source contract must identify whether the session settled it automatically")
+        requirement["settled_by_opt_out"] = automatic
+    elif "settled_by_opt_out" in value:
+        raise ValueError("Only a settled source contract can carry its settlement mode")
     if "display_title" in value:
         display_title = value["display_title"]
         if not isinstance(display_title, str) or not display_title.strip() or len(display_title) > DISPLAY_TITLE_MAX_LENGTH:
@@ -2325,6 +2397,8 @@ def _coerce_requirement(value: Mapping[str, Any]) -> InterpretationRequirement:
                 f"interpretation requirement display_title must be a non-empty string of at most {DISPLAY_TITLE_MAX_LENGTH} characters"
             )
         requirement["display_title"] = display_title
+    if len(requirement) != len(value):
+        raise ValueError("Unexpected interpretation requirement field")
     return requirement
 
 
@@ -2341,19 +2415,21 @@ def _coerce_requirement(value: Mapping[str, Any]) -> InterpretationRequirement:
     test_fingerprint="9c397610a6013437a0ba59a8e4f6fc8a53dfd24925a29b3f84e4f9b99b1b0f4e",
 )
 def _source_authoring_metadata(options: Mapping[str, Any]) -> SourceAuthoringMetadata | None:
-    value = options[SOURCE_AUTHORING_KEY] if SOURCE_AUTHORING_KEY in options else None
-    if value is None:
+    if SOURCE_AUTHORING_KEY not in options:
         return None
+    value = options[SOURCE_AUTHORING_KEY]
     if not isinstance(value, Mapping):
         raise TypeError("source_authoring must be a mapping")
     modality = value["modality"]
     content_hash = value["content_hash"]
-    review_event_id = value["review_event_id"] if "review_event_id" in value else None
-    resolved_kind = value["resolved_kind"] if "resolved_kind" in value else None
     if not isinstance(modality, str) or not modality:
         raise TypeError("source_authoring.modality must be a non-empty string")
-    if not isinstance(content_hash, str) or not content_hash:
-        raise TypeError("source_authoring.content_hash must be a non-empty string")
+    if not _is_llm_authored_modality(modality):
+        raise ValueError("source_authoring requires an authored source")
+    if not is_lower_sha256_hex(content_hash):
+        raise TypeError("source_authoring.content_hash must be a lowercase SHA-256 digest")
+    review_event_id = value["review_event_id"]
+    resolved_kind = value["resolved_kind"]
     if review_event_id is not None and not isinstance(review_event_id, str):
         raise TypeError("source_authoring.review_event_id must be a string or None")
     if resolved_kind is not None:
@@ -2530,15 +2606,17 @@ class _WebRequestIdentityMatter(TypedDict):
     node_id: str
     abuse_contact: str
     scraping_reason: str
-    allowed_hosts: JsonValue
+    allowed_hosts: str | tuple[str, ...]
 
 
 class _PromptShieldMatter(TypedDict):
     review_kind: Literal["prompt_shield_recommendation"]
     llm_node_id: str
     upstream_paths: list[list[tuple[str, str | None]]]
+    read_fields: list[tuple[str, str]]
     shielding_steps: list[str]
-    sources: list[tuple[str, str]]
+    sources: list[tuple[str, str, str]]
+    whole_row: bool
     merge_order: list[tuple[str, tuple[str, ...], list[str | None]]]
 
 
@@ -2581,6 +2659,21 @@ def _web_scrape_http_identity_matter(node: NodeSpec) -> _WebRequestIdentityMatte
         raise ValueError("pipeline_decision_artifact_hash: web_scrape_http_identity requires http.abuse_contact")
     if not isinstance(scraping_reason, str) or not scraping_reason.strip():
         raise ValueError("pipeline_decision_artifact_hash: web_scrape_http_identity requires http.scraping_reason")
+    if isinstance(allowed_hosts, (list, tuple)):
+        if not allowed_hosts:
+            raise DecisionValuesMissingError(component_id=node.id, missing="allowed hosts for its web requests")
+        valid_hosts = all(isinstance(host, str) for host in allowed_hosts)
+        allowed_hosts = tuple(allowed_hosts)
+    else:
+        valid_hosts = isinstance(allowed_hosts, str) and allowed_hosts in ("public_only", "allow_private")
+    if not valid_hosts:
+        raise DecisionValuesMissingError(
+            component_id=node.id,
+            missing="allowed hosts for its web requests",
+            refusal=(
+                f"Step {node.id!r} has an invalid allowed_hosts value. Use public_only, allow_private or a non-empty list of CIDR strings."
+            ),
+        )
     return {
         "review_kind": "web_scrape_http_identity",
         "node_id": node.id,
@@ -2598,16 +2691,43 @@ def _web_scrape_http_identity_artifact_hash(node: NodeSpec) -> str:
 def _prompt_shield_matter(node: NodeSpec, state: CompositionState, *, graph: _OutputStreamGraph | None = None) -> _PromptShieldMatter:
     """What the prompt-shield review is about; see :func:`_prompt_shield_artifact_hash`."""
     stream_graph = _output_stream_graph(state.nodes, state.sources) if graph is None else graph
-    return _shield_matter_from_walk(node, stream_graph, _shield_upstream(node, stream_graph))
+    return _shield_matter_from_walk(node, state, stream_graph, _shield_upstream(node, stream_graph))
 
 
-def _shield_matter_from_walk(node: NodeSpec, stream_graph: _OutputStreamGraph, walk: _ShieldWalk) -> _PromptShieldMatter:
+def _shield_read_fields(node: NodeSpec) -> list[tuple[str, str]]:
+    """Review the columns read, independent of query labels, aliases and order."""
+    if node.plugin == "azure_content_understanding":
+        return [("Document", _node_str_option(node, "source_field") or "")]
+    options = node.options
+    declared = options["required_input_fields"] if "required_input_fields" in options else ()
+    fields = {("Text", field) for field in declared if isinstance(field, str)} if isinstance(declared, (list, tuple)) else set()
+    if "queries" in options:
+        for _, query in _well_formed_query_entries(options["queries"]):
+            inputs = query["input_fields"] if "input_fields" in query else None
+            if isinstance(inputs, Mapping):
+                fields.update(("Query", field) for field in inputs.values() if isinstance(field, str))
+    images = options["image_inputs"] if "image_inputs" in options else ()
+    if isinstance(images, (tuple, list)):
+        for image in images:
+            if isinstance(image, Mapping):
+                for key, label in (("field", "Image"), ("format_field", "Image format")):
+                    if key in image and isinstance(image[key], str):
+                        fields.add((label, image[key]))
+    return sorted(fields)
+
+
+def _shield_matter_from_walk(node: NodeSpec, state: CompositionState, graph: _OutputStreamGraph, walk: _ShieldWalk) -> _PromptShieldMatter:
+    declared = node.options["required_input_fields"] if "required_input_fields" in node.options else None
     return {
         "review_kind": "prompt_shield_recommendation",
         "llm_node_id": node.id,
+        "read_fields": _shield_read_fields(node),
+        "whole_row": node.plugin != "azure_content_understanding" and isinstance(declared, (list, tuple)) and not declared,
         "upstream_paths": _prompt_shield_upstream_paths(node, walk),
         "shielding_steps": sorted(walk.shielding_steps),
-        "sources": sorted((step_id, name) for step_id in walk.inputs for name in sources_into(walk.steps[step_id], stream_graph)),
+        "sources": sorted(
+            (step_id, name, state.sources[name].plugin) for step_id in walk.inputs for name in sources_into(walk.steps[step_id], graph)
+        ),
         # Branch identities and ordered producers are both material. Two
         # branches may come from one fork, so repeated producers stay repeated.
         "merge_order": [
@@ -2626,7 +2746,7 @@ def _prompt_shield_artifact_hash(node: NodeSpec, state: CompositionState, *, gra
     """Bind the decision to who feeds this LLM, up to each source or shield.
 
     Step ids, plugins, links, shield identity, source names and coalesce order
-    are material. Step options, including the fields a shield checks, are not.
+    and declared inputs are material. Shield settings and presentation are excluded.
     """
     return stable_hash(_prompt_shield_matter(node, state, graph=graph))
 
@@ -2640,6 +2760,9 @@ DecisionFactName = Literal[
     "scraping_reason",
     "allowed_hosts",
     "llm_step",
+    "shield_risk",
+    "whole_row",
+    "model_input",
     "step_before",
     "shield_before",
     "shield_field",
@@ -2680,7 +2803,7 @@ class DecisionValuesMissingError(ValueError):
     """
 
     def __init__(self, *, component_id: str, missing: str, refusal: str | None = None) -> None:
-        super().__init__(f"step {component_id!r} has no {missing}")
+        super().__init__(refusal if refusal is not None else f"step {component_id!r} has no {missing}")
         self.component_id = component_id
         self.missing = missing
         self.refusal = refusal
@@ -2716,17 +2839,12 @@ def pipeline_decision_facts(
     if user_term == WEB_SCRAPE_HTTP_IDENTITY_USER_TERM:
         try:
             identity = _web_scrape_http_identity_matter(node)
+        except DecisionValuesMissingError:
+            raise
         except ValueError as exc:
             raise DecisionValuesMissingError(component_id=node.id, missing="contact address and reason for its web requests") from exc
         allowed_hosts = identity["allowed_hosts"]
-        if isinstance(allowed_hosts, str):
-            hosts = [allowed_hosts]
-        elif isinstance(allowed_hosts, list | tuple):
-            hosts = [str(host) for host in allowed_hosts]
-        else:
-            hosts = []
-        if not hosts:
-            raise DecisionValuesMissingError(component_id=node.id, missing="allowed hosts for its web requests")
+        hosts = (allowed_hosts,) if isinstance(allowed_hosts, str) else allowed_hosts
         return (
             DecisionFact("abuse_contact", identity["abuse_contact"]),
             DecisionFact("scraping_reason", identity["scraping_reason"]),
@@ -2735,7 +2853,7 @@ def pipeline_decision_facts(
     if user_term == PROMPT_SHIELD_USER_TERM:
         stream_graph = _output_stream_graph(state.nodes, state.sources) if graph is None else graph
         walk = _shield_upstream(node, stream_graph)
-        shield = _shield_matter_from_walk(node, stream_graph, walk)
+        shield = _shield_matter_from_walk(node, state, stream_graph, walk)
         detail = _shield_scope_detail(walk)
         # A fork can feed several steps, or feed one join on several branches.
         feeds: dict[str, set[str]] = defaultdict(set)
@@ -2745,6 +2863,9 @@ def pipeline_decision_facts(
                     feeds[producer.id].add(consumer)
         return (
             DecisionFact("llm_step", shield["llm_node_id"]),
+            DecisionFact("shield_risk", _shield_risk(_shield_subject(node, walk))),
+            *((DecisionFact("whole_row", "All columns"),) if shield["whole_row"] else ()),
+            *(DecisionFact("model_input", field, label) for label, field in shield["read_fields"]),
             *(
                 DecisionFact(
                     "shield_before" if step_id in walk.shielding_steps else "step_before",
@@ -2756,7 +2877,7 @@ def pipeline_decision_facts(
             ),
             *(fact for step_id in shield["shielding_steps"] for fact in _shield_field_facts(walk.steps[step_id])),
             *((DecisionFact("shield_scope", detail, ", ".join(shield["shielding_steps"])),) if detail else ()),
-            *(DecisionFact("source_before", name, step_id) for step_id, name in shield["sources"]),
+            *(DecisionFact("source_before", name, step_id) for step_id, name, _ in shield["sources"]),
             *(
                 DecisionFact(
                     "branch_order",
@@ -3026,7 +3147,7 @@ class InheritedPromptFile:
 class QueryRequestAnchor(TypedDict):
     """The part of the review anchor that one query's request settings fill."""
 
-    input_fields: dict[str, str] | None
+    input_fields: list[tuple[str, str]] | None
     earlier_answers: NotRequired[list[tuple[str, str, str]]]
 
 
@@ -3035,7 +3156,7 @@ class QueryRequestSettings:
     """What one query sends besides its template.
 
     ``input_fields`` pairs each template variable with the row field behind
-    it, sorted by variable; ``None`` stands for a present value that is not
+    it in declaration order. ``None`` stands for a present value that is not
     such a mapping. A further setting that decides what the model receives
     gets a field here, its place in :meth:`anchor_payload` and its line in
     :meth:`review_lines`.
@@ -3046,7 +3167,7 @@ class QueryRequestSettings:
     earlier_answers: tuple[tuple[str, str, str], ...] = ()
 
     def anchor_payload(self) -> QueryRequestAnchor:
-        payload = QueryRequestAnchor(input_fields=None if self.input_fields is None else dict(self.input_fields))
+        payload = QueryRequestAnchor(input_fields=None if self.input_fields is None else list(self.input_fields))
         if self.earlier_answers:
             payload["earlier_answers"] = list(self.earlier_answers)
         return payload
@@ -3457,9 +3578,9 @@ def multi_query_prompt_surface_from_options(options: Mapping[str, Any]) -> Multi
     producers: dict[str, tuple[str, str]] = {}
     for name, entry in entries:
         raw_fields = entry["input_fields"] if "input_fields" in entry else {}
-        # Sorted, because the order means nothing and the draft must read the same after a reload.
+        # A template can iterate over the variables in declaration order.
         input_fields = (
-            tuple(sorted(raw_fields.items()))
+            tuple(raw_fields.items())
             if isinstance(raw_fields, Mapping)
             and all(type(variable) is str and type(field) is str for variable, field in raw_fields.items())
             else None
@@ -3721,7 +3842,7 @@ def _row_fields_item(
     ),
     non_raising=True,
 )
-def prompt_request_items_from_options(options: Mapping[str, Any]) -> tuple[PromptRequestItem, ...]:
+def prompt_request_items_from_options(options: PluginOptions) -> tuple[PromptRequestItem, ...]:
     """What the prompt review covers beside the texts of the prompt, in a fixed order.
 
     The one list behind the review anchor, the review draft, the stored
@@ -3743,7 +3864,10 @@ def prompt_request_items_from_options(options: Mapping[str, Any]) -> tuple[Promp
     items: list[PromptRequestItem] = []
     lookup = deep_thaw(options["lookup"]) if "lookup" in options else None
     if lookup is not None and lookup != {}:
-        items.append(PromptRequestItem(name="lookup", content_hash=stable_hash(lookup), line=_lookup_line(lookup)))
+        # Canonicalizing the mapping itself discards order and numeric spelling
+        # that a template can render, including inside nested lookup values.
+        rendered = json.dumps(lookup, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        items.append(PromptRequestItem(name="lookup", content_hash=stable_hash(rendered), line=_lookup_line(lookup)))
     images = deep_thaw(options["image_inputs"]) if "image_inputs" in options else None
     if images is not None and images != []:
         line = _listed_line(
@@ -3904,8 +4028,8 @@ def approved_prompt_artifact_hash_from_options(options: Mapping[str, Any]) -> st
     return approved_prompt_artifact_hash(prompt_template=prompt, system_prompt=system)
 
 
-def llm_prompt_review_refusal(options: Mapping[str, Any]) -> str | None:
-    """Why no review of this LLM step can be written now, or ``None`` when one can.
+def llm_prompt_review_refusal(options: PluginOptions, *, model_choice: bool = False) -> str | None:
+    """A model choice needs a model, but can precede the last missing prompt.
 
     The event writer and the check that decides whether to offer a card both
     ask here, so a card is offered exactly when it can be written. A step
@@ -3918,12 +4042,22 @@ def llm_prompt_review_refusal(options: Mapping[str, Any]) -> str | None:
         if multi_query_prompt_surface_from_options(options) is not None:
             unprompted = llm_queries_without_prompt(options)
             if unprompted:
+                if model_choice:
+                    # No prompt artifact exists yet. Still reject malformed
+                    # supplied text, even beside a query waiting for a prompt.
+                    for _, query in _well_formed_query_entries(options["queries"]):
+                        template = query["template"] if "template" in query else None
+                        if template is not None and type(template) is not str and not _is_inline_prompt_blob(template):
+                            return "has prompt options that no review can cover"
+                    return None
                 return f"has no prompt for {', '.join(repr(name) for name in unprompted)}"
             approved_prompt_artifact_hash_from_options(options)
             return None
     except (KeyError, TypeError, ValueError):
         return "has prompt options that no review can cover"
     prompt = options["prompt_template"] if "prompt_template" in options else None
+    if model_choice and (prompt is None or type(prompt) is str):
+        return None
     if type(prompt) is not str and not _is_inline_prompt_blob(prompt):
         return "options.prompt_template is not a string"
     return None if llm_common_prompt_supplied(options) else "must declare non-empty options.prompt_template"
@@ -4014,7 +4148,7 @@ def _render_prompt_parts(
     parts: tuple[PromptPart, ...],
     requirements_by_id: Mapping[str, InterpretationRequirement],
     *,
-    unresolved_text: str | None,
+    unresolved_text: str | Callable[[InterpretationRequirement], str] | None,
     component_id: str | None = None,
 ) -> str:
     rendered: list[str] = []
@@ -4036,13 +4170,37 @@ def _render_prompt_parts(
         if requirement["status"] == "pending":
             if unresolved_text is None:
                 raise ValueError(f"interpretation requirement {requirement_id!r} is still pending")
-            rendered.append(unresolved_text)
+            rendered.append(unresolved_text(requirement) if callable(unresolved_text) else unresolved_text)
             continue
         accepted = requirement["accepted_value"]
         if accepted is None:
             raise TypeError(f"resolved interpretation requirement {requirement_id!r} has no accepted value")
         rendered.append(accepted)
     return "".join(rendered)
+
+
+def structured_prompt_segments(node: NodeSpec) -> tuple[tuple[str, str], ...]:
+    """Return (rendered text, authoring text) for each exact stored part.
+
+    Only a complete rendering identical to the scalar can establish its
+    boundaries. Otherwise the scalar must be counted and inspected whole.
+    """
+    options = node.options
+    if node.plugin != "llm" or PROMPT_TEMPLATE_PARTS_KEY not in options or "prompt_template" not in options:
+        return ()
+    try:
+        parts = _prompt_parts(options)
+        if not parts:
+            return ()
+        requirements = _requirements_by_id(options)
+        segments = []
+        for part in parts:
+            rendered = _render_prompt_parts((part,), requirements, unresolved_text=PENDING_INTERPRETATION_AUTHORING_TEXT)
+            authored = rendered if part["kind"] == "text" else PENDING_INTERPRETATION_AUTHORING_TEXT
+            segments.append((rendered, authored))
+    except (KeyError, ValueError, TypeError):
+        return ()
+    return tuple(segments) if "".join(text for text, _ in segments) == options["prompt_template"] else ()
 
 
 def _legacy_terms(prompt_template: str) -> tuple[str, ...]:
@@ -4121,9 +4279,7 @@ def vague_term_wiring_count(options: Mapping[str, Any], *, user_term: str) -> in
                 continue
             if requirement["user_term"].strip() != normalized_user_term:
                 continue
-            if (
-                requirement["kind"] if "kind" in requirement else InterpretationKind.VAGUE_TERM.value
-            ) != InterpretationKind.VAGUE_TERM.value:
+            if "kind" not in requirement or requirement["kind"] != InterpretationKind.VAGUE_TERM.value:
                 continue
             if "id" not in requirement:
                 continue
@@ -4221,12 +4377,10 @@ def serialize_authoring_review_options(options: Mapping[str, Any]) -> dict[str, 
         ]
         serialized[INTERPRETATION_REQUIREMENTS_KEY] = compact_shells
         if parts is not None:
-            coerced_shells: dict[str, InterpretationRequirement] = {
-                str(shell["id"]): _coerce_requirement(shell) for shell in compact_shells
-            }
+            pending_by_id = {row["id"]: _pending_authoring_shell(row) for row in requirements}
             serialized["prompt_template"] = _render_prompt_parts(
                 parts,
-                coerced_shells,
+                pending_by_id,
                 unresolved_text=PENDING_INTERPRETATION_AUTHORING_TEXT,
             )
     return serialized
@@ -4400,7 +4554,7 @@ def _decision_applies(node: NodeSpec, *, user_term: str) -> bool:
     if user_term == WEB_SCRAPE_HTTP_IDENTITY_USER_TERM:
         return node.plugin == "web_scrape"
     if user_term == PROMPT_SHIELD_USER_TERM:
-        return node_has_capability(node, PluginCapability.LLM)
+        return node.plugin == "azure_content_understanding" or node_has_capability(node, PluginCapability.LLM)
     raise ValueError(f"no standing decision has user_term {user_term!r}")
 
 
@@ -4689,7 +4843,7 @@ def _reconcile_node_options(
     options = dict(proposed.options)
     if "approved_prompt_artifact_hash" in options:
         del options["approved_prompt_artifact_hash"]
-    reconciled: list[Mapping[str, Any]] = []
+    reconciled: list[InterpretationRequirement] = []
     carried_prompt_review = False
     # Position in ``reconciled`` -> the pending shell to fall back to, for each
     # vague term carried although the wording around its slot changed.
@@ -4701,7 +4855,6 @@ def _reconcile_node_options(
         if (
             kind is InterpretationKind.PIPELINE_DECISION
             and user_term == PROMPT_SHIELD_USER_TERM
-            and node_has_capability(proposed, PluginCapability.LLM)
             and _llm_has_authorized_shield_upstream(proposed, proposed_graph)
         ):
             continue
@@ -4710,7 +4863,7 @@ def _reconcile_node_options(
         previous_requirement = previous_index[identity] if identity in previous_index else None
         if (
             kind is InterpretationKind.PIPELINE_DECISION
-            and user_term == RAW_HTML_CLEANUP_USER_TERM
+            and user_term in (RAW_HTML_CLEANUP_USER_TERM, PROMPT_SHIELD_USER_TERM)
             and previous is not None
             and previous_requirement is not None
             and shell["draft"] == previous_requirement["draft"]
@@ -4725,7 +4878,7 @@ def _reconcile_node_options(
         _require_resolved_review_coherence(previous_requirement, component_id=previous.id, component_type="transform")
         if kind is InterpretationKind.VAGUE_TERM:
             unchanged = _vague_review_is_unchanged(previous, proposed, previous_requirement, proposed_requirement["draft"])
-            if not unchanged and proposed_requirement["draft"] == previous_requirement["draft"]:
+            if not unchanged and proposed_requirement["draft"] in (previous_requirement["draft"], previous_requirement["accepted_value"]):
                 # Carry unless the term itself changed. The checks above hold:
                 # the slot is still referenced, the stored evidence is intact,
                 # and the row attests its accepted value alone, so wording
@@ -4775,7 +4928,7 @@ def _reconcile_node_options(
             if unchanged and is_server_staged_review(proposed_requirement["kind"], proposed_requirement["user_term"]):
                 unchanged = _authored_options_hash(previous) == _authored_options_hash(proposed)
         if unchanged:
-            reconciled.append(dict(previous_requirement))
+            reconciled.append(previous_requirement.copy())
             carried_prompt_review = carried_prompt_review or kind in (
                 InterpretationKind.VAGUE_TERM,
                 InterpretationKind.LLM_PROMPT_TEMPLATE,
@@ -4795,7 +4948,7 @@ def _reconcile_node_options(
         )
 
     # Decision rows stand beside the prompt reviews and take no part in them.
-    reconciled.extend(dict(row) for row in left_out_decisions)
+    reconciled.extend(row.copy() for row in left_out_decisions)
     if reconciled:
         options[INTERPRETATION_REQUIREMENTS_KEY] = reconciled
     elif INTERPRETATION_REQUIREMENTS_KEY in options:
@@ -4824,6 +4977,16 @@ def _reconcile_source_options(
 ) -> Mapping[str, Any]:
     proposed_index = _validated_review_index(proposed.options)
     previous_index = _validated_review_index(previous.options) if previous is not None and previous.plugin == proposed.plugin else {}
+    omitted_server_rows: set[_ReviewIdentity] = set()
+    if stamp_source_options_with_guarantees(proposed.options, ()) is None:
+        proposed_index = {
+            identity: row for identity, row in proposed_index.items() if identity[1] is not InterpretationKind.SOURCE_DATA_CONTRACT
+        }
+    else:
+        for identity, stored_row in previous_index.items():
+            if identity[1] is InterpretationKind.SOURCE_DATA_CONTRACT and identity not in proposed_index:
+                proposed_index[identity] = stored_row
+                omitted_server_rows.add(identity)
     proposed_authoring = _source_authoring_metadata(proposed.options)
     previous_authoring = _source_authoring_metadata(previous.options) if previous is not None else None
     proposed_invented = _requirement_for_kind(tuple(proposed_index.values()), InterpretationKind.INVENTED_SOURCE)
@@ -4888,12 +5051,15 @@ def _reconcile_source_options(
         if previous_invented is not None and previous_invented["draft"] != proposed_invented["draft"]:
             raise ValueError(f"LLM-authored source {component_id!r} cannot change its invented_source draft without rebinding")
     options = dict(proposed.options)
-    reconciled: list[Mapping[str, Any]] = []
+    reconciled: list[InterpretationRequirement] = []
     for identity, proposed_requirement in proposed_index.items():
         requirement_id, kind, _user_term = identity
         shell = _pending_authoring_shell(proposed_requirement)
         previous_requirement = previous_index[identity] if identity in previous_index else None
         if kind is InterpretationKind.SOURCE_DATA_CONTRACT:
+            if identity in omitted_server_rows and previous_requirement is not None and previous_requirement["status"] != "resolved":
+                reconciled.append(previous_requirement.copy())
+                continue
             # The acknowledged artifact binds the contract semantics and
             # demand FIELD SET, which are facts about the whole graph rather
             # than about this source's own options, so this per-source
@@ -4918,7 +5084,7 @@ def _reconcile_source_options(
             if proposed_guaranteed_fields is None or not frozenset(acknowledged_fields) <= proposed_guaranteed_fields:
                 reconciled.append(shell)
                 continue
-            reconciled.append(dict(previous_requirement))
+            reconciled.append(previous_requirement.copy())
             continue
         if kind is not InterpretationKind.INVENTED_SOURCE:
             if previous_requirement is not None and previous_requirement["status"] == "resolved":
@@ -4929,7 +5095,7 @@ def _reconcile_source_options(
             # Preserve the event link along with the exact pending draft. A
             # harmless options edit must not turn a requestable card into an
             # orphan while the source artifact is unchanged.
-            reconciled.append(dict(previous_requirement))
+            reconciled.append(previous_requirement.copy())
             continue
         if previous is None or previous_requirement is None or previous_requirement["status"] != "resolved":
             reconciled.append(shell)
@@ -4950,7 +5116,7 @@ def _reconcile_source_options(
         # this named source and plugin. Pending drafts still require the exact
         # blob/path binding above, because they have no accepted proof to carry.
         if same_reviewed_content:
-            reconciled.append(dict(previous_requirement))
+            reconciled.append(previous_requirement.copy())
             options[SOURCE_AUTHORING_KEY] = dict(previous_authoring)
         else:
             reconciled.append(shell)
@@ -5076,6 +5242,33 @@ def _with_rows(node: NodeSpec, replacements: Mapping[_ReviewIdentity, Interpreta
         for kept, row in zip(stored, _requirements(node.options) or (), strict=True)
     ]
     return replace(node, options={**node.options, INTERPRETATION_REQUIREMENTS_KEY: rows})
+
+
+def keep_matching_shield_decisions(current: CompositionState, chosen: CompositionState) -> CompositionState:
+    """A revert or fork can select a pending version of the exact inputs since acknowledged."""
+    before = {n.id: n for n in current.nodes}
+    old_graph = _output_stream_graph(current.nodes, current.sources)
+    graph = _output_stream_graph(chosen.nodes, chosen.sources)
+    replacements: dict[str, NodeSpec] = {}
+    for node in chosen.nodes:
+        if node.id not in before or not _llm_has_shield_recommendation(node):
+            continue
+        prior = before[node.id]
+        for row in _standing_decision_rows(prior):
+            if _standing_term(row) != PROMPT_SHIELD_USER_TERM or not resolved_review_evidence_is_coherent(
+                row, InterpretationKind.PIPELINE_DECISION
+            ):
+                continue
+            if row["accepted_artifact_hash"] != _prompt_shield_artifact_hash(prior, current, graph=old_graph):
+                continue
+            if row["accepted_artifact_hash"] != _prompt_shield_artifact_hash(node, chosen, graph=graph):
+                continue
+            for identity, target in _validated_review_index(node.options).items():
+                if identity[1:] == _review_identity(row)[1:] and target["status"] == "pending":
+                    replacements[node.id] = _with_rows(node, {identity: row})
+    if not replacements:
+        return chosen
+    return replace(chosen, nodes=tuple(replacements[n.id] if n.id in replacements else n for n in chosen.nodes))
 
 
 def with_unfit_reviews_open(node: NodeSpec, state: CompositionState) -> NodeSpec:

@@ -216,11 +216,11 @@ def _end_review(record: object) -> JsonObject | None:
 def _timed_invocation(entry: Mapping[str, Any], row: Mapping[str, Any]) -> tuple[JsonObject, tuple[datetime, datetime]]:
     # Load Composer only for a claimed invocation. Primary rows have no such timing.
     from elspeth.contracts.errors import AuditIntegrityError
-    from elspeth.web.composer.stored_tool_invocation import EarlierReleaseStoredToolInvocationError, ListedToolInvocation
+    from elspeth.web.composer.stored_tool_invocation import ListedToolInvocation
 
     try:
         invocation = ListedToolInvocation.from_envelope(entry)
-    except (AuditIntegrityError, EarlierReleaseStoredToolInvocationError):
+    except AuditIntegrityError:
         raise OperationFailed("Malformed listed tool invocation") from None
     if len(row["tool_calls"]) != 1 or row.get("tool_call_id") != invocation.tool_call_id:
         raise OperationFailed("Listed tool invocation does not identify a unique call on its row")

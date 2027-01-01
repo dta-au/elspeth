@@ -4,18 +4,26 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from functools import partial
+from pathlib import Path
 
 import pytest
 from sqlalchemy import text
 from tests.fixtures.landscape import make_recorder_with_run
 from tests.helpers.claim_queue import CLAIM_INDEX, candidate_plan, claimer, seed_waiting_items
 from tests.helpers.postgres_target import postgres_test_target
+from tests.integration.pipeline.test_sibling_order import exercise_sibling_resume
 
 from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.core.landscape.database import LandscapeDB
 
 pytestmark = pytest.mark.testcontainer
 _WAITING = pytest.mark.parametrize("status", [TokenWorkStatus.READY, TokenWorkStatus.PENDING_SINK])
+
+
+def test_postgres_split_claims_survive_lease_rotation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise the production multi-value INSERT, restart and reclaim on PostgreSQL."""
+    with postgres_test_target(driver="psycopg") as url:
+        exercise_sibling_resume(tmp_path, monkeypatch, database_url=url)
 
 
 @pytest.fixture

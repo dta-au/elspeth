@@ -1,0 +1,1144 @@
+{
+  "teaching": [
+    [
+      "Return one complete canonical pipeline proposal for server validation, alone in its tool-call turn.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Finish discovery in earlier turns; after rejection, repair and resubmit the complete proposal.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Prompt templates must fit 65536 bytes and all prompt files must fit 262144 bytes each.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Finish any discovery first.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Call emit_pipeline_proposal alone in its turn with one complete canonical set_pipeline argument object: pipeline is a JSON object, never a JSON-encoded string, and carries exactly one of source or sources.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Never batch calls with it.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "A mixed batch runs nothing and returns error_code and message.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "After a rejection, repair and resubmit the complete proposal.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "At any stage, you may instead call handoff_to_user or restore_parked_graph alone with your message to exit authoring.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Or explain, ask or decline in plain text.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Conversational exits need no discovery, candidate capture or validation.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "This is the proposal-only surface: your palette is read-only discovery, the two recovery tools and emit_pipeline_proposal.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "The graph waits for acceptance.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Files and proposal evidence may already be saved.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Where the shared rules name set_pipeline, apply them to emit_pipeline_proposal.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "You have no mutation tool (set_source, upsert_node, patch_node_options, create_blob), no request_interpretation_review, no request_advisor_hint and no applied_component echo: skip any step that calls one, and do not look for it.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Author vague_term and registered pipeline_decision rows inside the proposal's node options; never author invented_source, llm_prompt_template, llm_model_choice or source_data_contract rows, which the server owns and stages when applicable.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Acceptance raises any resulting cards.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Argument refusals carry error and error_code.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Candidate and schema refusals carry validation.errors.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Each entry names its component and error_code and may carry explanation, suggested_fix, detail and plugin_contracts.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Repair from those fields.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Edge specs.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "edge_type='on_error' is supported for transform/aggregation sink wiring only; a gate's evaluation-error policy is the node's on_error field.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Advisory display records: node connection fields are the authoritative runtime wiring, and [] is complete for a fully-wired topology.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Pipeline metadata {name?, description?}.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Omission resets the name to Untitled Pipeline and clears the description.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Resend both to keep them.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Node specs.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "A queue node is a structural fan-in point: node_type='queue', id == input == the shared connection name, plugin and every routing field omitted, options at most an optional description; multiple producers may publish that name precisely because the queue is declared.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "A row_union is plugin-free require_all fork reconvergence: at least two ordered branches, input set to the first branch connection, on_success published to downstream processing (not a sink), no options/routing/policy/merge fields, optional timeout_seconds.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "A collector closes a declared EXPAND scope: node_type='collector', a batch-aware plugin, and the scope binding authored on the node — scope_name, scope_opener (the multi-row transform that opens the group), and scope_policy ('require_all' or 'best_effort', no default).",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Branch inputs for coalesce or row_union.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "For row_union, every branches value is a real consumed input connection; input must repeat the first value only as an adapter placeholder.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "One short sentence of plain prose saying what this step does, shown to reviewers on the Spec tab.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Supply it for new steps.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Preserve it during routing-only edits or explicit content-preservation requests; refresh it only when the requested change includes the step's purpose or description.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Informational only — never affects validation or execution.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Expected aggregation output row count for output_mode='transform' (the default); omit for 'passthrough'.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Also omit when output count depends on group_by distinct values.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Upstream published connection this node consumes, normally an on_success or gate route.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Valid implicit aggregation/queue/coalesce publications can equal the publisher's node id.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Follow coalesce/row_union branch rules.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "The only processing step an error route can name closes the row's group and counts the row as lost.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Node-level error policy (transform/aggregation/gate): 'discard' or a declared sink name.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "A transform or gate in a group can name the step that closes it to count the row as lost.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Aggregations cannot.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "No other processing step is allowed.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Transforms, aggregations and gates require an explicit choice on every replacement.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Set it on the gate, never as an edge, for evaluation failures, unknown routes or results other than booleans or text.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "A failed aggregation batch applies this policy to every buffered row.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Discard records a gate error as a failure and a transform or aggregation error as quarantine.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Match a downstream input, branches value or sink_name by connection name.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Omit for gates (they route via condition+routes).",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "A coalesce publishes under its own node id, and its on_success, when set, may ONLY name a sink.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "A row_union's on_success must name a downstream processing connection, never a sink.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Plugin-specific node config.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Row-column options use the field name carried by upstream rows, normally a normalized header or source field_mapping target.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "For an LLM prompt_template, system_prompt or query template longer than 100 words or 1,000 prose characters, use {\"inline_blob\": {\"filename\": \"prompt.txt\", \"mime_type\": \"text/plain\", \"content\": \"full text\"}} at that field.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Runtime-owned LLM option fields are not settable: approved_prompt_artifact_hash.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Omit them; ELSPETH re-derives them during review reconciliation or execution.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Inside interpretation_requirements, only kind, user_term, and draft, with optional display_title (a non-empty string of at most 200 characters) are authorable.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "display_title is a concise human-readable approval name.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Resolver-owned fields are not settable: accepted_artifact_hash, accepted_value, event_id, id, resolved_prompt_template_hash, settled_by_opt_out, status.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Omit those fields.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Author only vague_term and registered pipeline_decision rows; never author invented_source, llm_prompt_template, llm_model_choice or source_data_contract rows.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Remove any such row; the server owns it and adds it when applicable.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Where request_interpretation_review is offered, call it as the review ownership rules direct; on a proposal-only surface the rows you author ride in the proposal and there is no review call.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Aggregation mode: transform (default), or passthrough only when the plugin's catalogue aggregation_output_modes includes it; passthrough requires one emitted row per buffered row.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Map both 'true' and 'false' for booleans, or returned text labels, to a sink, connection, 'fork' with fork_to, or 'discard' for an audited terminal drop.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Scope identifier for the EXPAND group this collector closes (collector only).",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Node id of the multi-row transform that opens the collector's EXPAND group (collector only).",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Group arrival policy (collector only): 'require_all' or 'best_effort'.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "REQUIRED for collectors — there is no default; the author decides whether a lost member fails the group.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Optional finite positive timeout for structural barrier nodes (coalesce or row_union).",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Boolean expression over row['batch_count'] and row['batch_age_seconds']; do not use end_of_source here.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Output specs.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "For csv/document/json/text file sinks in runnable web pipelines, options must include path, schema, explicit mode ('write' or 'append'), and explicit collision_policy.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Sink schema.fields and custom header keys use carried row names, normally normalized source headers or mapping targets.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "One short sentence of plain prose saying what this step does, shown to reviewers on the Spec tab.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Supply it for new steps.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Preserve it during routing-only edits or explicit content-preservation requests; refresh it only when the requested change includes the step's purpose or description.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Informational only — never affects validation or execution.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Required explicit non-empty failure choice; full replacement does not reuse prior choices.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Plugin-specific sink config.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "The interpretation_requirements option root is not settable on outputs.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Stage an authorable review on its source or node instead.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Sink identifier and routing target: name it from an upstream success/gate route or an eligible source-validation, processing-error or sink-write-failure policy.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "It need not match a node id.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Use blob_id or inline_blob.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Files can survive rejection.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "A storage quota refusal saves no new files.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Two non-null bindings are ambiguous and rejected.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Supply a source or sources object.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "A null source never preserves the current source.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "On rebuild, repeat the full source block including any existing blob_id.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Ready session blob ID as in set_source_from_blob.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Here, null means absent.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "One short sentence of plain prose saying what this step does, shown to reviewers on the Spec tab.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Supply it for new steps.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Preserve it during routing-only edits or explicit content-preservation requests; refresh it only when the requested change includes the step's purpose or description.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Informational only — never affects validation or execution.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Literal source data with create_blob fields.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Here, null means absent.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Published connection.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Match a downstream 'input', 'branches' value or 'sink_name' by name, not node ID.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Required explicit non-empty source-validation failure choice: 'discard' or an eligible named sink.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Any other value, including 'quarantine', must match a configured output/sink name.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Full replacement does not reuse prior choices; null/empty is invalid.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Plugin-specific source config.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Required by most file/data sources.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Omit server-owned source options: blob_ref, blobs, source_authoring.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Only singular source takes blob_id or inline_blob.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Inside interpretation_requirements, only kind, user_term, and draft, with optional display_title (a non-empty string of at most 200 characters) are authorable.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "display_title is a concise human-readable approval name.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Resolver-owned fields are not settable: accepted_artifact_hash, accepted_value, event_id, id, resolved_prompt_template_hash, settled_by_opt_out, status.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Omit those fields.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Author only vague_term and registered pipeline_decision rows; never author invented_source, llm_prompt_template, llm_model_choice or source_data_contract rows.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Remove any such row; the server owns it and adds it when applicable.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Where request_interpretation_review is offered, call it as the review ownership rules direct; on a proposal-only surface the rows you author ride in the proposal and there is no review call.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Named source roots keyed by stable source name; use instead of source for multi-source pipelines.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Values share source's shape minus blob_id/inline_blob.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "null carries NO meaning; every call must supply source or sources as a real object.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "One short sentence of plain prose saying what this step does, shown to reviewers on the Spec tab.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Supply it for new steps.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Preserve it during routing-only edits or explicit content-preservation requests; refresh it only when the requested change includes the step's purpose or description.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Informational only — never affects validation or execution.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Required explicit non-empty source-validation failure choice: 'discard' or an eligible named sink.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Any other value, including 'quarantine', must match a configured output/sink name.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Full replacement does not reuse prior choices; null/empty is invalid.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Plugin-specific source config.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Omit server-owned source options: blob_ref, blobs, source_authoring.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Only singular source takes blob_id or inline_blob.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Inside interpretation_requirements, only kind, user_term, and draft, with optional display_title (a non-empty string of at most 200 characters) are authorable.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "display_title is a concise human-readable approval name.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Resolver-owned fields are not settable: accepted_artifact_hash, accepted_value, event_id, id, resolved_prompt_template_hash, settled_by_opt_out, status.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Omit those fields.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Author only vague_term and registered pipeline_decision rows; never author invented_source, llm_prompt_template, llm_model_choice or source_data_contract rows.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Remove any such row; the server owns it and adds it when applicable.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Where request_interpretation_review is offered, call it as the review ownership rules direct; on a proposal-only surface the rows you author ride in the proposal and there is no review call.",
+      "open",
+      "Recorded, not proved"
+    ]
+  ],
+  "web": {
+    "variants": [
+      {
+        "steps": [
+          {
+            "case": "extra",
+            "arguments": {
+              "pipeline": {
+                "sources": {
+                  "$block": "9a74d6ae8dac2e34"
+                },
+                "nodes": {
+                  "$block": "5d58394b59395df5"
+                },
+                "edges": [
+                  {
+                    "id": "link",
+                    "from_node": "describe",
+                    "to_node": "combine",
+                    "edge_type": "on_success"
+                  }
+                ],
+                "outputs": {
+                  "$block": "3794a82b2b829908"
+                },
+                "metadata": {
+                  "name": "Briefs",
+                  "description": "Keep both versions"
+                },
+                "extra": true
+              }
+            },
+            "answer": {
+              "success": false,
+              "validation": {
+                "errors": [
+                  {
+                    "component": "pipeline",
+                    "error_class": "SchemaValidationError",
+                    "error_code": "canonical_schema",
+                    "schema_violations": [
+                      {
+                        "path": "pipeline",
+                        "rule": "additionalProperties"
+                      }
+                    ],
+                    "severity": "high"
+                  }
+                ],
+                "is_valid": false
+              }
+            },
+            "followups": []
+          },
+          {
+            "case": "type",
+            "arguments": {
+              "pipeline": {
+                "sources": {
+                  "$block": "9a74d6ae8dac2e34"
+                },
+                "nodes": "[]",
+                "edges": [
+                  {
+                    "id": "link",
+                    "from_node": "describe",
+                    "to_node": "combine",
+                    "edge_type": "on_success"
+                  }
+                ],
+                "outputs": {
+                  "$block": "3794a82b2b829908"
+                },
+                "metadata": {
+                  "name": "Briefs",
+                  "description": "Keep both versions"
+                }
+              }
+            },
+            "answer": {
+              "success": false,
+              "validation": {
+                "errors": [
+                  {
+                    "component": "pipeline",
+                    "error_class": "SchemaValidationError",
+                    "error_code": "canonical_schema",
+                    "schema_violations": [
+                      {
+                        "constraint": "array",
+                        "path": "nodes",
+                        "rule": "type"
+                      }
+                    ],
+                    "severity": "high"
+                  }
+                ],
+                "is_valid": false
+              }
+            },
+            "followups": []
+          },
+          {
+            "case": "missing",
+            "arguments": {
+              "pipeline": {
+                "sources": {
+                  "$block": "9a74d6ae8dac2e34"
+                },
+                "nodes": {
+                  "$block": "5d58394b59395df5"
+                },
+                "edges": [
+                  {
+                    "id": "link",
+                    "from_node": "describe",
+                    "to_node": "combine",
+                    "edge_type": "on_success"
+                  }
+                ],
+                "outputs": [
+                  {
+                    "sink_name": "report",
+                    "plugin": "json",
+                    "options": {
+                      "path": "<root>/outputs/<session>/report.jsonl",
+                      "format": "jsonl",
+                      "schema": {
+                        "mode": "observed"
+                      },
+                      "mode": "write",
+                      "collision_policy": "fail_if_exists"
+                    }
+                  },
+                  {
+                    "$block": "237ad5aec2ff0f7f"
+                  }
+                ],
+                "metadata": {
+                  "name": "Briefs",
+                  "description": "Keep both versions"
+                }
+              }
+            },
+            "answer": {
+              "success": false,
+              "validation": {
+                "errors": [
+                  {
+                    "component": "pipeline",
+                    "error_class": "SchemaValidationError",
+                    "error_code": "canonical_schema",
+                    "schema_violations": [
+                      {
+                        "path": "outputs/index/on_write_failure",
+                        "rule": "required"
+                      }
+                    ],
+                    "severity": "high"
+                  }
+                ],
+                "is_valid": false
+              }
+            },
+            "followups": []
+          },
+          {
+            "case": "plugin",
+            "arguments": {
+              "pipeline": {
+                "sources": {
+                  "$block": "9a74d6ae8dac2e34"
+                },
+                "nodes": {
+                  "$block": "5d58394b59395df5"
+                },
+                "edges": [
+                  {
+                    "id": "link",
+                    "from_node": "describe",
+                    "to_node": "combine",
+                    "edge_type": "on_success"
+                  }
+                ],
+                "outputs": [
+                  {
+                    "sink_name": "report",
+                    "plugin": "absent_sink",
+                    "options": {
+                      "path": "<root>/outputs/<session>/report.jsonl",
+                      "format": "jsonl",
+                      "schema": {
+                        "mode": "observed"
+                      },
+                      "mode": "write",
+                      "collision_policy": "fail_if_exists"
+                    },
+                    "on_write_failure": "discard"
+                  },
+                  {
+                    "$block": "237ad5aec2ff0f7f"
+                  }
+                ],
+                "metadata": {
+                  "name": "Briefs",
+                  "description": "Keep both versions"
+                }
+              }
+            },
+            "answer": {
+              "success": false,
+              "validation": {
+                "errors": [
+                  {
+                    "component": "output:report",
+                    "error_class": "ValidationError",
+                    "error_code": "plugin_not_installed",
+                    "explanation": "The pipeline names a plugin that cannot be used in this deployment: no plugin with this name is installed in this deployment.",
+                    "severity": "high",
+                    "suggested_fix": "Pick an installed plugin from list_sources / list_sinks / list_transforms; check the name for a typo first. No change to the options can conjure a plugin this deployment does not have."
+                  }
+                ],
+                "is_valid": false
+              }
+            },
+            "followups": []
+          },
+          {
+            "case": "edge",
+            "arguments": {
+              "pipeline": {
+                "sources": {
+                  "$block": "9a74d6ae8dac2e34"
+                },
+                "nodes": {
+                  "$block": "5d58394b59395df5"
+                },
+                "edges": [
+                  {
+                    "id": "link",
+                    "from_node": "describe",
+                    "to_node": "nowhere",
+                    "edge_type": "on_success"
+                  }
+                ],
+                "outputs": {
+                  "$block": "3794a82b2b829908"
+                },
+                "metadata": {
+                  "name": "Briefs",
+                  "description": "Keep both versions"
+                }
+              }
+            },
+            "answer": {
+              "success": false,
+              "validation": {
+                "errors": [
+                  {
+                    "component": "edge:link",
+                    "error_class": "ValidationError",
+                    "error_code": "edge_unknown_node",
+                    "explanation": "An endpoint is missing or invalid for the edge's direction.",
+                    "severity": "high",
+                    "suggested_fix": "Resubmit the complete set_pipeline proposal with the edge corrected or dropped. Use existing endpoints, sources only as origins (from_node) and sinks only as destinations (to_node). For a saved pipeline, correct the edge's from_node or to_node, or remove the edge by id. Check mirrored sink routes."
+                  }
+                ],
+                "is_valid": false
+              }
+            },
+            "followups": []
+          },
+          {
+            "case": "whole",
+            "arguments": {
+              "pipeline": {
+                "sources": {
+                  "$block": "9a74d6ae8dac2e34"
+                },
+                "nodes": {
+                  "$block": "5d58394b59395df5"
+                },
+                "edges": [
+                  {
+                    "id": "link",
+                    "from_node": "describe",
+                    "to_node": "combine",
+                    "edge_type": "on_success"
+                  }
+                ],
+                "outputs": {
+                  "$block": "3794a82b2b829908"
+                },
+                "metadata": {
+                  "name": "Briefs",
+                  "description": "Keep both versions"
+                }
+              }
+            },
+            "answer": {},
+            "notice": "The pipeline proposal needs your acceptance. Accept it to open the review cards, then resolve those cards before running. Reject the proposal if it is not what you want."
+          }
+        ]
+      }
+    ],
+    "blocks": {
+      "9a74d6ae8dac2e34": {
+        "zulu": {
+          "plugin": "aws_s3",
+          "on_success": "incoming",
+          "options": {
+            "bucket": "example-inputs",
+            "key": "zulu.csv",
+            "schema": {
+              "mode": "fixed",
+              "fields": [
+                "value: str"
+              ]
+            }
+          },
+          "on_validation_failure": "discard"
+        },
+        "alpha": {
+          "plugin": "aws_s3",
+          "on_success": "archive",
+          "options": {
+            "bucket": "example-inputs",
+            "key": "alpha.csv",
+            "schema": {
+              "mode": "fixed",
+              "fields": [
+                "value: str"
+              ]
+            }
+          },
+          "on_validation_failure": "discard"
+        }
+      },
+      "5d58394b59395df5": [
+        {
+          "id": "split",
+          "node_type": "gate",
+          "input": "incoming",
+          "condition": "'both'",
+          "on_error": "discard",
+          "routes": {
+            "both": "fork"
+          },
+          "fork_to": [
+            "summary",
+            "copy"
+          ]
+        },
+        {
+          "node_type": "transform",
+          "on_error": "discard",
+          "id": "describe",
+          "plugin": "llm",
+          "input": "summary",
+          "on_success": "described",
+          "options": {
+            "provider": "bedrock",
+            "model": "bedrock/anthropic.claude-3-haiku-20240307-v1:0",
+            "system_prompt": {
+              "inline_blob": {
+                "filename": "instructions.txt",
+                "mime_type": "text/plain",
+                "content": "Write one short summary in French. Keep accents such as café."
+              }
+            },
+            "prompt_template": "Summarize {{ row.value }}.",
+            "required_input_fields": [
+              "value"
+            ],
+            "schema": {
+              "mode": "observed"
+            }
+          }
+        },
+        {
+          "node_type": "transform",
+          "on_error": "discard",
+          "id": "keep",
+          "plugin": "passthrough",
+          "input": "copy",
+          "on_success": "kept",
+          "options": {
+            "schema": {
+              "mode": "observed"
+            }
+          }
+        },
+        {
+          "id": "combine",
+          "node_type": "coalesce",
+          "policy": "require_all",
+          "merge": "nested",
+          "on_success": "report",
+          "branches": {
+            "summary": "described",
+            "copy": "kept"
+          },
+          "input": "described"
+        }
+      ],
+      "237ad5aec2ff0f7f": {
+        "sink_name": "archive",
+        "plugin": "json",
+        "options": {
+          "path": "<root>/outputs/<session>/archive.jsonl",
+          "format": "jsonl",
+          "schema": {
+            "mode": "observed"
+          },
+          "mode": "write",
+          "collision_policy": "fail_if_exists"
+        },
+        "on_write_failure": "discard"
+      },
+      "3794a82b2b829908": [
+        {
+          "sink_name": "report",
+          "plugin": "json",
+          "options": {
+            "path": "<root>/outputs/<session>/report.jsonl",
+            "format": "jsonl",
+            "schema": {
+              "mode": "observed"
+            },
+            "mode": "write",
+            "collision_policy": "fail_if_exists"
+          },
+          "on_write_failure": "discard"
+        },
+        {
+          "$block": "237ad5aec2ff0f7f"
+        }
+      ]
+    }
+  }
+}

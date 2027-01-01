@@ -462,7 +462,15 @@ async def test_recompose_tool_prefix_is_eligible_bare_narration_is_not(operation
         "I started",
         writer_principal="compose_loop",
         session_operation_context=context,
-        tool_calls=[{"id": "call-1", "type": "function", "function": {"name": "set_metadata", "arguments": "{}"}}],
+        tool_calls=[
+            {
+                "id": "call-1",
+                "type": "function",
+                "function": {"name": "set_metadata", "arguments": "{}"},
+                "strict_sent": None,
+                "wire_conformant": None,
+            }
+        ],
     )
     repository.release(context)
     request = RecomposeRequest(operation_id=str(uuid4()), expected_user_message_id=user.id)
@@ -1073,8 +1081,9 @@ def test_queued_settlement_rechecks_priority_under_owned_claim_lock(operation_st
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("commit_window", ("before_driver_commit", "after_driver_commit"))
-async def test_driver_commit_fault_reconciles_one_immutable_terminal(operation_store, monkeypatch, commit_window):
+@pytest.mark.parametrize("commit_window", ("before_driver_commit", "after_driver_commit", "failed_before_readback"))
+@pytest.mark.parametrize("omitted", [[], ["unreadable-a", "unreadable-b"]])
+async def test_driver_commit_fault_reconciles_one_immutable_terminal(operation_store, monkeypatch, commit_window, omitted):
     from elspeth.web.sessions.models import chat_messages_table
 
     engine, _repository, authority, service, sid = operation_store
@@ -1092,8 +1101,16 @@ async def test_driver_commit_fault_reconciles_one_immutable_terminal(operation_s
     driver_commit = engine.dialect.do_commit
     commits = []
     builds = []
+    list_proposals = service._list_composition_proposals_on_connection
+    warning = "composer_turn_proposals_unavailable"
+
+    def listing(*args, **kwargs):
+        proposals = list_proposals(*args, **kwargs)
+        proposals.omitted_ids.extend(omitted)
+        return proposals
 
     def fault_at_driver(connection):
+        assert not any(entry["event"] == warning for entry in logs)
         commits.append(commit_window)
         if len(commits) == 1:
             if commit_window == "after_driver_commit":
@@ -1105,8 +1122,22 @@ async def test_driver_commit_fault_reconciles_one_immutable_terminal(operation_s
         builds.append(message.id)
         return response(message, proposals, current)
 
+    failed_before_readback = commit_window == "failed_before_readback"
+    if failed_before_readback:
+        # The completion rolled back after counting omissions. A failure won
+        # the race to settle the operation before the writer read it back.
+        read = type(authority).get_with_database_now
+
+        def settle_failure_then_read(self, **kwargs):
+            with engine.begin() as conn:
+                composer_operation_authority.settle_composer_operation_on_connection(conn, running, outcome=failed())
+            return read(self, **kwargs)
+
+        monkeypatch.setattr(type(authority), "get_with_database_now", settle_failure_then_read)
+
     monkeypatch.setattr(engine.dialect, "do_commit", fault_at_driver)
-    terminal = await service.complete_composer_async_operation(
+    monkeypatch.setattr(service, "_list_composition_proposals_on_connection", listing)
+    operation = service.complete_composer_async_operation(
         running,
         assistant=ComposerOperationAssistantWrite(message_id=uuid4(), content="Done", raw_content=None, composition_state_id=None),
         assistant_record=None,
@@ -1114,14 +1145,17 @@ async def test_driver_commit_fault_reconciles_one_immutable_terminal(operation_s
         audit_composition_state_id=None,
         build_response=build,
     )
-    assert terminal.status == "completed" and len(builds) == 1
-    assert len(commits) == (2 if commit_window == "before_driver_commit" else 1)
+    with capture_logs() as logs:
+        terminal = await operation
+    expected = {"event": warning, "log_level": "warning", "session_id": str(sid), "count": len(omitted)}
+    assert [entry for entry in logs if entry["event"] == warning] == ([expected] if omitted and not failed_before_readback else [])
+    assert terminal.status == ("failed" if failed_before_readback else "completed")
+    assert len(builds) == 1
+    assert len(commits) == (1 if commit_window == "after_driver_commit" else 2)
     assert authority.get(session_id=sid, operation_id=record.operation_id) == terminal
     with engine.connect() as conn:
-        assert list(conn.execute(select(chat_messages_table.c.role).where(chat_messages_table.c.session_id == str(sid))).scalars()) == [
-            "user",
-            "assistant",
-        ]
+        roles = list(conn.execute(select(chat_messages_table.c.role).where(chat_messages_table.c.session_id == str(sid))).scalars())
+        assert roles == (["user"] if failed_before_readback else ["user", "assistant"])
 
 
 async def _assert_operation_rows_absent(engine, sid):
@@ -2291,3 +2325,51 @@ def test_a_damaged_operation_refuses_its_session_with_its_own_reason(operation_s
                 call()
     with engine.connect() as conn:
         assert conn.execute(stored).all() == before
+
+
+@pytest.mark.asyncio
+async def test_declared_order_survives_stored_operation_and_status_response(operation_store):
+    import json
+
+    from tests.fixtures.web.composer.declared_order import FIXTURE, proposal, wire_cases
+
+    from elspeth.web.sessions.composer_turn import _message_with_state_response
+    from elspeth.web.sessions.routes.composer.operations import composer_operation_status_response
+
+    _engine, _repository, authority, service, sid = operation_store
+    record, running = start(operation_store)
+    await service.add_message_with_transcript(
+        sid,
+        "user",
+        "Build",
+        operation_id=UUID(record.operation_id),
+        requested_state_id=None,
+        writer_principal="route_user_message",
+        session_operation_context=running.session_operation_context,
+        running=running,
+    )
+
+    def build(message, _proposals, state):
+        return _message_with_state_response(
+            message, (proposal(sid), proposal(sid, "upsert_node")), state, state_response=None, live_validation=None
+        )
+
+    await service.complete_composer_async_operation(
+        running,
+        assistant=ComposerOperationAssistantWrite(message_id=uuid4(), content="Done", raw_content=None, composition_state_id=None),
+        assistant_record=None,
+        audit_cohort=(),
+        audit_composition_state_id=None,
+        build_response=build,
+    )
+    stored = authority.get(session_id=sid, operation_id=record.operation_id)
+    assert stored is not None
+    status = composer_operation_status_response(stored, db_now=datetime.now(UTC), poll_after_ms=1000)
+    assert status.result is not None
+    pipeline, edit = status.result.proposals
+    sources = pipeline.arguments_redacted_json["sources"]
+    assert isinstance(sources, dict) and list(sources) == ["orders", "refunds"]
+    assert pipeline.declared_order.sources == ["refunds", "orders"]
+    assert pipeline.declared_order.branches == {"join": ["2", "10"], "stack": ["a", "c", "b"], "same": ["z", "a"]}
+    assert edit.declared_order.branches == {"join": ["2", "10"]}
+    assert json.loads(FIXTURE.read_text()) == wire_cases()

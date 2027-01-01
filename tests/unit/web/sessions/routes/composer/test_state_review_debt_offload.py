@@ -11,11 +11,9 @@ Commit 1 of the ticket made the check linear; this pin covers the other
 half — that however long the check takes, the loop stays free and the
 route refuses at the configured bound instead of holding the lease open.
 
-The oracle for the concurrency pin is a clock started BEFORE the test yields
-to the seed task. A check that blocks the loop lets the seed run to
-completion during that first yield, after which a late-started clock would
-time a fast concurrent request and pass; the early clock times the whole
-stall. Both routes share ``_review_debt_sites_off_loop``, so the seed route
+The concurrent request must finish while the review check is still held.
+An inline check cannot let the test release it. Both routes share
+``_review_debt_sites_off_loop``, so the seed route
 (the one reachable without a source blob) stands for both.
 """
 
@@ -76,10 +74,16 @@ async def test_seed_review_debt_check_does_not_stall_a_concurrent_request(tmp_pa
     session = await service.create_session("alice", "Seed", "local")
     seeded = _valid_state(tmp_path, session_id=str(session.id))
     entered = threading.Event()
+    release = threading.Event()
     stop = asyncio.Event()
 
+    def held_check(_state: Any) -> tuple[()]:
+        entered.set()
+        assert release.wait(30)
+        return ()
+
     with (
-        patch(_CHECK_TARGET, new=_blocking_check(2.0, entered)),
+        patch(_CHECK_TARGET, new=held_check),
         patch(_PREFLIGHT_TARGET, side_effect=_pass_preflight),
     ):
         # raise_app_exceptions=False: under a loop-blocking mutant the
@@ -90,20 +94,20 @@ async def test_seed_review_debt_check_does_not_stall_a_concurrent_request(tmp_pa
             monitor = asyncio.create_task(_longest_loop_stall(stop))
             started = perf_counter()  # BEFORE the first yield to the seed task
             seed = asyncio.create_task(client.post(f"/api/sessions/{session.id}/state/e2e-seed", json={"state": seeded.to_dict()}))
-            await asyncio.sleep(0.2)
-            # The ticket's stated bar: a cheap unrelated request during the
-            # seed stays sub-second. Timed from BEFORE the first yield, so a
-            # loop-blocking check cannot run to completion unobserved.
-            concurrent = await client.post("/api/sessions", json={"title": "concurrent"})
-            concurrent_done_after = perf_counter() - started
-            seed_response = await seed
-            stop.set()
-            longest_stall = await monitor
+            try:
+                assert await asyncio.to_thread(entered.wait, 60)
+                concurrent = await client.post("/api/sessions", json={"title": "concurrent"})
+                concurrent_done_after = perf_counter() - started
+                assert not seed.done()
+            finally:
+                release.set()
+                stop.set()
+                longest_stall = await monitor
+                seed_response = await seed
 
-    assert entered.is_set()  # the seed really was inside the 2 s check
-    assert longest_stall < 0.5, longest_stall  # inline call: >= 2.0 s
+    assert longest_stall < 5, longest_stall
     assert concurrent.status_code in (200, 201), concurrent.text
-    assert concurrent_done_after < 1.0, concurrent_done_after
+    assert concurrent_done_after < 5, concurrent_done_after
     assert seed_response.status_code == 200, seed_response.text
 
 

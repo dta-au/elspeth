@@ -25,6 +25,7 @@ from elspeth.web.composer.discovery_cache import tool_result_content_parts
 from elspeth.web.composer.held_draft import HeldDraft
 from elspeth.web.composer.prompt_guard_rendering import json_content_parts
 from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tool_error_payloads import arg_error_payload as _arg_error_payload
 from elspeth.web.composer.tools import (
@@ -37,6 +38,7 @@ from elspeth.web.composer.tools._common import _saved_graph_rejection_result
 from elspeth.web.composer.tools._dispatch import require_schema_valid_arguments
 from elspeth.web.composer.tools._registry import resolve_tool_effects
 from elspeth.web.composer.tools.declarations import EffectDomain
+from elspeth.web.composer.tools.sessions import InterpretationReviewCall
 from elspeth.web.execution.schemas import ValidationResult
 
 if TYPE_CHECKING:
@@ -146,7 +148,7 @@ class SessionToolOwner:
         *,
         tool_name: str,
         tool_call_id: str,
-        arguments: dict[str, Any],
+        arguments: ReceivedToolArguments,
         state: CompositionState,
         audit: DispatchAudit,
         recorder: BufferingRecorder,
@@ -282,7 +284,7 @@ class SessionToolOwner:
         try:
             # Hold the arguments to the tool's closed-root flat schema S before
             # the handler's pydantic model, like every execute_tool dispatch.
-            require_schema_valid_arguments(tool_name, arguments)
+            require_schema_valid_arguments(tool_name, arguments.to_wire())
             if review_preflight is not None:
                 # A refusal on the saved graph: the coded refusal leads
                 # validation.errors and the standing findings follow it
@@ -342,7 +344,7 @@ class SessionToolOwner:
                     # it is the truthful caller identity for this dispatch
                     # and matches the audit envelope's ``actor`` field.
                     actor=audit.actor,
-                    kind=_request_interpretation_review_kind_from_arguments(arguments),
+                    kind=_request_interpretation_review_kind_from_arguments(arguments.value),
                     model_identifier=self._model,
                     model_version=composer_model_version,
                     provider=self._provider or "unknown",
@@ -436,15 +438,15 @@ class SessionToolOwner:
         self,
         *,
         tool_name: str,
-        arguments: dict[str, Any],
+        arguments: ReceivedToolArguments,
         state: CompositionState,
         session_id: str,
         current_state_id: str,
         tool_call_id: str,
         composer_model_version: str,
         session_operation_context: SessionOperationContext | None,
-    ) -> dict[str, Any]:
-        """Build the kwarg dict for a session-aware tool handler.
+    ) -> InterpretationReviewCall:
+        """Build the keyword arguments of a session-aware tool handler.
 
         Each session-aware tool's handler signature is closed-form
         (the session-aware tool contract documents the required shape); the kwargs differ per

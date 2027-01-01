@@ -2,10 +2,10 @@
 
 from dataclasses import replace
 
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
 from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
-from elspeth.web.composer.tools.binding import ReceivedToolArguments
 from elspeth.web.composer.tools.declarations import EffectDomain
 from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.source_proof import checked_preview

@@ -1,7 +1,5 @@
 # Landscape MCP Analysis Server
 
-Current as of 2026-10-13 (0.8.4 SQL contract).
-
 `elspeth-mcp` is a read-only MCP server for querying an ELSPETH Landscape audit
 database. It is intended for debugging, audit investigation, and agent-assisted
 analysis. It is not a production write surface.
@@ -9,6 +7,10 @@ analysis. It is not a production write surface.
 The authoritative tool registry is `_TOOLS` in
 `src/elspeth/mcp/server.py`; analyzer behavior is implemented through
 `src/elspeth/mcp/analyzer.py` and `src/elspeth/mcp/analyzers/`.
+
+## Before you connect a client
+
+Tools such as `get_errors` can return rejected rows and error details. Your client may send these to its model provider. Use only a client and model service approved for the information in the database. Otherwise, inspect the run locally with `elspeth explain`.
 
 ## Quick Start
 
@@ -136,8 +138,9 @@ PY
 
 ### Contract Or Schema Behavior Is In Question
 
-1. Use `get_run_contract` to inspect the run-level schema contract.
-2. Use `explain_field` for a specific field.
+1. Use `get_run_contract` to inspect a source's schema contract. With several
+   sources it selects the first `source_node_id` in sorted order.
+2. Use `explain_field` for a field of that same source.
 3. Use `list_contract_violations` for producer/consumer contract failures.
 
 ### Ad Hoc SQL
@@ -191,6 +194,12 @@ does not protect a raw password used outside ELSPETH's query APIs. Maintained
 analysis tools retain their ordinary repository connection behavior. Normal
 live snapshots/read locks and bounded read contention are accepted; `READ ONLY`
 is additional write protection.
+
+**Not yet met in 0.8.22:** A query can return the first page without telling you that more rows matched.
+
+Count matches with `COUNT(*)` first. `query` returns at most 1,000 rows by
+default and accepts no higher `limit`. For more, use a stable, unique `ORDER BY`
+and page with `LIMIT` and `OFFSET` against an unchanged dataset.
 
 The MCP `query` tool executes in a fresh disposable Linux process. It admits
 one query per server with no queue: 1 MiB request, 8 MiB complete JSON response,

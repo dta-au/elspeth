@@ -28,6 +28,7 @@ from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import FastAPI, HTTPException
@@ -83,6 +84,7 @@ from tests.helpers.earlier_release_reviews import (
 )
 from tests.helpers.session_fences import fenced_operation_context, make_compose_context
 from tests.helpers.stage_entry import require_stage_entry
+from tests.helpers.stored_tool_turn import store_tool_turn
 from tests.unit.web.sessions.test_routes import (
     _EMPTY_STATE,
     _cancelled_error_with_llm_call,
@@ -412,7 +414,7 @@ async def test_real_worker_title_guard_is_terminal_before_primary(
     app, service, guards, sdk, events = await _guarded_title_turn_app(
         tmp_path, monkeypatch, title_decision=title_decision, primary_decision=primary_decision
     )
-    session = await service.create_session("alice", "New session", "local")
+    session = await service.create_session("alice", "Session — 2 Jul 2026", "local")
     message = "What can you help me build?"
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         settled = await submit_and_settle(client, app, path=f"/api/sessions/{session.id}/messages", body=message_body(message))
@@ -482,7 +484,7 @@ async def test_real_worker_title_gate_preserves_actual_planner_handoff_audit(tmp
 
     monkeypatch.setattr(app.state.composer_service, "compose", record_actual_result)
     monkeypatch.setattr(composer_async_worker, "run_composer_turn", record_actual_failure)
-    session = await service.create_session("alice", "New session", "local")
+    session = await service.create_session("alice", "Session — 2 Jul 2026", "local")
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         settled = await submit_and_settle(
             client, app, path=f"/api/sessions/{session.id}/messages", body=message_body("Build the requested pipeline.")
@@ -536,7 +538,7 @@ async def test_title_completion_spends_the_original_primary_budget(tmp_path, mon
     composer = _make_composer_mock("Ready.")
     composer.composer_prompt_guard_mount = None
     app.state.composer_service = composer
-    session = await service.create_session("alice", "New session", "local")
+    session = await service.create_session("alice", "Session — 2 Jul 2026", "local")
     title_finished = []
 
     async def title(**kwargs):
@@ -572,7 +574,7 @@ async def test_real_worker_title_guard_uses_the_admitted_operation_deadline(tmp_
             joined.set()
 
     monkeypatch.setattr("elspeth.web.composer.prompt_guard_clients.AzurePromptGuardClient.inspect_call", wait_for_operation_deadline)
-    session = await service.create_session("alice", "New session", "local")
+    session = await service.create_session("alice", "Session — 2 Jul 2026", "local")
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         settled = await submit_and_settle(client, app, path=f"/api/sessions/{session.id}/messages", body=message_body("Build it."))
     status, body = settled.error()
@@ -2381,6 +2383,23 @@ async def test_send_turn_settles_the_route_response_and_binds_the_user_row(tmp_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("title", ["New session", "Untitled"])
+async def test_first_message_preserves_explicit_title(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, title: str) -> None:
+    app, service = _make_app(tmp_path)
+    app.state.composer_service = _make_composer_mock("Titled.")
+    app.state.composer_service.composer_prompt_guard_mount = None
+    session = await service.create_session("alice", title, "local")
+    auto_title = AsyncMock(spec=composer_turn.maybe_auto_title_session)
+    monkeypatch.setattr(composer_turn, "maybe_auto_title_session", auto_title)
+    async with _running_job(app, service, session.id, kind="compose_message", content="Title me.") as job:
+        record = await _run(app, job)
+
+    assert record.status == "completed"
+    auto_title.assert_not_called()
+    assert (await service.get_session(session.id)).title == title
+
+
+@pytest.mark.asyncio
 async def test_send_turn_joins_auto_title_under_the_adopted_lease_before_the_terminal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2388,7 +2407,7 @@ async def test_send_turn_joins_auto_title_under_the_adopted_lease_before_the_ter
     app, service = _make_app(tmp_path)
     app.state.composer_service = _make_composer_mock("Titled.")
     app.state.composer_service.composer_prompt_guard_mount = None
-    session = await service.create_session("alice", "New session", "local")
+    session = await service.create_session("alice", "Session — 2 Jul 2026", "local")
     job_holder: list[_Job] = []
     observed: list[tuple[object, str]] = []
 
@@ -3116,7 +3135,7 @@ async def test_title_completion_precedes_primary_without_a_local_join_timeout(tm
     app, service = _make_app(tmp_path)
     app.state.composer_service = _make_composer_mock("Titled later.")
     app.state.composer_service.composer_prompt_guard_mount = None
-    session = await service.create_session("alice", "New session", "local")
+    session = await service.create_session("alice", "Session — 2 Jul 2026", "local")
     title_started, title_finished, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def title(**kwargs):
@@ -3158,7 +3177,7 @@ async def test_cancel_during_title_stops_before_primary_and_settles_the_child(tm
     composer.composer_prompt_guard_mount = None
     composer.compose.return_value = ComposerResult(message="Never published.", state=_EMPTY_STATE, llm_calls=(_llm_call(),))
     app.state.composer_service = composer
-    session = await service.create_session("alice", "New session", "local")
+    session = await service.create_session("alice", "Session — 2 Jul 2026", "local")
     title_started, title_cancelled = asyncio.Event(), asyncio.Event()
     monkeypatch.setattr(composer_turn, "maybe_auto_title_session", _parked_auto_title_factory(title_started, title_cancelled))
     monkeypatch.setattr(composer_turn, "_AUTO_TITLE_JOIN_SECONDS", 30.0)
@@ -3457,23 +3476,7 @@ async def test_detached_retry_preserves_partial_tool_prefix_without_replaying_to
     state = await _save_test_composition_state(
         service, session.id, CompositionStateData(metadata_={"name": "Already set", "description": ""}), provenance="tool_call"
     )
-    assistant = await service.add_message(
-        session.id,
-        "assistant",
-        narration,
-        writer_principal="compose_loop",
-        tool_calls=[{"id": "call_done", "type": "function", "function": {"name": "set_metadata", "arguments": "{}"}}],
-        composition_state_id=state.id,
-    )
-    tool = await service.add_message(
-        session.id,
-        "tool",
-        '{"success":true}',
-        writer_principal="compose_loop",
-        tool_call_id="call_done",
-        parent_assistant_id=assistant.id,
-        composition_state_id=state.id,
-    )
+    _, tool = await store_tool_turn(service, session.id, narration, call_id="call_done", name="set_metadata", state_id=state.id)
     before = await service.get_messages(session.id, limit=None)
     async with _running_job(app, service, session.id, kind="compose_recompose", expected_user_message_id=user.id) as job:
         record = await _run(app, job)
@@ -3684,7 +3687,7 @@ async def test_auto_title_retains_repeated_caller_cancellations_after_physical_c
     composer = _make_composer_mock("Never published after cancellation.")
     composer.composer_prompt_guard_mount = None
     app.state.composer_service = composer
-    session = await service.create_session("alice", "New session", "local")
+    session = await service.create_session("alice", "Session — 2 Jul 2026", "local")
     entered, child_cancelled, release, child_finished = (asyncio.Event() for _ in range(4))
     observations: list[asyncio.CancelledError] | None = None
     original_join = composer_turn._join_cancelled_auto_title

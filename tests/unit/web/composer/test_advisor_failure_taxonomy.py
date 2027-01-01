@@ -6,8 +6,10 @@ import json
 from typing import Any
 
 import pytest
+from litellm.exceptions import APIError as LiteLLMAPIError
 
 from elspeth.contracts.composer_audit import ComposerToolStatus
+from elspeth.contracts.configured_address import CONFIGURED_ADDRESS_ERROR
 from elspeth.web.composer import tool_batch
 from elspeth.web.composer._compose_loop_carriers import _AdvisorCallSuccess, _AdvisorProviderFailure
 from elspeth.web.composer.advisor_abandonment import AdvisorAbandonmentContextUnavailable, build_abandonment_review
@@ -38,6 +40,20 @@ async def test_unavailable_abandonment_context_names_the_caught_exception(monkey
 
     assert type(result) is _AdvisorProviderFailure
     assert result.error_class == type(failure).__name__
+
+
+@pytest.mark.asyncio
+async def test_redirect_provider_error_reaches_the_advisor_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    failure = LiteLLMAPIError(
+        status_code=307,
+        message="provider-controlled text",
+        llm_provider="test-provider",
+        model="test/model",
+    )
+    result = await _advisor_outcome(monkeypatch, failure=failure)
+
+    assert type(result) is _AdvisorProviderFailure
+    assert result.error_class == CONFIGURED_ADDRESS_ERROR
 
 
 @pytest.mark.asyncio
@@ -91,6 +107,10 @@ async def test_mixed_abandonment_batch_refuses_every_call_before_effects(monkeyp
         assert invocation.status is ComposerToolStatus.ARG_ERROR
         assert invocation.error_class == "ToolArgumentError"
         assert "every call in this batch was refused before effects" in invocation.error_message
+    assert {invocation.tool_name: invocation.sent_field_count for invocation in result.tool_invocations} == {
+        "request_advisor_hint": 4,
+        "set_metadata": 1,
+    }
 
 
 async def _advisor_outcome(

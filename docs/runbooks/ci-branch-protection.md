@@ -24,16 +24,13 @@ deliberate run. Re-qualify the new head. To re-qualify, remove and re-add
 
 Retargeting a `release/**` PR to `main` requires qualification on the new
 base. Retargeting it away from `main` to a branch covered by the workflow
-(`master`, `RC*` or `release/**`) triggers full CI on the edit, subject to
-the Integration selection below.
+(`master`, `RC*` or `release/**`) triggers full CI on the edit.
 
-`Integration Tests` runs without provider credentials. It runs on pushes to
-`main`, `master` and `RC*`. For same-repository PRs, `CI Success` accepts a
-skipped Integration result in two cases. The PR targets a branch other than
-`main` or `master`, or it targets
-`main` or `master` with Dependabot as the PR author and a `dependabot/` head,
-and the workflow was triggered when the PR was opened or synchronized by Dependabot.
-CI Success requires Integration to succeed in every other case.
+Every full CI run includes `Integration Tests`, including same-repository
+Dependabot PRs and PRs into release branches. The ordinary shards run the
+integration tests without provider credentials. The required check passes
+only when those shards and `Combined coverage` both succeed. `CI Success`
+rejects a skipped, cancelled or failed `Integration Tests` check.
 
 ## Required Repository Rules
 

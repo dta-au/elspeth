@@ -53,9 +53,10 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, Final, Protocol, TypedDict, cast
+from typing import Any, Final, Protocol, TypedDict
 from uuid import UUID
 
+from pydantic import JsonValue
 from sqlalchemy import desc, select
 from sqlalchemy.engine import Engine
 
@@ -66,6 +67,7 @@ from elspeth.contracts.blobs import (
     BlobServiceProtocol,
     BlobStateError,
 )
+from elspeth.contracts.composer_state import CompositionMetadataPayload, CompositionStatePayload
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.hashing import declared_json, declared_json_loads
@@ -92,12 +94,14 @@ from elspeth.web.composer.yaml_generator import (
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.repository import SessionDerivedCustodyError
 from elspeth.web.execution.completion_gates import CompletionGateFacts, parse_completion_gates
+from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.interpretation_state import refuse_unregistered_stored_decision_reviews
 from elspeth.web.sessions.converters import state_from_committed_record
 from elspeth.web.sessions.models import composer_completion_events_table
-from elspeth.web.sessions.protocol import SessionOperationAuthority
+from elspeth.web.sessions.protocol import CompositionStateRecord, SessionOperationAuthority
 from elspeth.web.shareable_reviews.file_manifest import (
     FileBinding,
+    FileBindingJson,
     ShareManifestError,
     SinkPathEntry,
     SinkPathJson,
@@ -190,28 +194,20 @@ class _SessionServiceLike(Protocol):
     the full session-service surface.
     """
 
-    async def get_current_state(self, session_id: UUID) -> Any: ...
-    async def get_session(self, session_id: UUID) -> Any: ...
+    async def get_current_state(self, session_id: UUID) -> CompositionStateRecord | None: ...
 
 
 class _ExecutionServiceLike(Protocol):
-    async def validate(
-        self,
-        session_id: UUID,
-        *,
-        session_operation_context: SessionOperationContext,
-        user_id: str | None = None,
-    ) -> Any: ...
     async def validate_state(
         self,
-        state: Any,
+        state: CompositionState,
         *,
         user_id: str | None = None,
         session_id: UUID | None = None,
         session_operation_context: SessionOperationContext,
         completion_gates: CompletionGateFacts | None = None,
         fresh: bool = False,
-    ) -> Any: ...
+    ) -> ValidationResult: ...
 
 
 class _ReadinessServiceLike(Protocol):
@@ -228,20 +224,6 @@ class _ReadinessServiceLike(Protocol):
 # ── Helpers ──────────────────────────────────────────────────────────────
 
 
-class _BlobShape(TypedDict):
-    """Attribution, readiness and composition fields shared by inspection and import."""
-
-    pipeline_metadata: Any  # CompositionObject (dict[str, JsonValue])
-    composition_snapshot: Any  # CompositionObject
-    yaml: str
-    audit_readiness: Any  # AuditReadinessSnapshot.model_dump output
-    created_by_user_id: str
-    # The recipient needs the frozen human-readable username; the opaque id
-    # alone does not identify the sender to someone without directory access.
-    created_by_username: str
-    compartment_id: str | None
-
-
 class ShareFileEntry(TypedDict):
     """One frozen file in a snapshot's private ``files`` manifest.
 
@@ -255,15 +237,44 @@ class ShareFileEntry(TypedDict):
     size_bytes: int
     filename: str
     mime_type: str
-    bindings: list[dict[str, object]]  # file_binding_to_json output, one per binding site
+    bindings: list[FileBindingJson]  # one per binding site
 
 
-class _SnapshotShape(_BlobShape):
+class _SnapshotShape(TypedDict):
     """Exact JSON shape produced by this release."""
 
+    pipeline_metadata: CompositionMetadataPayload
+    composition_snapshot: CompositionStatePayload
+    yaml: str
+    audit_readiness: dict[str, JsonValue]  # AuditReadinessSnapshot.model_dump output
+    created_by_user_id: str
+    # The recipient needs the frozen human-readable username; the opaque id
+    # alone does not identify the sender to someone without directory access.
+    created_by_username: str
+    compartment_id: str | None
     import_allowed: bool
     files: list[ShareFileEntry]  # sorted by sha256; [] when not importable
     sink_paths: list[SinkPathJson]  # sorted by (output, option); [] when not importable
+
+
+class _ParsedBlob(TypedDict):
+    """What inspection and import read of a snapshot beside its manifests.
+
+    ``parse_snapshot`` has checked the exact key set, the username and the
+    compartment. The first three fields are held as decoded, because their own
+    reader checks each one: ``SharedInspectResponse``,
+    ``CompositionState.from_dict`` and ``AuditReadinessSnapshot``. The YAML is
+    left out: every reader renders it from the composition.
+    """
+
+    pipeline_metadata: Any  # handed raw to the constructor of SharedInspectResponse, which checks it
+    composition_snapshot: JsonValue
+    audit_readiness: JsonValue
+    # Not checked in ``parse_snapshot``; ``require_issue`` compares it with the
+    # signed-in owner, or with the creator named in the signed token.
+    created_by_user_id: str
+    created_by_username: str
+    compartment_id: str | None
 
 
 # Closed-set guards. The digest only proves bytes-on-disk integrity; it does
@@ -272,7 +283,7 @@ class _SnapshotShape(_BlobShape):
 # ``_build_snapshot`` catches that class of drift at the producer so the bug
 # surfaces in the owner's request instead of several frames away in the
 # reviewer's Pydantic construction. Update the TypedDicts and sets together.
-_COMPOSITION_KEYS: Final[frozenset[str]] = frozenset(
+_BLOB_KEYS: Final[frozenset[str]] = frozenset(
     {
         "pipeline_metadata",
         "composition_snapshot",
@@ -281,9 +292,11 @@ _COMPOSITION_KEYS: Final[frozenset[str]] = frozenset(
         "created_by_user_id",
         "created_by_username",
         "compartment_id",
+        "import_allowed",
+        "files",
+        "sink_paths",
     }
 )
-_BLOB_KEYS: Final[frozenset[str]] = _COMPOSITION_KEYS | {"import_allowed", "files", "sink_paths"}
 _FILE_ENTRY_KEYS: Final[frozenset[str]] = frozenset({"sha256", "size_bytes", "filename", "mime_type", "bindings"})
 _SHA256_HEX: Final = re.compile(r"[0-9a-f]{64}")
 
@@ -296,7 +309,7 @@ class ParsedSnapshot:
     inspection response omits the private sink paths and original bytes.
     """
 
-    blob: _BlobShape
+    blob: _ParsedBlob
     snapshot_bytes: bytes
     import_allowed: bool
     files: tuple[ShareFileEntry, ...]
@@ -562,7 +575,7 @@ def _parse_sink_path_manifest(value: object) -> tuple[SinkPathEntry, ...]:
 def _build_snapshot(
     *,
     session_id: UUID,
-    state_record: Any,
+    state_record: CompositionStateRecord,
     audit_readiness: AuditReadinessSnapshot,
     created_by_user_id: str,
     created_by_username: str,
@@ -786,9 +799,7 @@ class ShareableReviewService:
                 detail="No composition state exists for this session",
             )
         composition_state = state_from_committed_record(state_record)
-        # The mark attests the stored head; a head holding a decision review
-        # this release does not register is an earlier release's session and
-        # is refused before validation or any write.
+        # Refuse unregistered decisions before attesting the stored head.
         refuse_unregistered_stored_decision_reviews(composition_state)
         # session_id scopes the sink path allowlist (blobs/<session_id>/) and
         # inline-blob metadata lookups; omitting it fails closed to outputs-only
@@ -1338,5 +1349,12 @@ class ShareableReviewService:
         compartment_id = parsed["compartment_id"]
         if compartment_id is not None and not is_compartment_id(compartment_id):
             raise InvalidToken("share snapshot compartment is invalid")
-        blob = cast(_BlobShape, {key: parsed[key] for key in _COMPOSITION_KEYS})
+        blob: _ParsedBlob = {
+            "pipeline_metadata": parsed["pipeline_metadata"],
+            "composition_snapshot": parsed["composition_snapshot"],
+            "audit_readiness": parsed["audit_readiness"],
+            "created_by_user_id": parsed["created_by_user_id"],
+            "created_by_username": parsed["created_by_username"],
+            "compartment_id": compartment_id,
+        }
         return ParsedSnapshot(blob=blob, snapshot_bytes=blob_bytes, import_allowed=import_allowed, files=files, sink_paths=sink_paths)

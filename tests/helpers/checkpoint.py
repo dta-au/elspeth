@@ -24,10 +24,10 @@ def current_run_manifest_json() -> str:
     return cached_frozen_runtime_val_manifest_json()
 
 
-def remove_recorded_engine_version(db: LandscapeDB, run_id: str) -> None:
-    """Model a run recorded before the manifest included release identity."""
+def change_recorded_engine_version(db: LandscapeDB, run_id: str) -> None:
+    """Record a different release in an otherwise intact manifest."""
     manifest = canonical_json_loads(RecorderFactory.read_only(db).run_lifecycle.get_runtime_val_manifest(run_id))
-    manifest.pop("engine_version", None)
+    manifest["engine_version"] = "0.0.1"
     with db.write_connection() as conn:
         conn.execute(runs_table.update().where(runs_table.c.run_id == run_id).values(runtime_val_manifest_json=canonical_json(manifest)))
 

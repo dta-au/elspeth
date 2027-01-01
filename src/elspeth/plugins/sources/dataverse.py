@@ -25,7 +25,7 @@ from elspeth.contracts.audited_url import fingerprint_url
 from elspeth.contracts.call_data import HTTPCallError
 from elspeth.contracts.contexts import LifecycleContext, LimiterProtocol, SourceContext
 from elspeth.contracts.contract_builder import ContractBuilder, ContractFieldLimitExceeded, ContractRowRejected
-from elspeth.contracts.enums import RunMode
+from elspeth.contracts.enums import CallEffect, RunMode
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError, LimiterWaitExceeded, LimiterWaitInterrupted
 from elspeth.contracts.events import DataverseLoadStatistics
 from elspeth.contracts.freeze import deep_thaw
@@ -319,7 +319,7 @@ class DataverseSource(BaseSource):
     _normalizes_external_names = True
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:faacb3bdad5635eb"
+    source_file_hash: str | None = "sha256:c727a0c9b5d3728a"
     determinism = Determinism.EXTERNAL_CALL  # Live REST API, not static file read
     config_model = DataverseSourceConfig
 
@@ -870,6 +870,7 @@ class DataverseSource(BaseSource):
                 }
             try:
                 recorded_call = ctx.record_call(
+                    effect_class=CallEffect.READS,
                     call_type=CallType.HTTP,
                     status=CallStatus.SUCCESS,
                     request_data=request_data,
@@ -916,6 +917,7 @@ class DataverseSource(BaseSource):
                     error_data["retry_wait_ms"] = retry_wait_ms
             try:
                 recorded_call = ctx.record_call(
+                    effect_class=CallEffect.READS,
                     call_type=CallType.HTTP,
                     status=CallStatus.ERROR,
                     request_data=request_data,

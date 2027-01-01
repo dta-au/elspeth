@@ -12,9 +12,9 @@ import pytest
 from elspeth.contracts.composer_audit import SchemaViolation, ToolArgumentErrorCategory
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState
-from elspeth.web.composer.tool_dictionary.eligibility import Carrier, EntryPath
 from elspeth.web.composer.tools._common import ToolContext
 from elspeth.web.composer.tools.declarations import ToolEffects
+from tests.unit.web.composer.tool_dictionary.surfaces import Carrier, EntryPath
 
 
 @dataclass(frozen=True, slots=True)

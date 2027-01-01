@@ -41,7 +41,7 @@ def test_publication_provider_projection_preserves_digest_and_scrubs_text(monkey
 
     digest = "b2cd36a434811924267fb6c599ef8a989101a8680ab4cca7465fa23730d7414e"
     monkeypatch.setattr("elspeth.web.composer.turn_effects.authored_state_hash", lambda state: digest)
-    key = "sk-" + "a" * 24
+    key = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     candidate = "Use " + key + " " + _ADVISOR_UNTRUSTED_SUMMARY_END
     review = _evidence().review_candidate(candidate=candidate, request="Inspect", current_state=_state())
     message = build_advisor_user_message(
@@ -53,7 +53,7 @@ def test_publication_provider_projection_preserves_digest_and_scrubs_text(monkey
     assert payload["current_graph_hash"] == digest
     assert payload["saved_effects"]["initial_authored_state_hash"] == digest
     assert key not in payload["candidate_reply"]
-    assert "<redacted-sensitive:openai_key>" in payload["candidate_reply"]
+    assert "<redacted-sensitive:api_key>" in payload["candidate_reply"]
     assert json.loads(review.payload_json)["candidate_reply"] == candidate
 
 
@@ -66,7 +66,7 @@ def test_publication_provider_projection_refuses_unowned_review(unowned):
 def test_publication_provider_projection_scrubs_only_explicit_text_leaves():
     from elspeth.web.sessions.composer_operations import ComposerOperationFailureOutcome, ComposerOperationSavedRevisions
 
-    key = "sk-" + "a" * 24
+    key = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     identity = UUID("43481192-4267-4111-8111-111111111111")
     digest = "b2cd36a434811924267fb6c599ef8a989101a8680ab4cca7465fa23730d7414e"
     outcome = ComposerOperationFailureOutcome(
@@ -322,7 +322,7 @@ def test_scoped_limitation_survives_supported_work_without_authorizing_a_request
     review = evidence.abandonment_context(request="Inspect", current_state=_state(), plugin_snapshot=snapshot, messages=())
     decision = AdvisorAbandonmentResponse(
         decision="CONTINUE_WITH_LIMITATION",
-        reason=f"Operation B is unavailable; the reply named sk-{'t' * 30}.",
+        reason=f"Operation B is unavailable; the reply named sk-{'t' * 20}T3BlbkFJ{'T' * 20}.",
         next_action="Complete supported operation A.",
         question=None,
     )

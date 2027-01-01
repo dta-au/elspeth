@@ -51,7 +51,7 @@ async def test_a_request_is_answered_during_a_long_step_of_an_import(tmp_path: P
 async def test_an_import_with_a_credential_in_an_option_is_refused_and_stores_nothing(tmp_path: Path) -> None:
     app, service = _make_app(tmp_path)
     session = await service.create_session("alice", "Import", "local")
-    credential = "sk-" + "a" * 24
+    credential = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     document = _IMPORT_YAML.replace("path: outputs/out.csv", f"path: outputs/{credential}.csv")
     assert credential in document
 

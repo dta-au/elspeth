@@ -15,14 +15,12 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 import elspeth.contracts.errors as contract_errors
-from elspeth.web.coordination.contracts import SessionOperationFenceLost
+from elspeth.web.coordination.contracts import SessionOperationFenceLost, SessionOperationKind
 from elspeth.web.coordination.repository import SessionOperationConflictError, SessionOperationRecordDamagedError
 from elspeth.web.execution_lease_cleanup import ExecutionLeaseReleaseRegistry
 from elspeth.web.sessions.protocol import DAMAGED_SESSION_DETAIL
 
 _ACTIVE_DETAIL = "Session operation is already active"
-# The row in the way is a run's lease that has run out; its server's next recovery pass releases it.
-_RUN_BEING_RECOVERED_DETAIL = "The last run in this session was interrupted and is being recovered. Try again shortly."
 
 
 def _conflict_detail(request: Request, exc: SessionOperationConflictError) -> str:
@@ -36,10 +34,12 @@ def _conflict_detail(request: Request, exc: SessionOperationConflictError) -> st
         return DAMAGED_SESSION_DETAIL
     session_id = exc.session_of_ended_run_lease
     if session_id is None:
+        if exc.holder is SessionOperationKind.COMPOSE and "/blobs" in request.url.path:
+            return "Composer is busy in this session. Wait for the turn or edit to finish, then try again."
         return _ACTIVE_DETAIL
     # The lifespan sets the registry before the first request is served.
     registry: ExecutionLeaseReleaseRegistry = request.app.state.execution_lease_release_registry
-    return DAMAGED_SESSION_DETAIL if registry.ended_run_lease_was_left(session_id) else _RUN_BEING_RECOVERED_DETAIL
+    return DAMAGED_SESSION_DETAIL if registry.ended_run_lease_was_left(session_id) else exc.recovering_detail
 
 
 def record_session_operation_fence_loss(request: Request, exc: SessionOperationFenceLost) -> None:
@@ -77,6 +77,8 @@ def register_session_operation_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(SessionOperationConflictError)
     async def _session_operation_conflict_handler(request: Request, exc: SessionOperationConflictError) -> JSONResponse:
+        if exc.run_detail is not None and exc.session_of_ended_run_lease is None:
+            return JSONResponse(status_code=409, content={"detail": exc.run_detail, "error_type": "session_run_active"})
         return JSONResponse(status_code=409, content={"detail": _conflict_detail(request, exc)})
 
 

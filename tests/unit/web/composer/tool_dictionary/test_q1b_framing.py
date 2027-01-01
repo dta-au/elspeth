@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
@@ -19,23 +18,7 @@ from elspeth.contracts.hashing import canonical_json, stable_hash
 from elspeth.web.composer import pipeline_planner, tool_batch
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.pipeline_planner import PipelinePlannerError
-from elspeth.web.composer.tool_dictionary.eligibility import EntryPath, OfferProfile, SurfaceCapability, eligibility_for
-from elspeth.web.composer.tool_dictionary.floor import assess_floor, compile_floor
-from elspeth.web.composer.tool_dictionary.owners import resolve_owner
-from elspeth.web.composer.tool_dictionary.records import (
-    Binding,
-    CaseRef,
-    ClaimRef,
-    DivergenceWitness,
-    ObservationRef,
-    ProofOutcome,
-    Requirement,
-    RequirementAssessment,
-    RequirementKind,
-    Scenario,
-    WitnessAssessment,
-)
-from elspeth.web.composer.tool_dictionary.yaml_contracts import ClaimSelector, parse_shared
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.tools._common import ToolContext
 from elspeth.web.sessions.service import SessionServiceImpl
 from tests.helpers.session_fences import acquire_compose_context, seed_session_operation_fence
@@ -63,10 +46,6 @@ from tests.unit.web.composer.test_pipeline_planner import (
 from tests.unit.web.composer.test_pipeline_planner_protocol_rejections import _MALFORMED_NOTICE
 from tests.unit.web.composer.test_planner_strict_dialect import _PLANNER_MODEL
 from tests.unit.web.composer.test_tools import _stage1_valid_preview_state
-from tests.unit.web.composer.tool_dictionary.facts import surface_facts
-from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
-from tests.unit.web.composer.tool_dictionary.test_facts import _record
-from tests.unit.web.composer.tool_dictionary.test_step1a import ENTRIES, ROOT
 from tests.unit.web.composer.tool_dictionary.web_cases import _feedback
 
 _GRAMMAR = "get_expression_grammar"
@@ -128,7 +107,7 @@ async def _web(name: str, raw: str, dialect: ToolContractDialect) -> dict[str, A
 
     initial, retry, final = requests
     dispatch.assert_called_once()
-    assert dispatch.call_args.args[:2] == (name, {})
+    assert dispatch.call_args.args[:2] == (name, ReceivedToolArguments({}))
     assert result.state == before
     for request, call in zip(requests, result.llm_calls, strict=True):
         assert call.status is ComposerLLMCallStatus.SUCCESS
@@ -147,10 +126,15 @@ async def _web(name: str, raw: str, dialect: ToolContractDialect) -> dict[str, A
         error_class = "ToolArgumentError"
         error = f"Tool '{name}' arguments must be a JSON object, got list."
         arguments = {"_decoded_non_object": []}
-    elif raw == "{":
+    elif raw in ("{", ""):
         category = ToolArgumentErrorCategory.WIRE_JSON_INVALID
         error_class = "JSONDecodeError"
-        error = "Invalid JSON in arguments: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)"
+        place = (
+            "Expecting property name enclosed in double quotes: line 1 column 2 (char 1)"
+            if raw
+            else "Expecting value: line 1 column 1 (char 0)"
+        )
+        error = f"Invalid JSON in arguments: {place}"
         arguments = {"_unparseable_arguments": raw, "_truncated": False}
     else:
         category = ToolArgumentErrorCategory.WIRE_JSON_BOUNDS
@@ -159,14 +143,15 @@ async def _web(name: str, raw: str, dialect: ToolContractDialect) -> dict[str, A
         arguments = {"_redaction_status": "invalid_tool_arguments", "error_class": error_class}
     assert refused.error_category is category and refused.error_class == error_class
     assert refused.arguments_canonical == canonical_json(arguments)
-    assert refused.result_canonical == canonical_json({"error": error})
+    body = {"success": False, "error_code": category.value, "error": error}
+    assert refused.result_canonical == canonical_json(body)
     (assistant,) = [message for message in retry["messages"] if message["role"] == "assistant"]
     (replay,) = assistant["tool_calls"]
     assert replay["id"] == "bad" and replay["function"]["name"] == name
     expected_replay = [] if raw == "[]" else {"_redaction_status": "invalid_tool_arguments", "error_class": error_class}
     assert json.loads(replay["function"]["arguments"]) == expected_replay
     (feedback,) = [message for message in retry["messages"] if message["role"] == "tool"]
-    assert feedback == {"role": "tool", "tool_call_id": "bad", "content": json.dumps({"error": error})}
+    assert feedback == {"role": "tool", "tool_call_id": "bad", "content": json.dumps(body)}
     first, second = _persisted_tool_responses(composer, sid)
     assert (first["tool_call_id"], second["tool_call_id"]) == ("bad", "fixed")
     visible = json.loads(first["result_canonical"])
@@ -231,7 +216,7 @@ async def _planner(
         assert not recorder.invocations
     else:
         dispatch.assert_called_once()
-        assert dispatch.call_args.args[:2] == (name, {})
+        assert dispatch.call_args.args[:2] == (name, ReceivedToolArguments({}))
         _, corrected, terminal = recorder.planner_attempts
         assert corrected.selected_tools == (name,) and corrected.outcome is ComposerPlannerAttemptOutcome.DISCOVERY_EXECUTED
         assert corrected.to_dict()["requested_information"] == ["expression.grammar" if name == _GRAMMAR else "pipeline.full"]
@@ -242,56 +227,14 @@ async def _planner(
     return notice
 
 
-def _assess(case_id: str, dialect: ToolContractDialect, web: dict[str, Any], planner: dict[str, Any]) -> None:
-    document = parse_shared(ENTRIES / "shared.yaml")
-    (claim,) = document.claims
-    assert claim.id == "framing.q1b_i" and claim.applies is ClaimSelector.WEB_PLANNER_FRAMING
-    assert claim.kind is RequirementKind.EVIDENCE and claim.ruling == "reviewed"
-    assert claim.assertion_id == test_identifiable_framing.__name__
-    assert resolve_owner(claim.implementation_owner, ROOT / "src") is pipeline_planner._plan_pipeline_inner
-    snapshot = snapshot_live_registrars()
-    record = _record(snapshot, _GRAMMAR)
-    eligibility = eligibility_for(snapshot, _GRAMMAR)
-    facts = surface_facts(snapshot, record)
-    floor = compile_floor(record, eligibility, facts)
-    reference = ClaimRef(document.namespace, claim.id)
-    case = CaseRef(reference, case_id)
-    refs = tuple(ObservationRef(record.tool, case_id, f"{path.value}.{dialect.value}") for path in (EntryPath.WEB, EntryPath.PLANNER))
-    witness = DivergenceWitness(
-        reference, case, refs, "web_feedback_planner_retry", "both_send_correlated_feedback", claim.implementation_owner
-    )
-    reproduced = web["tool_call_id"] == "bad" and planner == {"role": "user", "content": _MALFORMED_NOTICE}
-    converged = planner["role"] == web["role"] == "tool" and planner["tool_call_id"] == web["tool_call_id"]
-    observed = WitnessAssessment(witness, reproduced, converged)
-    mismatch = replace(observed, witness=replace(witness, case=CaseRef(reference, "other")))
-    for path in (EntryPath.WEB, EntryPath.PLANNER):
-        (surface,) = [
-            fact.surface
-            for fact in facts
-            if fact.surface.member.path is path
-            and fact.surface.member.dialect is dialect
-            and fact.surface.offer_profile is OfferProfile.FULL
-        ]
-        basis = next(cell for cell in floor if cell.surface == surface and cell.capability is SurfaceCapability.CALLABLE)
-        cell = replace(basis, kind=claim.kind, scenario=Scenario.REVIEWED, subject=(claim.id, case_id))
-        requirement = Requirement(reference, claim.kind, surface, case, claim.assertion_id, refs)
-        bindings = (Binding(cell, requirement),)
-        proofs = (RequirementAssessment(requirement, ProofOutcome.CONTRADICTS, refs),)
-        for invalid in ((), (mismatch,)):
-            with pytest.raises(ValueError, match="matching witness"):
-                assess_floor(record, eligibility, facts, bindings, proofs, invalid, shared_claims=(reference,))
-        result = assess_floor(record, eligibility, facts, bindings, proofs, (observed,), shared_claims=(reference,))
-        assert result.shared_framing and not result.divergent and not result.complete
-        assert result.missing == floor
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("dialect", [ToolContractDialect.NONE, _STRICT])
 @pytest.mark.parametrize("name", [_GRAMMAR, "get_pipeline_state"])
 @pytest.mark.parametrize(
     ("case_id", "raw"),
-    [("brace", "{"), ("array", "[]"), ("depth", '{"x":' + "[" * 64 + "0" + "]" * 64 + "}")],
-    ids=["brace", "array", "depth"],
+    # No text at all is the likeliest wrong call of a tool without arguments. It is not read as an empty object.
+    [("brace", "{"), ("empty", ""), ("array", "[]"), ("depth", '{"x":' + "[" * 64 + "0" + "]" * 64 + "}")],
+    ids=["brace", "empty", "array", "depth"],
 )
 async def test_identifiable_framing(
     tmp_path: Path, tool_context: ToolContext, name: str, dialect: ToolContractDialect, case_id: str, raw: str
@@ -299,6 +242,5 @@ async def test_identifiable_framing(
     web = await _web(name, raw, dialect)
     planner = await _planner(tmp_path, tool_context, name, raw, dialect, exhaust=False)
     assert planner == await _planner(tmp_path, tool_context, name, raw, dialect, exhaust=True)
-    # Only grammar has a reviewed facts provider. State remains a backlog control.
-    if name == _GRAMMAR:
-        _assess(case_id, dialect, web, planner)
+    assert web["tool_call_id"] == "bad"
+    assert planner == {"role": "user", "content": _MALFORMED_NOTICE}

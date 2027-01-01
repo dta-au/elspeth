@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, create_autospec, patch
 
 import pytest
 
 from elspeth.contracts.audit_export import AuditExportContentStoreResolver
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import RunMode
+from elspeth.core.landscape.run_lifecycle_repository import RunLifecycleRepository
 from elspeth.engine.orchestrator.core import Orchestrator
 from elspeth.engine.orchestrator.run_lifecycle import ExecuteRun, InitializeDatabasePhase, RunLifecycleCoordinator
 from tests.fixtures.landscape import make_landscape_db
@@ -141,3 +142,20 @@ def test_run_with_export_disabled_does_not_require_export_resources() -> None:
         )
 
     initialize_database_phase.assert_called_once()
+
+
+def test_run_creation_links_launch_and_worker_secret_occurrences() -> None:
+    run_lifecycle = create_autospec(RunLifecycleRepository, instance=True)
+    factory = SimpleNamespace(run_lifecycle=run_lifecycle)
+    token = CoordinationToken(run_id="run-1", worker_id="worker:run-1:unique", leader_epoch=1)
+
+    RunLifecycleCoordinator._link_secret_occurrence(
+        factory,
+        ("web-launch-access", "web-worker-access"),
+        coordination_token=token,
+    )
+
+    assert run_lifecycle.link_secret_occurrence.call_args_list == [
+        call("web-launch-access", coordination_token=token),
+        call("web-worker-access", coordination_token=token),
+    ]

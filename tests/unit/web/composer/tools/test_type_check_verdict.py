@@ -629,6 +629,7 @@ def test_a_long_chain_of_ordinary_gates_is_checked_to_the_end(monkeypatch: pytes
 def test_partial_walk_never_gives_a_verdict(monkeypatch: pytest.MonkeyPatch, phase: str) -> None:
     # An interrupted gate sample, a long path to a typed input, or many rows through a short path.
     monkeypatch.setattr(generation, "_DeclaredInputTypeProofBudget", partial(generation._DeclaredInputTypeProofBudget, 4))
+    nodes: tuple[NodeSpec, ...]
     if phase == "sample":
         nodes = (_gate("row['id'] > 0", "out", "rest"),)
     else:

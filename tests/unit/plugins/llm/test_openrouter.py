@@ -25,6 +25,7 @@ from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.transforms.llm.providers.openrouter import OpenRouterConfig, OpenRouterLLMProvider
 from elspeth.plugins.transforms.llm.transform import LLMTransform
 from elspeth.testing import make_pipeline_row, make_row
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.factories import make_context
 from tests.fixtures.landscape import make_factory
 from tests.fixtures.mock_audit import mock_audit_authority
@@ -75,6 +76,8 @@ class InMemoryAuditWriter:
     def allocate_operation_call_index(self, operation_id: str, *, coordination_token: CoordinationToken) -> int:
         return self._allocate(self._operation_call_indexes, operation_id)
 
+    begin_call = begin_recording
+
     def record_call(
         self,
         state_id: str,
@@ -86,6 +89,7 @@ class InMemoryAuditWriter:
         error: Any | None = None,
         latency_ms: float | None = None,
         *,
+        effect_class: object = None,
         limiter_wait_ms: float | None = None,
         member_token: WorkerMembershipToken,
         work_item: TokenWorkItem,
@@ -129,6 +133,7 @@ class InMemoryAuditWriter:
         error: Any | None = None,
         latency_ms: float | None = None,
         *,
+        effect_class: object = None,
         limiter_wait_ms: float | None = None,
         coordination_token: CoordinationToken,
         call_index: int | None = None,
@@ -702,129 +707,44 @@ class TestLLMTransformOpenRouterPipelining:
         assert result.reason["reason"] == "llm_call_failed"
         assert result.retryable is False
 
-    def test_http_error_500_raises_server_error(
-        self, ctx: PluginContext, transform: LLMTransform, collector: CollectorOutputPort, chaosllm_server
-    ) -> None:
-        """Server errors (5xx) raise ServerError for engine RetryManager.
-
-        Regression test for P2-2026-01-31-openrouter-retry-semantics.
-        """
-        from elspeth.plugins.infrastructure.clients.llm import ServerError
-
-        with mock_httpx_client(
-            chaosllm_server,
-            side_effect=_http_status_error("Server error", 500),
-        ):
-            transform.accept(make_pipeline_row({"text": "hello"}), ctx)
-            transform.flush_batch_processing(timeout=10.0)
-
-        assert len(collector.results) == 1
-        _, result, _state_id = collector.results[0]
-        assert isinstance(result, ExceptionResult)
-        assert isinstance(result.exception, ServerError)
-        assert result.exception.retryable is True
-
-    def test_rate_limit_429_raises_rate_limit_error(
+    @pytest.mark.parametrize(
+        ("failure", "error_type"),
+        [
+            (_http_status_error("429 Too Many Requests", 429), "RateLimitError"),
+            (_http_status_error("Server error", 500), "ServerError"),
+            (_http_status_error("503 Service Unavailable", 503), "ServerError"),
+            (_http_status_error("529 Site is overloaded", 529), "ServerError"),
+            (httpx.ConnectError("Connection refused"), "NetworkError"),
+        ],
+        ids=["429", "500", "503", "529", "unreachable"],
+    )
+    def test_an_unanswered_request_is_tried_again_until_the_limit(
         self,
         ctx: PluginContext,
-        transform: LLMTransform,
+        audit_writer: InMemoryAuditWriter,
         collector: CollectorOutputPort,
         chaosllm_server,
+        failure: httpx.HTTPError,
+        error_type: str,
     ) -> None:
-        """Rate limit (429) errors raise RateLimitError for engine RetryManager.
-
-        Regression test for P2-2026-01-31-openrouter-retry-semantics.
-        """
-        from elspeth.plugins.infrastructure.clients.llm import RateLimitError
-
-        with mock_httpx_client(
-            chaosllm_server,
-            side_effect=_http_status_error("429 Too Many Requests", 429),
-        ):
-            transform.accept(make_pipeline_row({"text": "hello"}), ctx)
-            transform.flush_batch_processing(timeout=10.0)
+        """The step itself waits for the service. The row then ends with the limit and the kind of the failure."""
+        transform = LLMTransform(_openrouter_config(max_capacity_retry_seconds=1))
+        transform.on_start(make_context(**mock_audit_authority("test-run"), landscape=audit_writer))
+        transform.connect_output(collector, max_pending=10)
+        try:
+            with mock_httpx_client(chaosllm_server, side_effect=failure):
+                transform.accept(make_pipeline_row({"text": "hello"}), ctx)
+                transform.flush_batch_processing(timeout=10.0)
+        finally:
+            transform.close()
 
         assert len(collector.results) == 1
         _, result, _state_id = collector.results[0]
-        assert isinstance(result, ExceptionResult)
-        assert isinstance(result.exception, RateLimitError)
-        assert result.exception.retryable is True
-
-    def test_service_unavailable_503_raises_server_error(
-        self,
-        ctx: PluginContext,
-        transform: LLMTransform,
-        collector: CollectorOutputPort,
-        chaosllm_server,
-    ) -> None:
-        """Service unavailable (503) errors raise ServerError for engine RetryManager.
-
-        Regression test for P2-2026-01-31-openrouter-retry-semantics.
-        """
-        from elspeth.plugins.infrastructure.clients.llm import ServerError
-
-        with mock_httpx_client(
-            chaosllm_server,
-            side_effect=_http_status_error("503 Service Unavailable", 503),
-        ):
-            transform.accept(make_pipeline_row({"text": "hello"}), ctx)
-            transform.flush_batch_processing(timeout=10.0)
-
-        assert len(collector.results) == 1
-        _, result, _state_id = collector.results[0]
-        assert isinstance(result, ExceptionResult)
-        assert isinstance(result.exception, ServerError)
-        assert result.exception.retryable is True
-
-    def test_overloaded_529_raises_server_error(
-        self,
-        ctx: PluginContext,
-        transform: LLMTransform,
-        collector: CollectorOutputPort,
-        chaosllm_server,
-    ) -> None:
-        """Overloaded (529) errors raise ServerError for engine RetryManager.
-
-        Regression test for P2-2026-01-31-openrouter-retry-semantics.
-        """
-        from elspeth.plugins.infrastructure.clients.llm import ServerError
-
-        with mock_httpx_client(
-            chaosllm_server,
-            side_effect=_http_status_error("529 Site is overloaded", 529),
-        ):
-            transform.accept(make_pipeline_row({"text": "hello"}), ctx)
-            transform.flush_batch_processing(timeout=10.0)
-
-        assert len(collector.results) == 1
-        _, result, _state_id = collector.results[0]
-        assert isinstance(result, ExceptionResult)
-        assert isinstance(result.exception, ServerError)
-        assert result.exception.retryable is True
-
-    def test_network_error_raises_network_error(
-        self,
-        ctx: PluginContext,
-        transform: LLMTransform,
-        collector: CollectorOutputPort,
-        chaosllm_server,
-    ) -> None:
-        """Network/connection errors raise NetworkError for engine RetryManager.
-
-        Regression test for P2-2026-01-31-openrouter-retry-semantics:
-        Network errors are transient and should be retried.
-        """
-        from elspeth.plugins.infrastructure.clients.llm import NetworkError
-
-        with mock_httpx_client(chaosllm_server, side_effect=httpx.ConnectError("Connection refused")):
-            transform.accept(make_pipeline_row({"text": "hello"}), ctx)
-            transform.flush_batch_processing(timeout=10.0)
-
-        assert len(collector.results) == 1
-        _, result, _state_id = collector.results[0]
-        assert isinstance(result, ExceptionResult)
-        assert isinstance(result.exception, NetworkError)
-        assert result.exception.retryable is True
+        assert isinstance(result, TransformResult)
+        assert result.status == "error" and result.retryable is False
+        assert result.reason is not None
+        assert (result.reason["reason"], result.reason["error_type"], result.reason["attempts"]) == ("retry_timeout", error_type, 2)
+        assert len([call for call in audit_writer.calls if call.call_type is CallType.LLM]) == 2
 
     def test_missing_state_id_propagates_exception(
         self, audit_writer: InMemoryAuditWriter, transform: LLMTransform, collector: CollectorOutputPort
@@ -1142,41 +1062,6 @@ class TestLLMTransformOpenRouterIntegration:
         assert result.row["llm_response_usage"] == {}
         assert [call.call_type for call in audit_writer.calls] == [CallType.HTTP, CallType.LLM]
         assert all(call.token_usage == UNKNOWN_TOKEN_USAGE for call in audit_writer.calls)
-
-    def test_connection_error_raises_network_error(
-        self, audit_writer: InMemoryAuditWriter, collector: CollectorOutputPort, chaosllm_server
-    ) -> None:
-        """Network connection error raises NetworkError for engine RetryManager.
-
-        Regression test for P2-2026-01-31-openrouter-retry-semantics.
-        """
-        from elspeth.plugins.infrastructure.clients.llm import NetworkError
-
-        transform = LLMTransform(_openrouter_config(model="openai/gpt-4", prompt_template="{{ row.text }}"))
-        init_ctx = make_context(**mock_audit_authority("test-run"), landscape=audit_writer)
-        transform.on_start(init_ctx)
-        transform.connect_output(collector, max_pending=10)
-
-        token = make_token("row-1")
-        ctx = make_context(
-            **mock_audit_authority("test-run"),
-            state_id="test-state-id",
-            token=token,
-            landscape=audit_writer,
-        )
-
-        try:
-            with mock_httpx_client(chaosllm_server, side_effect=httpx.ConnectError("Failed to connect to server")):
-                transform.accept(make_pipeline_row({"text": "hello"}), ctx)
-                transform.flush_batch_processing(timeout=10.0)
-        finally:
-            transform.close()
-
-        assert len(collector.results) == 1
-        _, result, _state_id = collector.results[0]
-        assert isinstance(result, ExceptionResult)
-        assert isinstance(result.exception, NetworkError)
-        assert result.exception.retryable is True
 
     def test_timeout_stored_in_config(self, audit_writer: InMemoryAuditWriter, collector: CollectorOutputPort, chaosllm_server) -> None:
         """Custom timeout_seconds is stored in _config for provider creation."""

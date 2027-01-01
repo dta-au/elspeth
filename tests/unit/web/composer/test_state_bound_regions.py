@@ -623,6 +623,21 @@ class TestOnErrorCloserTargetsStage1Mirror:
         codes = {e.error_code for e in summary.errors}
         assert "transform_on_error_unknown_sink" not in codes, summary.errors
 
+    def test_only_the_gate_inside_the_fork_gets_the_group_loss_hint(self) -> None:
+        state = _empty_state().with_source(_make_source("g_in"))
+        state = state.with_node(_gate_with_on_error("first", "g_in", {"true": "fork_in", "false": "fork_in"}, on_error=" "))
+        state = state.with_node(_fork_gate("g", "fork_in", ("path_a", "path_b")))
+        state = state.with_node(_gate_with_on_error("screen", "path_a", {"true": "path_a_out", "false": "path_a_out"}, on_error=" "))
+        state = state.with_node(_transform("t_b", "path_b", "path_b_out"))
+        state = state.with_node(_coalesce("c", branches={"path_a": "path_a_out", "path_b": "path_b_out"}, on_success="out"))
+        state = state.with_output(_make_output("out"))
+
+        messages = {(e.component, e.error_code): e.message for e in state.validate().errors}
+        assert "group" not in messages["node:first", "gate_missing_on_error"]
+        assert "group" not in messages["node:first", "connection_label_invalid"]
+        assert "name the step that closes it to count the row as lost" in messages["node:screen", "gate_missing_on_error"]
+        assert "group's last step (row counts as lost)" in messages["node:screen", "connection_label_invalid"]
+
     def test_gate_on_error_naming_a_real_closer_is_accepted(self) -> None:
         state = _empty_state()
         state = state.with_source(_make_source("g_in"))

@@ -198,8 +198,23 @@ _SCHEMA_REQUIRED_GUIDANCE = (
 )
 
 
+def _release_validator_frames(inner: BaseException | None) -> None:
+    """Keep validator exceptions and explicit causes, release their call stacks.
+
+    Pydantic holds the inner exception outside Python's GC traversal. Its
+    traceback or implicit context can lead back to a caller holding the
+    ValidationError, including through an explicit cause such as a codec error.
+    """
+    seen: set[int] = set()
+    while inner is not None and id(inner) not in seen:
+        seen.add(id(inner))
+        inner.__traceback__ = None
+        inner.__context__ = None
+        inner = inner.__cause__
+
+
 def _format_validation_error_cause(exc: ValidationError) -> str:
-    """Build a class-name-free validation summary from structured Pydantic data.
+    """Summarize the refusal and release validator frames before chaining it.
 
     For the schema-required-on-DataPluginConfig case (the most common LLM-composer
     first-attempt failure shape — cf. elspeth-861b0c58f5), enrich the bare
@@ -211,6 +226,9 @@ def _format_validation_error_cause(exc: ValidationError) -> str:
     """
     lines: list[str] = []
     for error in exc.errors(include_input=False):
+        match error:
+            case {"ctx": {"error": BaseException() as inner}}:
+                _release_validator_frames(inner)
         loc = tuple(error["loc"])
         location = _format_validation_error_location(loc)
         message = error["msg"]
@@ -327,8 +345,7 @@ class PluginConfig(BaseModel):
             config: Configuration value — expected to be a dict but typed as
                 ``object`` because callers may pass unsanitized YAML output.
                 Non-dict values are rejected with PluginConfigError.
-                Accepts "schema" key (preferred, matches YAML format) or
-                "schema_config" for backwards compatibility.
+                Accepts the YAML alias "schema" or the model field "schema_config".
             plugin_name: Runtime plugin name (e.g. ``'csv'``). Threaded into
                 PluginConfigError so consumers get both the internal class name
                 and the user-facing plugin name without string parsing.

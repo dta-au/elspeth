@@ -7,7 +7,7 @@ description: "Use when designing append-only storage at rest \u2014 write-once-v
 
 ## Overview
 
-These are storage design options. ELSPETH 0.8.21 keeps stored payload files.
+These are storage design options. ELSPETH 0.8.22 keeps stored payload files.
 For a managed run, the ledger records `payload_missing` or `payload_damaged`
 in `run_coordination_events` once per run, file digest and kind.
 

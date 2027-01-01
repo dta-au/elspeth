@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.mock_audit import mock_item_audit_authority
 from tests.unit.plugins.transforms.aws.test_textract_client import make_poll
 
@@ -27,6 +28,8 @@ class Recorder:
 
     def allocate_call_index(self, _state_id: str, **_kwargs: object) -> int:
         return len(self.calls)
+
+    begin_call = begin_recording
 
     def record_call(self, **kwargs: Any) -> SimpleNamespace:
         self.calls.append(kwargs)

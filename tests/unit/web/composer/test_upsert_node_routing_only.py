@@ -36,6 +36,7 @@ from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.proposals import build_tool_proposal_summary
 from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.redaction import redact_tool_call_response
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.service import ComposerServiceImpl
@@ -56,11 +57,13 @@ from elspeth.web.interpretation_state import (
     pending_execution_interpretation_sites,
     pipeline_decision_artifact_hash,
     prompt_review_draft_from_options,
+    with_prompt_shield_reviews,
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.protocol import CompositionStateData
 from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
+from tests.helpers.call_arguments import stand_in_redacted
 from tests.helpers.prompt_review import reviewed_anchor_kwargs
 from tests.helpers.proposal_admission import admitted
 from tests.helpers.session_fences import acquire_compose_context
@@ -72,7 +75,6 @@ from tests.unit.web.composer.test_service import _make_llm_response, _make_setti
 from tests.unit.web.composer.test_tools import _mock_catalog, execute_tool
 from tests.unit.web.composer.test_transform_tools_review_and_guard_parity import _node, _reviewed_shield_state
 from tests.unit.web.coordination.test_composer_operation_authority import operation_store as _operation_store_fixture
-from tests.unit.web.coordination.test_graph_recovery_persistence import begin
 from tests.unit.web.sessions import test_approved_file_prompt_keeps_guarantees as file_prompt
 from tests.unit.web.sessions.test_blob_proposal_accept import _save_composition_state
 from tests.unit.web.sessions.test_composer_recovery_security import _checkpoint
@@ -635,11 +637,10 @@ async def _approve_through_service(
     The sessions service opens the pending event and resolves it (the route the card posts to calls the same
     two methods); no review row is written by the test.
     """
-    engine, repository, _authority, service, session_id = operation_store
-    state_id = _checkpoint(engine, session_id, state=state)
-    running, _admission = await begin(operation_store, state_id)
-    try:
-        for node_id, kind_value, user_term in cards:
+    engine, _repository, _authority, service, session_id = operation_store
+    _checkpoint(engine, session_id, state=state)
+    for node_id, kind_value, user_term in cards:
+        async with acquire_compose_context(service, session_id) as operation:
             current = await service.get_current_state(session_id)
             assert current is not None
             options = deep_thaw(_node(state_from_record(current), node_id).options)
@@ -662,22 +663,22 @@ async def _approve_through_service(
                     model_version="test",
                     provider="test",
                     composer_skill_hash="a" * 64,
-                    session_operation_context=running.session_operation_context,
+                    session_operation_context=operation,
                 )
             ).event
+        # The card posts under its own lease, outside any unfinished Composer turn.
+        async with acquire_compose_context(service, session_id) as approval:
             resolved, _record = await service.resolve_interpretation_event(
                 session_id=session_id,
                 event_id=event.id,
                 choice=InterpretationChoice.ACCEPTED_AS_DRAFTED,
                 amended_value=None,
                 actor="user:reviewer",
-                session_operation_context=running.session_operation_context,
+                session_operation_context=approval,
                 **await reviewed_anchor_kwargs(service, session_id, event.id, kind),
             )
             assert resolved.choice is InterpretationChoice.ACCEPTED_AS_DRAFTED
-        final_record = await service.get_current_state(session_id)
-    finally:
-        repository.release(running.session_operation_context)
+    final_record = await service.get_current_state(session_id)
     assert final_record is not None
     return state_from_record(final_record)
 
@@ -805,7 +806,9 @@ async def test_a_staged_rewire_accepted_through_the_route_commits_the_previewed_
     app.state.plugin_snapshot_factory = StaticPluginSnapshotFactory(snapshot)
     session = await service.create_session("alice", "Routing-only approval", "local")
     await service.update_composer_preferences(session.id, trust_mode="explicit_approve", density_default="high", actor="user:alice")
-    document = _with_sinks(_approved_state(), "errors").to_dict()
+    # The Web save that added the model step already opened its shield review.
+    seed = with_prompt_shield_reviews(_with_sinks(_approved_state(), "errors"), snapshot)
+    document = seed.to_dict()
     saved = await _save_composition_state(
         service,
         session.id,
@@ -820,6 +823,7 @@ async def test_a_staged_rewire_accepted_through_the_route_commits_the_previewed_
         provenance="session_seed",
     )
     base = state_from_record(saved)
+    assert _shield_status(base, "code_themes") == "pending"
     stored = _node(base, "code_themes")
     arguments = {"id": "code_themes", "node_type": "transform", "input": stored.input, "on_error": "errors", "routing_only": True}
     preview = production_execute_tool("upsert_node", arguments, base, policy_catalog, plugin_snapshot=snapshot)
@@ -849,10 +853,17 @@ async def test_a_staged_rewire_accepted_through_the_route_commits_the_previewed_
 
 def test_the_approval_card_names_the_rewire_not_a_replacement() -> None:
     arguments = {"id": "classify", "node_type": "transform", "input": "scraped", "on_error": "errors", "routing_only": True}
-    summary = build_tool_proposal_summary(tool_name="upsert_node", arguments=arguments, redacted_arguments=arguments)
+    summary = build_tool_proposal_summary(
+        tool_name="upsert_node", arguments=ReceivedToolArguments(arguments), redacted_arguments=stand_in_redacted(arguments)
+    )
     assert summary.summary == 'Rewire node "classify": input "scraped", on_error "errors".'
     whole = {**arguments, "routing_only": False, "plugin": "llm", "options": {}}
-    assert "Rewire" not in build_tool_proposal_summary(tool_name="upsert_node", arguments=whole, redacted_arguments=whole).summary
+    assert (
+        "Rewire"
+        not in build_tool_proposal_summary(
+            tool_name="upsert_node", arguments=ReceivedToolArguments(whole), redacted_arguments=stand_in_redacted(whole)
+        ).summary
+    )
 
 
 def test_a_plain_upsert_without_options_points_at_routing_only() -> None:

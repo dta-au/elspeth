@@ -186,6 +186,14 @@ class RowTimeLimit(SourceAttempt):
             return min(wait, seconds - self.now)
         return min(wait, seconds) if self._session.mode is RunMode.VERIFY and not self.reached(seconds) else 0.0
 
+    def allowed(self, seconds: float) -> float:
+        """The limit which ended the row. The record names it where the plugin has more than one."""
+        if self._session is None:
+            return seconds
+        recorded = self._source_failure(self._session)
+        limit = recorded["max_seconds"] if "max_seconds" in recorded else None
+        return limit if type(limit) is int or type(limit) is float else seconds
+
     def spent(self) -> float:
         """The seconds after which the limit ended the row."""
         if self._session is None:

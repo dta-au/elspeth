@@ -1,11 +1,17 @@
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+from types import MappingProxyType
 from typing import Annotated
 
 from fastapi import Response
+from pydantic import ValidationError
 
-from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
-from elspeth.web.sessions.schemas import ComposerOperationAcceptedResponse
+from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.web.composer.stored_tool_invocation import require_readable_stored_tool_invocations
+from elspeth.web.composer.visible_tool_event import VISIBLE_RESPONSE_GAP_KIND, recorded_call_status, validate_visible_response_gap
+from elspeth.web.sessions.protocol import ChatMessageRecord, CompositionRejectionEventRecord
+from elspeth.web.sessions.schemas import ChatMessageSegmentResponse, ComposerOperationAcceptedResponse
 
 from ._helpers import (
     AUDIT_GRADE_VIEW_QUERY_ARG_ALLOWLIST,
@@ -24,7 +30,8 @@ from ._helpers import (
     _composer_conversation_tool_or_llm_audit_messages,
     _message_response,
     _rejections_by_tool_call_id,
-    _tool_call_outcomes_by_call_id,
+    _tool_call_outcome,
+    _ToolCallOutcome,
     _verify_session_ownership,
     get_rate_limiter,
     require_pipeline_user,
@@ -32,6 +39,126 @@ from ._helpers import (
 from .composer.operations import admit, parse_message_body
 from .diagnostics import register_diagnostic_routes
 from .end_review_view import END_REVIEW_ROWS_OMITTED_HEADER, with_end_review_rows
+
+
+def _require_listed_call_status(row: ChatMessageRecord) -> None:
+    """The opt-in audit view also lists public calls without a companion."""
+    entries = row.tool_calls or ()
+    public = [entry for entry in entries if entry.get("_kind") == "llm_call_audit"]
+    gaps = [entry for entry in entries if entry.get("_kind") == VISIBLE_RESPONSE_GAP_KIND]
+    if gaps:
+        if len(entries) != 2 or len(public) != 1:
+            raise AuditIntegrityError("Detached visible response gap")
+        validate_visible_response_gap(gaps[0], public[0])
+        return
+    for envelope in public:
+        call = envelope.get("call")
+        if (type(call) is not dict and type(call) is not MappingProxyType) or "status" not in call:
+            raise AuditIntegrityError("Public call lacks a status")
+        recorded_call_status(call["status"])
+
+
+def _unavailable_result(row: ChatMessageRecord) -> ChatMessageResponse:
+    # Keep the page position without publishing a result, receipt,
+    # raw text, rejection or state link from the refused row.
+    content = '{"error_type":"tool_result_unavailable"}'
+    return ChatMessageResponse(
+        id=str(row.id),
+        session_id=str(row.session_id),
+        operation_id=str(row.operation_id) if row.operation_id is not None else None,
+        role=row.role,
+        content=content,
+        segments=[ChatMessageSegmentResponse(kind="text", content=content)],
+        created_at=row.created_at,
+        tool_call_id=row.tool_call_id,
+        parent_assistant_id=str(row.parent_assistant_id) if row.parent_assistant_id is not None else None,
+        sequence_no=row.sequence_no,
+    )
+
+
+def _project_listing(
+    messages: Sequence[ChatMessageRecord],
+    page: Sequence[ChatMessageRecord],
+    *,
+    state_versions_by_id: Mapping[str, int],
+    include_raw_content: bool,
+    rejections: Mapping[str, CompositionRejectionEventRecord] | None,
+    first_page_view: Sequence[ChatMessageRecord] | None = None,
+) -> tuple[list[ChatMessageResponse], int]:
+    """Isolate unreadable displays without attributing a result to the assistant.
+
+    A tool row and its assistant can be on different pages. Render the requested
+    tool rows first, using the same display admission for outcome-only reads.
+    A failed binding withholds that row and its outcome together.
+    """
+    from elspeth.web.composer.hint_projection import read_tool_evidence, require_bound_tool_display
+
+    assistant_ids = {row.id for row in page if row.role == "assistant"}
+    tool_ids = {row.id for row in page if row.role == "tool"}
+    audit_ids = {row.id for row in page if row.role == "audit"}
+    # Only the first page reports audits that no page of this view lists.
+    listed = {row.id for row in first_page_view or ()}
+    tools: dict[UUID, ChatMessageResponse] = {}
+    outcomes: dict[UUID, dict[str, _ToolCallOutcome]] = {}
+    unreadable: dict[UUID, set[str]] = {}
+    unreadable_audits: set[UUID] = set()
+    unavailable = sum(row.assistant_calls_unavailable for row in page)
+    for row in messages:
+        if row.role not in ("tool", "audit"):
+            continue
+        try:
+            if row.role == "audit":
+                if row.id not in audit_ids and (first_page_view is None or row.id in listed):
+                    continue
+                require_readable_stored_tool_invocations((row,))
+                continue
+            parent = row.parent_assistant_id
+            if row.id not in tool_ids and parent not in assistant_ids:
+                continue
+            evidence = read_tool_evidence(row)
+            if row.id in tool_ids:
+                tools[row.id] = _message_response(
+                    row, include_raw_content=include_raw_content, rejections=rejections, tool_evidence=evidence
+                )
+            else:
+                require_bound_tool_display(row.content, evidence)
+            if parent is not None and parent in assistant_ids and row.tool_call_id is not None:
+                outcomes.setdefault(parent, {})[row.tool_call_id] = _tool_call_outcome(row, evidence, state_versions_by_id)
+        except (AuditIntegrityError, ValidationError):
+            unavailable += 1
+            if row.role == "audit":
+                unreadable_audits.add(row.id)
+                continue
+            if row.parent_assistant_id is not None and row.tool_call_id is not None:
+                unreadable.setdefault(row.parent_assistant_id, set()).add(row.tool_call_id)
+            if row.id in tool_ids:
+                tools[row.id] = _unavailable_result(row)
+    listing: list[ChatMessageResponse] = []
+    for row in page:
+        if row.role == "tool":
+            listing.append(tools[row.id])
+            continue
+        if row.role == "audit":
+            if row.id in unreadable_audits:
+                listing.append(_unavailable_result(row))
+                continue
+            try:
+                _require_listed_call_status(row)
+                listing.append(_message_response(row, include_raw_content=include_raw_content, rejections=rejections))
+            except (AuditIntegrityError, ValidationError):
+                unavailable += 1
+                listing.append(_unavailable_result(row))
+            continue
+        listing.append(
+            _message_response(
+                row,
+                include_raw_content=include_raw_content,
+                tool_outcomes=outcomes.get(row.id),
+                unavailable_calls=unreadable.get(row.id),
+                rejections=rejections,
+            )
+        )
+    return listing, unavailable
 
 
 def _requests_audit_grade_messages_view(
@@ -131,7 +258,7 @@ def register_message_routes(router: APIRouter) -> None:
         # model/usage/cost metadata and closed decision classifications, but
         # not raw prompts, provider reasoning artifacts, tool arguments,
         # candidate values, or tool results.
-        messages = await service.get_messages(session.id, limit=None, include_private_evidence=False)
+        messages = await service.get_messages(session.id, limit=None, include_private_evidence=False, for_listing=True)
         if include_tool_rows and include_llm_audit:
             conversation_messages = _composer_conversation_tool_or_llm_audit_messages(messages)
         elif include_tool_rows:
@@ -154,22 +281,17 @@ def register_message_routes(router: APIRouter) -> None:
         # from durable rows — never from tool names. The version map is a
         # lean id/version projection, fetched only when tool rows exist.
         has_tool_rows = any(m.role == "tool" and m.tool_call_id is not None for m in messages)
-        try:
-            tool_outcomes = _tool_call_outcomes_by_call_id(
-                messages,
-                state_versions_by_id=await service.get_state_version_numbers(session.id) if has_tool_rows else {},
-            )
-        except EarlierReleaseStoredDataError as exc:
-            raise HTTPException(status_code=409, detail=exc.http_detail()) from exc
         rejections = (
             _rejections_by_tool_call_id(await service.list_composition_rejection_events(session.id)) if include_rejection_reasons else None
         )
-        return [
-            _message_response(
-                m,
-                include_raw_content=include_raw_content,
-                tool_outcomes=tool_outcomes,
-                rejections=rejections,
-            )
-            for m in paged_messages
-        ]
+        listing, unavailable = _project_listing(
+            messages,
+            paged_messages,
+            first_page_view=conversation_messages if offset == 0 else None,
+            state_versions_by_id=await service.get_state_version_numbers(session.id) if has_tool_rows else {},
+            include_raw_content=include_raw_content,
+            rejections=rejections,
+        )
+        if unavailable:
+            response.headers["X-Elspeth-Tool-Results-Unavailable"] = str(unavailable)
+        return listing

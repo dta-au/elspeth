@@ -21,7 +21,7 @@ from elspeth.cli import app
 from elspeth.contracts import CallStatus, CallType, NodeType
 from elspeth.contracts.audit import CallVerification
 from elspeth.contracts.call_data import RawCallPayload
-from elspeth.contracts.enums import RunMode
+from elspeth.contracts.enums import CallEffect, RunMode
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.landscape import bind_budget
 from elspeth.core.landscape.database import LandscapeDB
@@ -52,6 +52,7 @@ def _persist_verdict(db_path: Path, *, is_match: bool, operation_parent: bool = 
                     operation.operation_id,
                     CallType.HTTP,
                     CallStatus.SUCCESS,
+                    effect_class=CallEffect.READS,
                     request_data=RawCallPayload({"url": "https://example.test"}),
                     response_data=RawCallPayload(response),
                     coordination_token=leader,
@@ -74,6 +75,7 @@ def _persist_verdict(db_path: Path, *, is_match: bool, operation_parent: bool = 
                     0,
                     CallType.HTTP,
                     CallStatus.SUCCESS,
+                    effect_class=CallEffect.READS,
                     request_data=RawCallPayload({"url": "https://example.test"}),
                     response_data=RawCallPayload(response),
                     member_token=member,
@@ -223,6 +225,7 @@ def _persist_two_token_verdicts(db_path: Path) -> tuple[list[str], list[CallVeri
                     0,
                     CallType.HTTP,
                     CallStatus.SUCCESS,
+                    effect_class=CallEffect.READS,
                     request_data=RawCallPayload({"url": "https://example.test", "row": index}),
                     response_data=RawCallPayload({"status": 200 if run_id == "source" else 201}),
                     member_token=member,

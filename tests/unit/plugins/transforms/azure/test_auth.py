@@ -22,6 +22,7 @@ from azure.core.pipeline.transport import RequestsTransport
 from azure.core.pipeline.transport._requests_basic import RequestsTransportResponse
 from pydantic import ValidationError
 
+from elspeth.contracts.configured_address import configured_address_response
 from elspeth.plugins.infrastructure.azure_auth import AzureAuthConfig, azure_blob_managed_identity_requested
 
 
@@ -56,14 +57,15 @@ class _BlobServiceClientConstructor:
 
 
 class _RedirectTransport(RequestsTransport):
-    def __init__(self) -> None:
+    def __init__(self, status_code: int = 307) -> None:
         super().__init__()
+        self.status_code = status_code
         self.urls: list[str] = []
 
     def send(self, request: Any, **_kwargs: Any) -> RequestsTransportResponse:
         self.urls.append(request.url)
         response = requests.Response()
-        response.status_code = 307
+        response.status_code = self.status_code
         response.headers["Location"] = "https://other.example/blob"
         response._content = b""
         return RequestsTransportResponse(request, response)
@@ -311,7 +313,7 @@ class TestAzureAuthConfigCreateClient:
         with patch.dict("sys.modules", {"azure.storage.blob": SimpleNamespace(BlobServiceClient=blob_service_client)}):
             created_client = config.create_blob_service_client()
 
-            blob_service_client.from_connection_string.assert_called_once_with(config.connection_string)
+            blob_service_client.from_connection_string.assert_called_once_with(config.connection_string, permit_redirects=False)
             assert created_client is client
 
     def test_sas_token_creates_client_with_url(self) -> None:
@@ -416,36 +418,72 @@ class TestAzureAuthConfigCreateClient:
             blob_service_client.assert_called_once_with(config.account_url, credential=credential, permit_redirects=False)
             assert created_client is client
 
-    @pytest.mark.parametrize("auth_mode", ["sas_token", "managed_identity", "service_principal"])
-    def test_clients_with_separate_addresses_do_not_follow_redirects(self, auth_mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    @pytest.mark.parametrize("status_code", [301, 307, 308])
+    @pytest.mark.parametrize("auth_mode", ["connection_string", "sas_token", "managed_identity", "service_principal"])
+    def test_clients_send_requests_to_the_configured_address_only(
+        self, auth_mode: str, status_code: int, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         fields: dict[str, object] = {
             "auth_mode": auth_mode,
             "account_url": "https://teamstore.blob.core.windows.net",
         }
-        if auth_mode == "sas_token":
+        if auth_mode == "connection_string":
+            fields = {
+                "auth_mode": auth_mode,
+                "connection_string": (
+                    "DefaultEndpointsProtocol=https;AccountName=teamstore;AccountKey=ZmFrZQ==;EndpointSuffix=core.windows.net"
+                ),
+            }
+        elif auth_mode == "sas_token":
             fields["sas_token"] = "sv=test&sig=test"
         elif auth_mode == "managed_identity":
             fields["use_managed_identity"] = True
         else:
             fields.update(tenant_id="tenant", client_id="client", client_secret="value")
         config = AzureAuthConfig.model_validate(fields)
-        transport = _RedirectTransport()
+        transport = _RedirectTransport(status_code)
         real_client = azure.storage.blob.BlobServiceClient
+        real_from_connection_string = real_client.from_connection_string
 
         def client(*args: Any, **kwargs: Any) -> Any:
             assert kwargs["permit_redirects"] is False
             return real_client(*args, **kwargs, transport=transport, retry_total=0)
 
-        monkeypatch.setattr(azure.storage.blob, "BlobServiceClient", client)
+        def connection_client(connection_string: str, **kwargs: Any) -> Any:
+            assert kwargs["permit_redirects"] is False
+            return real_from_connection_string(connection_string, transport=transport, retry_total=0, permit_redirects=False)
+
+        if auth_mode == "connection_string":
+            monkeypatch.setattr(real_client, "from_connection_string", connection_client)
+        else:
+            monkeypatch.setattr(azure.storage.blob, "BlobServiceClient", client)
         monkeypatch.setattr(azure.identity, "DefaultAzureCredential", _BearerCredential)
         monkeypatch.setattr(azure.identity, "ClientSecretCredential", _BearerCredential)
 
         with pytest.raises(HttpResponseError) as raised:
             config.create_blob_service_client().get_blob_client("data", "rows.csv").get_blob_properties()
 
-        assert raised.value.status_code == 307
-        assert transport.urls
+        assert raised.value.status_code == status_code
+        assert configured_address_response(raised.value)
+        assert len(transport.urls) == 1
         assert {urlsplit(url).hostname for url in transport.urls} == {"teamstore.blob.core.windows.net"}
+
+    def test_connection_string_direct_response_works(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        config = AzureAuthConfig(
+            connection_string="DefaultEndpointsProtocol=https;AccountName=teamstore;AccountKey=ZmFrZQ==;EndpointSuffix=core.windows.net"
+        )
+        transport = _RedirectTransport(200)
+        real_client = azure.storage.blob.BlobServiceClient
+        real_from_connection_string = real_client.from_connection_string
+
+        def client(connection_string: str, **kwargs: Any) -> Any:
+            return real_from_connection_string(
+                connection_string, transport=transport, retry_total=0, permit_redirects=kwargs["permit_redirects"]
+            )
+
+        monkeypatch.setattr(real_client, "from_connection_string", client)
+        config.create_blob_service_client().get_blob_client("data", "rows.csv").get_blob_properties()
+        assert len(transport.urls) == 1
 
     def test_managed_identity_client_receives_the_authored_address(self) -> None:
         address = "https://TEAMSTORE.BLOB.CORE.WINDOWS.NET:8443/"

@@ -13,6 +13,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from uuid import UUID
 
+from elspeth.contracts.composer_state import CompositionNodePayload, CompositionSourcePayload
 from elspeth.contracts.hashing import declared_json
 from elspeth.web.composer.state import CompositionState, _serialize_composition_node, _serialize_composition_source
 from elspeth.web.sessions.converters import state_from_committed_record
@@ -66,7 +67,10 @@ class HeldDraft:
 
 
 def _with_decisions[Part](
-    mine: Mapping[str, Part], before: Mapping[str, Part], decided: Mapping[str, Part], document: Callable[[Part], object]
+    mine: Mapping[str, Part],
+    before: Mapping[str, Part],
+    decided: Mapping[str, Part],
+    document: Callable[[Part], CompositionNodePayload | CompositionSourcePayload],
 ) -> dict[str, Part]:
     """Take the decided form only when the stored document still matches, including declaration order."""
     return {

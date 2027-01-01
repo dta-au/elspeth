@@ -7,6 +7,8 @@
 
 ## Context
 
+> 2027-01-01 — The design specification cited below is unpublished. For the implementation and terms see [barrier machinery](../barrier-machinery.md).
+
 The unified-lineage campaign (spec `docs/specs/2026-08-21-barrier-scopes-full-nesting-spec.md`,
 rev 3.2) replaced the three per-token columns (`branch_name` / `fork_group_id`
 / `expand_group_id`) with ONE lineage truth: `TokenInfo.lineage_path`, a stack

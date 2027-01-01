@@ -417,4 +417,18 @@ class ScopedSecretResolverContract(ABC):
     """
 
     @abstractmethod
+    def list_refs(self, user_id: str) -> list[SecretInventoryItem]: ...
+
+    @abstractmethod
+    def declares_ref(self, user_id: str, name: str, scope: SecretScope | None) -> bool:
+        """Whether an owned store declares the reference before any value access."""
+        ...
+
+    @abstractmethod
+    def has_ref(self, user_id: str, name: str) -> bool: ...
+
+    @abstractmethod
+    def resolve(self, user_id: str, name: str) -> ResolvedSecret | None: ...
+
+    @abstractmethod
     def resolve_scoped(self, user_id: str, name: str, scope: SecretScope) -> ResolvedSecret | None: ...

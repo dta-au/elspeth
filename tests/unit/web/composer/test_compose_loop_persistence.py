@@ -34,7 +34,7 @@ from elspeth.web.composer.audit import ComposerToolFailure
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.authority_hashing import composer_authority_canonical_json
 from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence, is_diagnostic_evidence_envelope
-from elspeth.web.composer.protocol import ComposerConvergenceError, ComposerPluginCrashError, ToolArgumentError
+from elspeth.web.composer.protocol import ComposerConvergenceError, ComposerPluginCrashError, ToolArgumentError, ToolCallCapEvidence
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion, _MalformedLLMResponseError
 from elspeth.web.composer.redaction import redact_tool_call_arguments, redact_tool_call_response
 from elspeth.web.composer.service import ComposerServiceImpl, _ComposeLoopDiagnostics
@@ -62,6 +62,7 @@ from tests.helpers.proposal_admission import admitted
 from tests.helpers.session_fences import acquire_compose_context, seed_live_compose_context
 from tests.helpers.stage_entry import require_stage_entry
 from tests.helpers.tool_calls import admit_stand_in
+from tests.helpers.web_sources import graph_source, inline_csv_source
 from tests.unit.web.composer._helpers import _stub_advisor_end_gate_clean  # noqa: F401  (autouse end-gate CLEAN stub)
 
 
@@ -675,6 +676,7 @@ async def _blob_deletion_calls(
                 f"{prefix}-{index}.txt",
                 b"must remain untouched",
                 "text/plain",
+                created_by="assistant",
                 session_operation_context=context,
                 origin=UserRequest(),
             )
@@ -731,8 +733,7 @@ async def test_private_evidence_keeps_original_inline_blob_content_before_audit_
     base = CompositionState(
         source=SourceSpec.from_dict(pipeline["source"]), nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(), version=1
     )
-    pipeline["source"]["options"].pop("path")
-    pipeline["source"]["inline_blob"] = {"filename": "authored.csv", "mime_type": "text/csv", "content": content}
+    pipeline["source"] = inline_csv_source(pipeline["source"], "authored.csv", content)
     sessions_service = composer_service_with_real_sessions._sessions_service
     assert sessions_service is not None
     responses = [_tool_batch_response(("private-inline", "set_pipeline", arguments)), _raw_text_response("Done.")]
@@ -817,7 +818,7 @@ async def test_mixed_internal_tool_batch_refuses_atomically_before_any_handler_o
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    candidate = "sk-" + "a" * 24
+    candidate = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     completion = _admit_composer_llm_completion(
         _tool_batch_response(
             (
@@ -994,7 +995,7 @@ async def test_internal_completion_control_metadata_refuses_atomically_before_an
             {
                 "surface": "composer_provider_response",
                 "category": "token_shape",
-                "detector_version": "3",
+                "detector_version": "4",
                 "field_class": credential_field,
             }
         ]
@@ -1471,7 +1472,7 @@ async def test_explicit_approval_batch_caps_after_first_ten_admitted_publication
         expected_proposals = 10
     else:
         assert type(caught) is ComposerConvergenceError
-        assert dict(caught.evidence) == {"observed": 11, "cap": 10, "cap_kind": "pending_proposals"}
+        assert caught.evidence == ToolCallCapEvidence(observed=11, cap=10, cap_kind="pending_proposals")
         assert [inv.tool_call_id for inv in caught.tool_invocations] == [f"call_proposal_{index}" for index in range(10)]
         assert all(inv.version_before == inv.version_after == 1 for inv in caught.tool_invocations)
         expected_proposals = 10
@@ -1528,9 +1529,6 @@ async def test_proposal_cap_excludes_schema_errors_and_semantic_refusals(
 
     handler_calls = _record_real_tool_handlers(monkeypatch)
     events = _record_real_batch_progress(monkeypatch)
-    source_path = tmp_path / "blobs" / result_session_id / "input.csv"
-    source_path.parent.mkdir(parents=True, exist_ok=True)
-    source_path.write_text("customer_id\n1\n")
     model_feedback: list[dict[str, Any]] = []
     caught = await _capture_tool_batch_rejection(
         composer_service_with_real_sessions,
@@ -1552,12 +1550,7 @@ async def test_proposal_cap_excludes_schema_errors_and_semantic_refusals(
                     "set_pipeline",
                     ToolContractDialect.NONE,
                     {
-                        "source": {
-                            "plugin": "csv",
-                            "options": {"path": str(source_path), "schema": {"mode": "observed"}},
-                            "on_success": "rows",
-                            "on_validation_failure": "discard",
-                        },
+                        "source": graph_source(),
                         "nodes": [],
                         "edges": [],
                         "outputs": [],
@@ -1691,6 +1684,7 @@ async def test_proposal_attempt_cap_includes_approval_required_blob_only_mutatio
                 "retained.txt",
                 b"must remain untouched",
                 "text/plain",
+                created_by="assistant",
                 session_operation_context=context,
                 origin=UserRequest(),
             )
@@ -1721,7 +1715,7 @@ async def test_proposal_attempt_cap_includes_approval_required_blob_only_mutatio
     expected_ids = {f"call_blob_boundary_proposal_{index}" for index in range(change_count)}
     if blob_case == "admitted-eleventh":
         assert type(caught) is ComposerConvergenceError
-        assert dict(caught.evidence) == {"observed": 11, "cap": 10, "cap_kind": "pending_proposals"}
+        assert caught.evidence == ToolCallCapEvidence(observed=11, cap=10, cap_kind="pending_proposals")
         assert [inv.tool_call_id for inv in caught.tool_invocations] == [f"call_blob_boundary_proposal_{index}" for index in range(10)]
         assert all(inv.version_before == inv.version_after == 1 for inv in caught.tool_invocations)
     else:
@@ -2092,7 +2086,7 @@ async def test_tool_batch_rejects_id_reserved_by_prior_proposal_without_tool_row
         rationale="Tripwire for proposal-only ID ownership.",
         affects=("metadata",),
         arguments_json={"patch": {"name": "prior"}},
-        arguments_redacted_json={"patch": {"name": "prior"}},
+        arguments_redacted_json={"patch": "<metadata-patch:name>"},
         base_state_id=None,
         actor="test",
     )
@@ -2510,11 +2504,10 @@ async def test_current_loop_non_object_arg_error_matches_durable_projection_and_
     )
 
     # S0: the non-object gate records the ToolArgumentError it builds (was
-    # the hand label "TypeError").
+    # the hand label "TypeError"). A list has no fields to count.
     expected_arguments = {
         "_redaction_status": "invalid_tool_arguments",
         "error_class": "ToolArgumentError",
-        "field_count": 1,
     }
     expected_canonical = canonical_json(expected_arguments)
     assert len(result.persisted_assistant_tool_calls) == 1

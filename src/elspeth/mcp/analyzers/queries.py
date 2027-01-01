@@ -9,16 +9,16 @@ All functions accept (db, factory) as their first two parameters.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
 from contextlib import nullcontext
+from dataclasses import fields
 from typing import TYPE_CHECKING, Any, cast
 
-from elspeth.contracts import NodeStateStatus
+from elspeth.contracts import CoalesceMetadata, NodeStateStatus
 from elspeth.contracts.audit import CallVerification
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.hashing import canonical_json_loads, repr_hash, stable_hash
+from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.identity import path_branch_name, path_expand_group_id, path_fork_group_id
-from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
+from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.index_use import checked_only
 from elspeth.core.landscape.data_flow.serialization import read_node_error, read_transform_verdict
 from elspeth.core.landscape.database import LandscapeDB
@@ -36,7 +36,8 @@ from elspeth.mcp.types import (
     CallTypeValue,
     CollisionFieldRecord,
     CollisionRecord,
-    CollisionValueFingerprint,
+    ErrorResult,
+    ErrorsReport,
     GroupLossEntry,
     GroupRecordEntry,
     LineageFrameEntry,
@@ -338,9 +339,8 @@ def get_token_children(
         parent_token_id: Token ID to find children for
 
     Returns:
-        List of TokenChildRecord entries. Each record shows a child token
-        that was created from this parent (via coalesce), along with the
-        parent's ordinal position in that child's parent list.
+        Children of a fork or expansion in emission order. For a coalesce
+        the ordinal gives this parent's position among the merged inputs.
     """
     children = factory.query.get_token_children(parent_token_id)
     return [
@@ -481,6 +481,7 @@ def get_sink_effect_history(
     return {
         "effect": history.effect,
         "members": list(history.members),
+        "uncertain_member_ordinals": list(history.uncertain_member_ordinals),
         "attempts": list(history.attempts),
         "member_progress": dict(history.member_progress),
         "response_lost_attempts": history.response_lost_attempts,
@@ -510,6 +511,8 @@ def get_operation_calls(db: LandscapeDB, factory: AnalyzerRepositories, operatio
             # CallLoader validated the enums. StrEnum.value is typed as str.
             "call_type": cast(CallTypeValue, call.call_type.value),
             "status": cast(CallStatusValue, call.status.value),
+            "effect_class": call.effect_class.value,
+            "settled_at": call.settled_at.isoformat() if call.settled_at is not None else None,
             "latency_ms": call.latency_ms,
             "limiter_wait_ms": call.limiter_wait_ms,
             "request_hash": call.request_hash,
@@ -601,7 +604,7 @@ def get_errors(
     run_id: str,
     error_type: str = "all",
     limit: int = 100,
-) -> dict[str, Any]:
+) -> ErrorsReport | ErrorResult:
     """Get validation and/or transform errors for a run.
 
     Args:
@@ -612,7 +615,7 @@ def get_errors(
         limit: Maximum errors to return per type
 
     Returns:
-        Errors grouped by type
+        Counts and samples by type, or an error for an unknown run
 
     Raises:
         ValueError: If error_type is not "all", "validation", or "transform"
@@ -621,24 +624,30 @@ def get_errors(
     if error_type not in valid_error_types:
         raise ValueError(f"Invalid error_type '{error_type}'. Must be one of: {', '.join(sorted(valid_error_types))}")
 
-    from sqlalchemy import select
+    from sqlalchemy import func, select
 
-    from elspeth.core.landscape.schema import transform_errors_table, validation_errors_table
+    from elspeth.core.landscape.schema import tokens_table, transform_errors_table, validation_errors_table
 
-    result: dict[str, Any] = {"run_id": run_id}
+    if factory.run_lifecycle.get_run(run_id) is None:
+        return {"error": f"Run '{run_id}' not found"}
+    result: ErrorsReport = {"run_id": run_id, "sample_limit": limit}
 
     with db.connection() as conn:
         if error_type in ("all", "validation"):
             query = (
-                select(validation_errors_table)
+                select(validation_errors_table, func.count().over().label("total"))
                 .where(validation_errors_table.c.run_id == run_id)
-                .order_by(validation_errors_table.c.created_at.desc())
+                .order_by(validation_errors_table.c.created_at.desc(), validation_errors_table.c.error_id.desc())
                 .limit(limit)
             )
             rows = conn.execute(query).fetchall()
+            result["validation_error_count"] = rows[0].total if rows else 0
             result["validation_errors"] = [
                 {
                     "error_id": row.error_id,
+                    "error": row.error,
+                    "row_id": row.row_id,
+                    "destination": row.destination,
                     "node_id": row.node_id,
                     "row_hash": row.row_hash,
                     "row_data": canonical_json_loads(row.row_data_json) if row.row_data_json else None,
@@ -650,15 +659,21 @@ def get_errors(
 
         if error_type in ("all", "transform"):
             query = (
-                select(transform_errors_table)
+                select(transform_errors_table, tokens_table.c.row_id, func.count().over().label("total"))
+                .outerjoin(tokens_table)
                 .where(transform_errors_table.c.run_id == run_id)
-                .order_by(transform_errors_table.c.created_at.desc())
+                .order_by(transform_errors_table.c.created_at.desc(), transform_errors_table.c.error_id.desc())
                 .limit(limit)
             )
             rows = conn.execute(query).fetchall()
+            if any(row.row_id is None for row in rows):
+                raise AuditIntegrityError(f"Missing token for a transform error in run {run_id}")
+            result["transform_error_count"] = rows[0].total if rows else 0
             result["transform_errors"] = [
                 {
                     "error_id": row.error_id,
+                    "row_id": row.row_id,
+                    "destination": row.destination,
                     "token_id": row.token_id,
                     "transform_id": row.transform_id,
                     "row_data": canonical_json_loads(row.row_data_json) if row.row_data_json else None,
@@ -790,94 +805,23 @@ def get_calls(db: LandscapeDB, factory: AnalyzerRepositories, state_id: str) -> 
     return [_dataclass_to_dict(call) for call in calls]
 
 
-_VALUE_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
-
-
-@observation_boundary(
-    tier=3,
-    source="stored coalesce collision values re-read from audit context JSON (heterogeneous persisted shapes)",
-    source_param="value",
-    suppresses=("R5",),
-    invariant=(
-        "total boolean classifier: returns False for any value not matching the exact "
-        "redacted {value_hash, value_type} envelope; never raises"
-    ),
-)
-def _is_collision_value_fingerprint(value: Any) -> bool:
-    """Return True when a stored collision value is already an audit-safe fingerprint."""
-    return (
-        isinstance(value, Mapping)
-        and set(value) == {"value_hash", "value_type"}
-        and isinstance(value.get("value_hash"), str)
-        and _VALUE_HASH_RE.match(value["value_hash"]) is not None
-        and isinstance(value.get("value_type"), str)
-    )
-
-
-def _collision_value_fingerprint(value: Any) -> CollisionValueFingerprint:
-    """Fingerprint raw legacy values, or pass through stored fingerprints.
-
-    This compatibility helper is confined to the historical read path. The
-    current coalesce audit contract has no value-fingerprint write surface.
-    """
-    if _is_collision_value_fingerprint(value):
-        return {
-            "value_hash": value["value_hash"],
-            "value_type": value["value_type"],
-        }
-    try:
-        return {"value_hash": stable_hash(value), "value_type": type(value).__name__}
-    except (TypeError, ValueError):
-        return {"value_hash": repr_hash(value), "value_type": type(value).__name__}
-
-
 def list_collisions(
     db: LandscapeDB,
     factory: AnalyzerRepositories,
     run_id: str,
     limit: int = 100,
 ) -> list[CollisionRecord]:
-    """List coalesce collision events for a run.
+    """Return field and branch provenance per consumed state, up to limit.
 
-    Finds coalesce node states with current branch-only collision provenance or
-    the historical ``union_field_collision_values`` representation.
-
-    This is essential for debugging production coalesce failures — without this,
-    operators must use raw SQL to find why a merged row has unexpected values.
-
-    Note: A single coalesce merge produces multiple node_states rows (one per
-    consumed branch token). This function returns one record per node_states row
-    containing a collision-policy event. Callers who want to count unique
-    collision patterns can group by (node_id, collision_fields) themselves.
-
-    Current records expose contributing branches and the selected winner only.
-    Historical records remain queryable and retain their stored/read-time value
-    fingerprints, but that compatibility path cannot write new audit metadata.
-
-    Args:
-        db: Database connection
-        factory: Recorder factory
-        run_id: Run ID to query
-        limit: Maximum collision records to return (applied AFTER filtering
-            equal-value overlaps from historical value-bearing rows)
-
-    Returns:
-        List of collision records with field-level branch provenance. Historical
-        records also include value fingerprints and continue to filter equal-value
-        overlaps; current records deliberately contain no value-derived material.
+    A failed merge has no winner. Each branch can have its own state for
+    the same merge, so these records do not count distinct merges.
     """
     from sqlalchemy import or_, select
 
     from elspeth.core.landscape.schema import node_states_table, nodes_table
 
-    # Chunked fetching: overlap-only filtering happens in Python (we can't tell
-    # in SQL whether values are structurally identical), so we can't use a simple
-    # LIMIT. Instead, fetch in batches with an over-fetch factor to bound memory
-    # while ensuring we find enough real collisions.
-    #
-    # Over-fetch factor of 3 means: if we want 10 results, fetch 30 rows at a time.
-    # Most historical rows with union_field_collision_values also have real
-    # collisions (not just overlap), so this is usually sufficient in one batch.
+    # The SQL prefilter can also match a user field name in the origins.
+    allowed = {field.name for field in fields(CoalesceMetadata)}
     batch_size = max(50, limit * 3)
     offset = 0
 
@@ -898,9 +842,6 @@ def list_collisions(
             )
         )
         .where(node_states_table.c.run_id == run_id)
-        # Match both named coalesce nodes (coalesce:name) and plain 'coalesce'
-        # from older/manual runs. Plain 'coalesce' is valid for manually assembled
-        # pipelines or historical runs before named coalesce was standard.
         .where(
             or_(
                 nodes_table.c.plugin_name.like("coalesce:%"),
@@ -908,12 +849,7 @@ def list_collisions(
             )
         )
         .where(node_states_table.c.context_after_json.isnot(None))
-        .where(
-            or_(
-                node_states_table.c.context_after_json.like("%union_field_collisions%"),
-                node_states_table.c.context_after_json.like("%union_field_collision_values%"),
-            )
-        )
+        .where(node_states_table.c.context_after_json.contains("union_field_collision", autoescape=True))
         # state_id as tie-breaker ensures stable LIMIT/OFFSET pagination when
         # multiple rows share the same completed_at timestamp. Without this,
         # row order between batches is undefined and pagination can skip/duplicate.
@@ -935,96 +871,42 @@ def list_collisions(
             offset += len(rows)
 
             for row in rows:
-                context = canonical_json_loads(row.context_after_json)
-
-                # Extract collision value fingerprints: {field: [[branch, fingerprint], ...]}.
-                # Legacy rows may still contain raw values; those are fingerprinted
-                # before comparison or response construction.
-                collision_values = context.get("union_field_collision_values", {})
-                collision_branches = context.get("union_field_collisions", {})
-                field_origins = context.get("union_field_origins", {})
-
-                collision_fields: list[CollisionFieldRecord] = []
-                for field, entries in collision_values.items():
-                    if not entries:
-                        continue
-
-                    entry_fingerprints: list[tuple[str, CollisionValueFingerprint]] = [
-                        (cast(str, e[0]), _collision_value_fingerprint(e[1])) for e in entries
-                    ]
-
-                    # Filter out overlap-only fields: union_field_collision_values
-                    # contains all overlapping fields, even when values are identical.
-                    # Only report fields where at least two branches provided different
-                    # value fingerprints.
-                    fingerprint_keys = {
-                        (fingerprint["value_type"], fingerprint["value_hash"]) for _branch, fingerprint in entry_fingerprints
-                    }
-                    if len(fingerprint_keys) < 2:
-                        continue
-
-                    # Determine winner from union_field_origins, not from entry order.
-                    # entry order is merge order, but the actual winner depends on
-                    # union_collision_policy (first_wins, last_wins, or fail).
-                    # union_field_origins records which branch's value was kept.
-                    #
-                    # IMPORTANT: When status is FAILED (e.g., union_collision_policy='fail'),
-                    # no winner was selected — the merge aborted. The metadata still contains
-                    # union_field_origins from the pre-failure state, but reporting those as
-                    # winners would be misleading. Set winner fields to None for failed merges.
-                    # Compare against stored value (lowercase) per NodeStateStatus StrEnum.
-                    is_failed = row.status == NodeStateStatus.FAILED.value
-                    winner_branch: str | None = None
-                    winner_value_fingerprint: CollisionValueFingerprint | None = None
-                    if not is_failed:
-                        winner_branch = field_origins.get(field)
-                        if winner_branch is not None:
-                            # Find the value fingerprint from the winning branch
-                            for branch, fingerprint in entry_fingerprints:
-                                if branch == winner_branch:
-                                    winner_value_fingerprint = fingerprint
-                                    break
-
-                    collision_fields.append(
-                        {
-                            "field": field,
-                            "contributing_branches": [branch for branch, _fingerprint in entry_fingerprints],
-                            "winner_branch": winner_branch,
-                            "winner_value_fingerprint": winner_value_fingerprint,
-                            "competing_value_fingerprints": entry_fingerprints,
-                        }
-                    )
-
-                # Current records contain field/branch/winner provenance only.
-                # If both representations exist, the historical value record owns
-                # that field so equality filtering and fingerprint responses remain
-                # backward-compatible without producing a duplicate result.
-                for field, branches in collision_branches.items():
-                    if field in collision_values or not branches:
-                        continue
-                    contributing_branches = [cast(str, branch) for branch in branches]
-                    winner_branch = None if row.status == NodeStateStatus.FAILED.value else field_origins.get(field)
-                    collision_fields.append(
-                        {
-                            "field": field,
-                            "contributing_branches": contributing_branches,
-                            "winner_branch": winner_branch,
-                            "winner_value_fingerprint": None,
-                            "competing_value_fingerprints": [],
-                        }
-                    )
-
-                # Historical overlaps are equality-filtered above. Current records
-                # are collision-policy events by construction and carry no values
-                # from which an analyzer could repeat that comparison.
-                if not collision_fields:
-                    continue
-
-                # Check limit after historical equality filtering so the result
-                # still contains up to ``limit`` collision-policy events.
                 if len(results) >= limit:
                     break
+                context = canonical_json_loads(row.context_after_json)
 
+                if not isinstance(context, dict) or context.keys() - allowed:
+                    raise AuditIntegrityError(f"Invalid coalesce metadata for token {row.token_id}")
+                if "union_field_collisions" not in context:
+                    continue
+                collisions = context["union_field_collisions"]
+                origins = context.get("union_field_origins")
+                if (
+                    not isinstance(collisions, dict)
+                    or not collisions
+                    or not isinstance(origins, dict)
+                    or not all(isinstance(origin, str) for origin in origins.values())
+                    or row.status not in (NodeStateStatus.COMPLETED.value, NodeStateStatus.FAILED.value)
+                ):
+                    raise AuditIntegrityError(f"Invalid collision provenance for token {row.token_id}")
+
+                collision_fields: list[CollisionFieldRecord] = []
+                for field, branches in collisions.items():
+                    if (
+                        not isinstance(branches, list)
+                        or len(branches) < 2
+                        or not all(isinstance(branch, str) and branch for branch in branches)
+                        or len(set(branches)) != len(branches)
+                        or origins.get(field) not in branches
+                    ):
+                        raise AuditIntegrityError(f"Invalid collision branches for token {row.token_id}")
+                    collision_fields.append(
+                        {
+                            "field": field,
+                            "contributing_branches": branches,
+                            "winner_branch": None if row.status == NodeStateStatus.FAILED.value else origins[field],
+                        }
+                    )
                 results.append(
                     {
                         "run_id": run_id,
@@ -1034,13 +916,9 @@ def list_collisions(
                         "status": row.status,
                         "completed_at": row.completed_at.isoformat() if row.completed_at else None,
                         "collision_fields": collision_fields,
-                        "union_field_origins": field_origins,
+                        "union_field_origins": origins,
                     }
                 )
-
-            # If we reached the limit within this batch, stop fetching more
-            if len(results) >= limit:
-                break
 
     return results
 

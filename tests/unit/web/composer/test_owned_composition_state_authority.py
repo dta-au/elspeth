@@ -25,7 +25,7 @@ from elspeth.web.composer.pipeline_proposal import (
     _project_owned_composition_state,
     is_owned_composition_state_authority,
     owned_composition_state_authority,
-    owned_composition_state_execution_arguments,
+    owned_composition_state_execution_arguments_from_restored,
     owned_composition_state_review_arguments,
     restore_owned_composition_state_authority,
 )
@@ -146,7 +146,7 @@ def test_owned_state_authority_round_trips_exact_content_without_lifecycle_versi
     expected["version"] = 19
     assert restored.to_dict() == expected
 
-    execution = owned_composition_state_execution_arguments(authority, version=19)
+    execution = owned_composition_state_execution_arguments_from_restored(restored)
     assert execution["sources"] == expected["sources"]
     assert execution["outputs"][0] == {
         "sink_name": "screened_rows",
@@ -154,9 +154,6 @@ def test_owned_state_authority_round_trips_exact_content_without_lifecycle_versi
         "options": expected["outputs"][0]["options"],
         "on_write_failure": "discard",
     }
-
-    proposal = _proposal(authority)
-    assert PipelineProposal.from_dict(proposal.to_dict()) == proposal
 
 
 def test_owned_state_review_projection_withholds_blob_custody_but_keeps_control_evidence() -> None:
@@ -518,6 +515,30 @@ def test_owned_authority_reports_a_malformed_required_field_after_an_optional_nu
     assert str(refusal.value.__cause__) == "output.plugin must be text"
 
 
+@pytest.mark.parametrize(
+    ("section", "record", "field", "cause"),
+    [
+        pytest.param("sources", "source_2", "plugin", "source.plugin must be text", id="last-source"),
+        pytest.param("nodes", 0, "input", "node.input must be text", id="first-node"),
+        pytest.param("nodes", 1, "input", "node.input must be text", id="last-node"),
+        pytest.param("outputs", 0, "plugin", "output.plugin must be text", id="first-output"),
+        pytest.param("outputs", 1, "plugin", "output.plugin must be text", id="last-output"),
+    ],
+)
+def test_owned_authority_checks_every_record_after_an_optional_null(section: str, record: str | int, field: str, cause: str) -> None:
+    payload = deepcopy(owned_composition_state_authority(_state(blob_ids=(_BLOB_A, _BLOB_B))))
+    payload["nodes"].append({**deepcopy(payload["nodes"][0]), "id": "second_node"})
+    payload["outputs"].append({**deepcopy(payload["outputs"][0]), "name": "second_output"})
+    payload["sources"]["source_1"]["description"] = None
+    with pytest.raises(AuditIntegrityError, match="encodes an absent optional field as an explicit null"):
+        restore_owned_composition_state_authority(payload, version=1)
+
+    payload[section][record][field] = None
+    with pytest.raises(AuditIntegrityError, match=r"^owned composition-state authority payload is malformed$") as refusal:
+        restore_owned_composition_state_authority(payload, version=1)
+    assert str(refusal.value.__cause__) == cause
+
+
 def test_owned_state_authority_rejects_a_source_name_that_is_not_an_exact_string() -> None:
     payload = _authority_payload()
     payload["sources"][1] = payload["sources"].pop("source_1")
@@ -549,7 +570,6 @@ def test_create_and_direct_construction_agree_on_an_owned_state_authority() -> N
     )
 
     assert reverified == proposal
-    assert PipelineProposal.from_dict(proposal.to_dict()) == proposal
 
 
 # Byte values produced by the pre-fix-14 implementation (HEAD ed2b92c0, which
@@ -569,11 +589,12 @@ _HEAD_PROJECTION_DIGESTS = {
 @pytest.mark.parametrize("blob_ids", list(_HEAD_PROJECTION_DIGESTS), ids=["one-source", "two-sources"])
 def test_owned_state_projections_keep_their_pre_fix14_bytes(blob_ids: tuple[str, ...]) -> None:
     authority = owned_composition_state_authority(_state(blob_ids=blob_ids))
+    restored = restore_owned_composition_state_authority(authority, version=1)
     review_digest, execution_digest = _HEAD_PROJECTION_DIGESTS[blob_ids]
 
     assert hashlib.sha256(canonical_json(owned_composition_state_review_arguments(authority)).encode()).hexdigest() == review_digest
     assert (
-        hashlib.sha256(canonical_json(owned_composition_state_execution_arguments(authority, version=1)).encode()).hexdigest()
+        hashlib.sha256(canonical_json(owned_composition_state_execution_arguments_from_restored(restored)).encode()).hexdigest()
         == execution_digest
     )
 
@@ -581,8 +602,7 @@ def test_owned_state_projections_keep_their_pre_fix14_bytes(blob_ids: tuple[str,
 def test_owned_state_review_projection_restores_the_authority_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """The review projection verifies the authority once and projects from that state.
 
-    Negative control: the pre-fix-14 implementation restored it twice per call
-    (once itself, once inside ``owned_composition_state_execution_arguments``);
+    Negative control: the pre-fix-14 implementation restored it twice per call;
     the counter below wraps the module global that both of those calls resolved.
     """
     import elspeth.web.composer.pipeline_proposal as pipeline_proposal
@@ -599,9 +619,6 @@ def test_owned_state_review_projection_restores_the_authority_once(monkeypatch: 
 
     pipeline_proposal.owned_composition_state_review_arguments(authority)
     assert restores == [1]
-    restores.clear()
-    pipeline_proposal.owned_composition_state_execution_arguments(authority, version=4)
-    assert restores == [4]
 
 
 def test_owned_state_review_projection_still_refuses_an_authority_that_does_not_round_trip() -> None:

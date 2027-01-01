@@ -29,7 +29,12 @@ TURN = "src/elspeth/web/sessions/composer_turn.py"
 # run ids, not the full path. Worker construction, admission and return are
 # unchanged.
 GRAMMARS = {
-    "_create_app": "52e69364c94c4ddd6fa9c998e1264d91ccd1fa5b73def5ab07b6b8037c66b3a3",
+    # The handler of the stored-data error has a new class name. Worker construction and its calls are unchanged.
+    # The recorder of secret accesses takes the shared store handle of the server. Worker construction and its calls are unchanged.
+    # One more response header is readable for the page. Worker construction and its calls are unchanged.
+    # The secret resolver gets the recorder of the open Landscape, and two response headers are exposed. Worker construction and its calls are unchanged.
+    # System status gives the page the upload limit, and an unreadable reply has a detail of its own. Worker construction and admission are unchanged.
+    "_create_app": "e2129d2e4037f8cea7ad52072a03c0929021f15e6d9efb81412afcde35cd8bdb",
     "ComposerAsyncWorker._run_started_under_lease": "daf38d630a65beb59e65af3a81a44ee074492814371c532a285113ad897c2b68",
     "run_composer_turn": "3076e583c646de8005d6b1e20cd0df431c22384cd0ada0e9a96bf79b0aaae07a",
 }

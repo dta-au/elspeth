@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections import Counter
 from collections.abc import Callable
 from typing import Any
@@ -50,6 +51,11 @@ class TestCatalogService:
 
     def test_implements_protocol(self, catalog: CatalogServiceImpl) -> None:
         assert isinstance(catalog, CatalogService)
+
+    def test_catalog_schema_omits_internal_secret_field_annotations(self, catalog: CatalogServiceImpl) -> None:
+        schema = catalog.get_schema("sink", "database").json_schema
+
+        assert "elspeth_secret_config" not in json.dumps(schema, sort_keys=True)
 
     def test_all_builtin_reference_content_is_serialized_unchanged(
         self,

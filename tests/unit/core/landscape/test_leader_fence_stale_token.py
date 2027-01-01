@@ -42,7 +42,7 @@ import pytest
 from sqlalchemy import event, insert, select, update
 
 from elspeth.contracts import CallType, CheckpointDraft, ExportStatus, NodeType, RunStatus, TerminalOutcome, TerminalPath
-from elspeth.contracts.audit import SecretResolutionInput
+from elspeth.contracts.audit import SecretAuditActivity, SecretDeclaration
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipLost, WorkerMembershipToken
 from elspeth.contracts.errors import (
     AuditIntegrityError,
@@ -829,22 +829,9 @@ class TestStaleTokenFenceRefusals:
                 id="update_run_source_contract",
             ),
             pytest.param(
-                "record_secret_resolutions",
-                lambda lifecycle, token: lifecycle.record_secret_resolutions(
-                    [
-                        SecretResolutionInput(
-                            timestamp=NOW.timestamp(),
-                            env_var_name="KEY",
-                            source="env",
-                            vault_url=None,
-                            secret_name=None,
-                            fingerprint="0" * 64,
-                            resolution_latency_ms=1,
-                        )
-                    ],
-                    coordination_token=token,
-                ),
-                id="record_secret_resolutions",
+                "link_secret_occurrence",
+                lambda lifecycle, token: lifecycle.link_secret_occurrence("fence-secret-occurrence", coordination_token=token),
+                id="link_secret_occurrence",
             ),
             pytest.param(
                 "record_preflight_results",
@@ -876,6 +863,12 @@ class TestStaleTokenFenceRefusals:
     )
     def test_run_lifecycle_verb_refused(self, db: LandscapeDB, token: CoordinationToken, verb: str, call: Any) -> None:
         """ADR-048 D8.1: every RunLifecycleRepository writer fences FIRST — a deposed leader writes nothing."""
+        from elspeth.core.landscape.secret_use_repository import SecretUseRepository
+
+        SecretUseRepository(db).begin(
+            SecretAuditActivity(occurrence_id="fence-secret-occurrence", occurrence_kind="run", run_id=None),
+            SecretDeclaration(env_var_name="KEY", source="env"),
+        )
         factory = RecorderFactory(db)
         before = _run_lifecycle_snapshot(db)
         _bump_epoch(db)

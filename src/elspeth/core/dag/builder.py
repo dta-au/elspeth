@@ -19,6 +19,8 @@ from elspeth.contracts import RouteDestination, RoutingMode, error_edge_label
 from elspeth.contracts.enums import NodeType, OutputMode
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import freeze_fields
+from elspeth.contracts.plugin_capabilities import CapabilityDeclaration, PluginCapability
+from elspeth.contracts.protection_routes import BlockingControlRoute
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig, get_raw_schema_config
 from elspeth.contracts.security import SecretFingerprintError
 from elspeth.contracts.types import (
@@ -55,6 +57,10 @@ from elspeth.core.dag.models import (
     GraphValidationError,
     _GateEntry,
     _suggest_similar,
+)
+from elspeth.core.dag.protection_routes import (
+    BlockingControlSharedOutputError,
+    find_blocking_control_shared_outputs,
 )
 from elspeth.core.dag.schema_validation import compute_declared_input_proof
 from elspeth.core.expression_types import SchemaFieldType
@@ -136,6 +142,64 @@ class _RowUnionBranchSpec:
 
 
 _APPENDABLE_FILE_FORMATS: Final = frozenset({"csv", "jsonl", "text"})
+
+
+def _blocking_capabilities(plugin: TransformProtocol) -> frozenset[PluginCapability]:
+    """Read the plugin class's owned blocking-capability declaration."""
+
+    declarations: object = type(plugin).policy_capabilities
+    if type(declarations) is not frozenset or any(type(item) is not CapabilityDeclaration for item in declarations):
+        raise FrameworkBugError(f"Transform plugin '{plugin.name}' has an invalid policy_capabilities declaration")
+    return frozenset(item.capability for item in declarations if item.blocks_positive_detection)
+
+
+def _validate_blocking_control_routes(
+    graph: ExecutionGraph,
+    *,
+    transforms: Sequence[WiredTransform],
+    transform_ids_by_name: Mapping[str, NodeID],
+    sinks: Mapping[str, SinkProtocol],
+    sink_ids: Mapping[SinkName, NodeID],
+) -> None:
+    """Refuse a blocking control whose error sink is success-reachable."""
+
+    controls: list[BlockingControlRoute] = []
+    for wired in transforms:
+        error_sink_name = SinkName(wired.settings.on_error)
+        error_sink_id = sink_ids[error_sink_name] if error_sink_name in sink_ids else None
+        if error_sink_id is None:
+            continue
+        capabilities = _blocking_capabilities(wired.plugin)
+        if capabilities:
+            controls.append(
+                BlockingControlRoute(
+                    node_id=transform_ids_by_name[wired.settings.name],
+                    node_name=wired.settings.name,
+                    capabilities=capabilities,
+                    error_sink_id=error_sink_id,
+                )
+            )
+    if not controls:
+        return
+
+    sink_names: dict[str, str] = {str(node_id): str(name) for name, node_id in sink_ids.items()}
+    sink_locations: dict[str, str] = {}
+    for name, sink in sinks.items():
+        target = sink.write_target()
+        if target is not None and target.on_existing != "separate":
+            sink_locations[sink_ids[SinkName(name)]] = target.location
+
+    findings = find_blocking_control_shared_outputs(
+        controls,
+        success_targets=lambda node_id: (edge.to_node for edge in graph.get_outgoing_edges(node_id) if edge.mode is not RoutingMode.DIVERT),
+        failure_targets=lambda node_id: (
+            edge.to_node for edge in graph.get_outgoing_edges(node_id) if edge.mode is RoutingMode.DIVERT and edge.to_node in sink_names
+        ),
+        sink_names=sink_names,
+        sink_locations=sink_locations,
+    )
+    if findings:
+        raise BlockingControlSharedOutputError(findings[0], component_type="transform")
 
 
 def _refuse_shared_write_targets(sinks: Mapping[str, SinkProtocol]) -> None:
@@ -2303,6 +2367,14 @@ def build_execution_graph(
     max_observed_depth = max((r.depth for r in regions), default=0)
     graph.set_max_bound_region_depth(max_observed_depth)
     graph.set_escalation_fixpoint_bound(derive_escalation_fixpoint_bound(max_observed_depth))
+
+    _validate_blocking_control_routes(
+        graph,
+        transforms=transforms,
+        transform_ids_by_name=transform_ids_by_name,
+        sinks=sinks,
+        sink_ids=sink_ids,
+    )
 
     # The declared-input proof reads the FINAL topology: the rule-9 DIVERT
     # edges above change what a closer's vote (and so its successors' proofs)

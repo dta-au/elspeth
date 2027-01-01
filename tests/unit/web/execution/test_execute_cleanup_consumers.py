@@ -53,6 +53,7 @@ from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import wire_test_pipeline_user_authority
 from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
+from tests.helpers.secret_audit import scoped_secret_service_without_secrets
 from tests.helpers.session_fences import seed_live_compose_context
 from tests.unit.web.blobs.test_service import _seed_active_run
 from tests.unit.web.blobs.test_service_fencing import _insert_session
@@ -217,6 +218,7 @@ async def actual(tmp_path: Path) -> AsyncIterator[_Harness]:
         broadcaster=ProgressBroadcaster(loop),
         settings=_settings(tmp_path, composer_boot_probe_enabled=False),
         session_service=sessions,
+        secret_service=scoped_secret_service_without_secrets(engine),
         yaml_generator=yaml_generator,
         telemetry=build_sessions_telemetry(),
         execution_lease_release_registry=registry,

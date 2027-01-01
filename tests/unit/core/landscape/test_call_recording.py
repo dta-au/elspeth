@@ -12,6 +12,7 @@ from sqlalchemy import select
 from elspeth.contracts import Call, CallStatus, CallType, FrameworkBugError, NodeStateOpen, NodeType
 from elspeth.contracts.call_data import HTTPCallError, LLMCallError, RawCallPayload
 from elspeth.contracts.coordination import WorkerMembershipToken
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, SchedulerLeaseLostError
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.payload_store import IntegrityError as PayloadIntegrityError
@@ -49,9 +50,9 @@ def _claim_state(factory: RecorderFactory, state_id: str, *, member_token: Worke
     )
 
 
-def _setup(*, run_id: str = "run-1") -> tuple[LandscapeDB, RecorderFactory, str]:
+def _setup(*, run_id: str = "run-1", db: LandscapeDB | None = None) -> tuple[LandscapeDB, RecorderFactory, str]:
     """Create DB, factory, run, nodes, row, token, and node_state. Returns (db, factory, state_id)."""
-    setup = make_recorder_with_run(run_id=run_id, source_node_id="source-0", source_plugin_name="csv")
+    setup = make_recorder_with_run(run_id=run_id, db=db, source_node_id="source-0", source_plugin_name="csv")
     db, factory, run_id_ = setup.db, setup.factory, setup.run_id
     register_test_node(factory.data_flow, run_id_, "transform-1", plugin_name="transform")
     factory.data_flow.create_row_with_token(
@@ -129,7 +130,11 @@ def limiter_calls(request: pytest.FixtureRequest) -> Iterator[_CallAccess]:
         else:
             record = partial(factory.execution.record_operation_call, operation_id=operation_id, coordination_token=leader)
             read = partial(factory.execution.get_operation_calls, operation_id)
-        yield db, partial(record, request_data=RawCallPayload({"model": "test"}), status=CallStatus.ERROR), read
+
+        def timed(*, call_type: CallType, **kwargs: object) -> Call:
+            return record(call_type=call_type, effect_class=CallEffect.PAID if call_type is CallType.LLM else CallEffect.READS, **kwargs)
+
+        yield db, partial(timed, request_data=RawCallPayload({"model": "test"}), status=CallStatus.ERROR), read
 
 
 @pytest.mark.parametrize("call_type", [CallType.HTTP, CallType.HTTP_REDIRECT, CallType.LLM])
@@ -525,6 +530,7 @@ class TestAllocateCallIndex:
             first_index,
             CallType.HTTP,
             CallStatus.SUCCESS,
+            effect_class=CallEffect.READS,
             request_data=RawCallPayload({"worker": "first"}),
             member_token=leader_coordination_token(first, "run-1").membership,
             work_item=_claim_state(first, state_id, member_token=leader_coordination_token(first, "run-1").membership),
@@ -534,6 +540,7 @@ class TestAllocateCallIndex:
             second_index,
             CallType.HTTP,
             CallStatus.SUCCESS,
+            effect_class=CallEffect.READS,
             request_data=RawCallPayload({"worker": "second"}),
             member_token=leader_coordination_token(second, "run-1").membership,
             work_item=_claim_state(second, state_id, member_token=leader_coordination_token(second, "run-1").membership),
@@ -559,6 +566,7 @@ class TestAllocateCallIndex:
                 operation_id,
                 CallType.HTTP,
                 CallStatus.SUCCESS,
+                effect_class=CallEffect.READS,
                 request_data=RawCallPayload({"url": "https://example.com"}),
                 response_data=RawCallPayload({"status": 200}),
                 coordination_token=leader_coordination_token(factory, "run-1"),
@@ -589,6 +597,7 @@ class TestAllocateCallIndex:
             operation_id,
             CallType.HTTP,
             CallStatus.SUCCESS,
+            effect_class=CallEffect.READS,
             request_data=RawCallPayload({"worker": "first"}),
             call_index=first_index,
             coordination_token=leader_coordination_token(first, "run-1"),
@@ -597,6 +606,7 @@ class TestAllocateCallIndex:
             operation_id,
             CallType.HTTP,
             CallStatus.SUCCESS,
+            effect_class=CallEffect.READS,
             request_data=RawCallPayload({"worker": "second"}),
             call_index=second_index,
             coordination_token=leader_coordination_token(second, "run-1"),
@@ -669,6 +679,7 @@ class TestRecordCall:
                 True,
                 CallType.HTTP,
                 CallStatus.SUCCESS,
+                effect_class=CallEffect.READS,
                 request_data=RawCallPayload({"url": "https://example.com"}),
                 member_token=leader_coordination_token(factory, "run-1").membership,
                 work_item=_claim_state(factory, state_id, member_token=leader_coordination_token(factory, "run-1").membership),
@@ -717,6 +728,7 @@ class TestRecordCall:
             idx,
             CallType.HTTP,
             CallStatus.SUCCESS,
+            effect_class=CallEffect.READS,
             request_data=RawCallPayload({"url": "https://example.com"}),
             response_data=RawCallPayload({"status": 200}),
             member_token=leader_coordination_token(factory, "run-1").membership,
@@ -1163,6 +1175,7 @@ class TestRecordOperationCall:
             op_id,
             CallType.HTTP,
             CallStatus.SUCCESS,
+            effect_class=CallEffect.READS,
             request_data=RawCallPayload({"url": "https://api.example.com/data"}),
             response_data=RawCallPayload({"rows": 50}),
             latency_ms=200,
@@ -1219,6 +1232,7 @@ class TestRecordOperationCall:
                 op_id,
                 CallType.HTTP,
                 CallStatus.SUCCESS,
+                effect_class=CallEffect.READS,
                 request_data=RawCallPayload({"url": f"https://example.com/{i}"}),
                 coordination_token=leader_coordination_token(factory, "run-1"),
             )
@@ -1273,6 +1287,7 @@ class TestGetOperationCalls:
                 op_id,
                 CallType.HTTP,
                 CallStatus.SUCCESS,
+                effect_class=CallEffect.READS,
                 request_data=RawCallPayload({"index": i}),
                 coordination_token=leader_coordination_token(factory, "run-1"),
             )
@@ -1310,6 +1325,7 @@ class TestGetOperationCalls:
             op_id,
             CallType.HTTP,
             CallStatus.SUCCESS,
+            effect_class=CallEffect.READS,
             request_data=RawCallPayload({"url": "https://example.com"}),
             coordination_token=leader_coordination_token(factory, "run-1"),
         )
@@ -1370,6 +1386,7 @@ class TestGetAllOperationCallsForRun:
             op1.operation_id,
             CallType.HTTP,
             CallStatus.SUCCESS,
+            effect_class=CallEffect.READS,
             request_data=RawCallPayload({"url": "a"}),
             coordination_token=leader_coordination_token(factory, "run-1"),
         )
@@ -1402,6 +1419,7 @@ class TestGetAllOperationCallsForRun:
             op.operation_id,
             CallType.HTTP,
             CallStatus.SUCCESS,
+            effect_class=CallEffect.READS,
             request_data=RawCallPayload({"url": "op-call"}),
             coordination_token=leader_coordination_token(factory, "run-1"),
         )
@@ -1603,6 +1621,7 @@ class TestGetCallResponseData:
             idx,
             CallType.HTTP,
             CallStatus.SUCCESS,
+            effect_class=CallEffect.READS,
             request_data=RawCallPayload({"filter": {"min": 1e17}}),
             response_data=RawCallPayload({"total": -1e17, "items": [9.99e20]}),
             member_token=leader_coordination_token(factory, "run-1").membership,
@@ -1942,6 +1961,7 @@ def test_f10_call_payload_refs_refuse_reclaimed_item() -> None:
             CallType.HTTP,
             CallStatus.SUCCESS,
             RawCallPayload({"request": 1}),
+            effect_class=CallEffect.READS,
             member_token=member,
             work_item=item,
         )

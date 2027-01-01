@@ -59,7 +59,7 @@ export function buildVersionRows(
   };
   for (const version of displayVersions) {
     const groupable =
-      !("error_type" in version) && version.version !== currentVersion && kindFor(version) === "edited";
+      !("error_type" in version) && !version.is_unfinished && version.version !== currentVersion && kindFor(version) === "edited";
     if (groupable) {
       run.push(version);
     } else {

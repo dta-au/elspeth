@@ -2,6 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createElement } from "react";
 import { act, render, screen } from "@testing-library/react";
 import { useSessionStore } from "./sessionStore";
+import wire from "../../../../../../tests/fixtures/web/composer/declared_order.json";
+import { decodeCompositionState } from "@/api/compositionDecoder";
+import { decodeComposerOperationSnapshot } from "@/api/composerOperationDecoder";
+import { ToolCallCard } from "@/components/chat/ToolCallCard";
+import { RecoveryDiff } from "@/components/recovery/RecoveryDiff";
 import { useAuthStore } from "./authStore";
 import { useBlobStore } from "./blobStore";
 import { COMPOSER_STOP_KEY, COMPOSER_CUSTODY_KEY, COMPOSER_CUSTODY_LIFETIME_MS, attachComposerObserver, settleComposerCustody, acquireComposerOperationCustody, authenticateComposerCustody, findComposerOperationCustody, purgeComposerCustody } from "./composerOperationCustody";
@@ -13,6 +18,7 @@ import { BlobFileName } from "@/components/blobs/BlobFileName";
 import type { BlobMetadata } from "@/types/api";
 import type { ComposerOperationSnapshot, ComposerOperationFailureOutcome, ComposerOperationFailurePage } from "@/types/composerOperations";
 import type { ChatMessage, CompositionState, CompositionProposal } from "@/types/index";
+vi.mock("@/api/interpretationHistory", () => import("@/test/interpretationHistoryDouble"));
 vi.mock("@/api/client", () => ({ submitComposerOperation: vi.fn(), fetchComposerOperation: vi.fn(), fetchComposerOperationFailures: vi.fn(), cancelComposerOperation: vi.fn(), fetchComposerOperationStream: vi.fn(), apiErrorFromBody: vi.fn(), composerActiveOperation: vi.fn(), isDefinitiveComposerRefusal: vi.fn(), fetchMessages: vi.fn(), fetchCompositionState: vi.fn(), fetchCompositionProposals: vi.fn(), fetchComposerPreferences: vi.fn(), revertToVersion: vi.fn(), fetchStateVersions: vi.fn(), fetchSessions: vi.fn(), fetchCurrentUser: vi.fn(), fetchAuthConfig: vi.fn(), listBlobs: vi.fn(), listInterpretationEvents: vi.fn() }));
 vi.mock("./executionStore", () => ({ useExecutionStore: { getState: () => ({ clearValidation: vi.fn() }) } }));
 import * as api from "@/api/client";
@@ -430,15 +436,15 @@ describe("terminal publication before optional reads", () => {
     } finally { for (const finish of release) finish(); await sending; }
   });
 
-  it("publishes an earlier-release refusal from the attached operation's failed terminal", async () => {
+  it("publishes an inconsistent refusal from the attached operation's failed terminal", async () => {
     const winnerId = "66666666-6666-4666-8666-666666666666";
     const refusal = { status: 409, error_type: "composer_operation_active", operation_id: winnerId, kind: "compose_message" };
     vi.mocked(api.submitComposerOperation).mockRejectedValueOnce(refusal);
     vi.mocked(api.composerActiveOperation).mockImplementation((error) => error === refusal ? { operation_id: winnerId, kind: "compose_message" } : null);
-    const code = "session_conversation_earlier_release";
-    const message = "This session was recorded by an earlier release. Start a new session to continue in this release.";
+    const code = "session_conversation_inconsistent";
+    const message = "This session contains inconsistent records. Start a new session to continue.";
     const body = { detail: { code, message } };
-    vi.mocked(api.apiErrorFromBody).mockReturnValue({ status: 409, detail: message, error_type: code, earlier_release_conversation: message });
+    vi.mocked(api.apiErrorFromBody).mockReturnValue({ status: 409, detail: message, error_type: code, inconsistent_conversation: message });
     vi.mocked(api.fetchComposerOperation).mockResolvedValue({
       ...snapshot(winnerId), status: "failed", result: null,
       error: { http_status: 409, failure_code: "http_error", error_type: code, diagnostic_id: null, body },
@@ -449,7 +455,7 @@ describe("terminal publication before optional reads", () => {
     expect(api.fetchComposerOperation).toHaveBeenCalledWith(sid, winnerId);
     expect(api.apiErrorFromBody).toHaveBeenCalledWith(409, body);
     expect(useSessionStore.getState()).toMatchObject({
-      earlierReleaseConversation: message,
+      inconsistentConversation: message,
       messages: expect.arrayContaining([
         expect.objectContaining({ content: "my unsent draft", local_status: "failed", local_failure_code: code }),
       ]),
@@ -633,15 +639,15 @@ describe("unavailable graph recovery admission", () => {
     expect(useSessionStore.getState()).toMatchObject({ compositionState: null, unavailableCompositionHead: newer });
   });
 
-  it("keeps an earlier-release refusal ahead of the recovery choice", async () => {
+  it("keeps an inconsistent refusal ahead of the recovery choice", async () => {
     vi.mocked(api.fetchCompositionState).mockRejectedValueOnce(unavailable);
     await useSessionStore.getState().selectSession(sid);
-    const message = "This conversation was saved by an earlier release.";
-    vi.mocked(api.revertToVersion).mockRejectedValueOnce({ status: 409, earlier_release_conversation: message });
+    const message = "This session contains inconsistent records. Start a new session to continue.";
+    vi.mocked(api.revertToVersion).mockRejectedValueOnce({ status: 409, inconsistent_conversation: message });
     await useSessionStore.getState().revertToVersion(target.state_id, stateId);
     await useSessionStore.getState().revertToVersion(target.state_id, stateId);
     expect(api.revertToVersion).toHaveBeenCalledOnce();
-    expect(useSessionStore.getState()).toMatchObject({ earlierReleaseConversation: message, error: null });
+    expect(useSessionStore.getState()).toMatchObject({ inconsistentConversation: message, error: null });
   });
 
   it("reloads a stale head without retrying a rollback automatically", async () => {
@@ -850,7 +856,7 @@ describe("durable composer store integration", () => {
   it("a delayed terminal reload cannot overwrite a newer state or proposal decisions", async () => {
     let release!: (messages: ChatMessage[]) => void;
     vi.mocked(api.fetchMessages).mockReturnValue(new Promise((resolve) => { release = resolve; }));
-    const proposal: CompositionProposal = { id: "66666666-6666-4666-8666-666666666666", session_id: sid, tool_call_id: "call", tool_name: "set_pipeline", status: "pending", summary: "change", rationale: "requested", affects: [], arguments_redacted_json: {}, base_state_id: stateId, committed_state_id: null, audit_event_id: null, pipeline_metadata: null, created_at: new Date().toISOString(), updated_at: new Date().toISOString() };
+    const proposal: CompositionProposal = { id: "66666666-6666-4666-8666-666666666666", session_id: sid, tool_call_id: "call", tool_name: "set_pipeline", status: "pending", summary: "change", rationale: "requested", affects: [], declared_order: { sources: [], branches: {} }, arguments_redacted_json: {}, base_state_id: stateId, committed_state_id: null, audit_event_id: null, pipeline_metadata: null, created_at: new Date().toISOString(), updated_at: new Date().toISOString() };
     vi.mocked(api.fetchCompositionProposals).mockResolvedValue([proposal]);
     const sending = useSessionStore.getState().sendMessage("hello");
     await vi.waitFor(() => expect(api.fetchMessages).toHaveBeenCalled());
@@ -897,7 +903,7 @@ describe("durable composer store integration", () => {
 });
 
 describe("terminal proposal snapshot ordering", () => {
-  const proposal: CompositionProposal = { id: "66666666-6666-4666-8666-666666666666", session_id: sid, tool_call_id: "call", tool_name: "set_pipeline", status: "pending", summary: "change", rationale: "requested", affects: [], arguments_redacted_json: {}, base_state_id: stateId, committed_state_id: null, audit_event_id: null, pipeline_metadata: null, created_at: "2026-10-06T00:00:00Z", updated_at: "2026-10-06T00:00:00Z" };
+  const proposal: CompositionProposal = { id: "66666666-6666-4666-8666-666666666666", session_id: sid, tool_call_id: "call", tool_name: "set_pipeline", status: "pending", summary: "change", rationale: "requested", affects: [], declared_order: { sources: [], branches: {} }, arguments_redacted_json: {}, base_state_id: stateId, committed_state_id: null, audit_event_id: null, pipeline_metadata: null, created_at: "2026-10-06T00:00:00Z", updated_at: "2026-10-06T00:00:00Z" };
   it("does not resurrect a proposal retired by a newer authoritative read during terminal hydration", async () => {
     useSessionStore.setState({ compositionProposals: [proposal] });
     let release!: (rows: CompositionProposal[]) => void;
@@ -943,6 +949,13 @@ it("failed graph refresh leaves authoring gated until authoritative refresh succ
   await useSessionStore.getState().sendMessage("hello");
   expect(useSessionStore.getState().compositionStateLoaded).toBe(false);
   await useSessionStore.getState().sendMessage("blocked"); expect(api.submitComposerOperation).toHaveBeenCalledTimes(1);
+  expect(useSessionStore.getState().draftRefreshFailed).toBe(true);
+  vi.mocked(api.fetchCompositionState).mockResolvedValue(composition(2));
+  await useSessionStore.getState().retryDraftRefresh();
+  expect(useSessionStore.getState().compositionState?.version).toBe(2);
+  expect(useSessionStore.getState().compositionStateLoaded).toBe(true);
+  await useSessionStore.getState().sendMessage("continue");
+  expect(api.submitComposerOperation).toHaveBeenCalledTimes(2);
 });
 
 it("message refresh failure does not discard an independently refreshed head", async () => {
@@ -1094,4 +1107,81 @@ it("an older failed history read cannot clear a newer read's loading state", asy
   releaseNew(rows); await newRead;
   expect(useSessionStore.getState().stateVersions).toEqual(rows);
   expect(useSessionStore.getState().historyStatus).toBe("settled");
+});
+
+describe("declared order through terminal reconciliation", () => {
+  afterEach(() => { vi.unstubAllGlobals(); });
+  const current = () => decodeCompositionState(wire.current);
+  const expectOrders = () => {
+    expect(screen.getAllByText("Order changed")).toHaveLength(3);
+    for (const [before, after] of [["orders, refunds", "refunds, orders"], ["10, 2", "2, 10"], ["a, b, c", "a, c, b"]]) {
+      const row = screen.getByText(`Before: ${before}`).closest("li");
+      expect(row).toHaveTextContent(`After: ${after}`);
+    }
+    const unchanged = screen.getByText("same").closest("li");
+    expect(unchanged).toHaveTextContent("Changed node");
+    expect(unchanged).not.toHaveTextContent("Order changed");
+  };
+
+  it.each(["fresh", "stored"])("renders both merges and the sources from the %s proposal", async (path) => {
+    const real = await vi.importActual<typeof api>("@/api/client");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(Response.json([wire.fresh])));
+    const fresh = await real.fetchCompositionProposals(sid);
+    vi.mocked(api.fetchCompositionProposals).mockResolvedValue(fresh);
+    vi.mocked(api.fetchCompositionState).mockResolvedValue(current());
+    useSessionStore.setState({ compositionState: current() });
+    if (path === "stored") {
+      vi.mocked(api.fetchComposerOperation).mockImplementation(async (_sid, id) =>
+        decodeComposerOperationSnapshot({ ...snapshot(id), result: wire.result }, sid, id));
+      await useSessionStore.getState().sendMessage("Reverse");
+    } else {
+      await useSessionStore.getState().selectSession(sid);
+    }
+    const state = useSessionStore.getState();
+    const [proposal] = state.compositionProposals;
+    expect(proposal).toEqual(path === "stored" ? wire.result.proposals[0] : wire.fresh);
+    render(createElement(ToolCallCard, {
+      proposal, currentState: state.compositionState,
+      toolCall: { id: proposal.tool_call_id, type: "function", function: { name: "set_pipeline", arguments: "{}" } },
+    }));
+    expectOrders();
+  });
+
+  it("shows a numeric branch reversal for a single stored merge edit", async () => {
+    useSessionStore.setState({ compositionState: current() });
+    vi.mocked(api.fetchCompositionState).mockResolvedValue(current());
+    vi.mocked(api.fetchComposerOperation).mockImplementation(async (_sid, id) =>
+      decodeComposerOperationSnapshot({ ...snapshot(id), result: { ...wire.result, proposals: [wire.edit] } }, sid, id));
+    await useSessionStore.getState().sendMessage("Reverse the merge");
+    const state = useSessionStore.getState();
+    const [proposal] = state.compositionProposals;
+    render(createElement(ToolCallCard, {
+      proposal, currentState: state.compositionState,
+      toolCall: { id: proposal.tool_call_id, type: "function", function: { name: "upsert_node", arguments: "{}" } },
+    }));
+    expect(screen.getByText("Order changed").closest("li")).toHaveTextContent("Before: 10, 2After: 2, 10");
+  });
+
+  it("keeps v6 current but shows the failed turn against v5", async () => {
+    const real = await vi.importActual<typeof api>("@/api/client");
+    vi.mocked(api.apiErrorFromBody).mockImplementation(real.apiErrorFromBody);
+    useSessionStore.setState({ compositionState: current() });
+    vi.mocked(api.fetchCompositionState).mockResolvedValue(decodeCompositionState(wire.partial_state));
+    vi.mocked(api.fetchComposerOperation).mockImplementation(async (_sid, id) =>
+      decodeComposerOperationSnapshot({
+        ...snapshot(id), status: "failed", result: null,
+        error: { http_status: 500, failure_code: "http_error", error_type: "composer_plugin_crash", diagnostic_id: null,
+          body: { detail: { detail: "Stopped", error_type: "composer_plugin_crash", partial_state: wire.partial_state,
+            failed_turn: { assistant_message_id: null, tool_calls_attempted: 1, tool_responses_persisted: 1, transcript_url: null } } } },
+      }, sid, id));
+    await useSessionStore.getState().sendMessage("Reverse");
+    const state = useSessionStore.getState();
+    expect(state.compositionState?.version).toBe(6);
+    expect(state.recoveryStartedCompositionVersion).toBe(6);
+    expect(state.recoveryBaseline?.version).toBe(5);
+    render(createElement(RecoveryDiff, { currentState: state.recoveryBaseline, recoveredState: state.recoveryError!.partial_state }));
+    expectOrders();
+    state.discardRecovery();
+    expect(useSessionStore.getState().recoveryBaseline).toBeNull();
+  });
 });

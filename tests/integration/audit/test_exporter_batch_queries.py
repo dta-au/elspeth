@@ -35,7 +35,7 @@ from elspeth.contracts import (
 from elspeth.contracts.audit import Token, TokenRef
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.coordination import CoordinationToken
-from elspeth.contracts.enums import OutputMode
+from elspeth.contracts.enums import CallEffect, OutputMode
 from elspeth.contracts.scheduler import BatchMembershipSpec, BufferedOutcomeSpec, TokenWorkItem
 from elspeth.contracts.types import AggregationName, SinkName
 from elspeth.core.config import AggregationSettings, GateSettings, SourceSettings, TriggerConfig
@@ -272,6 +272,7 @@ def _seed_exporter_isolation_records(
         operation.operation_id,
         CallType.HTTP,
         CallStatus.SUCCESS,
+        effect_class=CallEffect.READS,
         coordination_token=authority,
         request_data=RawCallPayload({"seed": label, "scope": "operation"}),
         response_data=RawCallPayload({"ok": True}),

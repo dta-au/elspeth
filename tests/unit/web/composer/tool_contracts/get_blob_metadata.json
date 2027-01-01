@@ -1,0 +1,120 @@
+{
+  "teaching": [
+    [
+      "Get metadata for a specific blob (file) by ID: `id`, `filename`, `mime_type`, `size_bytes`, `content_hash`, and `status`.",
+      "test_paths",
+      "Exact JSON Lines metadata"
+    ],
+    [
+      "- **Blobs:** `list_blobs`, `list_composer_blobs`, `get_blob_metadata`, `get_blob_content`, `read_attachment`, `create_blob`, `update_blob`, `delete_blob`, `wire_blob_inline_ref`, `set_source_from_blob`, `set_source_from_blobs`, `inspect_source`, `report_composer_bug`",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "Check file size with `list_blobs` or `get_blob_metadata` when needed.",
+      "test_examples",
+      "Metadata size before reading the note"
+    ],
+    [
+      "For a `reference_join` table, use `get_blob_metadata` and wire the existing uploaded blob with `wire_blob_inline_ref` at `node:<node_id>.options.reference_content` for the single-table form.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "When the call creates the node or the table, set that `reference_content` to `{\"blob_ref\": \"<blob_id>\", \"mode\": \"inline_content\", \"sha256\": \"<content_hash>\"}` with the blob's id and the `content_hash` from `get_blob_metadata`.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "(2) Once it is uploaded, find it with `list_blobs` / `get_blob_metadata`.",
+      "test_examples",
+      "Oldest ID omitted on page one, then listed and fetched"
+    ],
+    [
+      "Blob ID.",
+      "test_paths",
+      "Selected JSON Lines ID"
+    ],
+    [
+      "blob_id is not a valid UUID.",
+      "test_examples",
+      "Exact invalid UUID refusal"
+    ],
+    [
+      "Use list_blobs or list_composer_blobs to select an uploaded blob, ask the user to upload the source file, or submit inline text if supported.",
+      "test_examples",
+      "Exact invalid UUID refusal and offered discovery tools"
+    ]
+  ],
+  "recorded, not proved": [
+    "wording and authoring advice"
+  ],
+  "web": {
+    "variants": [
+      {
+        "start": "ordinary",
+        "steps": [
+          {
+            "tool": "get_blob_metadata",
+            "arguments": {
+              "blob_id": "00000000-0000-4000-8000-00000000000e",
+              "extra": true
+            },
+            "answer": {
+              "success": false,
+              "error_code": "schema_validation",
+              "error": "Tool 'get_blob_metadata' arguments do not match the declared schema.",
+              "validation_errors": [
+                {
+                  "loc": [],
+                  "msg": "Unexpected value",
+                  "type": "unexpected"
+                }
+              ]
+            }
+          },
+          {
+            "tool": "get_blob_metadata",
+            "arguments": {
+              "blob_id": "00000000-0000-4000-8000-00000000000e"
+            },
+            "answer": {
+              "success": true,
+              "validation": {
+                "is_valid": true,
+                "errors": [],
+                "warnings": [
+                  {
+                    "component": "node:code_themes",
+                    "message": "LLM node 'code_themes' has no authorized prompt-injection shield in front of it — whoever wrote the text, even in an upload, could steer the model, but you can go on.",
+                    "severity": "medium"
+                  }
+                ],
+                "suggestions": [
+                  {
+                    "component": "pipeline",
+                    "message": "Consider adding error routing to a retention output — failed rows are currently discarded rather than kept for review.",
+                    "severity": "low"
+                  }
+                ],
+                "semantic_contracts": [],
+                "graph_repair_suggestions": []
+              },
+              "affected_nodes": [],
+              "version": 1,
+              "data": {
+                "id": "00000000-0000-4000-8000-00000000000e",
+                "filename": "log.jsonl",
+                "mime_type": "application/jsonl",
+                "size_bytes": 39,
+                "content_hash": "bfd562e5bd923f22adf4108ee3efeea933fd5cd2f645ed918fb16ed34242a9e2",
+                "status": "ready"
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "blocks": {}
+  }
+}

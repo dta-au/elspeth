@@ -17,7 +17,8 @@ from elspeth.engine.executors import GateExecutor
 from elspeth.plugins.transforms.llm.provider import FinishReason, LLMQueryResult
 from elspeth.plugins.transforms.value_transform import ValueTransform, ValueTransformConfig
 from elspeth.testing import make_contract, make_pipeline_row
-from elspeth.web.composer.tools import get_expression_grammar
+from elspeth.web.composer.planner_authoring_aids import planner_expression_grammar
+from elspeth.web.composer.tools import get_expression_grammar, get_tool_definitions
 from tests.fixtures.executors import _make_factory, _make_span_factory, _make_token
 from tests.fixtures.factories import make_context, make_source_context
 from tests.unit.engine.conftest import make_test_step_resolver
@@ -34,6 +35,21 @@ def grammar() -> str:
     text = data["grammar"]
     assert type(text) is str and text
     return text
+
+
+def _covered(grammar: str) -> str:
+    (covered,) = (line.removeprefix("Applies to ") for line in grammar.splitlines() if line.startswith("Applies to "))
+    return covered.removesuffix(".")
+
+
+def test_the_description_names_every_use_that_the_reference_covers(grammar: str) -> None:
+    (description,) = (tool["description"] for tool in get_tool_definitions() if tool["name"] == "get_expression_grammar")
+    assert description.startswith(f"Get the expression syntax reference for {_covered(grammar)}. ")
+
+
+def test_the_built_in_copy_names_every_use_that_the_reference_covers(grammar: str) -> None:
+    guidance = planner_expression_grammar()["guidance"]
+    assert guidance.startswith(f"This is the expression syntax reference for {_covered(grammar)}, verbatim ")
 
 
 _CATEGORY = "row['category'] in ('A', 'B', 'C')"
@@ -85,7 +101,7 @@ def test_examples_and_forbidden_constructs_match_the_language(grammar: str) -> N
 def test_missing_fields_methods_and_conversions(grammar: str) -> None:
     assert "row['field_name']" in grammar and "row.get('field_name')" in grammar
     assert "NO default argument allowed" in grammar
-    assert "Type coercion functions (int, str, float, bool) are NOT available." in grammar
+    assert "int(), str(), float() and bool() are NOT available." in grammar
     assert "row['x'].lower(), .startswith(), .split() and slices are rejected" in grammar
     with pytest.raises(ExpressionEvaluationError) as missing:
         ExpressionParser("row['field_name']").evaluate({})

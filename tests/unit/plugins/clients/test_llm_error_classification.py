@@ -3,14 +3,17 @@
 
 from __future__ import annotations
 
+from functools import partial
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
+import httpx
 import pytest
 
 from elspeth.contracts import CallStatus
 from elspeth.contracts.chat_parts import ChatMessage
+from elspeth.contracts.generation import EXHAUSTED_CREDIT_CODES
 from elspeth.core.landscape.execution_repository import ExecutionRepository
 from elspeth.plugins.infrastructure.clients.llm import (
     AuditedLLMClient,
@@ -22,6 +25,7 @@ from elspeth.plugins.infrastructure.clients.llm import (
     ServerError,
     _classify_llm_error,
 )
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.mock_audit import mock_audit_authority
 
 _RETRYABLE_CLASSES = {"rate_limit", "server", "network"}
@@ -156,6 +160,7 @@ class TestLLMClientExceptionTypes:
     def mock_execution(self) -> Mock:
         """Create a mock ExecutionRepository."""
         execution = Mock(spec=ExecutionRepository)
+        execution.begin_call.side_effect = partial(begin_recording, execution)
         return execution
 
     @pytest.fixture
@@ -359,6 +364,34 @@ class TestLLMClientExceptionTypes:
         assert str(exc_info.value) == "LLM provider request failed"
         assert "401" in str(exc_info.value.__cause__)
 
+    @pytest.mark.parametrize("status_code", [301, 302, 303, 307, 308])
+    def test_configured_address_response_is_a_non_retryable_row_error(
+        self,
+        mock_execution: Mock,
+        mock_openai_client: _OpenAIClientFake,
+        status_code: int,
+    ) -> None:
+        response = httpx.Response(status_code, request=httpx.Request("POST", "https://configured.example/v1"))
+        mock_openai_client.chat.completions.create.side_effect = httpx.HTTPStatusError(
+            "external text", request=response.request, response=response
+        )
+        client = AuditedLLMClient(
+            **mock_audit_authority(),
+            execution=mock_execution,
+            state_id="test-state",
+            run_id="run_abc",
+            telemetry_emit=lambda event: None,
+            underlying_client=mock_openai_client,
+        )
+
+        with pytest.raises(LLMClientError) as caught:
+            client.chat_completion(model="gpt-4", messages=[ChatMessage(role="user", content="test")])
+
+        assert caught.value.retryable is False
+        assert str(caught.value) == (
+            "The service answered with a redirect, and ELSPETH does not follow it. Put the service's final address in the settings."
+        )
+
     def test_audit_trail_records_retryable_flag(
         self,
         mock_execution: Mock,
@@ -413,12 +446,28 @@ class TestAzureSpecificCodes:
         "status_code,message,expected",
         [
             (429, "Capacity unavailable", "rate_limit"),
-            (401, "Credential rejected; reference 503", "client"),
+            (401, "Credential rejected; reference 503", "key_refused"),
+            (402, "Account reference 429", "no_credit"),
             (400, "content_filter", "content_policy"),
         ],
     )
     def test_azure_status_and_filter_codes(self, status_code: int, message: str, expected: str) -> None:
         assert _classify_llm_error(_StatusCodeError(message, status_code)) == expected
+
+    @pytest.mark.parametrize(
+        ("status", "code", "expected"),
+        [
+            *((429, code, "no_credit") for code in sorted(EXHAUSTED_CREDIT_CODES)),
+            (429, "rate_limit_exceeded", "rate_limit"),
+            (429, "slow_down", "rate_limit"),
+            (429, None, "rate_limit"),
+            (403, "credit_balance_exhausted", "client"),
+        ],
+    )
+    def test_only_a_balance_code_identifies_exhausted_credit(self, status: int, code: str | None, expected: str) -> None:
+        error = _StatusCodeError("credit_balance_exhausted", status)
+        error.__dict__["code"] = code
+        assert _classify_llm_error(error) == expected
 
     def test_azure_529_model_overloaded_is_retryable(self) -> None:
         """Azure 529 (model overloaded) should be retryable."""

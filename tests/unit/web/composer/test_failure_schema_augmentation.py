@@ -66,6 +66,7 @@ from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
 from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.session_fences import fenced_operation_context
 from tests.helpers.tool_calls import execute_tool as _strict_execute_tool
+from tests.helpers.web_sources import graph_source, upload_source
 
 from .test_promote_set_source_from_blob import _session_engine_with_user_message
 from .test_set_source_from_blobs import _PNG, _create_ready_blob
@@ -355,16 +356,11 @@ class TestFailureSchemaAugmentationSetPipeline:
         all-optional options revives it, and this test is where its arm goes.
         """
         catalog = _make_catalog_with_schemas(
-            source_schemas={"csv": _csv_schema()},
+            source_schemas={"aws_s3": create_catalog_service().get_schema("source", "aws_s3")},
             sink_schemas={"json": _json_sink_schema()},
         )
         args = {
-            "source": {
-                "plugin": "csv",
-                "on_success": "main",
-                "options": {"path": str(tmp_path / "blobs" / "test-session" / "in.csv"), "schema": {"mode": "observed"}},
-                "on_validation_failure": "discard",
-            },
+            "source": graph_source("main"),
             "nodes": [],
             "edges": [],
             # No ``options`` key at all: the omitted-options branch.
@@ -396,7 +392,7 @@ class TestFailureSchemaAugmentationSetPipeline:
     def test_successful_set_pipeline_omits_plugin_schemas(self, tmp_path: Any) -> None:
         """A successful mutation must NOT carry the optional plugin_schemas field."""
         catalog = _make_catalog_with_schemas(
-            source_schemas={"csv": _csv_schema()},
+            source_schemas={"aws_s3": create_catalog_service().get_schema("source", "aws_s3")},
             transform_schemas={"passthrough": _passthrough_transform_schema()},
             sink_schemas={
                 "csv": PluginSchemaInfo(
@@ -409,15 +405,7 @@ class TestFailureSchemaAugmentationSetPipeline:
             },
         )
         args = {
-            "source": {
-                "plugin": "csv",
-                "on_success": "rows",
-                "options": {
-                    "path": str(tmp_path / "blobs" / "test-session" / "in.csv"),
-                    "schema": {"mode": "observed"},
-                },
-                "on_validation_failure": "discard",
-            },
+            "source": graph_source(),
             "nodes": [
                 {
                     "id": "t1",
@@ -625,7 +613,6 @@ class TestFailureSchemaAugmentationFailsClosed:
                 "plugin": "csv",
                 "on_success": "rows",
                 "options": {
-                    "path": "/data/blobs/test-session/in.csv",
                     "schema": {"mode": "observed"},
                     "encoding": "Invalid options for sink 'json'",
                 },
@@ -653,7 +640,6 @@ class TestFailureSchemaAugmentationFailsClosed:
                 "plugin": "csv",
                 "on_success": "rows",
                 "options": {
-                    "path": "/data/blobs/test-session/in.csv",
                     "schema": {"mode": "observed"},
                     "Invalid options for sink 'json'": 1,
                 },
@@ -707,7 +693,6 @@ class TestFailureSchemaAugmentationFailsClosed:
                 "plugin": "csv",
                 "on_success": "rows",
                 "options": {
-                    "path": "/data/blobs/test-session/in.csv",
                     "schema": {"mode": "observed"},
                     "delimiter": {"secret_ref": "DELIM"},
                 },
@@ -1112,20 +1097,12 @@ class TestFailureSchemaAugmentationPerToolCoverage:
 
     def test_splice_transform_failure_carries_schema(self) -> None:
         catalog = _make_catalog_with_schemas(
-            source_schemas={"csv": _csv_schema()},
+            source_schemas={"aws_s3": create_catalog_service().get_schema("source", "aws_s3")},
             transform_schemas={"passthrough": _passthrough_transform_schema()},
         )
         state = _empty_state()
         for tool_name, arguments in (
-            (
-                "set_source",
-                {
-                    "plugin": "csv",
-                    "on_success": "rows",
-                    "options": {"path": "/data/blobs/test-session/in.csv", "schema": {"mode": "observed"}},
-                    "on_validation_failure": "discard",
-                },
-            ),
+            ("set_source", graph_source()),
             (
                 "upsert_node",
                 {
@@ -1200,39 +1177,57 @@ class TestFailureSchemaAugmentationPerToolCoverage:
         assert "credential_unavailable" in errors_text
         assert "plugin_schemas" not in payload
 
-    def test_patch_source_options_failure_carries_schema(self) -> None:
+    def test_patch_source_options_failure_carries_schema(self, tmp_path: Path) -> None:
         """patch_source_options surfacing Invalid options for source 'csv' must carry the schema inline."""
+        import asyncio
+
         catalog = _make_catalog_with_schemas(
             source_schemas={"csv": _csv_schema()},
         )
 
-        # Stage a valid source via set_source first.
-        set_result = execute_tool(
-            "set_source",
-            {
-                "plugin": "csv",
-                "on_success": "rows",
-                "options": {"path": "/data/blobs/test-session/in.csv", "schema": {"mode": "observed"}},
-                "on_validation_failure": "discard",
-            },
-            _empty_state(),
-            catalog,
-            data_dir="/data",
-        )
+        context, _, (engine, _, session_id) = _blob_bound_context(tmp_path)
+        blob = asyncio.run(upload_source(engine, tmp_path, session_id))
+        with fenced_operation_context(engine, session_id) as operation:
+            set_result = call_declared_tool(
+                "set_source_from_blob",
+                {
+                    "blob_id": str(blob.id),
+                    "on_success": "rows",
+                    "options": {"schema": {"mode": "observed"}},
+                    "on_validation_failure": "discard",
+                },
+                _empty_state(),
+                replace(
+                    context, session_operation_context=operation, session_operation_authority=SQLiteLocalSessionOperationAuthority(engine)
+                ),
+            )
         assert set_result.success is True, set_result.to_dict()
 
-        # patch_source_options that nulls out the required ``path`` field
-        # — _apply_merge_patch drops None-valued keys, so the resulting
-        # options dict loses ``path`` and _prevalidate_source rejects
-        # via the same Invalid options path the augmentation hook
-        # covers. The wrapper model names the key ``patch``.
+        locked = execute_tool(
+            "patch_source_options",
+            {"patch": {"path": None}},
+            set_result.updated_state,
+            catalog,
+            data_dir=str(tmp_path),
+            session_id=session_id,
+            session_engine=engine,
+        )
+        assert not locked.success
+        assert locked.validation.errors[0].error_code == "source_binding_locked"
+        assert locked.updated_state is set_result.updated_state
+
+        # The path belongs to the binding. Remove the required schema instead
+        # to exercise the same merge-patch deletion and CSV schema feedback.
         result = execute_tool(
             "patch_source_options",
             {
-                "patch": {"path": None},
+                "patch": {"schema": None},
             },
             set_result.updated_state,
             catalog,
+            data_dir=str(tmp_path),
+            session_id=session_id,
+            session_engine=engine,
         )
         payload = result.to_dict()
         assert result.success is False, payload

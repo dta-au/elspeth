@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -14,16 +15,19 @@ import pytest
 from sqlalchemy import null, select, text, update
 
 import tests.integration.pipeline.test_composer_runtime_agreement as agreement
-from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind
+from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind, InterpretationSurfaceOrigin
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import run_prompt_inputs_table
 from elspeth.web.blobs import prompt_text_routes
 from elspeth.web.blobs.service import content_hash
+from elspeth.web.composer.interpretation_surfacing import surface_pending_interpretation_reviews_for_state
 from elspeth.web.composer.tools._common import _options_with_default_model_choice_review, _options_with_default_prompt_template_review
 from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.execution.service import ExecutionServiceImpl, _run_prompt_input_evidence
 from elspeth.web.interpretation_state import (
+    PROMPT_SHIELD_USER_TERM,
     InterpretationReviewPending,
     materialize_state_for_execution,
     prompt_review_anchor_hash_from_options,
@@ -39,9 +43,12 @@ from elspeth.web.sessions.models import (
 )
 from elspeth.web.sessions.prompt_file_approval import (
     PromptApprovalTrigger,
+    PromptFileApprovalRequest,
     PromptFileApprovalStale,
     _blob_record,
+    _current_node_options,
     _read_custody_bytes,
+    _require_file_only_review,
     assert_latest_prompt_file_approvals_attest_surface,
 )
 from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale
@@ -76,7 +83,9 @@ def _bound(
         nodes.append({**node, "id": "second", "options": {"system_prompt": marker}})
     data = CompositionStateData(
         nodes=nodes,
-        sources={"source": {"options": {"blob_ref": blob_id}}} if mixed else None,
+        sources={"source": {"plugin": "csv", "on_success": "rows", "on_validation_failure": "discard", "options": {"blob_ref": blob_id}}}
+        if mixed
+        else None,
         metadata_={"name": "Draft", "description": ""},
         is_valid=True,
     )
@@ -97,6 +106,41 @@ def _save(
         f"/api/sessions/{session_id}/blobs/{blob_id}/prompt-text",
         json={"content": content, "expected_sha256": expected, "node_id": node_id, "field_path": field_path},
     )
+
+
+def test_prompt_approval_reads_the_whole_admitted_checkpoint(tmp_path: Path) -> None:
+    _, service, _, session_id, blob, _, _ = _live_prompt_setup(tmp_path)
+    request = PromptFileApprovalRequest(
+        UUID(session_id), "first", "prompt_template", UUID(blob["id"]), blob["content_hash"], "alice", PromptApprovalTrigger.EDITOR_SAVE
+    )
+    with service._engine.begin() as conn:
+        assert _current_node_options(conn, request)["prompt_template"]["blob_ref"] == blob["id"]
+        conn.execute(update(composition_states_table).where(composition_states_table.c.session_id == session_id).values(metadata_=null()))
+        with pytest.raises(AuditIntegrityError, match="cannot be restored"):
+            _current_node_options(conn, request)
+
+
+@pytest.mark.parametrize(("field", "value"), [("id", "another"), ("plugin", "passthrough")])
+def test_prompt_snapshot_needs_its_original_llm_node(tmp_path: Path, field: str, value: str) -> None:
+    _, service, _, session_id, _, _, events = _live_prompt_setup(tmp_path, two_nodes=True)
+    event_id = events["first"]
+    assert asyncio.run(service.get_prompt_review_snapshot(UUID(session_id), event_id)) is not None
+    with service._engine.begin() as conn:
+        anchor = conn.scalar(
+            select(interpretation_events_table.c.composition_state_id).where(interpretation_events_table.c.id == str(event_id))
+        )
+        table = composition_states_table
+        nodes = unwrap_state_column(conn.scalar(select(table.c.nodes).where(table.c.id == anchor)))
+        next(node for node in nodes if node["id"] == "first")[field] = value
+        conn.execute(update(table).where(table.c.id == anchor).values(nodes=envelope_state_column(nodes)))
+    with pytest.raises(AuditIntegrityError, match="no matching LLM node"):
+        asyncio.run(service.get_prompt_review_snapshot(UUID(session_id), event_id))
+
+
+def test_file_only_review_rejects_incomplete_requirement() -> None:
+    options = {"interpretation_requirements": [{"kind": "vague_term", "status": "resolved"}]}
+    with pytest.raises(KeyError, match="id"):
+        _require_file_only_review(options, "prompt_template", "text")
 
 
 def test_owner_save_records_its_binding_inside_metadata_transaction(tmp_path) -> None:
@@ -126,7 +170,7 @@ def test_owner_save_records_its_binding_inside_metadata_transaction(tmp_path) ->
 
 @pytest.mark.parametrize("damage", ["malformed_source", "null_metadata", "null_metadata_unchanged"])
 def test_prompt_save_refuses_to_publish_an_unreadable_checkpoint(tmp_path: Path, damage: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A byte-identical save copies no graph. Changing bytes requires a readable checkpoint."""
+    """Even a byte-identical save first reads the checkpoint that owns the binding."""
     client, service, blob_service, session_id, blob, _second, _events = _live_prompt_setup(tmp_path, production_handlers=True)
     before_bytes = client.get(f"/api/sessions/{session_id}/blobs/{blob['id']}/content").content
     head = asyncio.run(service.get_current_state(UUID(session_id)))
@@ -134,20 +178,15 @@ def test_prompt_save_refuses_to_publish_an_unreadable_checkpoint(tmp_path: Path,
     damaged = {"sources": envelope_state_column({"primary": {"plugin": "csv"}})} if damage == "malformed_source" else {"metadata_": null()}
     with blob_service._engine.begin() as conn:
         conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(head.id)).values(**damaged))
-    before = _save_side_effects(service, blob_service, session_id, blob["id"])
+    before = _save_side_effects(service, blob_service, session_id, blob["id"], damaged=True)
     copy_check = Mock(wraps=prompt_text_routes.require_copyable_state)
     monkeypatch.setattr(prompt_text_routes, "require_copyable_state", copy_check)
-    if damage == "null_metadata_unchanged":
-        response = _save(client, session_id, blob["id"], before_bytes.decode("utf-8"), blob["content_hash"])
-        assert response.status_code == 200, response.text
-        assert response.json() == {"changed": False, "content_sha256": blob["content_hash"]}
-        copy_check.assert_not_called()
-    else:
-        response = _save(client, session_id, blob["id"], "after\n", blob["content_hash"])
-        assert response.status_code == 500, response.text
-        assert_checkpoint_integrity_body(response.json())
-        copy_check.assert_called_once()
-    assert _save_side_effects(service, blob_service, session_id, blob["id"]) == before
+    content = before_bytes.decode("utf-8") if damage == "null_metadata_unchanged" else "after\n"
+    response = _save(client, session_id, blob["id"], content, blob["content_hash"])
+    assert response.status_code == 500, response.text
+    assert_checkpoint_integrity_body(response.json())
+    copy_check.assert_not_called()
+    assert _save_side_effects(service, blob_service, session_id, blob["id"], damaged=True) == before
     assert client.get(f"/api/sessions/{session_id}/blobs/{blob['id']}/content").content == before_bytes
 
 
@@ -296,6 +335,41 @@ def test_mixed_use_and_binary_refuse(tmp_path) -> None:
         assert conn.execute(select(prompt_file_approvals_table)).all() == []
 
 
+@pytest.mark.parametrize("scope", ["session", "identity", "container"])
+def test_prompt_save_counts_only_the_growth_against_free_storage(tmp_path: Path, scope: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from elspeth.web.coordination.approval_lifecycle_authority import RepositoryApprovalLifecycleAuthority
+    from elspeth.web.coordination.identity_authority import RepositoryIdentityAuthority
+    from elspeth.web.coordination.quota_policy_authority import RepositoryQuotaPolicyAuthority
+    from tests.unit.web.coordination.test_identity_authority import _actor, _bootstrap
+
+    client, service, _, sid, blob, _, _ = _live_prompt_setup(tmp_path)
+    policies = RepositoryQuotaPolicyAuthority(service._engine)
+    recorded = []
+    monkeypatch.setattr(service.session_operation_authority, "_quota_exceeded_recorder", recorded.append)
+    if scope == "session":
+        settings = client.app.state.settings
+        client.app.state.settings = settings.model_copy(update={"max_blob_storage_per_session_bytes": 14})
+    elif scope == "container":
+        policies.ensure_container_token_policy(tokens_per_day=None, storage_bytes=14, record=recorded.append)
+    else:
+        admin = _bootstrap(RepositoryIdentityAuthority(service._engine, lifecycle_effect=RepositoryApprovalLifecycleAuthority().apply))
+        policies.set_identity_policy(
+            actor=_actor(admin.record.identity_id),
+            identity_id="alice",
+            dimension="storage",
+            value=14,
+            default_tokens_per_day=1000,
+            default_storage_bytes=None,
+            record=recorded.append,
+        )
+    response = _save(client, sid, blob["id"], "é" * 8, blob["content_hash"])
+    print(response.status_code, response.text)
+    assert response.status_code == 413
+    detail = response.json()["detail"]
+    assert (detail["scope"], detail["limit"], detail["usage"], detail["needed"]) == (scope, "14", "12", "4")
+    assert _save(client, sid, blob["id"], "é" * 7, blob["content_hash"]).status_code == 200
+
+
 def test_oversized_text_refuses_without_approval(tmp_path) -> None:
     app, service, _ = _make_app(tmp_path)
     client = SyncASGITestClient(app)
@@ -305,6 +379,7 @@ def test_oversized_text_refuses_without_approval(tmp_path) -> None:
     response = _save(client, session_id, blob["id"], "x" * (256 * 1024 + 1), blob["content_hash"])
     assert response.status_code == 413
     assert response.json()["detail"]["error_code"] == "prompt_file_too_large"
+    assert response.json()["detail"]["message"] == "262,145 bytes. Use 256 KiB or less."
     assert client.get(f"/api/sessions/{session_id}/blobs/{blob['id']}/content").content == b"before"
     with service._engine.connect() as conn:
         assert conn.execute(select(prompt_file_approvals_table)).all() == []
@@ -329,7 +404,7 @@ def test_save_with_a_credential_is_refused_and_writes_nothing(tmp_path) -> None:
     session_id = _create_session(client)
     blob = _upload_blob(client, session_id, b"before", "prompt.txt", "text/plain")
     _bound(client, session_id, blob["id"], blob["content_hash"], service)
-    candidate = "sk-" + "e" * 24
+    candidate = "sk-" + "e" * 20 + "T3Bl" + "bkFJ" + "E" * 20
     _save_refused_for_credential(
         client, session_id, blob["id"], f"Summarise {{{{ row.text }}}} using {candidate}.", blob["content_hash"], candidate
     )
@@ -353,7 +428,7 @@ def test_a_largest_allowed_prompt_file_is_scanned_to_its_last_byte(tmp_path) -> 
         is_valid=True,
     )
     asyncio.run(service.save_composition_state(UUID(session_id), data, provenance="session_seed"))
-    candidate = "sk-" + "l" * 24
+    candidate = "sk-" + "l" * 20 + "T3Bl" + "bkFJ" + "L" * 20
     content = "x " * ((256 * 1024 - len(candidate)) // 2) + candidate
     assert len(content.encode("utf-8")) <= 256 * 1024
     _save_refused_for_credential(client, session_id, blob["id"], content, blob["content_hash"], candidate, field_path="system_prompt")
@@ -561,6 +636,36 @@ def _approve_card(service: Any, blob_service: Any, session_id: str, event_id: UU
     assert resolved.choice is InterpretationChoice.ACCEPTED_AS_DRAFTED
 
 
+async def _surface_missing_cards(service: Any, session_id: str, operation: Any) -> None:
+    record = await service.get_current_state(UUID(session_id))
+    assert record is not None
+    await surface_pending_interpretation_reviews_for_state(
+        state_from_record(record),
+        sessions_service=service,
+        session_id=session_id,
+        current_state_id=str(record.id),
+        surface_origin=InterpretationSurfaceOrigin.COMPOSER_LLM,
+        model_identifier="test-model",
+        model_version="test-model",
+        provider="test-provider",
+        composer_skill_hash="a" * 64,
+        only_missing_evidence=True,
+        session_operation_context=operation,
+    )
+
+
+def _approve_shield_card(service: Any, blob_service: Any, session_id: str) -> None:
+    _, pending = _review_state(service, session_id)
+    assert isinstance(pending, InterpretationReviewPending)
+    expected = ("first", PROMPT_SHIELD_USER_TERM, InterpretationKind.PIPELINE_DECISION)
+    assert [(site.component_id, site.user_term, site.kind) for site in pending.sites] == [expected]
+    with fenced_operation_context(blob_service._engine, session_id) as operation:
+        asyncio.run(_surface_missing_cards(service, session_id, operation))
+    [card] = asyncio.run(service.list_interpretation_events(UUID(session_id), status="pending"))
+    assert (card.affected_node_id, card.user_term, card.kind) == expected
+    _approve_card(service, blob_service, session_id, card.id, prompt_card=False)
+
+
 @pytest.mark.parametrize("field_path", ["prompt_template", "queries.q.template", "queries.0.template"])
 def test_multiple_prompt_files_allow_successive_audited_human_edits(tmp_path: Path, field_path: str) -> None:
     client, service, blob_service, session_id, first, _second, events = _live_prompt_setup(
@@ -712,6 +817,7 @@ def test_save_admits_then_agent_edit_requires_review(tmp_path: Path) -> None:
         _admit(service, blob_service, session_id)
     assert refusal.value.error_code == "prompt_file_review_stale"
     _approve_card(service, blob_service, session_id, new_event.id)
+    _approve_shield_card(service, blob_service, session_id)
     assert [snapshot.node_id for snapshot in _admit(service, blob_service, session_id)] == ["first"]
 
 
@@ -769,6 +875,7 @@ def test_agent_patch_of_unrelated_option_keeps_approved_file_prompt_admitted(tmp
     node = next(node for node in updated.nodes if node.id == "first")
     assert node.options["temperature"] == 0.3
     assert _review_state(service, session_id)[0]["first"] == "resolved"
+    _approve_shield_card(service, blob_service, session_id)
     assert [snapshot.node_id for snapshot in _admit(service, blob_service, session_id)] == ["first"]
 
 
@@ -885,7 +992,10 @@ def test_approved_unbound_blob_can_be_deleted_with_evidence_retained(tmp_path: P
             session_operation_context=operation,
             session_operation_authority=service.session_operation_authority,
         )
-        assert deleted.success, deleted.to_dict()
+        assert not deleted.success
+        assert "Only the user can delete it, on the page." in deleted.validation.errors[0].message
+    response = client.delete(f"/api/sessions/{session_id}/blobs/{first['id']}")
+    assert response.status_code == 204, response.text
     with blob_service._engine.connect() as conn:
         assert conn.execute(select(blobs_table.c.id).where(blobs_table.c.id == first["id"])).one_or_none() is None
         rows = conn.execute(select(prompt_file_approvals_table).where(prompt_file_approvals_table.c.blob_id == first["id"])).all()
@@ -1380,13 +1490,23 @@ def _save_editor_state(service: Any, blob_service: Any, session_id: str, data: d
         )
 
 
-def _save_side_effects(service: Any, blob_service: Any, session_id: str, blob_id: str) -> tuple[Any, ...]:
+def _save_side_effects(service: Any, blob_service: Any, session_id: str, blob_id: str, *, damaged: bool = False) -> tuple[Any, ...]:
     """Everything a refused save must leave untouched: head, approvals, blob metadata, card choices."""
-    head = asyncio.run(service.get_current_state(UUID(session_id)))
-    assert head is not None
     with blob_service._engine.connect() as conn:
+        if damaged:
+            # Read the actual persisted row, including the unreadable column.
+            version = conn.execute(
+                select(composition_states_table)
+                .where(composition_states_table.c.session_id == session_id)
+                .order_by(composition_states_table.c.version.desc())
+                .limit(1)
+            ).one()
+        else:
+            head = asyncio.run(service.get_current_state(UUID(session_id)))
+            assert head is not None
+            version = (head.id, head.version)
         return (
-            (head.id, head.version),
+            version,
             conn.execute(select(prompt_file_approvals_table).order_by(prompt_file_approvals_table.c.id)).all(),
             conn.execute(select(blobs_table.c.content_hash, blobs_table.c.size_bytes).where(blobs_table.c.id == blob_id)).one(),
             conn.execute(
@@ -1432,6 +1552,7 @@ def test_agent_edit_of_inline_query_beside_inherited_file_reopens_card(tmp_path:
 
     # Approving the card, which showed b's new text, admits exactly that text.
     _approve_card(service, blob_service, session_id, reopened)
+    _approve_shield_card(service, blob_service, session_id)
     admitted = _admit(service, blob_service, session_id)
     assert [snapshot.node_id for snapshot in admitted] == ["first"]
     assert _query_b(admitted[0].authored_surface, queries_form)["template"] == _QUERY_B_AGENT
@@ -1497,6 +1618,9 @@ def test_latest_prompt_file_approvals_attest_surface(tmp_path: Path, queries_for
     assert drifted_head is not None
     with pytest.raises(PromptFileApprovalStale):
         check(drifted_head)
+    drifted["nodes"][0]["options"]["interpretation_requirements"] = [{"kind": "llm_prompt_template", "status": "pending"}]
+    with pytest.raises(KeyError, match="id"):
+        check(replace(drifted_head, nodes=drifted["nodes"]))
 
 
 # --- C3: a resolved vague-term slot beside a file-backed system prompt ---
@@ -1545,11 +1669,13 @@ def _vague_beside_file_setup(tmp_path: Path, *, file_backed: bool = True) -> tup
     options["interpretation_requirements"] = [
         {
             "id": _VAGUE_TERM,
+            "kind": "vague_term",
             "user_term": _VAGUE_TERM,
             "status": "pending",
             "draft": _VAGUE_DRAFT,
             "event_id": None,
             "accepted_value": None,
+            "accepted_artifact_hash": None,
             "resolved_prompt_template_hash": None,
         }
     ]
@@ -1781,9 +1907,6 @@ def test_fork_of_approved_file_prompt_reopens_review_in_child_only(tmp_path: Pat
     repair surfacer (the validate route's pass) turns into a card the child's
     owner can approve; the parent's approval stays exactly as it was.
     """
-    from elspeth.contracts.composer_interpretation import InterpretationSurfaceOrigin
-    from elspeth.web.composer.interpretation_surfacing import surface_pending_interpretation_reviews_for_state
-
     client, service, blob_service, session_id, first, _second, events = _live_prompt_setup(tmp_path)
     _approve_card(service, blob_service, session_id, events["first"])
     assert [snapshot.node_id for snapshot in _admit(service, blob_service, session_id)] == ["first"]

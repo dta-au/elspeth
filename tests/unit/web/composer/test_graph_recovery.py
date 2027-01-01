@@ -1,12 +1,16 @@
 """Editable recovery eligibility is independent of execution readiness."""
 
+import json
 from dataclasses import replace
+from types import MappingProxyType
 from typing import Any
 from unittest.mock import patch
 from uuid import UUID
 
 import pytest
+from pydantic import ValidationError
 
+from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.graph_recovery import (
     _NODE_SHAPE,
     GraphRecoveryIntent,
@@ -185,6 +189,44 @@ def test_canonical_shapes_round_trip_without_changing_checkpoint() -> None:
     restored = CompositionState.from_dict(before)
     assert restored.to_dict() == before
     assert qualify_editable_checkpoint(restored).eligible
+
+
+@pytest.mark.parametrize(
+    ("trigger", "accepted"),
+    [
+        ({"count": "invalid"}, True),
+        (MappingProxyType({"count": "invalid"}), True),
+        ({"count": True, "extra": [None, 1]}, True),
+        (None, True),
+        ([], False),
+        ("text", False),
+        (1, False),
+    ],
+)
+def test_node_shape_preserves_unparsed_trigger_mappings_and_null(trigger: object, accepted: bool) -> None:
+    payload = {
+        "id": "batch",
+        "node_type": "aggregation",
+        "plugin": "batch_stats",
+        "input": "raw",
+        "on_success": "out",
+        "on_error": "discard",
+        "options": {},
+        "condition": None,
+        "routes": None,
+        "fork_to": None,
+        "branches": None,
+        "policy": None,
+        "merge": None,
+        "trigger": trigger,
+    }
+    if accepted:
+        stored = _NODE_SHAPE.validate_python(payload).trigger
+        assert json.dumps(deep_thaw(stored)) == json.dumps(deep_thaw(trigger))
+    else:
+        with pytest.raises(ValidationError) as exc:
+            _NODE_SHAPE.validate_python(payload)
+        assert [(error["loc"], error["type"]) for error in exc.value.errors()] == [(("trigger",), "dict_type")]
 
 
 def test_checkpoint_supplies_only_constructor_arguments_missing_from_storage() -> None:

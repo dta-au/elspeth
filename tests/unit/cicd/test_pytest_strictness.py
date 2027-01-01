@@ -20,14 +20,13 @@ import sys
 from pathlib import Path
 
 import pytest
+from tests.helpers.child_environment import child_environment
 
 ROOT = Path(__file__).resolve().parents[3]
 
 
 def _run_pytest_under_repository_configuration(tmp_path: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
-    # PYTEST_ADDOPTS is dropped so the child sees only the repository's
-    # configuration, not whatever the calling shell adds.
-    environment = {name: value for name, value in os.environ.items() if name != "PYTEST_ADDOPTS"}
+    environment = child_environment()
     # The child can explicitly load tests.conftest from its temporary cwd.
     environment["PYTHONPATH"] = os.pathsep.join([str(ROOT / "src"), str(ROOT / "elspeth-lints/src"), str(ROOT)])
     return subprocess.run(
@@ -56,6 +55,33 @@ def _run_pytest_under_repository_configuration(tmp_path: Path, *arguments: str) 
 def test_effective_configuration_is_strict(pytestconfig: pytest.Config) -> None:
     assert pytestconfig.getini("strict_markers") is True
     assert pytestconfig.getini("strict_config") is True
+
+
+def test_child_keeps_coverage_and_worktree_paths_but_owns_runner_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    controls = {
+        "PYTEST_ADDOPTS": "-m live_provider -p no:dotenv -n 2",
+        "PYTEST_PLUGINS": "parent_plugin",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+        "PYTEST_XDIST_WORKER": "gw3",
+        "PYTEST_XDIST_WORKER_COUNT": "4",
+        "PYTEST_XDIST_TESTRUNUID": "parent",
+        "PYTEST_XDIST_AUTO_NUM_WORKERS": "4",
+        "PYTEST_WORKERS": "4",
+        "XDIST_TESTRUNUID": "parent",
+        "RUFF_OUTPUT_FORMAT": "json",
+    }
+    roots = os.pathsep.join([str(ROOT / "src"), str(ROOT / "elspeth-lints/src")])
+    for name, value in controls.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("PYTHONPATH", roots)
+    monkeypatch.setenv("COVERAGE_FILE", "coverage-data")
+
+    env = child_environment()
+    assert controls.keys().isdisjoint(env)
+    assert env["PYTHONPATH"] == roots
+    assert env["COVERAGE_FILE"] == "coverage-data"
+    assert child_environment(PYTEST_PLUGINS="xdist.plugin")["PYTEST_PLUGINS"] == "xdist.plugin"
+    assert all(os.environ[name] == value for name, value in controls.items())
 
 
 def test_unregistered_marker_fails_collection_under_the_repository_configuration(tmp_path: Path) -> None:

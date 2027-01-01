@@ -1,16 +1,48 @@
 """Positive and refusal controls for the restricted PG16 syntax boundary."""
 
+import json
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 
+import pg_query
 import pytest
-from sqlalchemy import text
-from sqlalchemy.dialects.postgresql import psycopg, psycopg2
+from sqlalchemy import Column, MetaData, Table, text
+from sqlalchemy.dialects.postgresql import JSONB, psycopg, psycopg2
+from sqlalchemy.schema import CreateTable
 
+from elspeth.core.landscape.schema import metadata
 from elspeth.mcp import sql_policy
 from elspeth.mcp.sql_policy import SQLPolicyError, admit_postgres_sql, admit_stored_expression
 
 TABLES = frozenset({"runs", "nodes"})
+
+
+def _postgres_column_types(table: Table) -> set[str]:
+    ddl = str(CreateTable(table).compile(dialect=psycopg.dialect()))
+    (statement,) = json.loads(pg_query.query_parse_json(ddl))["stmts"]
+    elements = statement["stmt"]["CreateStmt"]["tableElts"]
+    columns = [entry["ColumnDef"] for entry in elements if "ColumnDef" in entry]
+    assert [column["colname"] for column in columns] == list(table.c.keys())
+    # SERIAL declarations create integer columns with a sequence default.
+    serial = {"serial": "int4", "bigserial": "int8", "smallserial": "int2"}
+    types = set()
+    for column in columns:
+        declared = column["typeName"]
+        assert "arrayBounds" not in declared
+        name = sql_policy._qualified(declared["names"])
+        types.add(serial.get(name, name))
+    return types
+
+
+def test_landscape_postgres_columns_fit_the_scalar_policy() -> None:
+    assert metadata.tables
+    for table in metadata.tables.values():
+        assert _postgres_column_types(table) <= sql_policy.SCALAR_TYPES, table.name
+
+
+def test_postgres_column_inventory_detects_an_unsupported_type() -> None:
+    table = Table("unsupported", MetaData(), Column("data", JSONB))
+    assert _postgres_column_types(table) - sql_policy.SCALAR_TYPES == {"jsonb"}
 
 
 @pytest.mark.parametrize(

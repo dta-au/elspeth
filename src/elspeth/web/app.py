@@ -153,14 +153,14 @@ from elspeth.web.execution.validation import validate_pipeline
 from elspeth.web.execution.websocket_ticket import WebSocketTicketStore
 from elspeth.web.execution_lease_cleanup import ExecutionLeaseReleaseRegistry
 from elspeth.web.external_state_startup import _CONNECT_TIMEOUT_SECONDS
-from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
+from elspeth.web.interpretation_state import InconsistentSessionDataError
 from elspeth.web.key_derivation import (
     derive_binding_generation_key,
     derive_rate_limit_key,
     derive_session_token_key,
     derive_user_secret_master_key,
 )
-from elspeth.web.landscape_access import open_landscape_db
+from elspeth.web.landscape_access import open_landscape_db, web_secret_access_recorder
 from elspeth.web.middleware.instance_identity import InstanceIdentityMiddleware
 from elspeth.web.middleware.rate_limit import ComposerRateLimiter, SharedRateLimiter
 from elspeth.web.middleware.request_id import RequestIdMiddleware
@@ -221,6 +221,7 @@ from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.skill_markdown_history import RepositorySkillMarkdownHistoryAuthority
 from elspeth.web.sessions.telemetry import _SessionsTelemetry, build_sessions_telemetry
+from elspeth.web.sessions.transcript_reads import UnreadableAssistantCalls
 from elspeth.web.shareable_reviews.routes import create_shareable_reviews_router
 from elspeth.web.shareable_reviews.service import ShareableReviewService
 from elspeth.web.shareable_reviews.signer import ShareTokenSigner
@@ -1029,6 +1030,7 @@ async def _service_lifespan(app: FastAPI) -> AsyncIterator[None]:
             app, run_sync_in_worker(_open_share_grants, settings, state_mode, share_owners), name="share-grants-startup"
         )
         app.state.share_grants = share_grants
+        app.state.secret_landscape_db = share_grants.db
 
         # Join the deployment only after the startup sweeps have settled: from
         # here on peers see this process as a live owner. A registration failure
@@ -1047,6 +1049,7 @@ async def _service_lifespan(app: FastAPI) -> AsyncIterator[None]:
             broadcaster=broadcaster,
             settings=settings,
             session_service=session_service,
+            session_engine=app.state.session_engine,
             yaml_generator=yaml_generator_module,
             telemetry=app.state.sessions_telemetry,
             blob_service=app.state.blob_service,
@@ -1384,6 +1387,7 @@ async def _service_lifespan(app: FastAPI) -> AsyncIterator[None]:
 
         await observe_shutdown(shutdown_async_workers)
         try:
+            app.state.secret_landscape_db = None
             share_owners.close()
         except BaseException as failure:
             shutdown_failures.append(failure)
@@ -2011,6 +2015,8 @@ def _create_app(
         detail = (
             DAMAGED_RUN_DETAIL
             if isinstance(exc, DamagedRunRecordError)
+            else "A saved reply is damaged. Fork from an earlier user message before that reply, or start a new session."
+            if type(exc) is UnreadableAssistantCalls
             else "ELSPETH stopped before replying because it could not verify this session's audit trail."
         )
         _handler_slog.error(
@@ -2182,6 +2188,8 @@ def _create_app(
             "WWW-Authenticate",
             "X-Content-SHA256",
             "X-Elspeth-End-Review-Rows-Omitted",
+            "X-Elspeth-Tool-Results-Unavailable",
+            "X-Elspeth-Proposals-Unavailable",
             "X-Elspeth-Instance",
             "X-ELSPETH-Plugin-Snapshot",
             "X-Preview-Limit",
@@ -2456,7 +2464,16 @@ def _create_app(
         server_secret_store,
         user_secrets_enabled=settings.user_secrets_enabled,
     )
-    app.state.scoped_secret_resolver = ScopedSecretResolver(app.state.secret_service, settings.auth_provider)
+    app.state.secret_landscape_db = None
+    app.state.scoped_secret_resolver = ScopedSecretResolver(
+        app.state.secret_service,
+        settings.auth_provider,
+        secret_recorder_factory=lambda occurrence_kind, run_id: web_secret_access_recorder(
+            app.state.secret_landscape_db,
+            occurrence_kind,
+            run_id=run_id,
+        ),
+    )
     from elspeth.web.plugin_policy.availability import RequestPluginSnapshotFactory
 
     app.state.plugin_snapshot_factory = RequestPluginSnapshotFactory(
@@ -3048,8 +3065,8 @@ def _create_app(
             return await handle_http_exception(request, selected)
         return JSONResponse(status_code=projected.http_status, content=projected.body)
 
-    @app.exception_handler(EarlierReleaseStoredDataError)
-    async def handle_earlier_release_stored_data(request: Request, exc: EarlierReleaseStoredDataError) -> Response:
+    @app.exception_handler(InconsistentSessionDataError)
+    async def handle_inconsistent_session_data(request: Request, exc: InconsistentSessionDataError) -> Response:
         return await handle_http_exception(request, HTTPException(status_code=409, detail=exc.http_detail()))
 
     @app.get("/api/health")
@@ -3125,6 +3142,7 @@ def _create_app(
         tutorial_profile_row = next(row for row in plugin_policy_readiness.rows if row.id == "tutorial_profile")
         return {
             "composer_available": composer.available,
+            "max_upload_bytes": settings.max_upload_bytes,
             "composer_model": composer.model,
             # The advisor model that gates completion, beside the planner
             # model above and with the same (unauthenticated) disclosure

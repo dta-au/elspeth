@@ -17,11 +17,14 @@ from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import RunMode, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
 from elspeth.contracts.plugin_context import PluginContext
+from elspeth.contracts.row_data import RowDataResult, RowDataState
+from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import FieldContract, SchemaContract
 from elspeth.core.canonical import stable_hash
 from elspeth.core.checkpoint.serialization import checkpoint_dumps
 from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
 from elspeth.engine.orchestrator.source_replay import prepare_audited_sources, prepare_verified_sources
+from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from tests.unit.engine.orchestrator.test_source_replay import _failed_source_state, _source_audit
 
 
@@ -189,6 +192,24 @@ def _quarantine_audit(*, original: object = "bad") -> tuple[MagicMock, SimpleNam
         )
     ]
     return factory, source, row
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [{"value": 7, "note": "changed"}, {"value": 8, "note": "kept"}, {"value": 7}, {"value": 7, "note": "kept", "added": None}],
+    ids=["changed extra", "changed declared", "missing", "added"],
+)
+def test_a_changed_row_of_a_flexible_source_is_refused(stored: dict[str, object]) -> None:
+    original = {"value": 7, "note": "kept"}
+    factory, source, _row = _source_audit(payload=original)
+    record = factory.run_lifecycle.get_run_source_lifecycle_records.return_value["source-old"]
+    flexible = create_schema_from_config(SchemaConfig.from_dict({"mode": "flexible", "fields": ["value: int"]}), "Flexible")
+    record.source_schema_json = json.dumps(flexible.model_json_schema())
+    assert prepare_audited_sources(factory, "previous-run", {"primary": source})["primary"].rows[0].row == original
+
+    factory.query.get_row_data.return_value = RowDataResult(state=RowDataState.AVAILABLE, data=stored)
+    with pytest.raises(AuditIntegrityError, match="restored payload hash mismatch"):
+        prepare_audited_sources(factory, "previous-run", {"primary": source})
 
 
 def test_replay_classifies_schema_failure_without_rendering_row_payload() -> None:

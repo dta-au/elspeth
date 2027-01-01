@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from dataclasses import replace
 from hashlib import sha256
@@ -20,7 +21,8 @@ from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.schemas import PluginSummary
 from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.tools import ToolContext, _apply_merge_patch, _credential_wiring_contract_failure
-from elspeth.web.composer.tools.sources import _options_with_source_blob_review
+from elspeth.web.composer.tools._common import _validate_source_path
+from elspeth.web.composer.tools.sources import _options_with_source_blob_review, _planner_guarantee_stamp_error
 from elspeth.web.config import WebSettings
 from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.dependencies import create_catalog_service
@@ -28,6 +30,7 @@ from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, PR
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
 from tests.helpers.composer_tool_calls import call_declared_tool
+from tests.helpers.web_sources import graph_source, upload_source
 from tests.unit.web.composer import test_set_source_from_blobs as plural_blob_tests
 from tests.unit.web.composer.test_set_source_from_blobs import _create_ready_blob
 from tests.unit.web.composer.test_tools import (
@@ -39,6 +42,7 @@ from tests.unit.web.composer.test_tools import (
     _assert_credential_material_refusal,
     _aws_s3_output_state,
     _aws_s3_source_state,
+    _blob_operation,
     _default_source,
     _empty_state,
     _llm_options_with_api_key,
@@ -790,6 +794,45 @@ class TestAwsS3SourceComposerPolicy:
         assert [(output.name, output.plugin) for output in result.updated_state.outputs] == [("archive", "aws_s3")]
 
 
+@pytest.mark.parametrize(
+    ("case", "supplied", "stored", "llm_authored", "inherit_missing_shape", "refused"),
+    [
+        ("replacement", {"schema": {"guaranteed_fields": ["a"]}}, {"schema": {"fields": ["a: str"]}}, False, False, True),
+        ("merge_patch", {"schema": {"guaranteed_fields": ["a"]}}, {"schema": {"fields": ["a: str"]}}, False, True, False),
+        ("explicit_fields", {"schema": {"fields": ["a: str"], "guaranteed_fields": ["a"]}}, None, False, False, False),
+        ("fixed_mode", {"schema": {"mode": "fixed", "guaranteed_fields": ["a"]}}, None, False, False, False),
+        ("structural_columns", {"columns": ["a"], "schema": {"guaranteed_fields": ["a"]}}, None, False, False, False),
+        ("hash_bound", {"schema": {"guaranteed_fields": ["a"]}}, None, True, False, False),
+        ("exact_stamp", {"schema": {"guaranteed_fields": ["a"]}}, {"schema": {"guaranteed_fields": ["a"]}}, False, False, False),
+        (
+            "model_authored_contract_is_not_an_echo",
+            {"schema": {"mode": "observed", "guaranteed_fields": ["a"]}},
+            {"schema": {"mode": "flexible", "fields": ["a: str"], "guaranteed_fields": ["a"]}},
+            False,
+            False,
+            True,
+        ),
+    ],
+)
+def test_every_guarantee_stamp_admission_condition_is_explicit(
+    case: str,
+    supplied: dict[str, Any],
+    stored: dict[str, Any] | None,
+    llm_authored: bool,
+    inherit_missing_shape: bool,
+    refused: bool,
+) -> None:
+    error = _planner_guarantee_stamp_error(
+        supplied,
+        stored_options=stored,
+        llm_authored=llm_authored,
+        tool_name=case,
+        inherit_missing_shape=inherit_missing_shape,
+    )
+
+    assert (error is not None) is refused
+
+
 class TestSetSource:
     def test_sets_source(self) -> None:
         state = _empty_state()
@@ -810,6 +853,56 @@ class TestSetSource:
         assert _default_source(result.updated_state).plugin == "csv"
         assert result.updated_state.version == 2
         assert "source" in result.affected_nodes
+
+    def test_full_replacement_does_not_borrow_stored_schema_fields(self) -> None:
+        stored = SourceSpec(
+            plugin="csv",
+            on_success="t1",
+            options={"path": "/data/old.csv", "schema": {"mode": "flexible", "fields": ["colour: str"]}},
+            on_validation_failure="quarantine",
+        )
+        state = replace(_empty_state(), source=stored)
+        replacement = {
+            "plugin": "csv",
+            "on_success": "t1",
+            "options": {"path": "/data/new.csv", "schema": {"mode": "observed", "guaranteed_fields": ["colour"]}},
+            "on_validation_failure": "quarantine",
+        }
+
+        refused = execute_tool("set_source", replacement, state, _mock_catalog())
+
+        assert refused.success is False
+        assert refused.updated_state is state
+        message = refused.validation.errors[0].message
+        assert "request the data-contract review" in message
+        assert "schema mode 'flexible'/'fixed' with 'fields'" in message
+
+        replacement["options"]["schema"] = {
+            "mode": "flexible",
+            "fields": ["colour: str"],
+            "guaranteed_fields": ["colour"],
+        }
+        fixed = execute_tool("set_source", replacement, state, _mock_catalog())
+        assert fixed.success is True, fixed.validation.errors
+
+    def test_full_replacement_keeps_an_exact_server_stamp(self) -> None:
+        options = {"path": "/data/orders.csv", "schema": {"mode": "observed", "guaranteed_fields": ["order_id"]}}
+        stored = SourceSpec(plugin="csv", on_success="rows", options=options, on_validation_failure="discard")
+        state = replace(_empty_state(), source=stored)
+
+        result = execute_tool(
+            "set_source",
+            {
+                "plugin": "csv",
+                "on_success": "rows",
+                "options": options,
+                "on_validation_failure": "discard",
+            },
+            state,
+            _mock_catalog(),
+        )
+
+        assert result.success is True, result.validation.errors
 
     def test_set_source_with_source_name_adds_named_source(self) -> None:
         state = _empty_state()
@@ -1369,7 +1462,7 @@ class TestUpsertNode:
         # never the warning body (user register, elspeth-9665dcca32).
         assert PROMPT_SHIELD_USER_TERM not in warning_text
         assert "prompt-injection" in warning_text
-        assert "continuing without it is allowed" in warning_text
+        assert "the writer could steer the model, but you can go on." in warning_text
 
     def test_replaces_existing_node(self) -> None:
         state = _empty_state()
@@ -1747,7 +1840,7 @@ class TestUpsertEdge:
         return catalog
 
     def test_adds_edge(self) -> None:
-        state = _empty_state()
+        state = _empty_state().with_source(SourceSpec("csv", "t1", {"schema": {"mode": "observed"}}, "discard"))
         catalog = _mock_catalog()
         result = execute_tool(
             "upsert_edge",
@@ -2307,7 +2400,7 @@ class TestRemoveNode:
 
 class TestRemoveEdge:
     def test_removes_edge(self) -> None:
-        state = _empty_state()
+        state = _empty_state().with_source(SourceSpec("csv", "t1", {"schema": {"mode": "observed"}}, "discard"))
         catalog = _mock_catalog()
         r1 = execute_tool(
             "upsert_edge",
@@ -2321,6 +2414,7 @@ class TestRemoveEdge:
             state,
             catalog,
         )
+        assert r1.success and len(r1.updated_state.edges) == 1
         r2 = execute_tool("remove_edge", {"id": "e1"}, r1.updated_state, catalog)
         assert r2.success is True
         assert len(r2.updated_state.edges) == 0
@@ -2379,7 +2473,7 @@ class TestRemoveEdge:
         assert len(result.updated_state.edges) == 0
         assert route_of(next(n for n in result.updated_state.nodes if n.id == "t1")) is None
 
-    def test_remove_sink_edge_clears_source_runtime_route(self) -> None:
+    def test_remove_sink_edge_keeps_source_runtime_route(self) -> None:
         state = _empty_state()
         catalog = _mock_catalog()
         with_source = execute_tool(
@@ -2417,7 +2511,7 @@ class TestRemoveEdge:
 
         assert result.success is True
         assert len(result.updated_state.edges) == 0
-        assert _default_source(result.updated_state).on_success == "discard"
+        assert _default_source(result.updated_state).on_success == "main"
 
     def test_remove_gate_sink_edges_clears_route_and_fork_runtime_routes(self) -> None:
         state = _empty_state().with_node(
@@ -2862,7 +2956,7 @@ class TestRemoveOutput:
 class TestSetSourcePathSecurity:
     """S2: Source paths must stay inside the caller's blob subtree."""
 
-    def test_path_under_blobs_succeeds(self) -> None:
+    def test_bare_path_under_blobs_requires_an_upload(self) -> None:
         state = _empty_state()
         catalog = _mock_catalog()
         result = execute_tool(
@@ -2877,7 +2971,10 @@ class TestSetSourcePathSecurity:
             catalog,
             data_dir="/data",
         )
-        assert result.success is True
+        assert not result.success
+        assert result.updated_state is state
+        assert result.validation.errors[0].error_code == "source_path_policy_invalid"
+        assert "set_source_from_blob" in result.validation.errors[0].message
 
     def test_path_outside_blobs_fails(self) -> None:
         state = _empty_state()
@@ -2977,8 +3074,7 @@ class TestSetSourcePathSecurity:
         assert "traversal" not in result.validation.errors[0].message.lower()
         assert "allowed" not in result.validation.errors[0].message.lower()
 
-    def test_relative_path_resolves_against_data_dir(self) -> None:
-        """blobs/input.csv should resolve under {data_dir}/blobs/."""
+    def test_bare_relative_path_requires_an_upload(self) -> None:
         state = _empty_state()
         catalog = _mock_catalog()
         result = execute_tool(
@@ -2993,7 +3089,48 @@ class TestSetSourcePathSecurity:
             catalog,
             data_dir="/data",
         )
-        assert result.success is True
+        assert not result.success
+        assert result.updated_state is state
+        assert result.validation.errors[0].error_code == "source_path_policy_invalid"
+        assert "set_source_from_blob" in result.validation.errors[0].message
+
+    def test_connected_source_resolves_only_inside_its_session(self, harness, tmp_path: Path) -> None:
+        engine, _, session_id = harness
+        blob = asyncio.run(upload_source(engine, tmp_path, session_id))
+        with _blob_operation(engine, session_id) as (authority, operation):
+            result = execute_tool(
+                "set_source_from_blob",
+                {
+                    "blob_id": str(blob.id),
+                    "on_success": "t1",
+                    "on_validation_failure": "quarantine",
+                    "options": {"schema": {"mode": "observed"}},
+                },
+                _empty_state(),
+                _mock_catalog(),
+                session_id=session_id,
+                data_dir=str(tmp_path),
+                session_engine=engine,
+                session_operation_context=operation,
+                session_operation_authority=authority,
+            )
+        assert result.success, result.validation.errors
+        options = result.updated_state.sources["source"].options
+        assert options["blob_ref"] == str(blob.id)
+        assert options["path"] == blob.storage_path
+        path = Path(blob.storage_path)
+        relative = path.relative_to(tmp_path)
+        for allowed in (path, relative):
+            assert _validate_source_path({**options, "path": str(allowed)}, str(tmp_path), session_id=session_id) is None
+        other = tmp_path / "blobs" / "another-session" / path.name
+        other.parent.mkdir()
+        other.write_bytes(path.read_bytes())
+        link = path.parent / "linked.csv"
+        link.symlink_to(other)
+        for key in ("path", "file"):
+            for escaped in (other, relative.parent / ".." / "another-session" / path.name, link):
+                message = _validate_source_path({**options, key: str(escaped)}, str(tmp_path), session_id=session_id)
+                assert message is not None and "outside the allowed directories" in message
 
     def test_relative_traversal_still_blocked(self) -> None:
         """../etc/passwd relative to data_dir must still be blocked."""
@@ -4011,12 +4148,7 @@ class TestTransformProviderConfigPathSecurity:
         state = _empty_state()
         view, snapshot = self._azure_ai_search_without_a_profile()
         args = {
-            "source": {
-                "plugin": "csv",
-                "on_success": "source_out",
-                "options": {"path": "/data/blobs/test-session/in.csv", "schema": {"mode": "observed"}},
-                "on_validation_failure": "quarantine",
-            },
+            "source": {**graph_source("source_out"), "on_validation_failure": "quarantine"},
             "nodes": [self._azure_ai_search_managed_identity_node(input_name="source_out", on_success="main")],
             "edges": [{"id": "e1", "from_node": "source", "to_node": "rag", "edge_type": "on_success", "label": None}],
             "outputs": [
@@ -4214,7 +4346,7 @@ class TestTransformProviderConfigPathSecurity:
 
 
 class TestTransformLlmRetryBudgetPolicy:
-    """Composer must not persist unsafe sequential multi-query LLM retry budgets."""
+    """Composer uses the transform configuration for all query modes."""
 
     @staticmethod
     def _catalog_with_llm() -> MagicMock:
@@ -4248,45 +4380,11 @@ class TestTransformLlmRetryBudgetPolicy:
         options.update(overrides)
         return options
 
-    def test_helper_rejects_default_sequential_multi_query_retry_budget(self) -> None:
-        from elspeth.web.composer.tools._common import _validate_transform_provider_config_policy
-
-        error = _validate_transform_provider_config_policy(
-            self._llm_multi_query_options(),
-            plugin="llm",
-        )
-        assert error is not None
-        assert "sequential multi-query llm" in error.lower()
-
-    def test_helper_allows_small_sequential_multi_query_retry_budget(self) -> None:
-        from elspeth.web.composer.tools._common import _validate_transform_provider_config_policy
-
-        error = _validate_transform_provider_config_policy(
-            self._llm_multi_query_options(max_capacity_retry_seconds=30.0),
-            plugin="llm",
-        )
-        assert error is None
-
-    def test_helper_allows_pooled_multi_query_default_retry_budget(self) -> None:
-        from elspeth.web.composer.tools._common import _validate_transform_provider_config_policy
-
-        error = _validate_transform_provider_config_policy(
-            self._llm_multi_query_options(pool_size="2.0"),
-            plugin="llm",
-        )
-        assert error is None
-
-    def test_helper_rejects_fractional_multi_query_pool_size(self) -> None:
-        from elspeth.web.composer.tools._common import _validate_transform_provider_config_policy
-
-        error = _validate_transform_provider_config_policy(
-            self._llm_multi_query_options(pool_size="2.5"),
-            plugin="llm",
-        )
-        assert error is not None
-        assert "sequential multi-query llm" in error.lower()
-
-    def test_upsert_node_rejects_default_sequential_multi_query_retry_budget(self) -> None:
+    @pytest.mark.parametrize(
+        "options",
+        [{}, {"max_capacity_retry_seconds": 30.0}, {"pool_size": "2.0"}, {"max_capacity_retry_seconds": 3600}],
+    )
+    def test_upsert_node_accepts_valid_multi_query_retry_budgets(self, options: dict[str, object]) -> None:
         result = execute_tool(
             "upsert_node",
             {
@@ -4296,16 +4394,19 @@ class TestTransformLlmRetryBudgetPolicy:
                 "input": "rows",
                 "on_success": "reviewed",
                 "on_error": "discard",
-                "options": self._llm_multi_query_options(),
+                "options": self._llm_multi_query_options(**options),
             },
             _empty_state(),
             self._catalog_with_llm(),
             data_dir="/data",
         )
-        assert result.success is False
-        assert "sequential multi-query llm" in result.validation.errors[0].message.lower()
+        assert result.success, result.validation.errors
 
-    def test_patch_node_options_rejects_oversized_sequential_multi_query_retry_budget(self) -> None:
+    @pytest.mark.parametrize(
+        ("invalid_patch", "detail"),
+        [({"max_capacity_retry_seconds": 3601}, "less than or equal to 3600"), ({"pool_size": "2.5"}, "pool_size")],
+    )
+    def test_patch_node_options_rejects_invalid_multi_query_options(self, invalid_patch: dict[str, object], detail: str) -> None:
         catalog = self._catalog_with_llm()
         created = execute_tool(
             "upsert_node",
@@ -4328,23 +4429,18 @@ class TestTransformLlmRetryBudgetPolicy:
             "patch_node_options",
             {
                 "node_id": "llm_review",
-                "patch": {"max_capacity_retry_seconds": 31},
+                "patch": invalid_patch,
             },
             created.updated_state,
             catalog,
             data_dir="/data",
         )
         assert result.success is False
-        assert "sequential multi-query llm" in result.validation.errors[0].message.lower()
+        assert detail in result.validation.errors[0].message
 
-    def test_set_pipeline_rejects_default_sequential_multi_query_retry_budget(self) -> None:
+    def test_set_pipeline_accepts_default_sequential_multi_query_retry_budget(self) -> None:
         args = {
-            "source": {
-                "plugin": "csv",
-                "on_success": "source_out",
-                "options": {"path": "/data/blobs/test-session/in.csv", "schema": {"mode": "observed"}},
-                "on_validation_failure": "quarantine",
-            },
+            "source": graph_source("source_out"),
             "nodes": [
                 {
                     "id": "llm_review",
@@ -4353,7 +4449,7 @@ class TestTransformLlmRetryBudgetPolicy:
                     "input": "source_out",
                     "on_success": "main",
                     "on_error": "discard",
-                    "options": self._llm_multi_query_options(),
+                    "options": self._llm_multi_query_options(system_prompt="Classify each text."),
                 }
             ],
             "edges": [{"id": "e1", "from_node": "source", "to_node": "llm_review", "edge_type": "on_success", "label": None}],
@@ -4364,6 +4460,7 @@ class TestTransformLlmRetryBudgetPolicy:
                     "options": {
                         "path": "/data/outputs/test-session/out.csv",
                         "schema": {"mode": "observed"},
+                        "mode": "write",
                         "collision_policy": "auto_increment",
                     },
                     "on_write_failure": "discard",
@@ -4371,8 +4468,8 @@ class TestTransformLlmRetryBudgetPolicy:
             ],
         }
         result = execute_tool("set_pipeline", args, _empty_state(), self._catalog_with_llm(), data_dir="/data")
-        assert result.success is False
-        assert "sequential multi-query llm" in result.validation.errors[0].message.lower()
+        assert result.success, result.validation.errors
+        assert not result.validation.errors
 
 
 class TestCredentialRejectionAdvertisesInlineForm:

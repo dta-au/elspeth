@@ -1,20 +1,20 @@
 # 08 — Logging, audit and monitoring
 
-**Status:** generic product records, controls and response guidance complete;
+**Status:** reviewed by AI, not by a person;
 deployment records remain open ·
 **Product source compared with:** ELSPETH `0.8.21` @
-`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28) · **Owner:** DTA Cloud
+`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28);
+selected checks for `0.8.22` @
+`dba8eb08cdb654b26b9420fbf0b5f4b88f2e045d` (2026-12-31) and `b64331d190` · **Owner:** DTA Cloud
 Engineering
 
 Describes what ELSPETH records, how the record is protected from tampering,
 how long it is kept, and how security events are detected.
 
 ELSPETH treats its audit trail as a product characteristic
-([ADR-046](../architecture/adr/046-audit-grade-is-a-product-characteristic.md)),
-which is a strong position for the ISM's event-logging controls.
+([ADR-046](../architecture/adr/046-audit-grade-is-a-product-characteristic.md)).
 
-Facts in this document were checked against the tree at the commit above,
-by reading the code and by introspecting the live schema models. Sections
+The evidence index gives the 0.8.22 measurements for §§ 1.2 and 1.4. Sections
 that depend on a particular deployment are marked **Deployment record**;
 fill those in the controlled copy, not in this public file.
 
@@ -25,7 +25,7 @@ Existing material:
 - [Landscape System](../architecture/landscape.md) and
   [Landscape Entry Points](../architecture/landscape-entry-points.md).
   The inventory figures in `landscape.md` are dated; § 1.2 below is the
-  measured inventory at the baseline commit.
+  measured inventory in the 0.8.22 source.
 - [ADR-047 Landscape database clock authority](../architecture/adr/047-landscape-database-clock-authority.md)
   and [ADR-048 Required coordination token for Landscape mutations](../architecture/adr/048-required-coordination-token-for-landscape-mutations.md)
 - [Audit Tier-1 violation runbook](../runbooks/audit-tier1-violation.md) and
@@ -59,14 +59,14 @@ and the audit-write flow in
 | Authentication success / failure | Landscape: `auth_events` | Event type, outcome, provider, principal, failure category, request id, client host, user agent, metadata (§ 1.3) | `SELECT event_type, outcome, failure_category, occurred_at FROM auth_events WHERE username = :u ORDER BY occurred_at` |
 | Session mutation | Sessions database: `composition_states`, `chat_messages`, `session_operation_receipts` and `_events`, `proposal_events` (§ 1.4) | Session owner, writer principal, version and provenance, request and result hashes | [Tier-1 runbook triage queries](../runbooks/audit-tier1-violation.md#triage-queries) |
 | Administrative actions | Landscape: `auth_events` (identity, role, relationship, quota, pending-identity purge and workflow-governance events) | Actor identity, target identity, role and scope, note, `on_behalf_of`, `console_request_id`; purge summary fields and exact deleted identity IDs | `SELECT * FROM auth_events WHERE event_type IN ('role_granted','role_revoked','identity_disabled','pending_identities_purged')` |
-| Secret resolution (fingerprint only) | Landscape: `secret_resolutions` | Run, source, vault URL, secret name, keyed fingerprint (64 lower-case hex), latency; never the value (§ 1.5) | MCP `query` on `secret_resolutions` by `run_id` |
+| Secret access | Landscape: `secret_resolutions`; structured operational log when no writable Landscape exists | Occurrence, optional run, requesting Web principal, source, trusted reference identity, begin, outcome, closed failure class, optional keyed fingerprint and latency; never the value, length or provider error text (§ 1.5) | MCP `query` on `secret_resolutions` by `run_id` or `occurrence_id` |
 | Application errors | Pipeline: Landscape `validation_errors`, `transform_errors`, `node_states.error_json`. Web: structured log events keyed by request id | Error class and reason; for web, the `X-Request-ID` every response carries | [Tier-1 runbook § Correlating a reported error](../runbooks/audit-tier1-violation.md#correlating-a-reported-error-to-its-server-log) |
 
 ### 1.2 Landscape inventory
 
-Measured at `bf594c407f7bdb56cd67239b82f4af16639062e8` from the live SQLAlchemy metadata
-(`elspeth.core.landscape.schema.metadata`): **57 tables**, schema epoch
-**57**, 227 CHECK constraints and 115 foreign keys (66 of them composite,
+For the 0.8.22 release candidate, the live SQLAlchemy metadata
+(`elspeth.core.landscape.schema.metadata`) reports **57 tables**,
+schema epoch **59**, 237 CHECK constraints and 115 foreign keys (66 of them composite,
 so a record cannot bind to evidence from another run) [EV-301].
 
 | Purpose | Tables |
@@ -83,75 +83,6 @@ so a record cannot bind to evidence from another run) [EV-301].
 | Payload custody and use | `payload_store_identity`, `payload_namespaces`, `payload_grants`, `payload_imports`, `payload_uses`, `payload_refusals` |
 | Audit export | `audit_export_snapshots`, `audit_export_snapshot_chunks` |
 | Sidecar journal | `sidecar_journal_outbox`, `sidecar_journal_receipts` |
-
-Reproduce every published count from the repository root. The final two lines
-control the classifier used for the 64-hex subset: one known matching CHECK
-must be accepted and one unrelated CHECK must be rejected.
-
-```bash
-PYTHONPATH=src .venv/bin/python - <<'PY'
-from sqlalchemy import CheckConstraint, ForeignKeyConstraint
-from sqlalchemy.dialects import sqlite
-
-from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH, metadata
-
-checks = [
-    constraint
-    for table in metadata.tables.values()
-    for constraint in table.constraints
-    if isinstance(constraint, CheckConstraint)
-]
-foreign_keys = [
-    constraint
-    for table in metadata.tables.values()
-    for constraint in table.constraints
-    if isinstance(constraint, ForeignKeyConstraint)
-]
-
-
-def is_lower_hex_64(constraint: CheckConstraint) -> bool:
-    compiled = constraint.sqltext.compile(dialect=sqlite.dialect())
-    expression = "".join(str(compiled).lower().split())
-    return (
-        "length(" in expression
-        and "=64" in expression
-        and "notglob'*[^0-9a-f]*'" in expression
-    )
-
-
-checks_by_name = {constraint.name: constraint for constraint in checks}
-print("schema_epoch", SQLITE_SCHEMA_EPOCH)
-print("tables", len(metadata.tables))
-print("check_constraints", len(checks))
-print("foreign_keys", len(foreign_keys))
-print(
-    "composite_foreign_keys",
-    sum(len(constraint.elements) > 1 for constraint in foreign_keys),
-)
-print("hex64_checks", sum(is_lower_hex_64(constraint) for constraint in checks))
-print(
-    "positive_control_ck_runs_config_hash_hex",
-    is_lower_hex_64(checks_by_name["ck_runs_config_hash_hex"]),
-)
-print(
-    "negative_control_ck_runs_mode",
-    is_lower_hex_64(checks_by_name["ck_runs_mode"]),
-)
-PY
-```
-
-Expected output at the baseline commit:
-
-```text
-schema_epoch 57
-tables 57
-check_constraints 227
-foreign_keys 115
-composite_foreign_keys 66
-hex64_checks 68
-positive_control_ck_runs_config_hash_hex True
-negative_control_ck_runs_mode False
-```
 
 The output of every sink write is itself recorded: the effect's identity and
 plan are persisted before any I/O, and each attempt and its result are
@@ -184,7 +115,7 @@ five sign-in providers), the principal (`user_id`, `username` and the durable
 is stamped with the deployment's `compartment_id` (when one is configured),
 and callers cannot override it (`src/elspeth/web/auth/audit.py`).
 
-How the product records them at the baseline commit [EV-303] [EV-304]
+How the product records them in the 0.8.22 source [EV-303] [EV-304]
 [EV-305]:
 
 - **Sign-in.** A successful local sign-in writes `login` and `token_issued`
@@ -226,19 +157,19 @@ How the product records them at the baseline commit [EV-303] [EV-304]
   event carries the acting identity,
   and `on_behalf_of` and `console_request_id` so that a change made through a
   service identity names the person who asked.
+  Service identities are reserved and cannot sign in to 0.8.22 ([06 § 5.1](06-identity-and-access.md#51-inside-the-application)).
 - A disabled identity is kept, not deleted, so it keeps anchoring its audit
   history.
-
-Record deployment-specific residual-risk acceptance in
-[15 — Risk register](15-risk-register.md).
 
 Detail on roles and account lifecycle is in
 [06](06-identity-and-access.md).
 
 ### 1.4 Session, composer and workflow audit
 
-The sessions database (57 tables at schema epoch 85)
-holds the authoring record ([guarantees § 13.3](../release/guarantees.md#133-session-mutation-is-audited),
+The 0.8.22 Sessions database has 57 tables at schema epoch 89. It records the
+current pipeline version on the session, records credential findings with
+detector version 4, and holds the authoring record
+([guarantees § 13.3](../release/guarantees.md#133-session-mutation-is-audited),
 [§ 14.2](../release/guarantees.md#142-composer-transcript-is-preserved))
 [EV-306].
 
@@ -268,21 +199,33 @@ A failure to write a transcript row during a compose turn fails the turn
 (HTTP 500, `audit_integrity_error`) and increments the counters listed in
 the [Tier-1 runbook](../runbooks/audit-tier1-violation.md#signals).
 
-Record deployment-specific residual-risk acceptance in
-[15 — Risk register](15-risk-register.md).
-
 ### 1.5 Secret resolution
 
-Every secret resolved for a run is recorded in `secret_resolutions` with a
-keyed HMAC fingerprint of the value, never the value itself
+Every access resolved from a trusted ELSPETH secret declaration is recorded
 ([guarantees § 12.2](../release/guarantees.md#122-resolution-is-audited)).
-The database refuses a fingerprint that is not 64 lower-case hexadecimal
-characters (`ck_secret_resolutions_fingerprint_hex`). Loading secrets from
-Azure Key Vault is refused before any vault call unless the fingerprint key
-(`ELSPETH_FINGERPRINT_KEY`) is available, so secrets cannot be fetched
-without their resolution being recordable
-(`src/elspeth/core/security/config_secrets.py`) [EV-309]. Key handling is in
-[07](07-secrets-and-key-management.md).
+**Not yet met in 0.8.22:** Complete coverage of startup, command-line and other secret accesses remains outstanding.
+With a writable Landscape, `secret_resolutions` records the `env`, `keyvault` or
+`user` source, begin, optional run, requesting Web principal, and one success
+or closed failure outcome. Web commits the begin before access; command-line
+processes commit completed rows together. A row left pending has no terminal
+outcome. A successful row may
+carry a keyed HMAC fingerprint, never the value; the database accepts only a
+64-character lower-case hexadecimal fingerprint
+(`ck_secret_resolutions_fingerprint_hex`). Repeating a prepared Web start
+retains its first records, and each server or worker access is a separate row.
+Where no writable Landscape exists, one structured `secret_access` outcome
+entry records the trusted name, occurrence kind and outcome. A command-line
+Key Vault access also emits `secret_access_begin` before the provider call.
+Neither contains a value, value length or provider error text. Key handling is in
+[07](07-secrets-and-key-management.md) [EV-309].
+A check whether a declared name is available returns metadata and creates no
+`secret_resolutions` row.
+An execution-envelope read that cannot use the configured fingerprint key or
+decrypt the selected user secret emits one value-free operator event naming
+the occurrence kind and principal.
+Loading secrets from Azure Key Vault is refused before any vault call unless
+the fingerprint key is available, so a writable-Landscape access cannot fetch
+a value without recording its keyed fingerprint.
 
 ### 1.6 External calls
 
@@ -290,10 +233,20 @@ Each LLM, HTTP, SQL or file call made by a plugin is recorded in `calls`
 before its result is used: request and response hashes (64-hex, enforced by
 CHECK constraints), references to the stored payloads, status, latency and
 token counts ([guarantees § 4.1](../release/guarantees.md#41-call-recording)).
+**Not yet met in 0.8.22:** Individual records for every external operation and attempt remain outstanding.
 A call has exactly one parent — a node state or a source/sink operation —
-enforced by `calls_has_parent`. In `replay` and `verify` run modes,
-`call_verifications` records whether each live response matched the recorded
-one [EV-310].
+enforced by `calls_has_parent`. Only `verify` writes live comparison results to
+`call_verifications`. `replay` uses recorded responses [EV-310].
+For an LLM step with approved prompts, `approved_prompt_artifact_hash` covers
+the system prompt and every named query prompt together. The template hash
+recorded with a query identifies only that query's own template, so the two
+values differ and cannot be compared.
+
+When an answer to a request of `AuditedHTTPClient` repeats, byte for byte, the
+whole credential of 16 bytes or more in a header of that request, the marker
+`<redacted-secret>` takes its place in the answer's status text, headers and
+body before the answer is recorded or used. The same holds for the signature in
+the address of a Power Automate flow. The row goes on.
 
 ### 1.7 Operational logs
 
@@ -348,9 +301,6 @@ and literal-address retention decision are recorded in
 [12 § 4.2](12-privacy-impact-assessment.md#42-deployment-record--audit-access-network-address-policy)
 [EV-813].
 
-Record deployment-specific residual-risk acceptance in
-[15 — Risk register](15-risk-register.md).
-
 ## 2. Integrity
 
 ### 2.1 Canonical JSON and hashes
@@ -379,7 +329,7 @@ Audit data is Tier 1 ([02 § 2](02-data-flows-and-trust-boundaries.md#2-trust-ti
 The product refuses to write, or to present, an inconsistent record rather
 than repair it:
 
-- **Schema constraints.** 227 CHECK constraints close enumerations (run mode,
+- **Schema constraints.** 237 CHECK constraints close enumerations (run mode,
   event types, outcomes, providers), including 68 whose compiled SQLite
   expression contains the 64-character lower-case hexadecimal predicate
   (including nullable forms), and bind related fields (for example a call's
@@ -506,12 +456,9 @@ together. Protection against privileged database users rests on the
 deployment's database access control, separation of duties and
 database-level audit logging.
 
-Record deployment-specific residual-risk acceptance in
-[15 — Risk register](15-risk-register.md).
-
 ### 2.7 Database access control and encryption
 
-Product controls at the baseline commit:
+Product controls in the 0.8.22 source:
 
 - The Landscape and sessions databases are separate stores; for PostgreSQL,
   startup checks that the two URLs are distinct
@@ -544,8 +491,10 @@ is evidenced by [EV-320].
 
 ### 3.1 Audit primacy
 
-The Landscape is the legal record; telemetry is operational visibility. At
-every emission point the audit write happens first, synchronously; telemetry
+Landscape is the authoritative audit record. Telemetry is an operational log that
+helps operators monitor the service. Its delivery is not guaranteed, so nothing
+that must be kept may exist only there. Look for the record of a run in Landscape.
+At every emission point the audit write happens first, synchronously; telemetry
 fires only after it succeeds and is dispatched asynchronously. Logging is
 used only when the audit or telemetry system itself is failing
 ([guarantees § 16.1 and § 16.3](../release/guarantees.md#161-audit-authority-is-unchanged)).
@@ -659,16 +608,13 @@ The pipeline and Web settings reject a payload retention period [EV-325].
 
 #### Deployment record — retention periods and schedules
 
-| Store | Product behaviour at the baseline commit | Deployment retention |
+| Store | Product behaviour in the 0.8.22 source | Deployment retention |
 |---|---|---|
 | Landscape rows (metadata, hashes, lineage, security events) | Kept indefinitely. No product command deletes audit rows; the runbook forbids hand deletion and sets out a controlled retention procedure ([Database maintenance § Audit Database Retention](../runbooks/database-maintenance.md#audit-database-retention)) | DEPLOYMENT-TODO: |
 | Payload store (row and call payloads) | Stored payload files cannot currently be removed (§ 4.2) | DEPLOYMENT-TODO: payload storage capacity |
 | Sessions database (transcripts, proposals, decisions) | Kept. A user's session delete is a soft archive when the session has durable history, otherwise a deletion (§ 1.4) | DEPLOYMENT-TODO: |
 | Sealed export snapshots | Immutable in the Landscape; content-store `retention_days` never authorises deletion of a referenced snapshot | DEPLOYMENT-TODO: |
 | Operational logs and telemetry | Held by the platform, not ELSPETH (§ 1.7) | DEPLOYMENT-TODO: |
-
-Record deployment-specific residual-risk acceptance in
-[15 — Risk register](15-risk-register.md).
 
 ### 4.2 Payload storage
 
@@ -679,9 +625,9 @@ See [payload storage and capacity](../runbooks/database-maintenance.md#payload-r
 
 A pipeline can export its run's audit record to a sink at the end of the run
 (`landscape.export`; [configuration reference § Export Settings](../reference/configuration.md#export-settings)).
-At the baseline commit the export carries 30 record types — run, node, edge, row,
+In this tree the export carries 30 record types — run, node, edge, row,
 token, token parent, token outcome, node state, routing event, operation,
-call, call verification, artifact, batch and batch member, sink effect and
+call, call verification, artefact, batch and batch member, sink effect and
 its streams, members and attempts, validation and transform errors, scheduler
 events, group records and losses, collector group failures, secret
 resolutions, web plugin policy and export configuration — plus the final
@@ -694,9 +640,6 @@ or transient failure leaves the export recoverable. `elspeth export-resume
 sealed snapshot (never re-derives it) and publishes exactly once.
 
 The record-type inventory and resume command are evidenced by [EV-327].
-
-Record deployment-specific residual-risk acceptance in
-[15 — Risk register](15-risk-register.md).
 
 ### 4.4 Backups, schema changes and legal holds
 
@@ -731,8 +674,8 @@ names are included in parentheses where they differ [EV-328] [EV-329].
 | Readiness | `GET /api/ready` (unauthenticated; 503 when not ready); `readiness_check_not_ready` log event | Nine redacted checks: `auth_mode`, `session_db`, `session_schema`, `landscape_db`, `landscape_schema`, `data_dir`, `payload_store`, `blob_dir`, `instance_membership` |
 | Deployment checks | `elspeth health [--check-web]`, `elspeth doctor deployment`, `elspeth doctor aws-ecs` | Configuration and connectivity for deployment scripts and container health checks |
 | Tier-1 audit counters | Prometheus: `composer_audit_tool_row_tier1_violation_total`, `composer_audit_tool_row_integrity_violation_total`, `composer_audit_audit_access_log_write_failed_total`, `composer_audit_tool_row_persist_failed_during_unwind_total`, `composer_blob_inline_audit_row_tier1_violation_total` | Audit writes or invariants failed. The two critical tool-row counters have a product target of zero ([Tier-1 runbook](../runbooks/audit-tier1-violation.md#signals)) |
-| Audit reads | Prometheus: `composer_audit_audit_grade_view_total` | Successful audit-grade transcript reads |
-| Authentication | Landscape `auth_events`; Prometheus `auth_failure_audit_suppressed_total` and `composer_share_token_verify_failure_total` | Classified authentication failures, bearer-failure writes suppressed by the anti-amplification limit, and rejected share tokens. Pre-handler rate-limit rejection on sign-in, registration and SSO has no `auth_events` row and does not increment the suppression counter |
+| Audit reads | Prometheus: `composer_audit_audit_grade_view_total` | Successful audit-grade transcript reads. **Not yet met in 0.8.22:** The counter measures recorded requests before retrieval. |
+| Authentication | Landscape `auth_events`; Prometheus `auth_failure_audit_suppressed_total` and `composer_share_token_verify_failure_total` | Classified authentication failures, bearer-failure writes suppressed by the anti-amplification limit, and rejected share tokens. See § 1.3 for route limits |
 | Pipeline failures | Landscape and MCP `get_error_analysis`, `diagnose`, `get_recent_activity` on every deployment; Prometheus `run_failure_total` and `external_call_failure_total` only in AWS ECS operator mode | Audited run and external-call failures. Generic Prometheus-only mode does not create the two counters |
 | Pipeline telemetry health | `TelemetryManager.health_metrics`; `TelemetryExporterError` under the default total-failure policy | Attempted, delivered, failed, dropped and pending events; queue loss; individual and consecutive total exporter failures |
 | AWS ECS collector health | Prometheus `operator_telemetry_export_failures`, `operator_telemetry_queue_drops`, `operator_telemetry_collector_unavailable`, `operator_telemetry_last_success_age_seconds` | Task-local OTLP delivery health; absent outside AWS ECS operator mode |
@@ -753,7 +696,7 @@ dashboards, a monitoring backend or alert routing.
 | `prometheus_scrape_failed` | A collector raised while `/metrics` generated its response | Inspect the logged exception class and bounded detail, isolate the failing collector, and restore collection before trusting silence in dashboards |
 | `prometheus_scrape_forbidden_tenant_labels` | The scrape contained `run_id`, `session_id` or `user_id`; the endpoint withheld the entire body | Treat this as a telemetry data-boundary incident, identify the instrument that added the label, and keep the scrape disabled until the label is removed |
 | `TelemetryExporterError`, repeated `ALL telemetry exporters failing`, or an AWS collector-health signal | Telemetry delivery is unavailable or losing events; the Landscape remains authoritative for completed audit writes | Check endpoint reachability, credentials and exporter service status using [Telemetry guide — All Exporters Failing](../guides/telemetry.md#all-exporters-failing). Determine from configuration whether flush must fail the run or disable telemetry |
-| Authentication failures or `auth_failure_audit_suppressed_total` increase | Authentication is being refused; suppression means the per-client write cap skipped bearer-failure audit writes. Endpoint rate-limit rejection is a separate signal and leaves no `auth_events` row | Query `auth_events` by category, principal and request id, then correlate endpoint 429 responses separately; distinguish access-state, token, provider, rate-limit and credential failures before responding ([06](06-identity-and-access.md)) |
+| Authentication failures or `auth_failure_audit_suppressed_total` increase | Authentication is being refused; suppression means the per-client write cap skipped bearer-failure audit writes. For endpoint limits see § 1.3 | Query `auth_events` by category, principal and request id, then correlate endpoint 429 responses separately; distinguish access-state, token, provider, rate-limit and credential failures before responding ([06](06-identity-and-access.md)) |
 | Administrative event | An identity, role, relationship, quota, pending-identity purge or workflow-governance mutation was attempted | Review actor, target, outcome, `on_behalf_of` and `console_request_id`; for purge, reconcile the bounded summary, exact per-identity rows and `has_more`; investigate an unrecognised event through the [incident-response runbook](../runbooks/incident-response.md) |
 | Audited run or external-call failure | A run ended uncleanly or an external call failed | Diagnose from Landscape or the read-only MCP tools, then follow the relevant pipeline section of the [incident-response runbook](../runbooks/incident-response.md) |
 | Database audit reports a direct audit-table write, trigger change or schema change | A privileged database action may have bypassed application controls | Preserve database and platform audit evidence; follow [Database maintenance](../runbooks/database-maintenance.md) and the [incident-response runbook](../runbooks/incident-response.md) |
@@ -792,6 +735,13 @@ it (scheduled query, export or read-only replica): DEPLOYMENT-TODO:
 | Shareable review link | Signed-in recipient holding the link | Read-only inspect view of a frozen snapshot ([ADR-022](../architecture/adr/022-shareable-reviews.md); [02 F15](02-data-flows-and-trust-boundaries.md#3-product-flows)) |
 
 ### 6.1 Deployment record — production audit access
+
+**Design aim for 1.0.0:** routine operation does not need access to the audit
+record, and telemetry carries no audit content. Access to the audit record is a
+role of its own ([roles](06-identity-and-access.md)).
+
+**Not yet met in 0.8.22:** several runbooks still include queries on the audit
+database.
 
 Who may use `explain` and `elspeth-mcp` against the production databases, and
 through which read-only account: DEPLOYMENT-TODO:

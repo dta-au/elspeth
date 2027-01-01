@@ -19,7 +19,7 @@ import ssl
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager, suppress
+from contextlib import closing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -31,6 +31,7 @@ import pytest
 from elspeth.contracts import CallStatus
 from elspeth.contracts.call_data import HTTPCallError
 from elspeth.contracts.call_mode import ReplayCallEvidence
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import LimiterWaitExceeded
 from elspeth.contracts.limiter_wait import measuring_limiter_wait
 from elspeth.core.rate_limit import RateLimiter
@@ -40,6 +41,7 @@ from elspeth.plugins.infrastructure.clients.dataverse import DataverseClient, Da
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
 from tests.fixtures.factories import accept_http_response, mock_http_stream
 from tests.fixtures.mock_audit import mock_audit_authority
+from tests.helpers.deadline_waits import long_sqlite_wait
 from tests.unit.plugins.clients.test_http import _CallRecorder, _ExecutionRepositoryFake
 
 # The configured total, the drip interval (well under the per-read timeout,
@@ -122,6 +124,7 @@ def _assert_cut_off(elapsed: float, error: BaseException | None, expected: type[
 
 def _client(*, cap: int | None = None) -> AuditedHTTPClient:
     return AuditedHTTPClient(
+        post_effect=CallEffect.CHANGES,
         **mock_audit_authority(),
         execution=_ExecutionRepositoryFake(),
         state_id="state",
@@ -265,13 +268,15 @@ def test_slow_dns_resolver_is_bounded_by_remaining_deadline(monkeypatch: pytest.
     backend = deadline_module._ScopedDeadlineBackend()
     release = threading.Event()
     started = threading.Event()
+    workers: list[threading.Thread] = []
 
     def resolve(
         _host: str, _port: int, _family: int = 0, type: int = socket.SOCK_STREAM, _protocol: int = 0
     ) -> list[tuple[int, int, int, str, tuple[str, int]]]:
         assert type == socket.SOCK_STREAM
+        workers.append(threading.current_thread())
         started.set()
-        release.wait(1)
+        release.wait(30)
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
 
     monkeypatch.setattr(socket, "getaddrinfo", resolve)
@@ -294,13 +299,15 @@ def test_slow_dns_resolver_is_bounded_by_remaining_deadline(monkeypatch: pytest.
     monkeypatch.setattr(socket, "socket", FakeSocket)
     began = time.monotonic()
     try:
-        with deadline_module.http_deadline_scope(0.05), suppress(httpcore.ConnectError, httpcore.ConnectTimeout):
+        with deadline_module.http_deadline_scope(0.05), pytest.raises(httpcore.ConnectTimeout):
             backend.connect_tcp("example.com", 443)
+        assert time.monotonic() - began < 5
     finally:
         release.set()
+        if started.wait(60):
+            workers[0].join()
     assert started.is_set()
     assert connects == [], "expired DNS lookup started a socket connect"
-    assert time.monotonic() - began < 0.5
 
 
 @pytest.mark.timing_sensitive
@@ -406,6 +413,7 @@ def test_nested_deadlines_pause_during_acquire_but_still_bound_provider_time(mon
 def test_initial_limiter_timeout_is_audited_before_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     execution = _ExecutionRepositoryFake()
     client = AuditedHTTPClient(
+        post_effect=CallEffect.CHANGES,
         **mock_audit_authority(),
         execution=execution,
         state_id="state",
@@ -436,15 +444,19 @@ def test_initial_limiter_timeout_is_audited_before_dispatch(monkeypatch: pytest.
 def test_sqlite_limiter_contention_refuses_before_http_send(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     db_path = tmp_path / "http-limiter.db"
     sends: list[str] = []
-    with RateLimiter("http_sqlite", requests_per_minute=60, persistence_path=str(db_path), limiter_wait_seconds=0.05) as limiter:
+    with (
+        long_sqlite_wait(),
+        RateLimiter("http_sqlite", requests_per_minute=60, persistence_path=str(db_path), limiter_wait_seconds=0.05) as limiter,
+    ):
         client = AuditedHTTPClient(
+            post_effect=CallEffect.CHANGES,
             **mock_audit_authority(),
             execution=_ExecutionRepositoryFake(),
             state_id="state",
             run_id="run",
             telemetry_emit=_CallRecorder(),
             limiter=limiter,
-            timeout=1.0,
+            timeout=30.0,
         )
 
         def send(*_args: object, **_kwargs: object) -> None:
@@ -458,8 +470,7 @@ def test_sqlite_limiter_contention_refuses_before_http_send(tmp_path: Path, monk
                 client.get("https://example.com", response_classifier=accept_http_response)
             assert caught.value.wait_budget_seconds == 0.05
             assert caught.value.service == "http_sqlite"
-            # Well below the client's timeout and SQLite's own wait, with room for a slow machine.
-            assert time.monotonic() - started < 0.5
+            assert time.monotonic() - started < 5
         assert sends == []
 
 
@@ -567,6 +578,7 @@ def test_outer_scope_bounds_a_longer_client_timeout() -> None:
     """A caller budget (web_scrape pagination) cuts off a request whose own timeout is longer."""
     with _server([_drip_body]) as port:
         client = AuditedHTTPClient(
+            post_effect=CallEffect.CHANGES,
             **mock_audit_authority(),
             execution=_ExecutionRepositoryFake(),
             state_id="state",

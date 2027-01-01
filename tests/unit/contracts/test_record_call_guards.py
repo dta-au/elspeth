@@ -8,6 +8,7 @@ import pytest
 
 from elspeth.contracts import CallStatus, CallType, FrameworkBugError
 from elspeth.contracts.call_data import RawCallPayload
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.core.landscape.scheduler import serialize_row_payload
@@ -121,6 +122,7 @@ def test_row_client_checks_state_against_actual_claim(parent: str) -> None:
             )
             state_id = state.state_id
         client = AuditedHTTPClient(
+            post_effect=CallEffect.CHANGES,
             execution=setup.execution,
             state_id=state_id,
             run_id=setup.run_id,
@@ -133,6 +135,7 @@ def test_row_client_checks_state_against_actual_claim(parent: str) -> None:
                 assert client._next_call_index() == 0
                 assert client._next_call_index() == 1
                 recorded = client._record_call(
+                    effect_class=CallEffect.READS,
                     call_index=0,
                     call_type=CallType.HTTP,
                     status=CallStatus.SUCCESS,
@@ -150,6 +153,7 @@ def test_row_client_checks_state_against_actual_claim(parent: str) -> None:
                     client._next_call_index()
                 with pytest.raises(AuditIntegrityError, match="state does not belong to the claimed work item"):
                     client._record_call(
+                        effect_class=CallEffect.READS,
                         call_index=0,
                         call_type=CallType.HTTP,
                         status=CallStatus.SUCCESS,

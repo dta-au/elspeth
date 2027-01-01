@@ -368,27 +368,35 @@ async def test_escape_heavy_history_that_fits_once_shed_is_shed_not_refused(tmp_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("prose", [False, True], ids=["user-at-limit", "prose-at-low-mark"])
 @pytest.mark.parametrize(("keep", "expected_retained"), [(1, [2]), (0, [])], ids=["newest-retained", "none-retained"])
-async def test_oldest_user_requests_are_shed_last_and_counted(
-    tmp_path: Path, tool_context: ToolContext, keep: int, expected_retained: list[int]
+async def test_oldest_messages_are_shed_first_and_counted(
+    tmp_path: Path, tool_context: ToolContext, keep: int, expected_retained: list[int], prose: bool
 ) -> None:
-    users = {0: "r" * 40_000, 1: "s" * 40_000, 2: "t" * 40_000}
-    context = _context(users=users)
+    entries = {0: "r" * 40_000, 1: "s" * 40_000, 2: "t" * 40_000}
+    context = _context(users={}, assistants=entries) if prose else _context(users=entries)
     full_request, _ = await _decline(tmp_path, tool_context, context)
     full_bytes = _sent_bytes(full_request) + _ALLOWANCE
-    shed_saving = sum(_entry_saving(index, text) for index, text in users.items() if index not in expected_retained)
-    policy = _policy_shedding_to(full_bytes - shed_saving + 100)
+    shed_saving = sum(_entry_saving(index, text) for index, text in entries.items() if index not in expected_retained)
+    target = full_bytes - shed_saving + 100
+    policy = _policy_shedding_to(target) if prose else _context_policy(max_prompt_tokens=target)
     assert full_bytes / _FALLBACK_RATIO > policy.shed_above * policy.max_prompt_tokens
 
     request, call = await _decline(tmp_path, tool_context, context, policy=policy)
 
     sent = _payload(request)["conversation_context"]
-    assert sent["prior_user_requests"] == [{"history_index": index, "content": users[index]} for index in expected_retained]
-    assert sent["additional_prior_user_requests_omitted"] == 3 - keep
-    assert "prior_assistant_messages_omitted" not in sent
+    retained = [{"history_index": index, "content": entries[index]} for index in expected_retained]
+    if prose:
+        assert sent.get("prior_assistant_messages", []) == retained
+        assert sent["prior_assistant_messages_omitted"] == 3 - keep
+        assert sent["additional_prior_user_requests_omitted"] == 0
+    else:
+        assert sent["prior_user_requests"] == retained
+        assert sent["additional_prior_user_requests_omitted"] == 3 - keep
+        assert "prior_assistant_messages_omitted" not in sent
     budget = call.context_budget
     assert budget is not None
-    assert budget.shed_history_indices == tuple(index for index in users if index not in expected_retained)
+    assert budget.shed_history_indices == tuple(index for index in entries if index not in expected_retained)
 
 
 @pytest.mark.asyncio
@@ -777,6 +785,13 @@ def _six_schema_lookup() -> _Response:
     return lookup
 
 
+def _copy_fit_request(request: dict[str, Any]) -> dict[str, Any]:
+    # CompositionState is deeply frozen. Share it, but snapshot the mutable
+    # messages and earlier calls before the next planner round extends them.
+    state = request["current_state"]
+    return deepcopy(request, {id(state): state})
+
+
 def _without_producer_labels(messages: list[ComposerMessage]) -> list[ComposerMessage]:
     unlabelled = [
         ToolResultMessage(
@@ -806,7 +821,7 @@ async def test_six_producer_schema_results_fit_the_budget_and_labels_do_not_chan
     original_fit = pipeline_planner._fit_planner_context_budget
 
     def capture_fit(**kwargs: Any) -> tuple[list[ComposerMessage], ComposerContextBudgetRecord]:
-        captured.append(deepcopy(kwargs))
+        captured.append(_copy_fit_request(kwargs))
         return original_fit(**kwargs)
 
     with patch.object(pipeline_planner, "_fit_planner_context_budget", capture_fit):
@@ -840,7 +855,7 @@ async def test_six_producer_schema_results_fit_the_budget_and_labels_do_not_chan
     # Was: removing provenance from the same protected results cost more and was refused.
     # Now the labels do not enter the price: the same estimate, and no refusal.
     assert len(captured) == 2
-    foreign = deepcopy(captured[1])
+    foreign = _copy_fit_request(captured[1])
     foreign["messages"] = _without_producer_labels(foreign["messages"])
     _messages, foreign_budget = original_fit(**foreign)
     assert foreign_budget.estimated_tokens_after == budget.estimated_tokens_after
@@ -862,7 +877,7 @@ async def test_six_schema_batch_costs_the_same_with_and_without_producer_labels(
     original_fit = pipeline_planner._fit_planner_context_budget
 
     def capture_fit(**kwargs: Any) -> tuple[list[ComposerMessage], ComposerContextBudgetRecord]:
-        captured.append(deepcopy(kwargs))
+        captured.append(_copy_fit_request(kwargs))
         return original_fit(**kwargs)
 
     with patch.object(pipeline_planner, "_fit_planner_context_budget", capture_fit):
@@ -881,21 +896,20 @@ async def test_six_schema_batch_costs_the_same_with_and_without_producer_labels(
             raise AssertionError(f"protected producer schema batch was refused: {error}") from error
     assert len(completion.requests) == 2
     assert len(captured) == 2
-    foreign = deepcopy(captured[1])
+    foreign = _copy_fit_request(captured[1])
     foreign["messages"] = _without_producer_labels(foreign["messages"])
-    _labelled_messages, labelled_budget = original_fit(**deepcopy(captured[1]))
+    _labelled_messages, labelled_budget = original_fit(**_copy_fit_request(captured[1]))
     _foreign_messages, foreign_budget = original_fit(**foreign)
     assert foreign_budget.estimated_tokens_after == labelled_budget.estimated_tokens_after
     assert foreign_budget.estimated_tokens_after <= policy.max_prompt_tokens
 
 
 @pytest.mark.asyncio
-# The anchor request measures 146,269 bytes and the decision request 163,931 bytes.
-# The 40,000-token anchor yields an estimate of 49,812 tokens and the 100,000-token anchor yields 117,688.
-# At 40,000 tokens the byte arm is cheaper, so its estimate applies even though it exceeds the anchor.
-@pytest.mark.parametrize(("anchor_tokens", "minimum"), [(100_000, 100_000), (40_000, 49_812)])
+# The final F5/F8 teaching text measures ceil(163,346 / (0.9 * 145,987 / 40,000)).
+# At 100,000 tokens the anchored estimate wins, adding 163,346 - 145,961.
+@pytest.mark.parametrize(("anchor_tokens", "estimate", "mode"), [(100_000, 117_385, "anchored"), (40_000, 49_730, "authored_prefix")])
 async def test_planner_estimate_is_never_below_the_providers_count_and_uses_the_cheaper_arm(
-    tmp_path: Path, tool_context: ToolContext, anchor_tokens: int, minimum: int
+    tmp_path: Path, tool_context: ToolContext, anchor_tokens: int, estimate: int, mode: str
 ) -> None:
     lookup = _response_with_call_id("schema", "get_plugin_schema", {"plugin_type": "transform", "name": "web_scrape"})
     lookup.usage = {"prompt_tokens": anchor_tokens, "completion_tokens": 5, "total_tokens": anchor_tokens + 5, "cost": 0.01}
@@ -913,11 +927,10 @@ async def test_planner_estimate_is_never_below_the_providers_count_and_uses_the_
     assert len(completion.requests) == 2
     budget = recorder.llm_calls[1].context_budget
     assert budget is not None
-    if anchor_tokens == 100_000:
-        assert budget.estimated_tokens_after >= minimum
-    else:
-        assert budget.estimated_tokens_after == minimum == _repriced_estimate(budget, recorder.llm_calls[0])
-        assert budget.pricing_mode == "authored_prefix"
+    assert budget.anchor_prompt_tokens == anchor_tokens
+    assert budget.estimated_tokens_after >= anchor_tokens
+    assert budget.estimated_tokens_after == estimate == _repriced_estimate(budget, recorder.llm_calls[0])
+    assert budget.pricing_mode == mode
 
 
 @pytest.mark.asyncio
@@ -1270,12 +1283,17 @@ def _hatch_events(request: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 @pytest.mark.asyncio
-async def test_the_escape_hatch_never_sheds_its_transcript_events_of_this_turn(tmp_path: Path, tool_context: ToolContext) -> None:
-    # Was: under this pressure the hatch shed its two oldest transcript events, which are the
-    # turn's own planner tool traffic. Only earlier turns go now: the assistant prose and then
-    # the user request; the transcript of this turn is sent byte for byte.
+@pytest.mark.parametrize("prose_only", [False, True])
+async def test_the_escape_hatch_never_sheds_its_transcript_events_of_this_turn(
+    tmp_path: Path, tool_context: ToolContext, prose_only: bool
+) -> None:
+    # The transcript of this turn stays whole even when the high mark is unreachable.
     assistants = {1: "a" * 40_000}
-    context = _context(users={0: "Convert the data."}, assistants=assistants)
+    context = (
+        _context(users={}, assistants={**assistants, 2: "Convert the data."})
+        if prose_only
+        else _context(users={0: "Convert the data."}, assistants=assistants)
+    )
     measured_completion, measured_recorder = await _hatch_run(tmp_path, tool_context, context, None)
     measured_hatch = measured_completion.requests[2]
     measured_transcript = _transcript_of(_normalised(measured_hatch["messages"][3]["content"], measured_recorder))
@@ -1300,8 +1318,9 @@ async def test_the_escape_hatch_never_sheds_its_transcript_events_of_this_turn(t
         assert earlier_call.context_budget is not None and earlier_call.context_budget.shed_history_indices == (1,)
     assert hatch_call.context_budget is not None
     assert hatch_call.context_budget.shed_hatch_event_indices == ()
-    # Every earlier turn went, the user request too, before anything of this turn would.
-    assert hatch_call.context_budget.shed_history_indices == (0, 1)
+    # The same short text stays when user-authored and goes when it is assistant prose.
+    assert hatch_call.context_budget.shed_history_indices == ((1, 2) if prose_only else (1,))
+    assert hatch_call.context_budget.estimated_tokens_after <= policy.max_prompt_tokens
     # The sent transcript is the measured one, byte for byte.
     assert _normalised(hatch_request["messages"][3]["content"], recorder) == _HATCH_TRANSCRIPT_HEADER + measured_transcript.provider_json
     # Nothing else in the hatch request moved.
@@ -1474,6 +1493,14 @@ def _request_size_of(messages: list[ComposerMessage]) -> int:
 
 
 def _earlier_call(shed_keys: tuple[str, ...]) -> ComposerLLMCall:
+    budget = ComposerContextBudgetRecord.from_shed_keys(
+        policy_hash="a" * 64,
+        bytes_per_token=3.0,
+        estimated_tokens_before=2,
+        estimated_tokens_after=1,
+        request_wire_bytes=1200,
+        shed_keys=shed_keys,
+    )
     return build_llm_call_record(
         model_requested="test/advisor",
         messages=[{"role": "system", "content": "skill"}],
@@ -1484,14 +1511,7 @@ def _earlier_call(shed_keys: tuple[str, ...]) -> ComposerLLMCall:
         temperature=None,
         seed=None,
         response=None,
-        context_budget=ComposerContextBudgetRecord.from_shed_keys(
-            policy_hash="a" * 64,
-            bytes_per_token=3.0,
-            estimated_tokens_before=2,
-            estimated_tokens_after=1,
-            request_wire_bytes=1200,
-            shed_keys=shed_keys,
-        ),
+        context_budget=replace(budget, surface="hatch" if budget.shed_hatch_event_indices else "planner"),
     )
 
 

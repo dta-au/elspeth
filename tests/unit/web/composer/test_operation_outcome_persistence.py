@@ -35,6 +35,7 @@ from elspeth.web.composer._compose_loop_carriers import (
 from elspeth.web.composer.advisor_transcript import AdvisorTranscriptHistory, AdvisorTranscriptOwner
 from elspeth.web.composer.audit import BufferingRecorder, dispatch_with_audit, finish_advisor_disposition, finish_arg_error, finish_success
 from elspeth.web.composer.audit_storage import private_tool_invocation_draft, redacted_tool_invocation_content_and_envelope
+from elspeth.web.composer.call_arguments import CustodySafeArguments
 from elspeth.web.composer.context_budget import CONTEXT_BUDGET_TOOL_RESULT_STUB
 from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence, build_private_tool_evidence
 from elspeth.web.composer.hint_projection import project_hatch_transcript
@@ -68,7 +69,7 @@ from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.composer_lifecycle_probe import _probe_result as _embedded_probe_result
 from tests.helpers.composer_stdio_probe import _probe_result as _stdio_probe_result
-from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.session_fences import fenced_operation_context, make_compose_context
 from tests.helpers.tool_calls import begin_dispatch, execute_tool
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
@@ -357,20 +358,41 @@ async def test_failed_dispatch_projects_as_rejected_in_conversation_and_eval(sha
     result, envelope = redacted_tool_invocation_content_and_envelope(invocation)
     if shape == "contradictory-delta":
         envelope["invocation"]["version_after"] = 2
-    content = "{}" if shape in {"envelope", "contradictory-delta"} else result
-    envelopes = None if shape == "primary" else [envelope]
     call_id = invocation.tool_call_id
+    session, parent = uuid4(), uuid4()
+    if shape == "primary":
+        event = VisibleToolEvent.capture(
+            context=make_compose_context(session),
+            request_id=None,
+            tool_call_id=call_id,
+            tool_name=invocation.tool_name,
+            received_arguments=None,
+            effective_arguments=invocation.arguments_canonical,
+            selected_result=invocation.result_canonical,
+            result_variant=ToolResultVariant.COMPLETED,
+            display_arguments=envelope["invocation"]["arguments_canonical"],
+            display_result=result,
+        ).with_parent(str(parent))
+        envelopes = [event.to_envelope()]
+    else:
+        envelopes = [envelope]
     row = ChatMessageRecord(
         id=uuid4(),
-        session_id=uuid4(),
+        session_id=session,
+        parent_assistant_id=parent,
         role="tool",
-        content=content,
+        content=result,
         created_at=datetime.now(UTC),
         writer_principal="compose_loop",
         sequence_no=1,
         tool_call_id=call_id,
         tool_calls=envelopes,
     )
+    if shape in {"envelope", "contradictory-delta"}:
+        mismatched = replace(row, content="{}")
+        assert _tool_call_outcomes_by_call_id([mismatched], state_versions_by_id={})[call_id].outcome.value == "rejected"
+        with pytest.raises(AuditIntegrityError, match="unreadable"):
+            _message_response(mismatched)
     [projected] = _tool_call_outcomes_by_call_id([row], state_versions_by_id={}).values()
     assert projected.outcome.value == "rejected"
     assert projected.applied_state_version is None
@@ -548,7 +570,7 @@ async def test_turn_writer_refuses_a_selected_result_without_its_variant(
                     sessions_service=service,
                     redaction_telemetry=NoopRedactionTelemetry(),
                     tool_outcomes=(_ToolOutcome(call, result, None, None, None, 1, 1),),
-                    decoded_args_by_call_id={call.id: {}},
+                    decoded_args_by_call_id={call.id: CustodySafeArguments.of_call(call.function.name, {})},
                     private_authorings=(authoring,),
                     private_invocations=(invocation,),
                     assistant_message=_AdmittedAssistantMessage("Checking the catalogue."),
@@ -603,7 +625,7 @@ async def test_turn_writer_refuses_a_failed_outcome_with_a_changed_revision(tmp_
                 sessions_service=service,
                 redaction_telemetry=NoopRedactionTelemetry(),
                 tool_outcomes=(_ToolOutcome(call, result, None, None, None, 1, 2),),
-                decoded_args_by_call_id={call.id: {"node_id": "missing"}},
+                decoded_args_by_call_id={call.id: CustodySafeArguments.of_call(call.function.name, {"node_id": "missing"})},
                 private_authorings=(authoring,),
                 private_invocations=(invocation,),
                 assistant_message=_AdmittedAssistantMessage("Checking the draft."),
@@ -637,6 +659,72 @@ async def test_failed_pipeline_dispatch_has_no_recovery_or_terminal_authority() 
     envelope["invocation"]["status"] = "made_up"
     with pytest.raises(AuditIntegrityError, match="status is malformed"):
         _pipeline_dispatch_recovery_from_envelope(json.loads(json.dumps(envelope)), expected_tool_call_id="call-1")
+
+
+@pytest.mark.parametrize(
+    ("status", "payload", "expected_failure", "expected_result"),
+    [
+        (
+            ComposerToolStatus.FAILED,
+            {"success": False, "validation": {"errors": [{"message": "invalid source"}]}, "error": "fallback"},
+            "set_pipeline returned success=false: invalid source",
+            "set_pipeline returned success=false: invalid source",
+        ),
+        (
+            ComposerToolStatus.FAILED,
+            {"success": False, "error": "missing output"},
+            "set_pipeline returned success=false: missing output",
+            "set_pipeline returned success=false: missing output",
+        ),
+        (ComposerToolStatus.FAILED, {"success": False}, "set_pipeline returned success=false.", "set_pipeline returned success=false."),
+        (ComposerToolStatus.FAILED, {}, None, None),
+        (ComposerToolStatus.FAILED, {"success": 0}, None, None),
+        (ComposerToolStatus.FAILED, {"success": None}, None, None),
+        (ComposerToolStatus.FAILED, {"success": True, "data": {"status": "APPROVAL_REQUIRED"}}, None, None),
+        (ComposerToolStatus.FAILED, [], None, None),
+        (ComposerToolStatus.SUCCESS, [], None, "the model ended the turn without calling any build/edit tool."),
+        (
+            ComposerToolStatus.SUCCESS,
+            {"success": True},
+            None,
+            "set_pipeline succeeded without mutating CompositionState (version stayed 1).",
+        ),
+        (ComposerToolStatus.SUCCESS, {"success": 1}, None, "the model ended the turn without calling any build/edit tool."),
+        (
+            ComposerToolStatus.SUCCESS,
+            {"success": True, "data": {"status": "APPROVAL_REQUIRED"}},
+            "set_source returned success=false: earlier refusal",
+            "set_pipeline succeeded without mutating CompositionState (version stayed 1).",
+        ),
+    ],
+)
+def test_completed_invocation_blockers(
+    status: ComposerToolStatus, payload: object, expected_failure: str | None, expected_result: str | None
+) -> None:
+    invocation = finish_success(
+        begin_dispatch("edit", "set_pipeline", {}, version_before=1, actor="test"),
+        result_payload={"success": status is ComposerToolStatus.SUCCESS},
+        version_after=1,
+    )
+    text = canonical_json(payload)
+    invocations: tuple[ComposerToolInvocation, ...] = (
+        replace(invocation, result_canonical=text, result_hash=hashlib.sha256(text.encode()).hexdigest()),
+    )
+    if status is ComposerToolStatus.SUCCESS and expected_failure is not None:
+        earlier = finish_success(
+            begin_dispatch("source", "set_source", {}, version_before=1, actor="test"),
+            result_payload={"success": False, "error": "earlier refusal"},
+            version_after=1,
+        )
+        invocations = (earlier, *invocations)
+    if expected_result is None:
+        for reader in (failed_composition_blocker, blocking_result_from_tool_invocations):
+            with pytest.raises(AuditIntegrityError) as exc:
+                reader(invocations)
+            assert str(exc.value) == "Failed composer invocation is missing its refusal payload"
+        return
+    assert failed_composition_blocker(invocations) == expected_failure
+    assert blocking_result_from_tool_invocations(invocations) == expected_result
 
 
 @pytest.mark.asyncio

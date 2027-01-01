@@ -46,6 +46,7 @@ from elspeth.plugins.transforms.llm.providers.openrouter import (
     OpenRouterLLMProvider,
     _validate_chat_completion_response,
 )
+from tests.fixtures.call_dispatch import begin_recording
 
 if TYPE_CHECKING:
     from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
@@ -253,6 +254,8 @@ class FakeAuditRecorder:
     def allocate_operation_call_index(self, operation_id: str, *, coordination_token: CoordinationToken) -> int:
         self.allocated_operation_ids.append(operation_id)
         return len(self.allocated_operation_ids) - 1
+
+    begin_call = begin_recording
 
     def record_call(self, **call: Any) -> SimpleNamespace:
         self.calls.append(call)
@@ -956,6 +959,22 @@ class TestExecuteQuery:
 class TestHTTPErrorMapping:
     """Tests for HTTP status code → exception mapping."""
 
+    @pytest.mark.parametrize("valid", [True, False])
+    def test_credit_code_requires_a_valid_document(self, provider: OpenRouterLLMProvider, valid: bool) -> None:
+        # The parser observes the code even when a non-finite number invalidates the document.
+        body = '{"error":{"code":"insufficient_quota"},"number":' + ("1" if valid else "NaN") + "}"
+        response = _make_error_response(429, body)
+        with _provider_http_client(provider, FakeHTTPClient(response=response)), pytest.raises(LLMClientError) as caught:
+            provider.execute_query(
+                messages=[ChatMessage(role="user", content="hi")],
+                model="gpt-4o",
+                temperature=0.0,
+                max_tokens=100,
+                audit_parent=LLMAuditParent.for_row(member_token=_MEMBER_TOKEN, work_item=_WORK_ITEM, state_id="state-1", token_id="tok-1"),
+            )
+        assert caught.value.category == ("no_credit" if valid else "rate_limit")
+        assert caught.value.retryable is not valid
+
     def test_429_raises_rate_limit_error(self, provider: OpenRouterLLMProvider) -> None:
         http_client = FakeHTTPClient(response=_make_error_response(429))
         with _provider_http_client(provider, http_client), pytest.raises(RateLimitError):
@@ -1021,6 +1040,37 @@ class TestHTTPErrorMapping:
                     token_id="tok-1",
                 ),
             )
+
+    @pytest.mark.parametrize(
+        ("answer", "away"),
+        [
+            *((status, True) for status in (429, 502, 503, 521, 522, 523, 529)),
+            *((status, False) for status in (408, 500, 504, 507, 520, 524)),
+            (httpx.ConnectError("no route"), True),
+            (httpx.ConnectTimeout("no route"), True),
+            (httpx.ReadTimeout("no answer"), False),
+            (httpx.RemoteProtocolError("broken answer"), False),
+        ],
+        ids=lambda value: type(value).__name__ if isinstance(value, Exception) else str(value),
+    )
+    def test_the_failure_says_whether_the_service_is_away(
+        self, provider: OpenRouterLLMProvider, answer: int | httpx.HTTPError, away: bool
+    ) -> None:
+        http_client = FakeHTTPClient(response=_make_error_response(answer)) if isinstance(answer, int) else FakeHTTPClient(error=answer)
+        with _provider_http_client(provider, http_client), pytest.raises(LLMClientError) as found:
+            provider.execute_query(
+                messages=[ChatMessage(role="user", content="hi")],
+                model="gpt-4o",
+                temperature=0.0,
+                max_tokens=100,
+                audit_parent=LLMAuditParent.for_row(
+                    member_token=_MEMBER_TOKEN,
+                    work_item=_WORK_ITEM,
+                    state_id="state-1",
+                    token_id="tok-1",
+                ),
+            )
+        assert (found.value.retryable, found.value.service_away) == (True, away)
 
     def test_network_error_raises_network_error(self, provider: OpenRouterLLMProvider) -> None:
         http_client = FakeHTTPClient(error=httpx.ConnectError("connection refused"))

@@ -47,7 +47,7 @@ from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
     SOURCE_AUTHORING_KEY,
     SOURCE_COMPONENT_ID,
-    EarlierReleaseStoredDataError,
+    InconsistentSessionDataError,
     UnregisteredStoredDecisionReviewError,
     prompt_review_draft_from_options,
 )
@@ -1414,7 +1414,8 @@ def _insert_auto_event(
     session_id: UUID,
     source: InterpretationSource,
     created_at: datetime | None = None,
-) -> None:
+    actor: str = "system:test",
+) -> str:
     """Direct-insert an auto-interpreted row matching schema invariants.
 
     Mirrors the row shapes that ``record_session_interpretation_opt_out`` and
@@ -1459,10 +1460,11 @@ def _insert_auto_event(
     else:
         raise AssertionError(f"_insert_auto_event only supports auto_* sources; got {source!r}")
 
+    event_id = str(uuid4())
     with test_client.app.state.phase3_engine.begin() as conn:
         conn.execute(
             insert(interpretation_events_table).values(
-                id=str(uuid4()),
+                id=event_id,
                 session_id=str(session_id),
                 composition_state_id=None,
                 affected_node_id=None,
@@ -1473,7 +1475,7 @@ def _insert_auto_event(
                 choice=InterpretationChoice.OPTED_OUT.value,
                 created_at=now,
                 resolved_at=now,
-                actor="system:test",
+                actor=actor,
                 arguments_hash=None,
                 hash_domain_version=None,
                 interpretation_source=source.value,
@@ -1484,6 +1486,7 @@ def _insert_auto_event(
                 **provenance,
             )
         )
+    return event_id
 
 
 @pytest.mark.asyncio
@@ -1516,6 +1519,14 @@ async def test_18_opt_out_summary_returns_both_auto_sources_ordered_by_created_a
     assert len(events) == 2
     assert events[0]["interpretation_source"] == "auto_interpreted_opt_out"
     assert events[1]["interpretation_source"] == "auto_interpreted_no_surfaces"
+    assert response.json()["omitted_ids"] == []
+
+    damaged = _insert_auto_event(test_client, session_id=session_id, source=InterpretationSource.AUTO_INTERPRETED_NO_SURFACES, actor="")
+    for suffix in ("?status=all", "/opt_out_summary"):
+        display = await _get(test_client, f"/api/sessions/{session_id}/interpretations{suffix}")
+        assert display.status_code == 200
+        assert display.json()["omitted_ids"] == [damaged]
+        assert display.json()["events"] == events
 
 
 @pytest.mark.asyncio
@@ -1659,8 +1670,8 @@ def _install_production_refusal_handler(test_client: TestClient, tmp_path: Path)
         cleanup.callback(production.state.readiness_probe_runner.close)
         cleanup.callback(production.state._session_engine_finalizer)
         cleanup.callback(production.state._auth_audit_finalizer)
-        handler = production.exception_handlers[EarlierReleaseStoredDataError]
-    test_client.app.add_exception_handler(EarlierReleaseStoredDataError, handler)
+        handler = production.exception_handlers[InconsistentSessionDataError]
+    test_client.app.add_exception_handler(InconsistentSessionDataError, handler)
     test_client.app.add_middleware(RequestIdMiddleware)
 
 

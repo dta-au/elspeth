@@ -26,15 +26,15 @@
 #                 while the judge-signature stage is open (AGENTS.md), so this stage
 #                 records the finding count and is not fatal unless --lints-strict:
 #                 compare the count before and after your change, not to zero.
-#   pytest        pytest tests/ — the default selection = CI's "Test" job. The
+#   pytest        pytest -p no:dotenv tests/ — the default selection = CI's "Test" job. The
 #                 marker expression comes from pyproject addopts; this script never
 #                 passes -m for it. It does NOT cover timing_sensitive tests.
-#   timing        pytest tests/ -n 0 with CI's timing-job marker expression,
+#   timing        pytest -p no:dotenv tests/ -n 0 with CI's timing-job marker expression,
 #                 copied exactly from .github/workflows/ci.yaml (a unit test pins
 #                 the two together). Bare `-m timing_sensitive` also selects
 #                 testcontainer ids, so it is NOT the CI selection.
 #                 Run separately from other suites to reduce host contention.
-#   testcontainer pytest tests/ -m testcontainer -n 0 — CI's required PostgreSQL job.
+#   testcontainer pytest -p no:dotenv tests/ -m testcontainer -n 0 — CI's required PostgreSQL job.
 #                 Needs Docker; serial by design. Run it if you touched schema, SQL,
 #                 session/Landscape persistence, or a lock. Score against the known
 #                 flake list, not against zero.
@@ -401,10 +401,10 @@ TIMING_MARKERS="not slow and not stress and not performance and not testcontaine
 if [ -n "$LOCAL_SHARDS" ]; then
     CMD_OF[pytest]="$qPY -m scripts.local_pytest_shards --workers $WORKERS --shards $LOCAL_SHARDS --run-dir <run-dir>"
 else
-    CMD_OF[pytest]="$qPY -m pytest tests/ -n $WORKERS -o $qPythonpath -q -rfE --basetemp=<run-dir>/bt-pytest --junitxml=<run-dir>/pytest-junit.xml $PYTEST_ARGS"
+    CMD_OF[pytest]="$qPY -m pytest -p no:dotenv tests/ -n $WORKERS -o $qPythonpath -q -rfE --basetemp=<run-dir>/bt-pytest --junitxml=<run-dir>/pytest-junit.xml $PYTEST_ARGS"
 fi
-CMD_OF[timing]="$qPY -m pytest tests/ -m '$TIMING_MARKERS' -n 0 -o $qPythonpath -q -rfE --basetemp=<run-dir>/bt-timing --junitxml=<run-dir>/timing-junit.xml"
-CMD_OF[testcontainer]="$qPY -m pytest tests/ -m testcontainer -n 0 -o $qPythonpath -q -rfE --basetemp=<run-dir>/bt-testcontainer --junitxml=<run-dir>/testcontainer-junit.xml"
+CMD_OF[timing]="$qPY -m pytest -p no:dotenv tests/ -m '$TIMING_MARKERS' -n 0 -o $qPythonpath -q -rfE --basetemp=<run-dir>/bt-timing --junitxml=<run-dir>/timing-junit.xml"
+CMD_OF[testcontainer]="$qPY -m pytest -p no:dotenv tests/ -m testcontainer -n 0 -o $qPythonpath -q -rfE --basetemp=<run-dir>/bt-testcontainer --junitxml=<run-dir>/testcontainer-junit.xml"
 
 say
 say "commands (PYTHONPATH=$ROOT/src:$ROOT/elspeth-lints/src and TMPDIR=<run-dir>/tmp exported for every stage):"

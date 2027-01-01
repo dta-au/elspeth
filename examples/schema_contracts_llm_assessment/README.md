@@ -2,9 +2,13 @@
 
 This example demonstrates ELSPETH's **Unified Schema Contracts** with LLM-powered medical case study assessment. It combines automatic header normalization with multi-query LLM evaluation.
 
+This example sends case texts to OpenRouter, an external service.
+Use only invented cases. Do not send real health or personal information.
+The scores demonstrate the pipeline and provide no clinical advice.
+
 ## The Challenge
 
-Medical data often comes with inconsistent, messy headers from various EMR systems:
+The example CSV uses inconsistent column headings.
 
 ```csv
 'User ID #',  "Case Study 1 - Background Info"  ,'CS1: Symptoms & Signs',"CS1 >> Medical History"
@@ -12,7 +16,7 @@ Medical data often comes with inconsistent, messy headers from various EMR syste
 
 These headers need to be:
 1. Normalized for code access
-2. Preserved for audit compliance (original names matter for traceability)
+2. Preserved so reviewers can trace each field to its original name
 3. Type-tracked through the entire pipeline
 
 ## How Schema Contracts Solve This
@@ -31,20 +35,21 @@ The pipeline automatically:
 
 ## Prerequisites
 
-Set `ELSPETH_FINGERPRINT_KEY` for audit fingerprints.
-
-```bash
-export OPENROUTER_API_KEY="your-openrouter-api-key"
-```
+Follow [Quick Start](../README.md#quick-start) for the `llm` and `mcp` extras and [OpenRouter setup](../README.md#openrouter-llm-real-api--requires-openrouter_api_key) for paid calls.
 
 ## Running the Example
 
 ```bash
-# Execute the pipeline
-uv run elspeth run -s examples/schema_contracts_llm_assessment/settings.yaml --execute
+umask 077
+elspeth run -s examples/schema_contracts_llm_assessment/settings.yaml --execute
+```
 
-# Inspect the audit trail
-uv run elspeth-mcp --database sqlite:///examples/schema_contracts_llm_assessment/runs/audit.db
+With the `mcp` extra from [Quick Start](../README.md#quick-start), configure an
+[MCP client](../../docs/guides/landscape-mcp-analysis.md) to launch this command.
+Ask the client to call the tools below.
+
+```bash
+elspeth-mcp --database sqlite:///examples/schema_contracts_llm_assessment/runs/audit.db
 ```
 
 ## MCP Analysis: Tracing Field Provenance
@@ -134,14 +139,12 @@ The Landscape database stores:
    - Expected vs actual types
    - Original field name for debugging
 
-## Why This Matters for Medical AI
+## Why field provenance matters
 
-In healthcare AI systems:
-
-- **Compliance**: Auditors can trace "Which field in the original EMR export became `cs1_symptoms_signs`?"
+- **Review**: Which original CSV column became `cs1_symptoms_signs`?
 - **Debugging**: When LLM assessment fails, you can see exact field provenance
 - **Reproducibility**: Contract hashes let you compare schemas across runs
-- **Multi-system integration**: Different EMR systems have different header conventions - contracts normalize them
+- **Integration**: Contracts normalize headers from different sources.
 
 ## Key Files
 

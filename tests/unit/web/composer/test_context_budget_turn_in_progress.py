@@ -120,10 +120,15 @@ def _assert_every_result_whole(request: dict[str, Any], tool_data: dict[str, Any
 
 
 @pytest.mark.asyncio
-async def test_a_multi_round_turn_under_pressure_sheds_history_and_sends_every_result_of_the_turn_whole() -> None:
+@pytest.mark.parametrize(("extra_prose", "over_limit"), [(False, False), (True, False), (False, True)])
+async def test_a_multi_round_turn_under_pressure_sheds_history_and_sends_every_result_of_the_turn_whole(
+    extra_prose: bool, over_limit: bool
+) -> None:
     base = await _base_request_bytes()
-    tool_data = _results(base * 3 // 10)
+    tool_data = _results(base * 3 // 8 if over_limit else base * 3 // 10)
     history = _long_history(base)
+    if extra_prose:
+        history.append(AssistantMessage("I will check the schema."))
     generous_service, generous_session = _service(_GENEROUS_TOKENS)
     generous = _RecordingProvider(*_three_rounds())
     await _compose(generous_service, generous_session, history, generous, tool_data=tool_data)
@@ -137,12 +142,15 @@ async def test_a_multi_round_turn_under_pressure_sheds_history_and_sends_every_r
         assert call.context_budget is not None
         assert call.context_budget.stubbed_tool_call_ids == ()
         _assert_record_matches_request(call, request)
-    # The request was under pressure: earlier turns were left out to make room. The pressure
-    # grows mid-turn as results arrive (the sequence where the old rule shed history AND
-    # stubbed a result of the turn on the same call).
+    # Tool results push the request above high. Additional prose then goes,
+    # but only the larger tool results force out the earlier user requests.
     first, last = result.llm_calls[0].context_budget, result.llm_calls[3].context_budget
-    assert first is not None and last is not None and last.shed_history_indices
-    assert len(first.shed_history_indices) < len(last.shed_history_indices)
+    assert first is not None and last is not None and first.shed_history_indices == (1, 3, 5)
+    if over_limit:
+        assert last.shed_history_indices == (0, 1, 2, 3, 4, 5)
+    else:
+        assert last.shed_history_indices == ((1, 3, 5, 6) if extra_prose else (1, 3, 5))
+        assert 0.85 * _cap_for(base) < last.estimated_tokens_after <= _cap_for(base)
     assert [m for m in provider.requests[3]["messages"] if m["role"] == "assistant" and not m.get("tool_calls")] == []
     # Everything of the turn in progress is sent exactly as it is sent without any pressure.
     for pressured, unpressured in zip(provider.requests, generous.requests, strict=True):
@@ -197,9 +205,9 @@ async def test_a_multi_round_turn_whose_own_content_exceeds_the_byte_maximum_is_
     assert [request["messages"] for request in provider.requests] == [request["messages"] for request in generous.requests[:3]]
     refusal = caught.value
     assert refusal.reason == "context_budget_exceeded"
-    assert refusal.evidence["ceiling"] == "bytes"
-    assert refusal.evidence["request_bytes"] == wire[3]
-    assert refusal.evidence["max_request_bytes"] == max_request_bytes
+    assert refusal.evidence.ceiling == "bytes"
+    assert refusal.evidence.request_bytes == wire[3]
+    assert refusal.evidence.max_request_bytes == max_request_bytes
     assert len(refusal.llm_calls) == 3
     for call in refusal.llm_calls:
         assert call.context_budget is not None and call.context_budget.stubbed_tool_call_ids == ()

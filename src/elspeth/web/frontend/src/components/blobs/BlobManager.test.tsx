@@ -61,11 +61,31 @@ function selectedState(options: Record<string, unknown>): CompositionState {
     metadata: { name: "test", description: "" }, is_valid: true,
     validation_errors: null, validation_warnings: null, validation_suggestions: null,
     derived_from_state_id: null, created_at: "2026-01-01T00:00:00Z",
+    declared_order: { sources: ["main"], branches: {} },
     composer_meta: null, plugin_policy_findings: [],
   };
 }
 
 describe("BlobManager selected-node highlighting", () => {
+  it("does not offer Retry for an unsupported file type", async () => {
+    const upload = vi.spyOn(api, "uploadBlob").mockRejectedValueOnce({ status: 415 });
+    onTestFinished(() => { upload.mockRestore(); });
+    render(<BlobManager onUseAsInput={vi.fn()} />);
+    await userEvent.upload(document.querySelector<HTMLInputElement>('input[type="file"]')!, new File(["x"], "wrong.csv"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Unsupported file type");
+    expect(screen.queryByRole("button", { name: /Retry/ })).not.toBeInTheDocument();
+  });
+
+  it("keeps the chosen file for a retry when the session is busy", async () => {
+    const upload = vi.spyOn(api, "uploadBlob").mockRejectedValueOnce({ status: 409, detail: "Composer is busy." }).mockResolvedValue(makeBlob());
+    onTestFinished(() => { upload.mockRestore(); });
+    render(<BlobManager onUseAsInput={vi.fn()} />);
+    const file = new File(["x"], "keep.csv");
+    await userEvent.upload(document.querySelector<HTMLInputElement>('input[type="file"]')!, file);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Composer is busy.");
+    await userEvent.click(screen.getByRole("button", { name: /Retry keep.csv/ }));
+    expect(upload.mock.calls[1][1]).toBe(file);
+  });
   beforeEach(() => {
     vi.clearAllMocks();
     useSessionStore.setState({ activeSessionId: "session-1", selectedNodeId: "llm", compositionState: selectedState({
@@ -703,6 +723,7 @@ describe("BlobManager upload affordance (elspeth-29eef452a8)", () => {
       upload,
       "an aria-label here can only drift from the visible text",
     ).not.toHaveAttribute("aria-label");
+    expect(screen.getByText("The assistant and its advisor can read the files you upload.")).toBeVisible();
   });
 
   it("shows an upload in progress on the Upload control until it settles", async () => {

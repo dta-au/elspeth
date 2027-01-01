@@ -17,6 +17,8 @@ node).
 
 ## Prerequisites
 
+- Install the `aws` extra via [Quick Start](../README.md#quick-start).
+
 - AWS credentials resolvable through boto3's **default chain** (environment,
   profile, or role) with `textract:AnalyzeDocument` allowed in the chosen
   region.
@@ -47,9 +49,10 @@ Preparation registers the files locally in a separate run. Its status is
 The prepare script verifies each document's byte signature, enforces the
 5 MiB synchronous bound, and refuses mixed formats: one transform instance
 declares exactly one `document_format`, and the runtime rejects any
-signature/format disagreement fail-closed. To analyze several formats, stage
-and run one format at a time (or author a branched pipeline with one
-transform instance per format). A multipage PDF is not a supported input to
+signature/format disagreement fail-closed. Process one format at a time. Before the next run, move
+finished documents out of `input/` to avoid repeat charges. Save both
+`output/textract_results.jsonl` and `output/textract_failures.jsonl` under
+unique names because the next run replaces them. A multipage PDF is not a supported input to
 inline analysis. The preparer checks the file signature and size but does
 not count PDF pages. To process a multipage PDF, wire `pdf_rasterize` in-pipeline
 between `blob_rows` and `aws_textract_inline_analysis` instead, as described

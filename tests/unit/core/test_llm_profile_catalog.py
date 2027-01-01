@@ -60,6 +60,7 @@ from elspeth.core.config import (
     resolve_config,
 )
 from elspeth.core.llm_profiles import LLMProfileSettings, LoweredLLMProfileAlias, RuntimeLLMProfile
+from elspeth.plugins.infrastructure.runtime_factory import instantiate_plugins_from_config
 from elspeth.plugins.sources.llm import LLMSource
 from elspeth.plugins.transforms.llm.transform import LLMTransform
 from elspeth.web.plugin_policy.profiles import _LLMProfileResolver
@@ -562,6 +563,27 @@ class TestBatchRunAuditRecordsAlias:
         "required_input_fields": [],
         "schema": {"mode": "observed"},
     }
+
+    def test_model_wait_uses_profile_reference_name(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("LLM_GATEWAY_BEARER_TOKEN", "private-runtime-material")
+        config = _config(
+            transforms=[_llm_node({"profile": "gw-primary", **self._SAFE_OPTIONS})],
+            llm_profiles={"gw-primary": _GATEWAY_PROFILE},
+        )
+        config["sources"] = {
+            "primary": {
+                "plugin": "csv",
+                "on_success": "primary",
+                "options": {"path": "in.csv", "schema": {"mode": "observed"}, "on_validation_failure": "discard"},
+            }
+        }
+        config["sinks"] = {
+            "output": {"plugin": "csv", "on_write_failure": "discard", "options": {"path": "out.csv", "schema": {"mode": "observed"}}}
+        }
+        settings = load_settings_from_config_dict(config, expand_env_vars=True)
+        transform = instantiate_plugins_from_config(settings, preflight_mode=True).transforms[0].plugin
+        assert isinstance(transform, LLMTransform)
+        assert (transform.step_name, transform.key_entry) == ("llm_node", "LLM_GATEWAY_BEARER_TOKEN")
 
     def test_resolved_run_config_contains_the_alias(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("LLM_GATEWAY_BEARER_TOKEN", "sk-test-value")

@@ -200,7 +200,7 @@ Verify compares each response with the recording, but ignores fields that change
 
 For this HTTP fixture, everything else must match exactly. That list is a fixed set of named fields, so a server that varies any *other* field on every response, such as a request-id header, `Set-Cookie`, a CDN trace header or a rate-limit counter, is still recorded as a mismatch. `serve_pages.py` sends only `Content-Type` and `Content-Length`, so an unchanged page verifies cleanly and a changed page is the only way to get `is_match = 0`.
 
-## Known limitations (0.8.21)
+## Known limitations (0.8.22)
 
 These describe how the code behaves today.
 

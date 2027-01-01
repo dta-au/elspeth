@@ -25,6 +25,7 @@ from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
+from tests.helpers.secret_audit import scoped_secret_service_without_secrets
 from tests.unit.web.execution.test_routes import _composition_state_record, _create_test_app, _execution_service
 
 execution_fixture = execution_custody.execution_fixture
@@ -53,9 +54,7 @@ async def test_execute_maps_review_drift_to_structured_409(execution_fixture: Ex
     )
     assert resp.json()["detail"] == {
         "error_type": "interpretation_review_drift",
-        "kind": "interpretation_review_drift",
         "detail": public_detail,
-        "message": public_detail,
         "component_id": "rate",
         "component_type": "transform",
         "review_kind": "llm_prompt_template",
@@ -110,6 +109,7 @@ def _app_with_real_execution(execution_fixture: ExecutionTestCustody, *, pipelin
                 shareable_link_signing_key=SecretBytes(b"\x00" * 32),
             ),
             session_service=app.state.session_service,
+            secret_service=scoped_secret_service_without_secrets(),
             yaml_generator=yaml_generator,
             telemetry=build_sessions_telemetry(),
             execution_lease_release_registry=app.state.execution_lease_release_registry,
@@ -275,3 +275,4 @@ async def test_execute_keeps_typed_review_refusals_at_422(
 
     assert resp.status_code == 422, resp.text
     assert resp.json()["detail"]["error_type"] == error_type
+    assert {"kind", "message"}.isdisjoint(resp.json()["detail"])

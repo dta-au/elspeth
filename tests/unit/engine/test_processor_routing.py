@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import create_autospec, patch
 
@@ -46,6 +45,7 @@ from tests.fixtures.landscape import (
     leader_coordination_token,
     member_token_for,
 )
+from tests.fixtures.merged_row import fork_for_merge, record_merge
 from tests.unit.engine.test_processor import (
     _DYNAMIC_SCHEMA,
     _assert_outcome_pair,
@@ -1135,31 +1135,25 @@ class TestCompleteCoalesceMerge:
             coordination_token=leader_coordination_token(factory, "test-run"),
         )
         payload = make_row({"value": 7})
-        row = factory.data_flow.create_row_with_token(
+        row, root = factory.data_flow.create_row_with_token(
             source_node_id="source-0",
             row_index=0,
             source_row_index=0,
             ingest_sequence=0,
             data=payload.to_dict(),
             coordination_token=leader_coordination_token(factory, "test-run"),
-        )[0]
+        )
         # One held branch, BLOCKED at the coalesce barrier through the
         # production verbs (enqueue -> claim -> mark_blocked).
-        factory.data_flow.create_token(
-            row.row_id,
-            token_id="token-held-a",
-            lineage_path=(LineageFrame(kind=FrameKind.FORK, group_id="fork-1", member_key="path_a"),),
-            coordination_token=leader_coordination_token(factory, "test-run"),
-        )
-        datetime.now(UTC)
+        held, _ = fork_for_merge(factory, root)
         factory.scheduler.enqueue_ready(
-            token_id="token-held-a",
+            token_id=held.token_id,
             row_id=row.row_id,
             node_id=str(coalesce_node),
             step_index=1,
             ingest_sequence=0,
             row_payload_json=factory.scheduler.serialize_row_payload(payload),
-            lineage_path=(LineageFrame(kind=FrameKind.FORK, group_id="fork-1", member_key="path_a"),),
+            lineage_path=held.lineage_path,
             coalesce_node_id=str(coalesce_node),
             coalesce_name="merge",
             member_token=leader_coordination_token(factory, "test-run").membership,
@@ -1169,7 +1163,7 @@ class TestCompleteCoalesceMerge:
             lease_seconds=60,
             member_token=member_token_for(factory._db.engine, run_id="test-run", worker_id="seeder"),
         )
-        assert claimed is not None and claimed.token_id == "token-held-a"
+        assert claimed is not None and claimed.token_id == held.token_id
         factory.scheduler.mark_blocked(
             work_item_id=claimed.work_item_id,
             row_payload_json=claimed.row_payload_json,
@@ -1180,17 +1174,13 @@ class TestCompleteCoalesceMerge:
         )
         held_token = TokenInfo(
             row_id=row.row_id,
-            token_id="token-held-a",
+            token_id=held.token_id,
             row_data=payload,
-            lineage_path=(LineageFrame(kind=FrameKind.FORK, group_id="fork-1", member_key="path_a"),),
+            lineage_path=held.lineage_path,
         )
-        merged_token = make_token_info(row_id=row.row_id, token_id="merged-1", data={"value": 7})
-        factory.data_flow.create_token(
-            row.row_id,
-            token_id="merged-1",
-            join_group_id="join-1",
-            coordination_token=leader_coordination_token(factory, "test-run"),
-        )
+        merged = record_merge(factory, [held], payload, node_id=str(coalesce_node))
+        assert merged.join_group_id is not None
+        merged_token = TokenInfo(row_id=row.row_id, token_id=merged.token_id, row_data=payload, lineage_path=merged.lineage_path)
 
         processor = _make_processor(
             factory,
@@ -1210,7 +1200,7 @@ class TestCompleteCoalesceMerge:
             coalesce_name=CoalesceName("merge"),
             consumed_tokens=(held_token,),
             merged_token=merged_token,
-            join_group_id="join-1",
+            join_group_id=merged.join_group_id,
             coalesce_node_id=coalesce_node,
             ctx=ctx,
         )
@@ -1218,9 +1208,9 @@ class TestCompleteCoalesceMerge:
         # The merged token is handed to its terminal coalesce's own sink, on
         # the coalesced path, as an arrival-fired merge is.
         assert len(results) == 1
-        assert results[0].token.token_id == "merged-1"
+        assert results[0].token.token_id == merged.token_id
         assert (results[0].outcome, results[0].path) == (TerminalOutcome.SUCCESS, TerminalPath.COALESCED)
-        assert results[0].join_group_id == "join-1"
+        assert results[0].join_group_id == merged.join_group_id
         assert results[0].sink_name == "merged_sink"
         assert results[0].scheduler_pending_sink is True
 
@@ -1232,13 +1222,13 @@ class TestCompleteCoalesceMerge:
             statuses = dict(
                 conn.execute(
                     select(token_work_items_table.c.token_id, token_work_items_table.c.status).where(
-                        token_work_items_table.c.token_id.in_(["token-held-a", "merged-1"])
+                        token_work_items_table.c.token_id.in_([held.token_id, merged.token_id])
                     )
                 ).all()
             )
         assert statuses == {
-            "token-held-a": "terminal",
-            "merged-1": "pending_sink",
+            held.token_id: "terminal",
+            merged.token_id: "pending_sink",
         }
 
 

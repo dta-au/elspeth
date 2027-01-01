@@ -6,17 +6,21 @@ import hashlib
 import re
 from typing import Final, TypedDict
 
+from pydantic import with_config
+
 COMPARTMENT_ID_PATTERN: Final = r"[a-z0-9][a-z0-9-]{0,62}"
 COMPARTMENT_ID_RE: Final = re.compile(rf"{COMPARTMENT_ID_PATTERN}\Z")
 COMPARTMENT_MARKING_PREFIX: Final = "# compartment_id: "
 _MARKING_LINE_RE: Final = re.compile(rf"(?:# )?compartment_id: ({COMPARTMENT_ID_PATTERN})\Z")
 
 
+@with_config(extra="forbid")
 class CompositionIngressRecord(TypedDict):
     text_sha256: str
     foreign_compartment_ids: list[str]
 
 
+@with_config(extra="forbid")
 class ChatIngressInput(CompositionIngressRecord):
     message_id: str
 

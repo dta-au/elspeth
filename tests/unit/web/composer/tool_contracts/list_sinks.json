@@ -1,0 +1,421 @@
+{
+  "teaching": [
+    [
+      "List available sink plugins.",
+      "check_inventory",
+      "registry order, policy snapshot and plugin classes"
+    ],
+    [
+      "Each entry summarizes its options in `config_fields` (name, type, required, description, default per option), usage guidance, and `secret_requirements`.",
+      "check_inventory",
+      "option schema and summary field names"
+    ],
+    [
+      "The result's `prohibited` array names any sink categorically banned from the web authoring surface by security policy, with its closed reason and explanation — cite it when a user asks why a specific plugin is unavailable.",
+      "check_disclosure",
+      "injected policy reasons and discovery digest"
+    ],
+    [
+      "If the request carries `authoring_aids.discovery_digest`, that is the plugin index: call this listing only for a fact it lacks.",
+      "check_inventory",
+      "digest entries compared with visible registry classes"
+    ],
+    [
+      "Call get_plugin_schema for a chosen plugin's option contract and hints.",
+      "check_details",
+      "plugin schema, hints and assistance tools"
+    ],
+    [
+      "This tool takes no semantic arguments.",
+      "check_rules",
+      "closed argument model and wire decoder"
+    ],
+    [
+      "Call it with {\"_elspeth_no_arguments\": true} exactly.",
+      "check_rules",
+      "closed argument model and wire decoder"
+    ],
+    [
+      "When a user names a specific plugin and asks why it cannot be used, check the supplied discovery digest's `plugins.prohibited` entries first, or the relevant discovery tool's `prohibited` array if that tool is offered and the fact is missing.",
+      "check_disclosure",
+      "policy reasons and discovery digest with and without categorical exclusion"
+    ],
+    [
+      "A plugin listed there is closed by standing security policy, not by anything an operator can configure — state its `reason` and `explanation` verbatim rather than guessing, retrying, or silently dropping the question.",
+      "check_disclosure",
+      "policy reasons and discovery digest with and without categorical exclusion"
+    ],
+    [
+      "A plugin absent from both `available` and `prohibited` has some other cause (not installed, not authorized, missing credential, no operator profile); name that distinction instead of collapsing every unavailability into \"policy-denied.\"",
+      "check_disclosure",
+      "policy reasons and discovery digest with and without categorical exclusion"
+    ],
+    [
+      "An absent policy-visible plugin is different from an unsupported pipeline shape.",
+      "check_disclosure",
+      "catalog membership and distinct policy reasons, compared with the discovery digest"
+    ],
+    [
+      "Say that a plugin is unavailable or policy-denied only when live discovery proves it — use the supplied discovery digest's `prohibited` entries first, an offered `list_sources` / `list_transforms` / `list_sinks` tool when that fact is missing, or an attempt failure (e.g. a rejected `set_source`), never a bare assertion.",
+      "check_disclosure",
+      "catalog membership and distinct policy reasons, compared with the discovery digest"
+    ],
+    [
+      "Do not turn a stage timing question or an unloaded schema into a capability denial.",
+      "check_disclosure",
+      "catalog membership and distinct policy reasons, compared with the discovery digest"
+    ],
+    [
+      "- **Discovery:** `list_sources`, `get_plugin_schema`, `get_expression_grammar`, `get_plugin_assistance`, `get_audit_info`, `list_models`, `list_transforms`, `list_sinks`, `inspect_prompt_targets`",
+      "check_discovery",
+      "discovery tool registry"
+    ],
+    [
+      "This tool takes no arguments.",
+      "check_rules",
+      "closed semantic model and successful empty call"
+    ],
+    [
+      "Call it with {}.",
+      "check_rules",
+      "closed semantic model and successful empty call"
+    ]
+  ],
+  "recorded, not proved": [
+    "validation details and message wording",
+    "refusal wording",
+    "guidance beyond the checked examples, hints and secret requirements",
+    "option metadata and defaults"
+  ],
+  "web": {
+    "variants": [
+      {
+        "start": "ordinary",
+        "steps": [
+          {
+            "tool": "list_sinks",
+            "arguments": {
+              "extra": true
+            },
+            "answer": {
+              "$block": "3220086b44b10fff"
+            }
+          },
+          {
+            "tool": "list_sinks",
+            "arguments": {},
+            "answer": {
+              "success": true,
+              "validation": {
+                "is_valid": true,
+                "errors": [],
+                "warnings": [
+                  {
+                    "component": "node:code_themes",
+                    "message": "LLM node 'code_themes' has no authorized prompt-injection shield in front of it — whoever wrote the text, even in an upload, could steer the model, but you can go on.",
+                    "severity": "medium"
+                  }
+                ],
+                "suggestions": [
+                  {
+                    "component": "pipeline",
+                    "message": "Consider adding error routing to a retention output — failed rows are currently discarded rather than kept for review.",
+                    "severity": "low"
+                  }
+                ],
+                "semantic_contracts": [],
+                "graph_repair_suggestions": []
+              },
+              "affected_nodes": [],
+              "version": 1,
+              "data": {
+                "$block": "b7e965b66891ddec"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "start": "empty",
+        "steps": [
+          {
+            "tool": "list_sinks",
+            "arguments": {
+              "extra": true
+            },
+            "answer": {
+              "$block": "3220086b44b10fff"
+            }
+          },
+          {
+            "tool": "list_sinks",
+            "arguments": {},
+            "answer": {
+              "success": true,
+              "validation": {
+                "is_valid": false,
+                "errors": [
+                  {
+                    "component": "source",
+                    "message": "No source configured.",
+                    "severity": "high",
+                    "error_code": "no_source_configured"
+                  },
+                  {
+                    "component": "pipeline",
+                    "message": "No sinks configured.",
+                    "severity": "high",
+                    "error_code": "no_sinks_configured"
+                  }
+                ],
+                "warnings": [],
+                "suggestions": [],
+                "semantic_contracts": [],
+                "graph_repair_suggestions": []
+              },
+              "affected_nodes": [],
+              "version": 1,
+              "data": {
+                "$block": "b7e965b66891ddec"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "start": "policy",
+        "steps": [
+          {
+            "tool": "list_sinks",
+            "arguments": {
+              "extra": true
+            },
+            "answer": {
+              "$block": "3220086b44b10fff"
+            }
+          },
+          {
+            "tool": "list_sinks",
+            "arguments": {},
+            "answer": {
+              "success": true,
+              "validation": {
+                "is_valid": true,
+                "errors": [],
+                "warnings": [],
+                "suggestions": [],
+                "semantic_contracts": [],
+                "graph_repair_suggestions": []
+              },
+              "affected_nodes": [],
+              "version": 1,
+              "data": {
+                "$block": "b7e965b66891ddec"
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "blocks": {
+      "3220086b44b10fff": {
+        "success": false,
+        "error_code": "schema_validation",
+        "error": "Tool 'list_sinks' arguments do not match the declared schema.",
+        "validation_errors": [
+          {
+            "loc": [],
+            "msg": "Unexpected value",
+            "type": "unexpected"
+          }
+        ],
+        "repair_instruction": "This tool takes no arguments. Call it with {}."
+      },
+      "d325b1ca561d7315": {
+        "name": "schema",
+        "type": "object",
+        "required": true,
+        "description": "Schema configuration for data validation. Use 'schema: {mode: observed}' to infer types from data, or provide explicit field definitions with mode (fixed/flexible).",
+        "default": null
+      },
+      "1688dee869449dfd": {
+        "name": "collision_policy",
+        "type": "string",
+        "required": false,
+        "description": "Required when mode='write': 'fail_if_exists' refuses an existing write target; 'auto_increment' picks a free sibling path; 'append_or_create' only with mode='append'.",
+        "default": null
+      },
+      "b7e965b66891ddec": {
+        "available": [
+          {
+            "name": "csv",
+            "description": "Write rows to a CSV file.",
+            "plugin_type": "sink",
+            "config_fields": [
+              {
+                "$block": "d325b1ca561d7315"
+              },
+              {
+                "name": "path",
+                "type": "string",
+                "required": true,
+                "description": "Filesystem path for the source input or sink output, resolved relative to the run data directory.",
+                "default": null
+              },
+              {
+                "$block": "1688dee869449dfd"
+              },
+              {
+                "name": "headers",
+                "type": "string",
+                "required": false,
+                "description": "Header output mode: 'normalized', 'original', or {field: header} mapping. Do not rename a field to a header ending in '__fallback' or to '__diversion_reason', '__diverted_from' or '__diversion_timestamp'. Mapping a field to its own name is allowed.",
+                "default": null
+              },
+              {
+                "name": "delimiter",
+                "type": "string",
+                "required": false,
+                "description": "Single-character delimiter used when writing CSV fields.",
+                "default": ","
+              },
+              {
+                "name": "encoding",
+                "type": "string",
+                "required": false,
+                "description": "Text encoding used when writing the CSV file.",
+                "default": "utf-8"
+              },
+              {
+                "name": "mode",
+                "type": "string",
+                "required": false,
+                "description": "Whether to create/replace the CSV file or append rows. When appending to an existing file, direct rows may use its fallback columns if the schema permits.",
+                "default": "write"
+              },
+              {
+                "name": "require_all_rows",
+                "type": "boolean",
+                "required": false,
+                "description": "For pipeline rows, fail preparation before publication if any row cannot be represented, instead of diverting or discarding it. Use for required retention outputs. False preserves on_write_failure routing. Does not roll back earlier publications.",
+                "default": false
+              },
+              {
+                "name": "include_audit_context",
+                "type": "boolean",
+                "required": false,
+                "description": "Write a fixed retention envelope with actual run/row/token identity, outcome/path, audit error reference and the complete carried row as canonical row_json. Requires require_all_rows=true, observed schema, normalized headers and mode=write. References depend on retained Landscape evidence; no raw diagnostic text or business failure explanation is synthesized.",
+                "default": false
+              },
+              {
+                "name": "include_error_reason",
+                "type": "boolean",
+                "required": false,
+                "description": "Add a bounded readable error_reason backed by the exact durable source/transform failure handoff. Requires include_audit_context=true. A cause withheld by the credential scrub shows a fixed marker. Missing, ambiguous or unsupported causes stop preparation; hash-only linked sink diversions are unsupported. Earlier publications are not rolled back.",
+                "default": false
+              },
+              {
+                "name": "include_disposition_reason",
+                "type": "boolean",
+                "required": false,
+                "description": "Add disposition_kind and disposition_reason backed by an exact durable source/transform failure or a unique completed Boolean gate route to this sink. Requires include_audit_context=true; mutually exclusive with include_error_reason. Gate routing remains a successful decision, not an error. A failure cause withheld by the credential scrub shows a fixed marker. Missing or ambiguous evidence and linked sink diversions stop preparation.",
+                "default": false
+              },
+              {
+                "name": "neutralize_formulas",
+                "type": "boolean",
+                "required": false,
+                "description": "Prefix string cell values that start with =, +, -, @, tab, CR or LF with a single quote so spreadsheet applications read them as text, not formulas (the guard CSV audit exports always apply). Use when the file may be opened in Excel and carries untrusted text such as LLM output or uploaded data. Header names are not rewritten. The written cells then differ from the audited row values; false writes verbatim.",
+                "default": false
+              }
+            ],
+            "usage_when_to_use": "Use for portable flat tabular output with controlled columns and headers, including append/resume workflows whose first accepted row can lock an observed schema. For heterogeneous retained failures, explicitly select include_audit_context with require_all_rows to preserve carried rows and their audit references.",
+            "usage_when_not_to_use": "Do not use raw-column CSV for nested or binary values, or when columns may drift after the first accepted row. Choose a structured format, or the explicit audit-context retention envelope for canonical carried rows.",
+            "example_use": "sinks:\n  results:\n    plugin: csv\n    options:\n      path: outputs/results.csv\n      collision_policy: auto_increment\n      schema:\n        mode: observed\n",
+            "capability_tags": [
+              "csv",
+              "file",
+              "batch",
+              "tabular"
+            ],
+            "aggregation_output_modes": [],
+            "web_config_authority": "user_configurable",
+            "policy_capabilities": [],
+            "audit_characteristics": [],
+            "secret_requirements": []
+          },
+          {
+            "name": "json",
+            "description": "Write rows to a JSON file.",
+            "plugin_type": "sink",
+            "config_fields": [
+              {
+                "$block": "d325b1ca561d7315"
+              },
+              {
+                "name": "path",
+                "type": "string",
+                "required": true,
+                "description": "Filesystem path for the source input or sink output, resolved relative to the run data directory.",
+                "default": null
+              },
+              {
+                "$block": "1688dee869449dfd"
+              },
+              {
+                "name": "headers",
+                "type": "string",
+                "required": false,
+                "description": "Header output mode: 'normalized', 'original', or {field: header} mapping",
+                "default": null
+              },
+              {
+                "name": "format",
+                "type": "string",
+                "required": false,
+                "description": "Output JSON format. When omitted, the sink auto-detects JSONL from a .jsonl filename and JSON otherwise.",
+                "default": null
+              },
+              {
+                "name": "indent",
+                "type": "integer",
+                "required": false,
+                "description": "Indentation level for JSON array output; null writes compact JSON.",
+                "default": null
+              },
+              {
+                "name": "encoding",
+                "type": "string",
+                "required": false,
+                "description": "Text encoding used when writing JSON output.",
+                "default": "utf-8"
+              },
+              {
+                "name": "mode",
+                "type": "string",
+                "required": false,
+                "description": "Whether to create/replace the JSON output file or append JSONL rows.",
+                "default": "write"
+              }
+            ],
+            "usage_when_to_use": "Use for structured JSON output: choose JSONL for resumable append, or a JSON array when each run should publish one complete artifact.",
+            "usage_when_not_to_use": "Do not use JSON arrays for resume or long append workloads, do not publish non-finite values, and prefer CSV or text for consumers that require a flat table or line.",
+            "example_use": "sinks:\n  results:\n    plugin: json\n    options:\n      path: outputs/results.jsonl\n      format: jsonl\n      mode: write\n      collision_policy: auto_increment\n      schema:\n        mode: observed\n",
+            "capability_tags": [
+              "json",
+              "jsonl",
+              "file",
+              "structured"
+            ],
+            "aggregation_output_modes": [],
+            "web_config_authority": "user_configurable",
+            "policy_capabilities": [],
+            "audit_characteristics": [],
+            "secret_requirements": []
+          }
+        ],
+        "prohibited": []
+      }
+    }
+  }
+}

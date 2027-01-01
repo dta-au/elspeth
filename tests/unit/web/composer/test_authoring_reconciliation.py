@@ -44,6 +44,8 @@ from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from tests.helpers.composer_graphs import state_of
 from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.tool_calls import execute_tool
+from tests.helpers.web_sources import graph_source, upload_source
+from tests.unit.web.composer import test_set_source_from_blobs as plural_blob_tests
 
 
 def _requirement(
@@ -153,6 +155,7 @@ def _resolved_source_contract_state(*, required_fields: list[str]) -> Compositio
         accepted_value=draft,
         accepted_artifact_hash=source_data_contract_artifact_hash(acknowledged_fields),
     )
+    requirement["settled_by_opt_out"] = False
     return _state(
         nodes=(
             _node(
@@ -583,37 +586,139 @@ def test_resolved_source_contract_survives_unrelated_source_patch() -> None:
     assert carried["accepted_artifact_hash"] == source_data_contract_artifact_hash(["colour"])
 
 
-@pytest.mark.parametrize("compact_shell", [False, True])
-@pytest.mark.parametrize("skip_rows", [0, 1])
-def test_public_set_source_preserves_unchanged_acknowledgement(tmp_path: Path, compact_shell: bool, skip_rows: int) -> None:
+@pytest.mark.parametrize("kind", list(InterpretationKind), ids=lambda kind: kind.value)
+def test_only_server_owned_source_contract_is_kept_when_the_model_omits_it(kind: InterpretationKind) -> None:
+    user_term = PROMPT_SHIELD_USER_TERM if kind is InterpretationKind.PIPELINE_DECISION else kind.value
+    row = _requirement(requirement_id=f"review:{kind.value}", kind=kind, user_term=user_term)
+    previous = _state(
+        nodes=(_node(plugin="passthrough"),),
+        source_options={
+            "path": "rows.csv",
+            "schema": {"mode": "observed"},
+            INTERPRETATION_REQUIREMENTS_KEY: [row],
+        },
+    )
+    source = previous.sources["source"]
+    proposed = previous.with_named_source(
+        "source", replace(source, options={key: value for key, value in source.options.items() if key != INTERPRETATION_REQUIREMENTS_KEY})
+    )
+
+    reconciled = reconcile_authoritative_reviews(previous, proposed, turn_start=None)
+
+    kept = reconciled.sources["source"].options.get(INTERPRETATION_REQUIREMENTS_KEY, ())
+    assert (list(kept) == [row]) is (kind is InterpretationKind.SOURCE_DATA_CONTRACT)
+
+
+def test_omitted_resolved_source_contract_stays_settled_for_same_content() -> None:
     previous = _resolved_source_contract_state(required_fields=["colour"])
     source = previous.sources["source"]
-    options = deep_thaw(source.options)
-    options["path"] = str(tmp_path / "blobs" / "session" / "rows.csv")
-    previous = previous.with_named_source("source", replace(source, options=options))
+    proposed = previous.with_named_source(
+        "source", replace(source, options={key: value for key, value in source.options.items() if key != INTERPRETATION_REQUIREMENTS_KEY})
+    )
+
+    reconciled = reconcile_authoritative_reviews(previous, proposed, turn_start=None)
+
+    assert reconciled.sources["source"].options[INTERPRETATION_REQUIREMENTS_KEY] == source.options[INTERPRETATION_REQUIREMENTS_KEY]
+    assert interpretation_sites(reconciled) == ()
+
+
+def test_set_pipeline_keeps_an_omitted_resolved_source_contract_settled() -> None:
+    previous = _resolved_source_contract_state(required_fields=["colour"])
+    proposal = deep_thaw(_exact_arguments(previous).data)
+    proposal["source"]["options"].pop(INTERPRETATION_REQUIREMENTS_KEY)
+
+    result = call_declared_tool("set_pipeline", proposal, previous, _trained_context())
+
+    assert result.success, result.data
+    assert (
+        result.updated_state.sources["source"].options[INTERPRETATION_REQUIREMENTS_KEY]
+        == previous.sources["source"].options[INTERPRETATION_REQUIREMENTS_KEY]
+    )
+    assert interpretation_sites(result.updated_state) == ()
+
+
+def test_omitted_resolved_source_contract_reopens_when_its_guarantee_is_removed() -> None:
+    previous = _resolved_source_contract_state(required_fields=["colour"])
+    source = previous.sources["source"]
+    proposed = previous.with_named_source(
+        "source",
+        replace(source, options={"path": "rows.csv", "schema": {"mode": "observed"}}),
+    )
+
+    reconciled = reconcile_authoritative_reviews(previous, proposed, turn_start=None)
+
+    (reopened,) = reconciled.sources["source"].options[INTERPRETATION_REQUIREMENTS_KEY]
+    assert reopened["status"] == "pending"
+    assert reopened["event_id"] is None
+
+
+def _reviewed_remote_source() -> CompositionState:
+    previous = _resolved_source_contract_state(required_fields=["colour"])
+    source = previous.sources["source"]
+    specimen = graph_source(source.on_success, key="rows.csv")
+    options = {**specimen["options"], **source.options}
+    del options["path"]
+    return previous.with_named_source("source", replace(source, plugin=specimen["plugin"], options=options))
+
+
+harness = plural_blob_tests.harness
+
+
+@pytest.mark.parametrize("compact_shell", [False, True])
+@pytest.mark.parametrize("skip_rows", [0, 1])
+@pytest.mark.parametrize("writer", ["set_source", "set_source_from_blob"])
+def test_public_set_source_preserves_unchanged_acknowledgement(
+    tmp_path: Path, compact_shell: bool, skip_rows: int, writer: str, harness
+) -> None:
+    import asyncio
+
+    from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
+    from tests.helpers.session_fences import fenced_operation_context
+
+    engine, _, session_id = harness
+    if writer == "set_source_from_blob":
+        previous = _resolved_source_contract_state(required_fields=["colour"])
+        source = previous.sources["source"]
+        blob = asyncio.run(upload_source(engine, tmp_path, session_id, b"colour\nred\n", filename="rows.csv"))
+        options = deep_thaw(source.options)
+        del options["path"]
+        stored = {**options, "path": blob.storage_path, "blob_ref": str(blob.id)}
+        previous = previous.with_named_source("source", replace(source, options=stored))
+        binding = {"blob_id": str(blob.id)}
+        change = {"skip_rows": skip_rows}
+    else:
+        previous = _reviewed_remote_source()
+        options = deep_thaw(previous.sources["source"].options)
+        binding = {"plugin": previous.sources["source"].plugin}
+        change = {"csv_options": {"delimiter": ";" if skip_rows else ","}}
     acknowledged = dict(options[INTERPRETATION_REQUIREMENTS_KEY][0])
     supplied = deep_thaw(options)
-    supplied["skip_rows"] = skip_rows
+    supplied.update(change)
     if compact_shell:
         supplied[INTERPRETATION_REQUIREMENTS_KEY] = [{key: acknowledged[key] for key in ("kind", "user_term", "draft")}]
     context = _trained_context()
 
-    result = execute_tool(
-        "set_source",
-        {"plugin": "csv", "options": supplied, "on_success": "in", "on_validation_failure": "discard"},
-        previous,
-        context.catalog,
-        plugin_snapshot=context.plugin_snapshot,
-        data_dir=str(tmp_path),
-        session_id="session",
-        validate_arguments=True,
-        require_data_dir_for_paths=True,
-    )
+    with fenced_operation_context(engine, session_id) as operation:
+        result = execute_tool(
+            writer,
+            {**binding, "options": supplied, "on_success": "in", "on_validation_failure": "discard"},
+            previous,
+            context.catalog,
+            plugin_snapshot=context.plugin_snapshot,
+            data_dir=str(tmp_path),
+            session_id=session_id,
+            session_engine=engine,
+            session_operation_context=operation,
+            session_operation_authority=SQLiteLocalSessionOperationAuthority(engine),
+            validate_arguments=True,
+            require_data_dir_for_paths=True,
+        )
 
     assert result.success, result.data
     carried = deep_thaw(result.updated_state.sources["source"].options)[INTERPRETATION_REQUIREMENTS_KEY][0]
     assert carried == acknowledged
-    assert result.updated_state.sources["source"].options["skip_rows"] == skip_rows
+    for key, value in change.items():
+        assert result.updated_state.sources["source"].options[key] == value
     persisted = _state_payload_for_compose_turn(result).data
     assert persisted.sources["source"]["options"][INTERPRETATION_REQUIREMENTS_KEY][0]["event_id"] == "event-1"
     assert persisted.sources["source"]["options"][INTERPRETATION_REQUIREMENTS_KEY][0][
@@ -622,10 +727,9 @@ def test_public_set_source_preserves_unchanged_acknowledgement(tmp_path: Path, c
 
 
 def test_public_set_source_cannot_erase_blocking_corrupt_acknowledgement(tmp_path: Path) -> None:
-    previous = _resolved_source_contract_state(required_fields=["colour"])
+    previous = _reviewed_remote_source()
     source = previous.sources["source"]
     options = deep_thaw(source.options)
-    options["path"] = str(tmp_path / "blobs" / "session" / "rows.csv")
     options[INTERPRETATION_REQUIREMENTS_KEY][0]["accepted_artifact_hash"] = "a" * 64
     previous = previous.with_named_source("source", replace(source, options=options))
     assert len(interpretation_sites(previous)) == 1
@@ -633,7 +737,7 @@ def test_public_set_source_cannot_erase_blocking_corrupt_acknowledgement(tmp_pat
 
     result = execute_tool(
         "set_source",
-        {"plugin": "csv", "options": options, "on_success": "in", "on_validation_failure": "discard"},
+        {"plugin": source.plugin, "options": options, "on_success": "in", "on_validation_failure": "discard"},
         previous,
         context.catalog,
         plugin_snapshot=context.plugin_snapshot,
@@ -650,18 +754,16 @@ def test_public_set_source_cannot_erase_blocking_corrupt_acknowledgement(tmp_pat
 
 
 def test_public_set_source_reopens_acknowledgement_when_guarantee_is_removed(tmp_path: Path) -> None:
-    previous = _resolved_source_contract_state(required_fields=["colour"])
+    previous = _reviewed_remote_source()
     source = previous.sources["source"]
     options = deep_thaw(source.options)
-    options["path"] = str(tmp_path / "blobs" / "session" / "rows.csv")
-    previous = previous.with_named_source("source", replace(source, options=options))
     supplied = deep_thaw(options)
     supplied["schema"] = {"mode": "observed"}
     context = _trained_context()
 
     result = execute_tool(
         "set_source",
-        {"plugin": "csv", "options": supplied, "on_success": "in", "on_validation_failure": "discard"},
+        {"plugin": source.plugin, "options": supplied, "on_success": "in", "on_validation_failure": "discard"},
         previous,
         context.catalog,
         plugin_snapshot=context.plugin_snapshot,
@@ -677,6 +779,57 @@ def test_public_set_source_reopens_acknowledgement_when_guarantee_is_removed(tmp
     assert reopened["event_id"] is None
     assert reopened["accepted_artifact_hash"] is None
     assert isinstance(materialize_state_for_execution(result.updated_state), InterpretationReviewPending)
+
+
+@pytest.mark.parametrize("row_supplied", [False, True], ids=["omitted", "echoed"])
+def test_public_set_source_drops_source_contract_card_from_explicit_schema(tmp_path: Path, row_supplied: bool) -> None:
+    previous = _reviewed_remote_source()
+    options = {
+        **graph_source(key="rows.csv")["options"],
+        "schema": {"mode": "flexible", "fields": ["colour: str"]},
+    }
+    if row_supplied:
+        options[INTERPRETATION_REQUIREMENTS_KEY] = deep_thaw(previous.sources["source"].options[INTERPRETATION_REQUIREMENTS_KEY])
+    context = _trained_context()
+
+    result = execute_tool(
+        "set_source",
+        {"plugin": previous.sources["source"].plugin, "options": options, "on_success": "in", "on_validation_failure": "discard"},
+        previous,
+        context.catalog,
+        plugin_snapshot=context.plugin_snapshot,
+        data_dir=str(tmp_path),
+        session_id="session",
+        validate_arguments=True,
+        require_data_dir_for_paths=True,
+    )
+
+    assert result.success, result.data
+    assert INTERPRETATION_REQUIREMENTS_KEY not in result.updated_state.sources["source"].options
+    assert interpretation_sites(result.updated_state) == ()
+
+
+def test_patch_source_options_drops_source_contract_card_from_explicit_schema() -> None:
+    previous = _resolved_source_contract_state(required_fields=["colour"])
+
+    result = call_declared_tool(
+        "patch_source_options",
+        {
+            "patch": {
+                "schema": {
+                    "mode": "flexible",
+                    "fields": ["colour: str"],
+                    "guaranteed_fields": None,
+                }
+            }
+        },
+        previous,
+        _trained_context(),
+    )
+
+    assert result.success, result.data
+    assert INTERPRETATION_REQUIREMENTS_KEY not in result.updated_state.sources["source"].options
+    assert interpretation_sites(result.updated_state) == ()
 
 
 def test_planner_widening_of_acknowledged_guarantee_is_rejected() -> None:

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from elspeth.contracts.errors import AuditIntegrityError
+
+if TYPE_CHECKING:
+    from pydantic import ConfigDict
 
 
 def reconstruct_schema_from_json(schema_dict: Mapping[str, object]) -> type:
@@ -66,7 +69,7 @@ def reconstruct_schema_from_json(schema_dict: Mapping[str, object]) -> type:
     # nested object property schemas.
     return _create_schema_model(
         model_name="RestoredSourceSchema",
-        properties=properties,
+        schema=schema_dict,
         required_fields=required_fields,
         schema_defs=cast(Mapping[str, object], schema_dict["$defs"]) if "$defs" in schema_dict else None,
         create_model=create_model,
@@ -76,14 +79,24 @@ def reconstruct_schema_from_json(schema_dict: Mapping[str, object]) -> type:
 
 def _create_schema_model(
     model_name: str,
-    properties: Mapping[str, object],
+    schema: Mapping[str, object],
     required_fields: set[str],
     *,
     schema_defs: Mapping[str, object] | None,
     create_model: Any,
     schema_base: Any,
 ) -> type:
-    """Create a Pydantic model from JSON schema properties."""
+    """Create a Pydantic model from a JSON object schema."""
+    properties = cast(Mapping[str, object], schema["properties"])
+    config: ConfigDict = {}
+    # The recorded schema decides about undeclared fields. If it is silent, the base class does.
+    if "additionalProperties" in schema:
+        additional = schema["additionalProperties"]
+        if type(additional) is not bool:
+            raise AuditIntegrityError(
+                f"Resume failed: Object schema with fields {sorted(properties)} has unsupported additionalProperties value: {additional!r}."
+            )
+        config = {"extra": "allow" if additional else "forbid"}
     field_definitions: dict[str, Any] = {}
 
     for field_name, raw_field_info in properties.items():
@@ -97,7 +110,7 @@ def _create_schema_model(
         )
         field_definitions[field_name] = (field_type, ... if field_name in required_fields else None)
 
-    return cast(type, create_model(model_name, __base__=schema_base, **field_definitions))
+    return cast(type, create_model(model_name, __base__=schema_base, __config__=config, **field_definitions))
 
 
 def _model_name_for_field(field_name: str) -> str:
@@ -281,7 +294,7 @@ def _json_schema_to_python_type(
             nested_name = _model_name_for_field(field_name)
             return _create_schema_model(
                 model_name=nested_name,
-                properties=properties,
+                schema=field_info,
                 required_fields=nested_required,
                 schema_defs=schema_defs,
                 create_model=create_model,

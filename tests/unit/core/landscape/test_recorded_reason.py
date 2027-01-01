@@ -21,7 +21,7 @@ import pandas as pd
 import pytest
 
 import elspeth.contracts.errors as contract_errors
-from elspeth.contracts import EarlierReleaseTransformVerdictError, NodeStateStatus, NodeType, RoutingMode, recorded_error
+from elspeth.contracts import NodeStateStatus, NodeType, RoutingMode, recorded_error
 from elspeth.contracts.credential_material import REDACTED_CREDENTIAL_TEXT
 from elspeth.contracts.errors import AuditIntegrityError, PluginContractViolation, TransformErrorReason
 from elspeth.contracts.results import FailureInfo
@@ -63,7 +63,7 @@ class _HostileRoot(dict[str, Any]):
 _OFFSET = timezone(timedelta(hours=2))
 _SYDNEY = ZoneInfo("Australia/Sydney")
 _CREDENTIAL_URL_KEY = "https://alice:hunter2pass@example.invalid/x"
-_SYNTHETIC_TOKEN_BODY = "SYNTHETIC" * 5 + "/" + "TESTVALUE" * 4 + "ONLY"
+_SYNTHETIC_TOKEN_BODY = "S" * 76 + "+ASt" + "T" * 5 + "A"
 _REDACTED_PATH_SEGMENT = REDACTED_CREDENTIAL_TEXT.replace("~", "~0").replace("/", "~1")
 
 
@@ -85,7 +85,11 @@ _REDACTED_PATH_SEGMENT = REDACTED_CREDENTIAL_TEXT.replace("~", "~0").replace("/"
         pytest.param([1, 2], [1, 2], id="list"),
         pytest.param((1, 2), [1, 2], id="tuple"),
         pytest.param({1, "a"}, ["a", 1], id="set"),
-        pytest.param({"a", "sk-" + "a" * 24}, ["<redacted-secret>", "a"], id="set-redacted-order"),
+        pytest.param(
+            {"a", "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20},
+            ["<redacted-secret>", "a"],
+            id="set-redacted-order",
+        ),
         pytest.param(frozenset({1, "a"}), ["a", 1], id="frozenset"),
         pytest.param(Decimal("1.20"), "1.20", id="decimal"),
         pytest.param(b"abc", "YWJj", id="bytes"),
@@ -391,10 +395,11 @@ def test_copy_cannot_restore_independent_category_or_digest() -> None:
 
 
 def test_structured_reason_is_not_scrubbed_again_as_prose() -> None:
-    # Read as one text, the "n" of the escaped line break completes the 86 characters of a storage key.
-    response = {"password": "synthetic", "note": "\n" + "A" * 85 + "=="}
+    credential = "ghp_" + "a" * 36
+    response = {"password": credential, "\\Authorization": "Bearer " + "aB3x" * 10}
     carrier = audit.record_transform_reason({"reason": "invalid_input", "response": response})
-    assert "synthetic" not in carrier.text
+    assert credential not in carrier.text
+    assert "Bearer " + "aB3x" * 10 in carrier.text
     assert scrub_text_for_audit(carrier.text) != carrier.text
     assert FailureInfo.from_recorded(carrier).message == carrier.text
     ordinary = FailureInfo(exception_type="Exception", message=carrier.text, last_error=carrier.text)
@@ -465,16 +470,17 @@ def test_recorded_context_requires_a_single_transform_error_source() -> None:
 
 
 def test_execution_context_is_the_frozen_recorded_verdict() -> None:
-    carrier = audit.record_transform_reason({"reason": "batch_failed", "response": {"password": "synthetic", "nested": [1, 2]}})
-    error = contract_errors.ExecutionError.from_recorded(carrier, exception="Access token=synthetic", phase="collector_flush")
+    credential = "ghp_" + "a" * 36
+    carrier = audit.record_transform_reason({"reason": "batch_failed", "response": {"password": credential, "nested": [1, 2]}})
+    error = contract_errors.ExecutionError.from_recorded(carrier, exception="ordinary failure", phase="collector_flush")
     assert error.exception_type == "TransformError"
     assert error.phase == "collector_flush"
-    assert error.exception == scrub_text_for_audit("Access token=synthetic")
+    assert error.exception == "ordinary failure"
     assert canonical_json(error.context) == carrier.text
     assert error.context is not None
     with pytest.raises(TypeError):
         error.context["response"]["nested"][0] = 2
-    assert "synthetic" not in carrier.text
+    assert credential not in carrier.text
 
 
 class _Text(str):
@@ -619,7 +625,7 @@ _ENVELOPE = {
 }
 
 
-_EARLIER_ENVELOPE = {"__non_canonical__": True, "repr": "DISTINCT_ROW_VALUE", "serialization_error": "DISTINCT_SERIALIZER_DETAIL"}
+_REPR_ENVELOPE = {"__non_canonical__": True, "repr": "DISTINCT_ROW_VALUE", "serialization_error": "DISTINCT_SERIALIZER_DETAIL"}
 
 
 @pytest.mark.parametrize(
@@ -627,38 +633,29 @@ _EARLIER_ENVELOPE = {"__non_canonical__": True, "repr": "DISTINCT_ROW_VALUE", "s
     [
         {**_ENVELOPE, "repr": "RAW"},
         {"reason": "test_error", "repr": "RAW"},
-        {**_EARLIER_ENVELOPE, "reason": "RAW"},
-        {**_EARLIER_ENVELOPE, "extra": "RAW"},
-        {**_EARLIER_ENVELOPE, "__non_canonical__": 1},
-        {**_EARLIER_ENVELOPE, "serialization_error": []},
-        {**_EARLIER_ENVELOPE, "repr": None},
+        {**_REPR_ENVELOPE, "reason": "RAW"},
+        {**_REPR_ENVELOPE, "extra": "RAW"},
+        {**_REPR_ENVELOPE, "__non_canonical__": 1},
+        {**_REPR_ENVELOPE, "serialization_error": []},
+        {**_REPR_ENVELOPE, "repr": None},
     ],
 )
-def test_malformed_repr_is_corruption_not_an_earlier_release(details: object) -> None:
+def test_malformed_repr_is_corruption(details: object) -> None:
     _assert_corrupt_verdict(json.dumps(details))
 
 
 @pytest.mark.parametrize("with_category", [True, False], ids=["with-category", "without-category"])
-def test_restore_refuses_earlier_release_transform_verdict(with_category: bool) -> None:
-    details = _EARLIER_ENVELOPE.copy()
+def test_restore_refuses_repr_in_transform_verdict(with_category: bool) -> None:
+    details = _REPR_ENVELOPE.copy()
     if with_category:
         details["reason"] = "batch_failed"
     text = json.dumps(details)
-
-    with pytest.raises(EarlierReleaseTransformVerdictError) as caught:
-        audit.restore_recorded_reason(text)
-    exc = caught.value
-    assert type(exc) is EarlierReleaseTransformVerdictError
-    assert exc.code == "earlier_release_transform_verdict"
-    message = str(exc)
-    assert "earlier release" in message
-    assert "Rerun the pipeline from its source" in message
-    assert "DISTINCT_ROW_VALUE" not in message
-    assert "DISTINCT_SERIALIZER_DETAIL" not in message
-
-    with pytest.raises(EarlierReleaseTransformVerdictError) as read_error:
-        audit.read_transform_verdict(text)
-    assert str(read_error.value) == message
+    _assert_corrupt_verdict(text)
+    for reader in (audit.restore_recorded_reason, audit.read_transform_verdict):
+        with pytest.raises(AuditIntegrityError, match="Malformed non-canonical transform error envelope") as caught:
+            reader(text)
+        assert "DISTINCT_ROW_VALUE" not in str(caught.value)
+        assert "DISTINCT_SERIALIZER_DETAIL" not in str(caught.value)
 
 
 @pytest.mark.parametrize(

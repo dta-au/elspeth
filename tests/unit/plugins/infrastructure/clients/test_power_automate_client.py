@@ -9,6 +9,7 @@ import threading
 import traceback
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import UTC, datetime
+from functools import partial
 from unittest.mock import create_autospec
 from urllib.parse import urlsplit
 
@@ -23,7 +24,7 @@ from elspeth.contracts.audit import Call
 from elspeth.contracts.audit_protocols import CallRecorder
 from elspeth.contracts.call_mode import CallModeSession
 from elspeth.contracts.coordination import CoordinationToken
-from elspeth.contracts.enums import CallStatus, RunMode
+from elspeth.contracts.enums import CallEffect, CallStatus, RunMode
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError, LimiterWaitExceeded
 from elspeth.contracts.malformed_response import ResponseRefusedError, ResponseRefusedReason
 from elspeth.contracts.security import secret_fingerprint
@@ -46,6 +47,7 @@ from elspeth.plugins.infrastructure.power_automate_nonlive import (
     ArchivedPowerAutomateSourceConfig,
     DeferredPowerAutomateCredential,
 )
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.deployment_options import POWER_AUTOMATE_OPTIONS
 
 URL = "https://flows.example.org/encoded%2Fpath?sig=fake-SAS-capability"
@@ -74,6 +76,7 @@ def fingerprint_key(monkeypatch):
 
 def recorder():
     result = create_autospec(CallRecorder, instance=True)
+    result.begin_call.side_effect = partial(begin_recording, result)
     indices = itertools.count()
     result.allocate_operation_call_index.side_effect = lambda *args, **kwargs: next(indices)
 
@@ -81,6 +84,8 @@ def recorder():
         request = kwargs["request_data"].to_dict()
         response = kwargs["response_data"].to_dict() if kwargs["response_data"] is not None else None
         return Call(
+            effect_class=CallEffect.READS,
+            settled_at=datetime.now(UTC),
             call_id=f"actual-call-{kwargs['call_index']}",
             call_index=kwargs["call_index"],
             call_type=kwargs["call_type"],

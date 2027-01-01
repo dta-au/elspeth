@@ -107,16 +107,18 @@ _PENDING = [
 
 
 @pytest.mark.parametrize("pending", _PENDING, ids=["transform-error", "source-quarantine", "ordinary-gate-route"])
-@pytest.mark.parametrize("refuse", [False, True], ids=["retained", "refused"])
-def test_required_csv_policy_at_real_primary_caller(setup: RecorderSetup, tmp_path: Path, pending: PendingOutcome, refuse: bool) -> None:
+@pytest.mark.parametrize("case", ["retained", "extra", "unencodable"])
+def test_required_csv_policy_at_real_primary_caller(setup: RecorderSetup, tmp_path: Path, pending: PendingOutcome, case: str) -> None:
     target = tmp_path / "retention.csv"
     rows: list[dict[str, object]] = [{"business_id": "same", "value": 1}, {"business_id": "same", "value": 2}]
-    if refuse:
+    if case == "extra":
         rows[1]["extra"] = True
+    elif case == "unencodable":
+        rows[1]["value"] = "\u00e9"
     tokens = _tokens(setup, rows)
-    sink = _sink(setup, target)
+    sink = _sink(setup, target, encoding="ascii" if case == "unencodable" else "utf-8")
 
-    if refuse:
+    if case == "unencodable" or (case == "extra" and pending.path is TerminalPath.GATE_ROUTED):
         # A same-owner retry must reuse the reservation and still refuse, rather
         # than publishing or fabricating a terminal discard to advance recovery.
         for _ in range(2):
@@ -162,7 +164,10 @@ def test_required_csv_policy_at_real_primary_caller(setup: RecorderSetup, tmp_pa
             error_hash_by_token={token.token_id: pending.error_hash for token in tokens},
         )
         assert counts.total == 0
-        assert target.read_text() == "business_id,value\nsame,1\nsame,2\n"
+        if case == "extra":
+            assert target.read_text() == "business_id,value,extra\nsame,1,\nsame,2,True\n"
+        else:
+            assert target.read_text() == "business_id,value\nsame,1\nsame,2\n"
         for token in tokens:
             outcome = setup.data_flow.get_token_outcome(token.token_id)
             assert outcome is not None

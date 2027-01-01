@@ -29,7 +29,7 @@ def _assert_retained_argument_error(row: dict[str, object], text: str) -> None:
 
 @pytest.mark.asyncio
 async def test_dispatch_credential_refusal_sidecar_omits_credential_and_keeps_following_call(tmp_path: Path) -> None:
-    canary = "sk-" + "q" * 24
+    canary = "sk-" + "q" * 20 + "T3Bl" + "bkFJ" + "Q" * 20
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     server = create_server(
@@ -57,10 +57,10 @@ async def test_dispatch_credential_refusal_sidecar_omits_credential_and_keeps_fo
     assert refusal_row["error_category"] == "credential_material"
     assert refusal_row["error_class"] == "CredentialMaterialRefused"
     assert refusal_row["error_message"] == CREDENTIAL_REFUSAL_ERROR_MESSAGE
-    projection = tool_error_payloads.arg_error_arguments_projection(
+    projection = tool_error_payloads.arg_error_arguments(
         error_class="CredentialMaterialRefused",
         field_count=1,
-    )
+    ).to_wire()
     # The row's own error_class names the exception; the stored projection carries
     # only the redacted marker, because this class is outside the closed set.
     assert json.loads(refusal_row["arguments_canonical"]) == {
@@ -80,11 +80,11 @@ async def test_dispatch_credential_refusal_sidecar_omits_credential_and_keeps_fo
     verify_events_sidecar_integrity(sidecar)
 
 
-def test_arg_error_arguments_projection_exact_dict() -> None:
-    assert tool_error_payloads.arg_error_arguments_projection(
+def test_arg_error_arguments_exact_wire() -> None:
+    assert tool_error_payloads.arg_error_arguments(
         error_class="CredentialMaterialRefused",
         field_count=2,
-    ) == {
+    ).to_wire() == {
         "_redaction_status": "invalid_tool_arguments",
         "error_class": "<redacted-arg-error-class>",
         "field_count": 2,
@@ -101,7 +101,7 @@ def test_arg_error_arguments_projection_exact_dict() -> None:
 )
 @pytest.mark.asyncio
 async def test_arg_error_sidecar_arguments_are_value_free(tmp_path: Path, category: str, tool_name: str) -> None:
-    canary = "sk-" + "q" * 24 if category == "schema_shape" else _MARKER
+    canary = "sk-" + "q" * 20 + "T3Bl" + "bkFJ" + "Q" * 20 if category == "schema_shape" else _MARKER
     arguments: dict[str, object]
     if category == "schema_bound":
         arguments = {"field_path": canary + "x" * 512}

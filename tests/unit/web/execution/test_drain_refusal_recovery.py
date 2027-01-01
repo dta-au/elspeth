@@ -21,6 +21,7 @@ from elspeth.web import async_workers
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
 from elspeth.web.coordination.lifecycle import SessionOperationLease
+from elspeth.web.coordination.repository import SessionDerivedCustodyError
 from elspeth.web.execution import service as execution_service
 from elspeth.web.execution.progress import ProgressBroadcaster
 from elspeth.web.execution.recovery import RunRecoveryCoordinator
@@ -30,13 +31,15 @@ from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
+from tests.fixtures.identities import grant_test_pipeline_user
 from tests.fixtures.landscape import leader_token_for, make_factory
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
+from tests.helpers.secret_audit import scoped_secret_service_without_secrets
 from tests.helpers.session_fences import seed_live_operation_context
 from tests.unit.web.blobs.test_service import _seed_active_run
 from tests.unit.web.blobs.test_service_fencing import _insert_session
-from tests.unit.web.execution.test_preflight_side_effects import _web_settings
+from tests.unit.web.execution.test_preflight_side_effects import _minimal_csv_pipeline_yaml, _web_settings
 from tests.unit.web.execution.test_session_operation_lease import _YamlGenerator
 
 execution_fixture = execution_custody.execution_fixture
@@ -53,6 +56,68 @@ class _FaultingBlobService(BlobServiceImpl):
 
     async def finalize_run_output_blobs(self, run_id: UUID, success: bool, *, session_operation_context: SessionOperationContext) -> Never:
         raise self.fault
+
+
+@pytest.mark.asyncio
+async def test_interrupt_opening_landscape_leaves_pending_run_for_orphan_cleanup(
+    tmp_path: Path, execution_fixture: ExecutionTestCustody
+) -> None:
+    """An interrupted audit open must leave a pending run that startup cleanup can finish."""
+    loop = asyncio.get_running_loop()
+    engine = create_session_engine(f"sqlite:///{tmp_path / 'sessions.db'}")
+    try:
+        initialize_session_schema(engine)
+        sessions = SessionServiceImpl(engine, telemetry=build_sessions_telemetry(), log=structlog.get_logger("test"))
+        session_id = _insert_session(engine)
+        with engine.begin() as connection:
+            grant_test_pipeline_user(connection, identity_id="test-user")
+        compose = seed_live_operation_context(engine, session_id, operation_kind=SessionOperationKind.COMPOSE)
+        run_id = UUID(
+            await _seed_active_run(
+                engine,
+                session_id,
+                session_operation_context=compose,
+                source={"plugin": "csv", "on_success": "rows", "options": {"path": "input.csv"}, "on_validation_failure": "discard"},
+            )
+        )
+        execution = execution_fixture.bind(
+            ExecutionServiceImpl.for_trained_operator(
+                loop=loop,
+                broadcaster=ProgressBroadcaster(loop),
+                settings=_web_settings(tmp_path),
+                session_service=sessions,
+                secret_service=scoped_secret_service_without_secrets(engine),
+                blob_service=BlobServiceImpl(engine, tmp_path),
+                yaml_generator=_YamlGenerator(),
+                telemetry=build_sessions_telemetry(),
+                execution_lease_release_registry=execution_fixture.registry(loop),
+            )
+        )
+        execute = seed_live_operation_context(engine, session_id, operation_kind=SessionOperationKind.EXECUTE)
+        async with SessionOperationLease(
+            sessions.session_operation_authority, execute, lease_seconds=600, renew_interval_seconds=300
+        ) as lease:
+            signal = KeyboardInterrupt()
+            with (
+                patch.object(execution_service, "open_landscape_db", side_effect=signal),
+                pytest.raises((KeyboardInterrupt, SessionDerivedCustodyError)) as caught,
+            ):
+                await asyncio.to_thread(
+                    execution._run_pipeline,
+                    str(run_id),
+                    _minimal_csv_pipeline_yaml(tmp_path),
+                    threading.Event(),
+                    session_operation_lease=lease,
+                )
+            # Terminal settlement can refuse the still-pending row during unwinding.
+            assert caught.value is signal or caught.value.__context__ is signal
+            assert (await sessions.get_run(run_id)).status == "pending"
+
+        assert await sessions.cancel_all_orphaned_runs(exclude_run_ids=execution.get_live_run_ids()) == 1
+        assert (await sessions.get_run(run_id)).status == "cancelled"
+        assert await sessions.get_active_run(session_id) is None
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -108,6 +173,7 @@ async def _exercise_failure_during_drain(tmp_path: Path, execution_fixture: Exec
                 broadcaster=ProgressBroadcaster(loop),
                 settings=settings,
                 session_service=sessions,
+                secret_service=scoped_secret_service_without_secrets(engine),
                 yaml_generator=_YamlGenerator(),
                 telemetry=build_sessions_telemetry(),
                 blob_service=blob_service,
@@ -260,6 +326,7 @@ async def test_unrelated_record_fault_is_not_contained(tmp_path: Path, execution
                 broadcaster=ProgressBroadcaster(loop),
                 settings=_web_settings(tmp_path),
                 session_service=sessions,
+                secret_service=scoped_secret_service_without_secrets(engine),
                 yaml_generator=_YamlGenerator(),
                 telemetry=build_sessions_telemetry(),
                 blob_service=_FaultingBlobService(engine, tmp_path, fault),

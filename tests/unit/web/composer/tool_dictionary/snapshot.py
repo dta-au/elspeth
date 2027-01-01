@@ -1,4 +1,4 @@
-"""The sole import-based producer of G4's live registrar snapshot."""
+"""Check live tool definitions against dispatch and provider offers."""
 
 from __future__ import annotations
 
@@ -17,8 +17,6 @@ from elspeth.web.composer.pipeline_planner import (
 )
 from elspeth.web.composer.provider_gateway import composer_loop_tool_definitions
 from elspeth.web.composer.recovery_controls import RECOVERY_TOOL_NAMES, recovery_tool_definitions
-from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
-from elspeth.web.composer.tool_dictionary.owners import PythonOwnerRef, SymbolRef
 from elspeth.web.composer.tools._dispatch import _lookup_tool_declaration, get_tool_definitions
 from elspeth.web.composer.tools._registry import _REGISTERED_TOOLS, ASYNC_TOOL_EFFECTS
 from elspeth.web.composer.tools.discovery import is_discovery_tool, is_proposal_eligible_tool
@@ -27,7 +25,9 @@ from elspeth.web.composer.tools.sessions import (
     RequestAdvisorHintArgumentsModel,
     _RequestInterpretationReviewArgumentsModel,
 )
+from elspeth.web.composer.tools.strict_profile import StrictViolationKind, check_openai_strict
 from elspeth.web.composer.tools.wire_projection import _WIRE_TOOL_DEFS, wire_tool_definitions
+from tests.unit.web.composer.tool_dictionary.surfaces import RegistrarSnapshot
 
 
 def _check_census(definitions: list[dict[str, Any]], score: dict[str, Any]) -> None:
@@ -65,20 +65,38 @@ def _provider_names(definitions: list[dict[str, Any]], dialect: ToolContractDial
         if definition["type"] != "function" or type(name) is not str:
             raise ValueError("invalid provider tool identity")
         if dialect is ToolContractDialect.OPENAI_STRICT:
-            if name == PLANNER_TERMINAL_TOOL_NAME:
-                strict = False
-            elif name in RECOVERY_TOOL_NAMES:
-                strict = True
-            elif name in _WIRE_TOOL_DEFS[dialect]:
-                strict = _WIRE_TOOL_DEFS[dialect][name].strict_capable
-            else:
-                raise ValueError(f"unknown provider tool: {name}")
+            strict = strict_capable(name)
             if "strict" not in function or type(strict) is not bool or function["strict"] is not strict:
                 raise ValueError(f"strict stamp mismatch: {name}")
         elif "strict" in function:
             raise ValueError(f"unexpected strict stamp: {name}")
         names.append(name)
     return tuple(names)
+
+
+def strict_capable(name: str) -> bool:
+    """Whether a strict request sends the tool with ``"strict": true``. A tool that no request sends has no answer."""
+    if name == PLANNER_TERMINAL_TOOL_NAME:
+        return False
+    if name in RECOVERY_TOOL_NAMES:
+        return True
+    wire = _WIRE_TOOL_DEFS[ToolContractDialect.OPENAI_STRICT]
+    if name not in wire:
+        raise ValueError(f"unknown provider tool: {name}")
+    return wire[name].strict_capable
+
+
+def _not_strict(semantic: list[Any]) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """The tools without the strict form, with the reason that their own schema gives. The two have to agree."""
+    found = []
+    for definition in semantic:
+        name, rows = definition["name"], check_openai_strict(definition["parameters"], tool=definition["name"])
+        opens = tuple(sorted({row.path for row in rows if row.kind is StrictViolationKind.FREE_FORM_OBJECT}))
+        if strict_capable(name) is bool(opens):
+            raise ValueError(f"the strict form of a tool and its open objects disagree: {name}: {list(opens)}")
+        if opens:
+            found.append((name, opens))
+    return tuple(found)
 
 
 def snapshot_live_registrars() -> RegistrarSnapshot:
@@ -131,12 +149,7 @@ def snapshot_live_registrars() -> RegistrarSnapshot:
             terminal,
         ]:
             raise ValueError(f"provider definitions disagree: {dialect}")
-    refs = (
-        PythonOwnerRef(SymbolRef("elspeth.web.composer.tools._registry", "_REGISTERED_TOOLS")),
-        PythonOwnerRef(SymbolRef("elspeth.web.composer.tools._dispatch", "get_tool_definitions")),
-        PythonOwnerRef(SymbolRef("elspeth.composer_mcp.server", "_build_tool_defs")),
-        PythonOwnerRef(SymbolRef("elspeth.web.composer.pipeline_planner", "planner_terminal_tool_definition")),
-    )
+    _not_strict([*definitions, planner_terminal_tool_definition(dialect=ToolContractDialect.OPENAI_STRICT)["function"]])
     return RegistrarSnapshot(
         declared,
         async_names,
@@ -148,7 +161,6 @@ def snapshot_live_registrars() -> RegistrarSnapshot:
         web[ToolContractDialect.OPENAI_STRICT],
         planner[ToolContractDialect.NONE],
         planner[ToolContractDialect.OPENAI_STRICT],
-        refs,
         flat,
         dispatch,
         management,

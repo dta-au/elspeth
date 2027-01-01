@@ -11,6 +11,24 @@ from elspeth.cli import app
 runner = CliRunner()
 
 
+@pytest.mark.parametrize("args", [["validate"], ["run", "--dry-run"], ["run", "--execute"]])
+def test_copy_input_requires_one_source(tmp_path: Path, args: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "two.yaml"
+    options = {"schema": {"mode": "observed"}, "path": str(tmp_path / "in.csv"), "on_validation_failure": "discard"}
+    source = {"plugin": "csv", "on_success": "out", "options": options}
+    output = {
+        "plugin": "json",
+        "on_write_failure": "discard",
+        "options": {"path": str(tmp_path / "out.json"), "schema": {"mode": "observed"}},
+    }
+    sources = {"first": source, "second": {**source, "options": {**options, "snapshot_for_resume": True}}}
+    path.write_text(yaml.safe_dump({"sources": sources, "sinks": {"out": output}}))
+    result = runner.invoke(app, [*args, "--settings", str(path)], env={"COLUMNS": "160"})
+    assert result.exit_code == 1, result.output
+    assert "Keep a copy of the input works with one input only. Take the switch off, or use one input." in result.output, result.output
+
+
 class TestValidateCommand:
     """Tests for validate command with new config format."""
 

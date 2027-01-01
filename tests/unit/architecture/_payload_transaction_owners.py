@@ -23,6 +23,7 @@ _USE = "uses.write_uses_on"
 _SITE = "row_references.settle_on"
 _SINK_RETRY = "execution.result_payloads.SinkPayloads.acquire"
 _PRIOR_MEMBERS = "cls(writer, frozenset(rows), ()).publish_on"
+_CALL_RESPONSE = "publication._replace(request_ref=call.request_ref).publish_on"
 _HEADER = "admission._check_header"
 _INHERIT = "inheritance.inherit_on"
 _ADMIT = "admission.admit_run_on"
@@ -90,6 +91,7 @@ _FORWARD = {
     "data_flow.tokens.RowTokenRepository.insert_row_with_token_on": (_SITE,),
     "execution.calls._CallPublication.publish_on": (_SITE, _SITE),
     "execution.calls.CallAuditRepository._insert_allocated_call": ("publication.publish_on",),
+    "execution.calls.CallAuditRepository._settle_on": (_CALL_RESPONSE,),
     "execution.calls.CallAuditRepository._update_call_refs_on": ("materialized.publication.publish_on",),
     "execution.node_payloads.RoutingPayload.publish_on": (_SITE,),
     "execution.node_payloads.publish_fetch_on": (_SITE,),
@@ -392,8 +394,8 @@ def _caller_target(node: ast.Name | ast.Attribute, resolver: fence._Resolver) ->
     if qualified in _REFERENCES:
         return _REFERENCES[qualified]
     if isinstance(node, ast.Attribute) and node.attr in _BRIDGE_METHODS:
-        if node.attr == "publish_on" and ast.unparse(node) == _PRIOR_MEMBERS:
-            return _PRIOR_MEMBERS
+        if node.attr == "publish_on" and (target := ast.unparse(node)) in {_PRIOR_MEMBERS, _CALL_RESPONSE}:
+            return target
         return fence._dotted_name(node) or "<unresolved publication>"
     if isinstance(node, ast.Name) and node.id in _RELAYS:
         expected, unresolved = _RELAYS[node.id]

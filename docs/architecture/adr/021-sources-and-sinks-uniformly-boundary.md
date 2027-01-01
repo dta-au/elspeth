@@ -147,6 +147,7 @@ provenance an auditor will eventually want to trace.
   future persistence phase (where derived audit characteristics enter
   the Landscape as a legal record) can stamp the version verbatim
   alongside each persisted verdict.
+  *Note (2027-01-01). “Legal record” here refers to the authoritative audit trail and makes no claim about its legal status.*
 
 ## Alternatives Considered
 

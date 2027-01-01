@@ -192,7 +192,7 @@
             },
             {
               "default": null,
-              "description": "Per-query max_tokens override (None = use the config-level max_tokens).",
+              "description": "Per-query max_tokens override (None = use the config-level max_tokens). Gateway queries allow at most 131072 tokens.",
               "kind": "number-int",
               "label": "max_tokens",
               "name": "max_tokens",
@@ -545,7 +545,7 @@
       },
       {
         "default": 3600,
-        "description": "Max seconds to retry capacity errors",
+        "description": "Maximum wait for a busy or unavailable model service, in seconds (1 to 3600)",
         "kind": "number-int",
         "label": "Max Capacity Retry Seconds",
         "name": "max_capacity_retry_seconds",
@@ -800,7 +800,7 @@
             },
             {
               "default": null,
-              "description": "Per-query max_tokens override (None = use the config-level max_tokens).",
+              "description": "Per-query max_tokens override (None = use the config-level max_tokens). Gateway queries allow at most 131072 tokens.",
               "kind": "number-int",
               "label": "max_tokens",
               "name": "max_tokens",
@@ -1153,7 +1153,7 @@
       },
       {
         "default": 3600,
-        "description": "Max seconds to retry capacity errors",
+        "description": "Maximum wait for a busy or unavailable model service, in seconds (1 to 3600)",
         "kind": "number-int",
         "label": "Max Capacity Retry Seconds",
         "name": "max_capacity_retry_seconds",
@@ -1396,7 +1396,7 @@
             },
             {
               "default": null,
-              "description": "Per-query max_tokens override (None = use the config-level max_tokens).",
+              "description": "Per-query max_tokens override (None = use the config-level max_tokens). Gateway queries allow at most 131072 tokens.",
               "kind": "number-int",
               "label": "max_tokens",
               "name": "max_tokens",
@@ -1749,7 +1749,7 @@
       },
       {
         "default": 3600,
-        "description": "Max seconds to retry capacity errors",
+        "description": "Maximum wait for a busy or unavailable model service, in seconds (1 to 3600)",
         "kind": "number-int",
         "label": "Max Capacity Retry Seconds",
         "name": "max_capacity_retry_seconds",
@@ -2021,7 +2021,7 @@
             },
             {
               "default": null,
-              "description": "Per-query max_tokens override (None = use the config-level max_tokens).",
+              "description": "Per-query max_tokens override (None = use the config-level max_tokens). Gateway queries allow at most 131072 tokens.",
               "kind": "number-int",
               "label": "max_tokens",
               "name": "max_tokens",
@@ -2374,7 +2374,7 @@
       },
       {
         "default": 3600,
-        "description": "Max seconds to retry capacity errors",
+        "description": "Maximum wait for a busy or unavailable model service, in seconds (1 to 3600)",
         "kind": "number-int",
         "label": "Max Capacity Retry Seconds",
         "name": "max_capacity_retry_seconds",

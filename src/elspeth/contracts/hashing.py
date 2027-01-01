@@ -89,7 +89,7 @@ def canonical_json(obj: Any) -> str:
 
 # The largest magnitude an integer may have in canonical JSON: rfc8785 refuses
 # any int beyond it (IntegerDomainError), so it never writes one.
-_CANONICAL_SAFE_INTEGER_MAX = 2**53 - 1
+CANONICAL_SAFE_INTEGER_MAX = 2**53 - 1
 
 
 def _parse_canonical_integer_literal(literal: str) -> int | float:
@@ -100,7 +100,7 @@ def _parse_canonical_integer_literal(literal: str) -> int | float:
         # conversion digit limit. Persisted JSON corruption must retain the
         # same decode-error class as every other invalid numeric literal.
         raise json.JSONDecodeError("JSON integer literal exceeds decoder limit", literal, 0) from exc
-    if -_CANONICAL_SAFE_INTEGER_MAX <= value <= _CANONICAL_SAFE_INTEGER_MAX:
+    if -CANONICAL_SAFE_INTEGER_MAX <= value <= CANONICAL_SAFE_INTEGER_MAX:
         return value
     # Beyond the safe range only a double can have produced this literal:
     # RFC 8785 writes an integral double below 1e21 in integer notation

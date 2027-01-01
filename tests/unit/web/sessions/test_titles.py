@@ -56,9 +56,6 @@ class TestIsDefaultSessionTitle:
             "Session — 2 Jul 2026",
             "Session — 2 Jul 2026 (2)",
             "Session — 31 Dec 2027 (14)",
-            # Legacy defaults from the pre-convention frontend/backends.
-            "New session",
-            "Untitled",
         ],
     )
     def test_defaults_recognised(self, title: str) -> None:
@@ -67,6 +64,8 @@ class TestIsDefaultSessionTitle:
     @pytest.mark.parametrize(
         "title",
         [
+            "New session",
+            "Untitled",
             "Weather Data Enrichment",
             "Session — 2 Jul 2026 extras",
             "prefix Session — 2 Jul 2026",

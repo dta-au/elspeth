@@ -113,8 +113,7 @@ def _assert_row_union_semantics(state: Any) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fixture", PARITY_FIXTURES, ids=lambda fixture: fixture["class"])
 async def test_freeform_derives_isomorphic_committed_graph(parity_env: ParityEnv, fixture: dict[str, Any]) -> None:
-    reference = parity_env.reference_state(fixture)
-    committed = await parity_env.drive_freeform(fixture)
+    reference, committed = await parity_env.drive_freeform(fixture)
 
     assert_isomorphic(committed, reference, left=f"freeform:{fixture['class']}", right="reference")
     if fixture["class"] == "row_union":

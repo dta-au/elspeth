@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import Annotated, Literal, Self, cast
+from typing import Annotated, Literal, ReadOnly, Required, Self, TypedDict, cast
 
 from pydantic import (
     BaseModel,
@@ -89,6 +89,11 @@ class ChangeSet(_ResponseRecord):
     modified: Strings
 
 
+class MissingBaselineResponse(_ResponseRecord):
+    error: Literal["No comparison baseline is available."]
+    error_code: Literal["diff_baseline_unavailable"]
+
+
 class DiffResponse(_ResponseRecord):
     from_version: int
     baseline_kind: Literal["request_start", "last_validated"] | None = None
@@ -156,15 +161,35 @@ def _example(value: object, info: ValidationInfo) -> PluginAssistanceExample:
     return PluginAssistanceExample(title=title, before=parsed_before, after=parsed_after)
 
 
-def _encode_example(value: PluginAssistanceExample) -> JsonValue:
+class _PluginAssistanceExamplePayload(TypedDict):
+    title: str
+    # Open plugin config; the selected response contract admits the JSON leaves.
+    before: dict[str, object] | None
+    after: dict[str, object] | None
+
+
+def _encode_example_side(example: PluginAssistanceExample, side: Literal["before", "after"]) -> dict[str, object] | None:
+    """Recheck one frozen side of an example and write it out as fresh JSON."""
+    label = f"Cached assistance example {side}"
+    admitted = parse_frozen_response_json(example.before if side == "before" else example.after, label=label)
+    if admitted is None:
+        return None
+    if not isinstance(admitted, Mapping):
+        raise FrameworkBugError(f"{label} is neither an object nor null")
+    return {key: encode_response_json(item) for key, item in admitted.items()}
+
+
+def _encode_example(value: PluginAssistanceExample) -> _PluginAssistanceExamplePayload:
     return {
         "title": value.title,
-        "before": encode_response_json(parse_frozen_response_json(value.before, label="Cached assistance example before")),
-        "after": encode_response_json(parse_frozen_response_json(value.after, label="Cached assistance example after")),
+        "before": _encode_example_side(value, "before"),
+        "after": _encode_example_side(value, "after"),
     }
 
 
-type AssistanceExample = Annotated[PluginAssistanceExample, PlainValidator(_example), PlainSerializer(_encode_example)]
+type AssistanceExample = Annotated[
+    PluginAssistanceExample, PlainValidator(_example), PlainSerializer(_encode_example, return_type=JsonValue)
+]
 
 
 class AssistanceResponse(_ResponseRecord):
@@ -205,6 +230,89 @@ class PreviewEdgeContract(_ResponseRecord):
     satisfied: bool
 
 
+class ProofEvidencePayload(TypedDict, total=False):
+    """What one proof diagnostic points at; :class:`ProofEvidence` admits the same keys.
+
+    A key is left out when it does not apply. A builder writes lists; the proof
+    outcome holds them frozen, as tuples.
+    """
+
+    source: Required[ReadOnly[Literal["blob", "pipeline"]]]
+    blob_id: ReadOnly[str]
+    source_name: ReadOnly[str]
+    node_id: ReadOnly[str]
+    output_name: ReadOnly[str]
+    node_type: ReadOnly[str]
+    plugin: ReadOnly[str | None]
+    field: ReadOnly[str | None]
+    fields: ReadOnly[Sequence[str]]
+    declared_type: ReadOnly[str]
+    observed_type: ReadOnly[str]
+    inferred_sample_type: ReadOnly[str]
+    source_runtime_type: ReadOnly[str]
+    source_schema_mode: ReadOnly[str]
+    source_plugin: ReadOnly[str]
+    error_class: ReadOnly[str]
+    observed_header_count: ReadOnly[int]
+    observed_headers_redacted: ReadOnly[bool]
+    declared_required_fields: ReadOnly[Sequence[str]]
+    missing_column_count: ReadOnly[int]
+    observed_column_count: ReadOnly[int]
+    observed_columns_redacted: ReadOnly[bool]
+    sample_row_index: ReadOnly[int]
+    url_candidate_count: ReadOnly[int]
+    duplicate_header_class_count: ReadOnly[int]
+    duplicate_header_column_count: ReadOnly[int]
+    duplicate_header_positions: ReadOnly[Sequence[int]]
+    header_values_redacted: ReadOnly[bool]
+    blob_source_count: ReadOnly[int]
+    max_blob_sources: ReadOnly[int]
+    max_declared_input_type_checks: ReadOnly[int]
+    selected_record_count: ReadOnly[int]
+    sample_extra_record_count: ReadOnly[int]
+    all_rows_inspected: ReadOnly[bool]
+
+
+class ProofDiagnosticPayload(TypedDict):
+    """One finding of the source proof, as its detector builds it and the preview answers it."""
+
+    code: ReadOnly[str]
+    severity: ReadOnly[Literal["blocking", "warning", "info"]]
+    message: ReadOnly[str]
+    suggested_repair: ReadOnly[str | None]
+    evidence_locator: ReadOnly[ProofEvidencePayload]
+
+
+class StructuralCheckPayload(TypedDict):
+    """One failing tolerant-preflight check projected into the preview block."""
+
+    name: str
+    detail: str
+    outcome_code: str | None
+    affected_nodes: list[str]
+
+
+class StructuralErrorPayload(TypedDict):
+    """One error of the tolerant preflight, with the fields of the validation error."""
+
+    component_id: str | None
+    component_type: str | None
+    message: str
+    suggestion: str | None
+    error_code: str | None
+
+
+class StructuralPreviewPayload(TypedDict):
+    """The additive ``data["structural_preview"]`` payload (elspeth-229e9e8195)."""
+
+    is_valid: bool
+    confidence: Literal["equivalent", "provisional"]
+    masking_applied: bool
+    failing_checks: list[StructuralCheckPayload]
+    errors: list[StructuralErrorPayload]
+    note: str
+
+
 class ProofEvidence(_ResponseRecord):
     source: Literal["blob", "pipeline"]
     blob_id: str | None = None
@@ -229,7 +337,7 @@ class ProofEvidence(_ResponseRecord):
     observed_column_count: int | None = None
     observed_columns_redacted: bool | None = None
     sample_row_index: int | None = None
-    url_candidates: Strings | None = None
+    url_candidate_count: int | None = Field(default=None, ge=0)
     duplicate_header_class_count: int | None = None
     duplicate_header_column_count: int | None = None
     duplicate_header_positions: Integers | None = None
@@ -264,6 +372,17 @@ class ProofDiagnostic(_ResponseRecord):
     message: str
     suggested_repair: str | None
     evidence_locator: ProofEvidence
+
+    def to_payload(self) -> ProofDiagnosticPayload:
+        """Return the admitted diagnostic in the form its detector built."""
+        return {
+            "code": self.code,
+            "severity": self.severity,
+            "message": self.message,
+            "suggested_repair": self.suggested_repair,
+            # Admitted above field by field; the dump leaves out what was not supplied.
+            "evidence_locator": cast(ProofEvidencePayload, self.evidence_locator.model_dump()),
+        }
 
 
 class PreviewSource(_ResponseRecord):
@@ -359,6 +478,9 @@ def _admit_preview(value: object) -> PreviewResponse:
     return _admit(PreviewResponse, value)
 
 
+MISSING_BASELINE_RESPONSE_CONTRACT: SelectedResponseContract[MissingBaselineResponse] = SelectedResponseContract(
+    lambda value: _admit(MissingBaselineResponse, value), _encode
+)
 DIFF_PIPELINE_RESPONSE_CONTRACT: SelectedResponseContract[DiffResponse] = SelectedResponseContract(_admit_diff, _encode)
 EXPLAIN_VALIDATION_ERROR_RESPONSE_CONTRACT: SelectedResponseContract[ExplanationResponse] = SelectedResponseContract(
     _admit_explanation, _encode

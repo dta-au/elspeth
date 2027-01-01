@@ -145,7 +145,10 @@ def resolve_audit_passphrase(
     """
     if settings is not None and settings.backend == "sqlcipher":
         env_var = settings.encryption_key_env
-        passphrase = os.environ.get(env_var)
+        from elspeth.core.security.command_accesses import active_accesses
+
+        accesses = active_accesses()
+        passphrase = os.environ.get(env_var) if accesses is None else accesses.environment(env_var)
         if passphrase is None or not passphrase.strip():
             raise RuntimeError(
                 f'SQLCipher backend requires a non-empty encryption passphrase.\nSet the environment variable: export {env_var}="your-passphrase"'

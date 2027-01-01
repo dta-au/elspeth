@@ -152,7 +152,7 @@ def test_other_evidence_beside_the_lists_keeps_the_byte_bound(carrier: str) -> N
 @pytest.mark.parametrize("carrier", _CARRIERS)
 def test_other_evidence_beside_the_lists_keeps_the_credential_scan(carrier: str) -> None:
     with pytest.raises(ValueError, match="must be credential-free"):
-        _CARRIERS[carrier]({**_evidence(2, 1), "note": "sk-" + "a" * 24})
+        _CARRIERS[carrier]({**_evidence(2, 1), "note": "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20})
 
 
 _REFUSED: dict[str, dict[str, object]] = {

@@ -28,6 +28,7 @@ from sqlalchemy.exc import OperationalError
 
 from elspeth.contracts import CallStatus, CallType
 from elspeth.contracts.config import RuntimeRateLimitConfig
+from elspeth.contracts.enums import NodeStateStatus
 from elspeth.contracts.payload_store import PayloadStore
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.scheduler import TokenWorkStatus
@@ -125,6 +126,7 @@ class _Handover:
     first: list[str]
     second: list[str]
     run: _Run
+    pending_at_handover: frozenset[str]
 
     def answered_calls_of_the_first(self) -> list[CallType]:
         with self.run.db.connection() as conn:
@@ -190,6 +192,8 @@ def _hand_over_during_a_wait(
             assert follower._processor.drain_follower_ready_work(ctx) == []
             assert lost.is_set()
             assert run.work_items() == [(TokenWorkStatus.READY.value, 2, None, None)]
+            with run.db.connection() as conn:
+                pending = frozenset(conn.scalars(select(calls_table.c.call_id).where(calls_table.c.status == CallStatus.SENT)))
             answer.set()
             before = len(sent)
 
@@ -213,7 +217,7 @@ def _hand_over_during_a_wait(
             ours._batch_executor.shutdown(wait=True)
             ours.close()
     assert run.work_items() == [(TokenWorkStatus.PENDING_SINK.value, 2, "output", "success")]
-    return _Handover(first=sent[:before] + sent[after:], second=sent[before:after], run=run)
+    return _Handover(first=sent[:before] + sent[after:], second=sent[before:after], run=run, pending_at_handover=pending)
 
 
 def test_a_worker_that_loses_the_row_while_it_waits_for_the_limiter_sends_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -247,12 +251,27 @@ def test_a_call_that_was_answered_before_the_row_was_lost_keeps_its_record(
     assert Counter(handover.answered_calls_of_the_first()) == {CallType.HTTP: 1, CallType.LLM: 1}
 
 
-def test_an_answer_that_arrives_after_the_row_was_lost_is_not_recorded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every write for a row needs its claim, so the audit trail refuses the late answer."""
+def test_late_answer_settles_only_the_calls_open_at_handover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The sender can settle its calls. Only the new holder can publish payloads and complete the row."""
     handover = _hand_over_during_a_wait(tmp_path, monkeypatch, queries=2, pool_size=2, in_flight=True)
 
     assert len(handover.first) == 1
-    assert handover.answered_calls_of_the_first() == []
+    with handover.run.db.connection() as conn:
+        calls = conn.execute(
+            select(calls_table, node_states_table.c.attempt, node_states_table.c.status.label("node_status"))
+            .join(node_states_table, calls_table.c.state_id == node_states_table.c.state_id)
+            .where(node_states_table.c.token_id == handover.run.token_id)
+        ).all()
+    late = [call for call in calls if call.attempt == 0]
+    assert {call.call_id for call in late} == handover.pending_at_handover
+    assert Counter(call.call_type for call in late) == {CallType.HTTP: 1, CallType.LLM: 1}
+    for call in late:
+        assert call.status == CallStatus.SUCCESS and call.settled_at is not None
+        assert call.response_hash and call.response_ref is None
+        assert call.node_status == NodeStateStatus.OPEN
+    current = [call for call in calls if call.attempt == 1]
+    assert Counter(call.call_type for call in current) == {CallType.HTTP: 2, CallType.LLM: 2}
+    assert all(call.node_status == NodeStateStatus.COMPLETED and call.response_ref for call in current)
 
 
 @dataclass(frozen=True)

@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterator, Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from types import MappingProxyType, UnionType
-from typing import Annotated, Any, Final, Literal, TypeAliasType, Union, get_args, get_origin
+from typing import Annotated, Any, Final, Literal, TypeAliasType, TypedDict, Union, get_args, get_origin
 
 from pydantic import (
     AfterValidator,
@@ -468,12 +468,20 @@ def redact_arg_error_response(
     return projection
 
 
+class FailureResponseProjection(TypedDict):
+    """The value-free result stored for a call that ended without a usable result."""
+
+    _redaction_status: Literal["cancelled", "plugin_crash", "failure"]
+    error_class: str | None
+    error_message: str | None
+
+
 def redact_failure_response(
     *,
     status: str,
     error_class: str | None,
     error_message: str | None,
-) -> dict[str, object]:
+) -> FailureResponseProjection:
     """Return one status-specific, value-free failure persistence projection."""
     if status == "cancelled":
         return {
@@ -1993,6 +2001,9 @@ class _NodeTriggerModel(BaseModel):
     condition: str | None = None
 
     model_config = ConfigDict(extra="forbid")
+
+    def authored_fields(self) -> dict[str, int | float | str | None]:
+        return self.model_dump(exclude_unset=True)
 
 
 class _NodeWiringModel(BaseModel):
@@ -3646,6 +3657,7 @@ class _ToolResultResponseModel(BaseModel):
     plugin_schemas: _SafeResponseEnvelope = None
     validation_guidance: _SafeResponseEnvelope = None
     applied_component: _SafeResponseEnvelope = None
+    draft_changes: _SafeResponseEnvelope = None
     pipeline_content_hash_schema: Literal["composer.pipeline-dispatch-result.v1"] | None = None
     pipeline_content_hash: Annotated[str | None, Sensitive(summarizer=_summarize_external_response_value)] = None
 
@@ -3653,17 +3665,16 @@ class _ToolResultResponseModel(BaseModel):
 
 
 _INSPECT_SOURCE_REASON = HandlesNoSensitiveDataReason(
-    sensitive_data_locations=("source inspection facts — headers / types / URL candidates, never raw row content",),
+    sensitive_data_locations=("source inspection facts — headers / types / URL candidates",),
     why_arguments_safe=(
         "inspect_source accepts a blob_id scalar string selecting one inventory row "
         "and an optional bounded encoding scalar selecting CSV/TSV decoding. "
-        "The handler reads at most 8 KiB and parses at most 100 rows, returning only "
+        "The handler samples up to 100 rows within the first 8 KiB, returning only "
         "structural facts; the schema and redaction allowlist reject or strip any other keys."
     ),
     why_responses_safe=(
-        "Response is the SourceInspectionFacts struct — observed headers, inferred scalar "
-        "types per column, URL candidate count, and warnings; the inspector explicitly never "
-        "returns raw row content (tools.py:3724 docstring) so payload bytes never appear."
+        "SourceInspectionFacts reports structural facts: the column names that the file states, "
+        "inferred types, URL candidates and warnings."
     ),
 )
 

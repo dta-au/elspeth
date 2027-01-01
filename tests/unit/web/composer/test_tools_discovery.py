@@ -40,6 +40,20 @@ from tests.unit.web.composer.test_tools import (
 from tests.unit.web.composer.test_transform_rejection_contracts import _assert_refusal
 
 
+def _section(text: str, start: str, end: str) -> str:
+    """The text between two marks. A mark that is gone is an error: without it the section would run on unnoticed."""
+    for mark in (start, end):
+        assert text.count(mark) == 1, f"the reference has {mark!r} {text.count(mark)} times, so its section cannot be cut out"
+    return text.partition(start)[2].partition(end)[0]
+
+
+@pytest.mark.parametrize("text", ["Operators: ==", "Literals: 1", "Operators: == Literals: 1 Literals: 2"])
+def test_a_section_without_its_marks_is_an_error(text: str) -> None:
+    assert _section("Operators: == Literals: 1", "Operators:", "Literals:") == " == "
+    with pytest.raises(AssertionError, match="its section cannot be cut out"):
+        _section(text, "Operators:", "Literals:")
+
+
 class TestDiscoveryTools:
     def test_list_sources_delegates(self) -> None:
         catalog = _mock_catalog()
@@ -202,7 +216,7 @@ class TestDiscoveryTools:
         assert set(token_table) == set(_COMPARISON_OPS) | set(_BINARY_OPS) | set(_UNARY_OPS) | set(_BOOL_OPS)
 
         grammar = get_expression_grammar()
-        operators_section = grammar.split("Operators:", 1)[1].split("Literals:", 1)[0]
+        operators_section = _section(grammar, "Operators:", "Literals:")
         documented_tokens: set[str] = set()
         for line in operators_section.strip().splitlines():
             # Two or more spaces separate the entry list from its description;
@@ -258,7 +272,7 @@ class TestDiscoveryTools:
         from elspeth.core.expression_parser import _SAFE_BUILTINS
 
         grammar = get_expression_grammar()
-        builtins_section = grammar.split("Built-in functions")[1].split("Type coercion functions")[0]
+        builtins_section = _section(grammar, "Built-in functions", "int(), str(), float() and bool() are NOT available.")
 
         for name in _SAFE_BUILTINS:
             assert f"{name}(" in builtins_section, f"builtin {name!r} undocumented"
@@ -324,7 +338,8 @@ def _assert_discovery_refusal(
 ) -> None:
     standing = state.validate() if surface == "handler" else context.catalog.validate_composition_state(state).validation
     assert standing.errors and standing.warnings and standing.edge_contracts and standing.semantic_contracts
-    _assert_refusal(result, state, code, None, standing)
+    data = {"error": "No comparison baseline is available.", "error_code": "diff_baseline_unavailable"} if tool == "diff_pipeline" else None
+    _assert_refusal(result, state, code, None, standing, data=data)
     assert result.validation.errors[0].plugin_identity is None
     assert result.plugin_schemas is None and result.validation_guidance is None
     # Canonical actual policy change, not merely another hash of identical facts.
@@ -335,14 +350,15 @@ def _assert_discovery_refusal(
     assert other_standing != context.catalog.validate_composition_state(state).validation
     assert any((entry.component, entry.error_code) == (f"output:{output.name}", "plugin_not_enabled") for entry in other_standing.errors)
     normalized = normalize_tool_result_validation(result, other)
-    _assert_refusal(normalized, state, code, None, other_standing)
+    _assert_refusal(normalized, state, code, None, other_standing, data=data)
     admitted = admit_discovery_result(tool, result)
-    assert admitted.response is None
+    assert (admitted.response is None) == (data is None)
     wire = json.loads(serialize_admitted_discovery_result(admitted))
     assert wire == admitted.to_dict() and admitted.to_tool_result().to_dict() == result.to_dict()
     assert wire["success"] is False and wire["version"] == state.version
     assert wire["validation"]["errors"][0]["error_code"] == code
-    assert not {"data", "plugin_schemas", "validation_guidance", "prior_validation", "validation_delta"} & wire.keys()
+    assert not {"plugin_schemas", "validation_guidance", "prior_validation", "validation_delta"} & wire.keys()
+    assert ("data" not in wire) if data is None else wire["data"] == data
     feedback = _allowlisted_candidate_feedback(result)["validation"]["errors"]
     assert len(feedback) == 1 and feedback[0]["error_code"] == code
     assert feedback[0]["component"] == "rejected_mutation" and "detail" not in feedback[0]
@@ -696,7 +712,7 @@ class TestToolDefinitions:
         get_pipeline_state = next(defn for defn in get_tool_definitions() if defn["name"] == "get_pipeline_state")
         component_schema = get_pipeline_state["parameters"]["properties"]["component"]
 
-        assert "Accepted full-state aliases" in component_schema["description"]
+        assert "Exact node IDs, output names and source names take precedence over full-state aliases" in component_schema["description"]
         assert "full" in component_schema["description"]
         assert "all" in component_schema["description"]
         assert "pipeline" in component_schema["description"]

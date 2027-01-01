@@ -14,7 +14,7 @@ from sqlalchemy.dialects import postgresql, sqlite
 from tests.unit.web._sync_asgi_client import SyncASGITestClient
 from tests.unit.web.sessions.test_routes import _make_app
 
-from elspeth.web.composer.state import CompositionRestoreError, EdgeSpec
+from elspeth.web.composer.state import CompositionRestoreError, CompositionState, EdgeSpec
 from elspeth.web.composer.yaml_importer import composition_state_from_runtime_yaml
 from elspeth.web.sessions import converters
 from elspeth.web.sessions.models import composition_states_table
@@ -33,6 +33,7 @@ def _yaml(note: str) -> str:
 
 
 _PAIR = r'"\ud83d\ude00"'
+_HALVES = "\ud83d\ude00"
 _TEXT = "a" * 100_000
 _VALUES: dict[str, tuple[str, object]] = {
     "pair": (_PAIR, "😀"),
@@ -115,12 +116,16 @@ async def test_unreadable_import_gets_the_same_refusal_before_saving(tmp_path: P
 
 @pytest.mark.parametrize("dialect", [sqlite.dialect(), postgresql.dialect()], ids=["sqlite", "postgresql"])
 def test_import_returns_decoded_keys_and_refuses_collisions(dialect: Dialect) -> None:
-    draft = composition_state_from_runtime_yaml(_yaml(f'{{{_PAIR}: 1, "other": 2}}'))
-    checked = state.require_draft_that_can_be_opened(draft, dialect=dialect)
+    # The importer joins two halves itself. This check also takes drafts that do not come from a YAML text.
+    plain = composition_state_from_runtime_yaml(_yaml("plain"))
+
+    def noted(note: object) -> CompositionState:
+        return replace(plain, outputs=(replace(plain.outputs[0], options={**plain.outputs[0].options, "note": note}),))
+
+    checked = state.require_draft_that_can_be_opened(noted({_HALVES: 1, "other": 2}), dialect=dialect)
     assert list(checked.outputs[0].options["note"].items()) == [("😀", 1), ("other", 2)]
-    collision = composition_state_from_runtime_yaml(_yaml(f'{{{_PAIR}: 1, "😀": 2}}'))
     with pytest.raises(HTTPException) as refused:
-        state.require_draft_that_can_be_opened(collision, dialect=dialect)
+        state.require_draft_that_can_be_opened(noted({_HALVES: 1, "😀": 2}), dialect=dialect)
     assert refused.value.status_code == 400
 
 
@@ -200,18 +205,14 @@ sinks:
 
 @pytest.mark.parametrize("part", ["sources", "nodes", "outputs", "edges", "metadata"])
 def test_every_part_of_the_draft_is_judged_as_it_is_read_back(part: str) -> None:
-    draft = composition_state_from_runtime_yaml(_PARTS.replace("NOTE", _PAIR))
     plain = composition_state_from_runtime_yaml(_PARTS.replace("NOTE", "plain"))
-    halves = (
-        replace(draft.metadata, name="\ud83d\ude00")
-        if part == "metadata"
-        else {
-            "sources": draft.sources,
-            "nodes": draft.nodes,
-            "outputs": draft.outputs,
-            "edges": (EdgeSpec("edge", "step", "main", "on_success", "\ud83d\ude00"),),
-        }[part]
-    )
-    candidate = replace(plain, **{part: halves})
+    halves = {
+        "sources": {name: replace(source, options={**source.options, "note": _HALVES}) for name, source in plain.sources.items()},
+        "nodes": tuple(replace(node, options={**node.options, "note": _HALVES}) for node in plain.nodes),
+        "outputs": tuple(replace(output, options={**output.options, "note": _HALVES}) for output in plain.outputs),
+        "edges": (EdgeSpec("edge", "step", "main", "on_success", _HALVES),),
+        "metadata": replace(plain.metadata, name=_HALVES),
+    }
+    candidate = replace(plain, **{part: halves[part]})
     assert not state.qualify_editable_checkpoint(candidate).eligible
     state.require_draft_that_can_be_opened(candidate, dialect=sqlite.dialect())

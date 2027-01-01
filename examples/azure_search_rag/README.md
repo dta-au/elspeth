@@ -66,12 +66,10 @@ against real queries before relying on it.
 
 ## Managed identity
 
+In [settings.yaml](settings.yaml), replace only `api_key` under the search
+step's `options` with the following fields. Keep the schema and index field names.
+
 ```yaml
-options:
-  query_field: question
-  output_prefix: policy
-  endpoint: https://<service>.search.windows.net
-  index: <index>
   use_managed_identity: true
   client_id: <client id>   # user-assigned identity; omit for system-assigned
 ```

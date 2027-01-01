@@ -28,11 +28,11 @@ import { useSessionStore } from "@/stores/sessionStore";
 import { resetStore } from "@/test/store-helpers";
 import type { InterpretationEvent, PromptReviewSnapshotResponse } from "@/types/interpretation";
 
+vi.mock("@/api/interpretationHistory", () => import("@/test/interpretationHistoryDouble"));
 vi.mock("@/api/client", () => ({
   listInterpretationEvents: vi.fn(),
   resolveInterpretation: vi.fn(),
   optOutOfInterpretations: vi.fn(),
-  getInterpretationOptOutSummary: vi.fn(),
   getPromptReviewSnapshot: vi.fn(),
 }));
 
@@ -103,6 +103,11 @@ const SETTLED_CATEGORY = baseEvent({
   ...CATEGORY_EVENT,
   choice: "opted_out",
   interpretation_source: "auto_interpreted_opt_out",
+});
+const OPT_OUT = baseEvent({
+  id: "evt-opt-out", composition_state_id: null, affected_node_id: null, tool_call_id: null,
+  user_term: null, kind: null, llm_draft: null, accepted_value: null,
+  choice: "opted_out", interpretation_source: "auto_interpreted_opt_out", resolved_at: "2026-11-19T00:00:00Z",
 });
 const AUDIENCE_EVENT = baseEvent({
   id: "evt-aud",
@@ -284,12 +289,13 @@ describe("prompt card after stopping interpretation reviews", () => {
     }];
     snapshot.effective_artifact_hash = "c".repeat(64);
     vi.mocked(api.getPromptReviewSnapshot).mockResolvedValue(snapshot);
-    vi.mocked(api.listInterpretationEvents).mockResolvedValue([SETTLED_CATEGORY, PROMPT_EVENT]);
+    vi.mocked(api.listInterpretationEvents).mockResolvedValue([OPT_OUT, SETTLED_CATEGORY, PROMPT_EVENT]);
     await useInterpretationEventsStore.getState().refreshAll(SESSION);
     expect(api.listInterpretationEvents).toHaveBeenCalledWith(SESSION, "all");
     const loaded = useInterpretationEventsStore.getState();
     expect(loaded.optedOutBySession[SESSION]).toBe(true);
-    expect(loaded.resolvedBySession[SESSION]).toEqual([SETTLED_CATEGORY]);
+    expect(loaded.resolvedBySession[SESSION]).toEqual([OPT_OUT, SETTLED_CATEGORY]);
+    expect(loaded.resolvedCountBySession[SESSION].opted_out).toBe(1);
     expect(loaded.pendingBySession[SESSION]).toEqual({ [PROMPT_EVENT.id]: PROMPT_EVENT });
 
     render(<AcknowledgementStack sessionId={SESSION} />);
@@ -311,7 +317,7 @@ describe("prompt card after stopping interpretation reviews", () => {
     await waitFor(() => expect(screen.queryByTestId("acknowledgement-card")).not.toBeInTheDocument());
     const resolved = useInterpretationEventsStore.getState();
     expect(resolved.pendingBySession[SESSION]).toEqual({});
-    expect(resolved.resolvedBySession[SESSION]).toEqual([SETTLED_CATEGORY, answer]);
+    expect(resolved.resolvedBySession[SESSION]).toEqual([OPT_OUT, SETTLED_CATEGORY, answer]);
   });
 
   it("distinguishes a term used without review from a term you amended", async () => {
@@ -430,7 +436,7 @@ describe("prompt card — each slot by state (i)-(vi)", () => {
     // The OLD category review is still in the list; the null slot must not take its value.
     setEvents([redrafted], [CATEGORY_EVENT, AUDIENCE_EVENT]);
     const region = await openCard(structuredSurface(TWO_TERMS, [{ ...CAT_REQ, event_id: null }, AUD_REQ]));
-    expect(slotTexts(region)).toEqual([ownCard("category", "status not shown here"), amended("audience", AUDIENCE_AMENDED)]);
+    expect(slotTexts(region)).toEqual([ownCard("category", "pending"), amended("audience", AUDIENCE_AMENDED)]);
     expect(region).not.toHaveTextContent(CATEGORY_DRAFT);
     expect(region).not.toHaveTextContent("narrow categories v2");
     expect(notes(region)).toEqual([DEFINED_COPY, MIXED_OWN_CARD_COPY]);

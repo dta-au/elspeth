@@ -16,8 +16,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from elspeth.contracts.plugin_capabilities import ControlMode
 from elspeth.web.composer.error_codes import NON_EMITTING_REGISTERED_ERROR_CODES
 from elspeth.web.interpretation_state import PROMPT_SHIELD_USER_TERM, RAW_HTML_CLEANUP_USER_TERM
+from tests.unit.web.composer.test_content_protection_route_contract import _pipeline as _protected_pipeline
 from tests.unit.web.composer.test_fork_relay_real_config import _gate, _separate_fork_gates
 from tests.unit.web.composer.test_set_pipeline_candidate import _linear_args, _structured_llm_args
 from tests.unit.web.composer.test_set_pipeline_review_finalization import _wire_pending_tone_review
@@ -40,6 +42,7 @@ class RepairCase:
     repaired: Build
     taught: tuple[str, ...]
     stored: bool = False
+    content_safety_mode: ControlMode | None = None
 
 
 # --- proposal parts ------------------------------------------------------------------------------
@@ -288,6 +291,11 @@ def _source(**fields: Any) -> Callable[[Args], None]:
     return lambda args: args["source"].update(fields)
 
 
+def _csv_with_input_copy(args: Args) -> None:
+    """A local file below the root of a standalone server, copied for a resume."""
+    args["source"].update(plugin="csv", options={"path": "input.csv", "schema": {"mode": "observed"}, "snapshot_for_resume": True})
+
+
 def _second_source(args: Args) -> None:
     """Two sources that publish to the same connection."""
     first = args.pop("source")
@@ -375,7 +383,35 @@ def _two_scopes(*, second_scope: str = "more_scope", second_opener: str = "explo
     )
 
 
+def _protected_route(on_error: str) -> Build:
+    def build(tmp_path: Path) -> Args:
+        pipeline: Args = _protected_pipeline(tmp_path, on_error=on_error)
+        (control,) = pipeline["nodes"]
+        outputs = ("main", "rejected") if on_error == "rejected" else ("main",)
+        return _graph(control, outputs=outputs)(tmp_path)
+
+    return build
+
+
 CASES: tuple[RepairCase, ...] = (
+    *(
+        RepairCase(
+            f"content_protection_error_route_shares_output-{mode.value}-{route}",
+            "content_protection_error_route_shares_output",
+            _protected_route("main"),
+            _protected_route(route),
+            ("send rejected rows to a separate output or discard them", "Remove the step only when the message offers that choice"),
+            content_safety_mode=mode,
+        )
+        for mode in (ControlMode.RECOMMEND, ControlMode.REQUIRED)
+        for route in ("rejected", "discard")
+    ),
+    _case(
+        "input_copy_requires_one_source",
+        _edit(_edit(_LINEAR, _csv_with_input_copy), _second_source),
+        _edit(_LINEAR, _csv_with_input_copy),
+        "use one source",
+    ),
     # --- node kinds and required fields ---
     _case(
         "transform_missing_on_success",
@@ -388,9 +424,10 @@ CASES: tuple[RepairCase, ...] = (
             "gate_missing_on_error",
             _graph(_route(on_error=None)),
             _graph(_route(on_error=choice)),
-            "Keep the gate's id, input, condition, routes and any fork_to, and add on_error",
-            "a declared sink name when these rows matter",
-            "'discard' to send them to no output",
+            "Keep id, input, condition, routes and any fork_to",
+            "Set on_error to a sink to keep rows",
+            "'discard' for no output",
+            "In a group, name the step that closes it to count the row as lost",
             "Ask the user",
             name=choice,
             stored=True,
@@ -399,7 +436,11 @@ CASES: tuple[RepairCase, ...] = (
     ),
     _case("gate_missing_condition", _graph(_route(condition=None)), _GATED, "Set condition to a row expression"),
     _case(
-        "gate_missing_routes", _graph(_route(condition="row['text']", routes=None)), _GATED, "Set routes={'true': <connection-or-'fork'>"
+        "gate_missing_routes",
+        _graph(_route(condition="row['text']", routes=None)),
+        _GATED,
+        "Map 'true' and 'false' or each text label",
+        "target 'fork' and set fork_to=[...]",
     ),
     _case("gate_condition_invalid", _graph(_route(condition="open('x')")), _GATED, "Set condition to a valid row expression"),
     _case(
@@ -646,7 +687,7 @@ CASES: tuple[RepairCase, ...] = (
         "coalesce_on_success_must_be_sink",
         _graph(_FORK, _coalesce(on_success="merged"), _AFTER),
         _graph(_FORK, _coalesce(on_success=None), _step("after", "merge", "main")),
-        "leave on_success null and give the downstream node input='<coalesce node id>'",
+        "leave on_success null and use the coalesce ID as a downstream input or branches value",
     ),
     _case(
         "coalesce_on_success_unknown_sink",
@@ -1206,7 +1247,7 @@ CASES: tuple[RepairCase, ...] = (
         "source_path_policy_invalid",
         _edit(_LINEAR, lambda args: args["source"]["options"].update(path="/etc/input.csv")),
         _LINEAR,
-        "canonical authenticated blob binding",
+        "use a path inside the configured data root",
     ),
     _case(
         "connection_label_invalid",
@@ -1349,6 +1390,8 @@ _UNPROVEN_REASONS: Mapping[str, frozenset[str]] = {
             "source_blob_plugin_required",
             "source_blob_review_required",
             "source_blob_unavailable",
+            "source_file_review_required",
+            "source_file_review_stale",
         }
     ),
     "Graph and field shapes not built here yet.": frozenset(
@@ -1357,7 +1400,6 @@ _UNPROVEN_REASONS: Mapping[str, frozenset[str]] = {
             "contract_probe_failed",
             "field_name_header_spelling",
             "field_name_lookup_unreachable",
-            "llm_retry_budget_policy",
             "on_error_closer_out_of_region",
             "query_generated_fields_required",
             "review_reconciliation_failed",

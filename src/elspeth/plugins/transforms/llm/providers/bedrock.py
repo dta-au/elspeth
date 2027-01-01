@@ -17,11 +17,13 @@ from elspeth.contracts.audit_protocols import PluginAuditWriter
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.completion_verdict import CompletionCheck
+from elspeth.contracts.configured_address import CONFIGURED_ADDRESS_ERROR
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.http_header_values import require_bearer_token, require_http_header_value, require_provider_headers
 from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
 from elspeth.contracts.value_source import ValueSource
+from elspeth.core.litellm_policy import configure_litellm_clients
 from elspeth.core.provider_environment import ProviderCredentialConflictError, require_provider_namespace
 from elspeth.plugins.infrastructure.clients.llm import (
     AuditedLLMClient,
@@ -148,6 +150,7 @@ class BedrockConfig(LLMConfig):
         min_length=BEDROCK_CREDENTIAL_MIN_LENGTH,
         max_length=BEDROCK_API_KEY_MAX_LENGTH,
         repr=False,
+        json_schema_extra={"elspeth_secret_config": True},
         description="Optional resolved Amazon Bedrock API key (bearer token); mutually exclusive with the static AWS credential pair.",
     )
     aws_access_key_id: str | None = Field(
@@ -155,6 +158,7 @@ class BedrockConfig(LLMConfig):
         min_length=BEDROCK_CREDENTIAL_MIN_LENGTH,
         max_length=BEDROCK_ACCESS_KEY_ID_MAX_LENGTH,
         repr=False,
+        json_schema_extra={"elspeth_secret_config": True},
         description="Optional resolved AWS access-key identifier; required together with aws_secret_access_key.",
     )
     aws_secret_access_key: str | None = Field(
@@ -162,6 +166,7 @@ class BedrockConfig(LLMConfig):
         min_length=BEDROCK_CREDENTIAL_MIN_LENGTH,
         max_length=BEDROCK_SECRET_ACCESS_KEY_MAX_LENGTH,
         repr=False,
+        json_schema_extra={"elspeth_secret_config": True},
         description="Optional resolved AWS secret access key; required together with aws_access_key_id.",
     )
     aws_session_token: str | None = Field(
@@ -169,9 +174,15 @@ class BedrockConfig(LLMConfig):
         min_length=BEDROCK_CREDENTIAL_MIN_LENGTH,
         max_length=BEDROCK_SESSION_TOKEN_MAX_LENGTH,
         repr=False,
+        json_schema_extra={"elspeth_secret_config": True},
         description="Optional resolved AWS session token for temporary static credentials.",
     )
-    tracing: dict[str, Any] | None = Field(default=None, description="Tier 2 tracing (langfuse only)", repr=False)
+    tracing: dict[str, Any] | None = Field(
+        default=None,
+        description="Tier 2 tracing (langfuse only)",
+        repr=False,
+        json_schema_extra={"elspeth_secret_config": ["connection_string", "public_key", "secret_key"]},
+    )
 
     @field_validator("model")
     @classmethod
@@ -324,18 +335,20 @@ def _redacted_bedrock_error(error: LLMClientError) -> LLMClientError:
     if isinstance(error, (EmptyCompletionError, FilteredCompletionError, MalformedGenerationError)):
         return error
     redacted: LLMClientError
-    if isinstance(error, RateLimitError):
+    if str(error) == CONFIGURED_ADDRESS_ERROR:
+        redacted = LLMClientError(CONFIGURED_ADDRESS_ERROR, retryable=False)
+    elif isinstance(error, RateLimitError):
         redacted = RateLimitError(_STATIC_BEDROCK_ERROR)
     elif isinstance(error, ContentPolicyError):
         redacted = ContentPolicyError(_STATIC_BEDROCK_ERROR)
     elif isinstance(error, ContextLengthError):
         redacted = ContextLengthError(_STATIC_BEDROCK_ERROR)
     elif isinstance(error, ServerError):
-        redacted = ServerError(_STATIC_BEDROCK_ERROR)
+        redacted = ServerError(_STATIC_BEDROCK_ERROR, service_away=error.service_away)
     elif isinstance(error, NetworkError):
-        redacted = NetworkError(_STATIC_BEDROCK_ERROR)
+        redacted = NetworkError(_STATIC_BEDROCK_ERROR, service_away=error.service_away)
     else:
-        redacted = LLMClientError(_STATIC_BEDROCK_ERROR, retryable=error.retryable)
+        redacted = LLMClientError(_STATIC_BEDROCK_ERROR, retryable=error.retryable, refusal=error.refusal)
     redacted.call_id = error.call_id
     return redacted
 
@@ -499,6 +512,7 @@ class BedrockLLMProvider:
     def _get_underlying_client(self) -> _LiteLLMSDKAdapter:
         with self._underlying_client_lock:
             if self._underlying_client is None:
+                configure_litellm_clients()
                 self._underlying_client = _LiteLLMSDKAdapter(region_name=self._region_name, credentials=self._credentials)
             return self._underlying_client
 

@@ -168,20 +168,16 @@ def test_python_matrix_ci_does_not_hard_disable_xdist() -> None:
 def _assert_timing_workflow_contract(workflow: dict[str, Any]) -> None:
     job = workflow["jobs"]["timing-sensitive"]
     ordinary = workflow["jobs"]["test"]
-    assert job["needs"] == ["release-gate", "test"]
-    # Runs after failed ordinary shards, but never after a cancelled run. With
-    # always() the job started once the cancelled shards finished and ran for up
-    # to its 120-minute timeout, ignoring every cancel request (run 42907094408,
-    # 2026-11-10: only a force-cancel stopped it).
-    # The ${{ }} wrapper is required: a bare leading "!" is a YAML tag.
-    assert job["if"] == "${{ !cancelled() && (" + ordinary["if"] + ") }}"
+    assert job["needs"] == ["release-gate"]
+    # Starts with the ordinary shards. Never always(): such a job ignored every
+    # cancel request (run 42907094408, 2026-11-10: only a force-cancel stopped it).
+    assert job["if"] == ordinary["if"]
     assert job["name"] == "Timing-sensitive tests (Python ${{ matrix.python-version }})"
     assert job["timeout-minutes"] == 350
     assert "concurrency" not in job
     assert job.get("continue-on-error", False) is False
     assert job["container"] == ordinary["container"]
     assert job["strategy"]["fail-fast"] is False
-    assert job["strategy"]["max-parallel"] == 1
     assert job["strategy"]["matrix"] == {
         "python-version": ordinary["strategy"]["matrix"]["python-version"],
         "include": ordinary["strategy"]["matrix"]["include"],
@@ -260,47 +256,13 @@ def test_timing_job_contract_rejects_isolation_or_evidence_regressions(mutation:
     elif mutation == "dependency":
         job["needs"] = []
     elif mutation == "condition":
-        job["if"] = _ci_workflow()["jobs"]["test"]["if"]
+        job["if"] = "always()"
     elif mutation == "upload":
         _step(job, "Upload timing coverage and selection evidence")["if"] = "success()"
     elif mutation == "concurrency":
         job["concurrency"] = "timing-tests"
     with pytest.raises(AssertionError):
         _assert_timing_workflow_contract(workflow)
-
-
-def _integration_run(part: int) -> str:
-    job = _ci_workflow()["jobs"]["integration-shard"]
-    assert job["strategy"] == {"fail-fast": False, "max-parallel": 3, "matrix": {"part": [0, 1, 2]}}
-    return _interpolate(_step_run(job, "Run integration tests"), {"matrix": {"part": part}})
-
-
-def test_integration_lane_caps_xdist_workers_explicitly() -> None:
-    """An explicit cap prevents integration from inheriting the project worker default."""
-    for part in range(3):
-        run = _integration_run(part)
-        assert _pytest_numprocesses_values(run) == ["2"]
-        assert _pytest_args(run) == [
-            "tests/integration/",
-            "-n",
-            "2",
-            "-v",
-            "-p",
-            "scripts.ci_test_shards",
-            "--ci-exclude-engine-long-run",
-            "--ci-shard-count=3",
-            f"--ci-shard-index={part}",
-            "--basetemp=$RUNNER_TEMP/test-files/run",
-        ]
-
-
-def test_integration_step_uses_engine_sweep_exclusion() -> None:
-    jobs = _ci_workflow()["jobs"]
-    integration_args = _pytest_args(_integration_run(0))
-    ordinary_args = _pytest_args(_step_run(jobs["test"], "Run tests with coverage"))
-    assert integration_args[integration_args.index("-p") + 1] == "scripts.ci_test_shards"
-    assert "--ci-exclude-engine-long-run" in integration_args
-    assert "--ci-exclude-engine-long-run" not in ordinary_args
 
 
 def test_judge_gates_workflow_mirrors_ci_concurrency_policy() -> None:
@@ -380,23 +342,6 @@ def test_override_rate_workflow_surfaces_pass_notice_in_step_summary() -> None:
 
     assert "GITHUB_STEP_SUMMARY" in run
     assert "Override-rate drift gate" in run
-
-
-def test_integration_lane_fails_closed_on_real_test_failures() -> None:
-    """Integration propagates every pytest status, including exit 5 for an empty selection."""
-    run = _integration_run(0)
-
-    stub = 'uv() { [[ "$1 $2 $3 $4" == "run python -m pytest" ]] || return 99; return "$PYTEST_STATUS"; }'
-    for status in range(6):
-        result = subprocess.run(
-            ["bash", "-euo", "pipefail", "-c", f"{stub}\n{run}"],
-            env={**os.environ, "PYTEST_STATUS": str(status), "RUNNER_TEMP": "unused"},
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=60,
-        )
-        assert result.returncode == status, (status, result.returncode, result.stdout + result.stderr)
 
 
 def test_xdist_auto_defaults_to_parallel_locally(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -536,7 +481,7 @@ def test_container_jobs_let_git_use_the_checkout() -> None:
                     assert follower.get("run") == 'git config --global --add safe.directory "$GITHUB_WORKSPACE"', name
                     assert "if" not in follower, name
                     checked.append(name)
-    assert {"static-analysis", "test", "timing-sensitive", "coverage", "integration-shard", "proof"} <= set(checked)
+    assert {"static-analysis", "test", "timing-sensitive", "coverage", "proof"} <= set(checked)
 
 
 def test_no_workflow_references_the_operator_hmac_key() -> None:
@@ -614,7 +559,7 @@ def test_judge_aggregate_still_requires_successful_override_rate(result: str) ->
     assert completed.returncode == (0 if result == "success" else 1), completed.stdout + completed.stderr
 
 
-@pytest.mark.parametrize("job_name", ["test", "integration-shard", "timing-sensitive"])
+@pytest.mark.parametrize("job_name", ["test", "timing-sensitive"])
 def test_pytest_container_jobs_raise_the_open_file_limit(job_name: str) -> None:
     """Docker 29 starts the runners' containers with a soft nofile of 1024, which
     one xdist worker exhausted mid-suite (run 36526535297: `Too many open
@@ -656,7 +601,7 @@ def test_every_job_prepares_the_folder_of_its_test_files() -> None:
     jobs = {**_ci_workflow()["jobs"], **_workflow(PROOF_WORKFLOW)["jobs"]}
     containers = {name: job for name, job in jobs.items() if "container" in job}
     running = {name for name, job in containers.items() if any("-m pytest" in step.get("run", "") for step in job["steps"])}
-    assert running == {"test", "timing-sensitive", "integration-shard", *_NO_MANAGED_STORE}
+    assert running == {"test", "timing-sensitive", *_NO_MANAGED_STORE}
     for name in running:
         if name in _NO_MANAGED_STORE:
             assert any(_NO_MANAGED_STORE[name] in step.get("run", "") for step in containers[name]["steps"]), name
@@ -666,7 +611,7 @@ def test_every_job_prepares_the_folder_of_its_test_files() -> None:
     _assert_test_files_folder(jobs["testcontainer-shard"], _HOST_FOLDER)
     assert _pytest_numprocesses_values(_step_run(jobs["testcontainer-shard"], "Run testcontainer suite")) == ["0"]
     named = {name for name, job in jobs.items() if any("--basetemp" in step.get("run", "") for step in job.get("steps", []))}
-    assert named == {"test", "timing-sensitive", "integration-shard", "testcontainer-shard"}
+    assert named == {"test", "timing-sensitive", "testcontainer-shard"}
 
 
 @pytest.mark.parametrize(
@@ -680,7 +625,7 @@ def test_every_job_prepares_the_folder_of_its_test_files() -> None:
     ],
     ids=["default folder", "container layer", "host path", "prepared folder itself", "not prepared"],
 )
-@pytest.mark.parametrize("job_name", ["test", "timing-sensitive", "integration-shard"])
+@pytest.mark.parametrize("job_name", ["test", "timing-sensitive"])
 def test_test_files_in_an_unfit_folder_are_caught(job_name: str, before: str, after: str) -> None:
     job = copy.deepcopy(_ci_workflow()["jobs"][job_name])
     _assert_container_test_files(job)
@@ -755,7 +700,6 @@ def _assert_long_run_workflow_contract(workflow: dict[str, Any]) -> None:
     assert job["name"] == "Landscape ${{ matrix.proof-case }} (${{ matrix.python-version }})"
     assert job["timeout-minutes"] == 350
     assert job["strategy"]["fail-fast"] is False
-    assert job["strategy"]["max-parallel"] == 3
     assert set(job["strategy"]["matrix"]) == {"include"}
     rows = job["strategy"]["matrix"]["include"]
     # One row per proof case on the single supported interpreter, which is
@@ -888,7 +832,6 @@ def test_three_case_contract_rejects_every_misbound_row(row_index: int, field: s
         "fork",
         "continue",
         "fail-fast",
-        "capacity",
         "timeout",
         "checkout",
         "artifact",
@@ -917,8 +860,6 @@ def test_three_case_contract_rejects_identity_and_admission_bypasses(mutation: s
         job["continue-on-error"] = True
     elif mutation == "fail-fast":
         job["strategy"]["fail-fast"] = True
-    elif mutation == "capacity":
-        job["strategy"]["max-parallel"] = 6
     elif mutation == "checkout":
         _step(job, "Checkout code")["with"]["path"] = "other"
     elif mutation == "timeout":
@@ -984,6 +925,6 @@ def test_active_native_proof_result_remains_required(job_name: str, step_name: s
     assert f"needs.{producer}.result" in run
     needs = {name: {"result": proof_result if name == producer else "success"} for name in job["needs"]}
     run = _interpolate(run, {"needs": needs})
-    env = {**os.environ, "RUN_FULL": "true", "INTEGRATION_SKIP_ALLOWED": "false"}
+    env = {**os.environ, "RUN_FULL": "true"}
     result = subprocess.run(["bash", "-e", "-c", run], env=env, capture_output=True, text=True, check=False, timeout=60)
     assert result.returncode == (0 if proof_result == "success" else 1), result.stdout + result.stderr

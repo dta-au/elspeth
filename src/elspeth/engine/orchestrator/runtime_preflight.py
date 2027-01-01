@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, cast
 
 from elspeth.contracts import errors as contract_errors
 from elspeth.contracts.errors import GracefulShutdownError, OrchestrationInvariantError, PluginRetryableError
+from elspeth.contracts.generation import ModelCheckRefused
 from elspeth.core.operations import track_operation
 from elspeth.engine.admission import AdmissionPermit, admit_work, caller_latch, confirm_user_stop
 from elspeth.engine.orchestrator.cleanup import plugin_node_scope
@@ -43,6 +44,13 @@ def _runtime_preflight_is_retryable(exc: BaseException) -> bool:
     if issubclass(type(exc), contract_errors.RuntimePreflightFailedError):
         return cast(contract_errors.RuntimePreflightFailedError, exc).retryable
     return False
+
+
+def runtime_preflight_round_is_retryable(exc: BaseException) -> bool:
+    """A refusal ends this round immediately. Transient errors use the check's attempts first."""
+    if isinstance(exc, contract_errors.RuntimePreflightFailedError):
+        return isinstance(exc.cause, ModelCheckRefused)
+    return isinstance(exc, contract_errors.MaxRetriesExceeded) and _runtime_preflight_is_retryable(exc.last_error)
 
 
 class _RuntimePreflightRetryMetadata:
@@ -78,6 +86,7 @@ def run_transform_runtime_preflights(
     ctx: PluginContext,
     *,
     retry_manager: RetryManager | None = None,
+    require_closed_failure: bool = False,
     shutdown_event: threading.Event | None = None,
     check_coordination_latch: Callable[[], None] | None,
 ) -> None:
@@ -99,6 +108,7 @@ def run_transform_runtime_preflights(
         if transform.node_id is None:
             raise OrchestrationInvariantError(f"Transform {transform.name!r} requires runtime preflight before its node_id was assigned")
 
+        operation_id = None
         try:
             with plugin_node_scope(ctx, transform.node_id):
                 retry_metadata = _RuntimePreflightRetryMetadata()
@@ -110,6 +120,7 @@ def run_transform_runtime_preflights(
                     ctx=ctx,
                     input_data={"transform_plugin": transform.name},
                 ) as handle:
+                    operation_id = handle.operation.operation_id
                     try:
                         # Capture this iteration's transform; retries invoke the
                         # same admission and actual-attempt accounting boundary.
@@ -133,6 +144,13 @@ def run_transform_runtime_preflights(
                             )
                     finally:
                         handle.output_data = retry_metadata.output_data()
+        except (contract_errors.MaxRetriesExceeded, contract_errors.RuntimePreflightFailedError) as exc:
+            # track_operation can preserve the original error if the closing write failed.
+            if require_closed_failure and not (latch is not None and latch.raised(exc)):
+                recorded = factory.execution.get_operation(operation_id) if operation_id is not None else None
+                if recorded is None or recorded.status != "failed":
+                    raise contract_errors.AuditIntegrityError("Runtime preflight failure was not recorded") from exc
+            raise
         except RetryShutdownRequestedError as exc:
             # Close the audited operation and restore attribution before
             # translating the manager's own stop. Authority refusal takes

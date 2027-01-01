@@ -76,6 +76,8 @@ from elspeth.web.sessions.composer_operations import (
     composer_operation_result_hash,
     require_canonical_operation_id,
 )
+from elspeth.web.sessions.current_state import PUBLISHING_ENDS
+from elspeth.web.sessions.dead_site_supersession import supersede_dead_site_pending_interpretation_events
 from elspeth.web.sessions.locking import locked_session_transaction
 from elspeth.web.sessions.models import (
     chat_messages_table,
@@ -651,6 +653,8 @@ class ComposerAsyncOperationAuthority:
                 recorded = _record_from_row(old)
                 _binding(old, kind=kind, request_hash=request_hash, actor_user_id=actor_user_id, base_state_id=base_state_id)
                 return recorded, False
+            if conflict := _run_conflict(conn, str(session_id), database_now(conn)):
+                raise conflict
             damaged: _DamagedRows = []
             count = _count_toward_capacity(conn, limit=max_nonterminal, damaged=damaged)
             self._report_damaged(damaged)
@@ -805,6 +809,7 @@ class ComposerAsyncOperationAuthority:
                 or_(jobs.c.claim_token.is_(None), jobs.c.claim_expires_at <= now),
                 ~select(fences.c.session_id)
                 .where(fences.c.session_id == jobs.c.session_id, fences.c.released_at.is_(None), fences.c.lease_expires_at > now)
+                .where(fences.c.operation_kind != SessionOperationKind.EXECUTE.value)
                 .exists(),
                 select(sessions_table.c.id)
                 .where(sessions_table.c.id == jobs.c.session_id, sessions_table.c.archived_at.is_(None))
@@ -842,6 +847,7 @@ class ComposerAsyncOperationAuthority:
                         or_(jobs.c.claim_token.is_(None), jobs.c.claim_expires_at <= now),
                         ~select(fences.c.session_id)
                         .where(fences.c.session_id == str(sid), fences.c.released_at.is_(None), fences.c.lease_expires_at > now)
+                        .where(fences.c.operation_kind != SessionOperationKind.EXECUTE.value)
                         .exists(),
                         select(sessions_table.c.id).where(sessions_table.c.id == str(sid), sessions_table.c.archived_at.is_(None)).exists(),
                     )
@@ -964,7 +970,15 @@ class ComposerAsyncOperationAuthority:
                         jobs.c.claim_expires_at > now,
                     )
                 )
+            if failure.error_type == ComposerOperationDamagedError.request_error_type:
+                # Only a sound envelope may lose its unreadable body.
+                envelope = _record_from_row(row)
+                failure = failure.model_copy(update={"body": {**failure.body, "request_id": envelope.request_id}})
             selected = _select_failure_on_connection(row, failure, now=now, authoritative_failure=authoritative_failure)
+            if selected.failure_code == "deadline_expired" and (conflict := _run_conflict(conn, str(session_id), now)):
+                from elspeth.web.sessions.composer_operation_errors import project_composer_operation_error
+
+                selected = project_composer_operation_error(conflict, request_id=row.request_id)
             result = conn.execute(
                 update(jobs).where(*predicates).values(**_terminal_values(selected, now=now, settled_by="settle_unstarted"))
             )
@@ -984,7 +998,7 @@ class ComposerAsyncOperationAuthority:
         return tuple_(jobs.c.session_id, jobs.c.operation_id).not_in(rows) if rows else true()
 
     def _report_damaged(self, damaged: _DamagedRows) -> None:
-        """Report each damaged stored row once in this process.
+        """Report each damaged envelope or settlement dependency once in this process.
 
         The row is left exactly as stored: it never runs, its own reads still
         refuse it, and its session admits no new turn until it is repaired.
@@ -1204,6 +1218,7 @@ class ComposerAsyncOperationAuthority:
                 .where(*_key(session_id, operation_id), jobs.c.status == "running")
                 .values(**_terminal_values(failure, now=now, settled_by=settled_by))
             )
+            _retire_unpublished_work(conn, session_id=str(session_id), failed_fence=row.session_operation_id, now=now)
             if release_lapsed_fence:
                 # The arm above proved this exact lapsed, unreleased fence belongs
                 # to the job just settled; release it in the same transaction.
@@ -1374,6 +1389,17 @@ def require_composer_operation_mutation_on_connection(conn: Connection, context:
         )
 
 
+def _run_conflict(conn: Connection, session_id: str, now: datetime) -> RuntimeError | None:
+    from elspeth.web.coordination.repository import SessionOperationConflictError, run_has_ended
+
+    row = _lease_row(conn, session_id)
+    if row is None or row.released_at is not None or row.operation_kind != SessionOperationKind.EXECUTE.value:
+        return None
+    if restore_utc(row.lease_expires_at) <= now or run_has_ended(conn, row):
+        return None
+    return SessionOperationConflictError(SessionOperationKind.EXECUTE)
+
+
 def _lease_row(conn: Connection, session_id: str, *, for_update: bool = False) -> Row[Any] | None:
     """The session's lease row, read as the lease's own statements read it: a damaged stored value is that record's typed damage."""
     # The lease's module imports this one.
@@ -1541,6 +1567,15 @@ def bind_composer_operation_user_message_on_connection(
         raise AuditIntegrityError("composer user message binding was not fresh")
 
 
+def _retire_unpublished_work(conn: Connection, *, session_id: str, failed_fence: str, now: datetime) -> None:
+    from elspeth.web.sessions.proposal_authority import reject_unpublished_proposals
+
+    supersede_dead_site_pending_interpretation_events(
+        conn, session_id=session_id, build_state_record=None, failed_fence=failed_fence, now=now
+    )
+    reject_unpublished_proposals(conn, session_id=session_id, failed_fence=failed_fence, now=now)
+
+
 def settle_composer_operation_on_connection(
     conn: Connection,
     running: ComposerOperationRunning,
@@ -1575,6 +1610,13 @@ def settle_composer_operation_on_connection(
     if result.rowcount != 1:
         raise ComposerOperationFenceLost(
             session_id=running.claim.session_id, operation_id=running.claim.operation_id, attempt=running.claim.attempt
+        )
+    if isinstance(outcome, ComposerOperationError) and outcome.failure_code not in PUBLISHING_ENDS:
+        _retire_unpublished_work(
+            conn,
+            session_id=str(running.claim.session_id),
+            failed_fence=running.session_operation_context.fence.operation_id,
+            now=now,
         )
     settled = _read(conn, running.claim.session_id, running.claim.operation_id)
     if settled is None:

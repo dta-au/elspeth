@@ -34,7 +34,9 @@ from elspeth.contracts.sink_effects import (
 )
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine.orchestrator.preflight import validate_sink_effect_capability
+from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.sinks import _remote_object_effects as remote_effects
+from elspeth.plugins.sinks._csv_cells import CSVCellError
 from elspeth.plugins.sinks._remote_object_effects import RemoteObjectPreconditionError
 from elspeth.plugins.sinks.aws_s3_sink import AWSS3Sink, S3ConditionalWriteRejectedError
 from elspeth.plugins.sinks.azure_blob_sink import AzureBlobSink
@@ -341,10 +343,17 @@ def test_custom_headers_preserve_predecessor_when_next_batch_adds_a_field(factor
 )
 def test_object_missing_declared_header_stops_before_upload(factory: Any, fmt: str, schema: dict[str, Any], field: str) -> None:
     store = _S3Store() if factory is _s3 else _AzureStore()
+    if fmt == "csv":
+        for include_header in (True, False):
+            with pytest.raises(PluginConfigError, match="Map every declared CSV field in headers or use headers: normalized"):
+                factory(store, format=fmt, schema=schema, headers={"id": "ID"}, csv_options={"include_header": include_header})
+        factory(store, format=fmt, schema=schema, headers={"id": "ID", field: "Name"})
+        factory(store, format=fmt, schema=schema, headers="normalized")
+        assert store.value is None
+        return
     sink = factory(store, format=fmt, schema=schema, headers={"id": "ID"})
     members = (_member(0, {"id": "1", field: "Ada"}),)
-    message = "must map every S3 output field" if factory is _s3 and fmt == "csv" else f"has no mapping for field '{field}'"
-    with pytest.raises(ValueError, match="CUSTOM header mode " + message):
+    with pytest.raises(ValueError, match=f"CUSTOM header mode has no mapping for field '{field}'"):
         _prepare(sink, effect_id="4" * 64, current=members, target_snapshot=members)
     assert not sink._get_diversions()
     assert store.value is None
@@ -375,6 +384,34 @@ def test_remote_sinks_declare_recoverable_pipeline_effects(factory: Any) -> None
     store = _S3Store() if factory is _s3 else _AzureStore()
     sink = factory(store)
     validate_sink_effect_capability(sink, "write", SinkEffectInputKind.PIPELINE_MEMBERS)
+
+
+def test_azure_nested_csv_cells_restage_exactly() -> None:
+    fields = {"id": "ID", "payload": "Data", "__diversion_reason": "Why", "__diverted_from": "From", "__diversion_timestamp": "When"}
+    sink = _azure(_AzureStore(), format="csv", headers=fields, csv_options={"encoding": "ascii"})
+    values = [{"city": "Zürich", "items": [True, None]}, ["a,b", {"x": False}]]
+    fallback = {"id": 2, "payload": values[1], "__diversion_reason": "r", "__diverted_from": "out", "__diversion_timestamp": "t"}
+    members = (_member(0, {"id": 1, "payload": values[0]}), replace(_member(1, fallback), primary_effect_id="e" * 64))
+    plan = _prepare(sink, effect_id="af" * 32, current=members, target_snapshot=members)
+    path = Path(str(plan.safe_evidence["staging_path"]))
+    data = path.read_bytes()
+    assert sha256(data).hexdigest() == plan.payload_hash
+    rows = list(csv.DictReader(io.StringIO(data.decode("ascii"))))
+    assert list(rows[0]) == list(fields.values())
+    assert [r["Why"] for r in rows] == ["", "r"]
+    for cells, value in zip(rows, values, strict=True):
+        assert cells["Data"] == json.dumps(value, allow_nan=False)
+        assert json.loads(cells["Data"]) == value
+    path.unlink()
+    sink.restage_effect(plan, SinkEffectPipelineMembersInput(members, members, len(members)), _CTX)
+    assert path.read_bytes() == data
+
+
+@pytest.mark.parametrize("number", [float("nan"), float("inf"), float("-inf")])
+def test_azure_csv_rejects_nonfinite_nested_numbers(number: float) -> None:
+    sink = _azure(_AzureStore(), format="csv")
+    with pytest.raises(CSVCellError, match="finite numbers"):
+        sink._serialize_rows([{"payload": [{"value": number}]}])
 
 
 def test_azure_target_identifies_storage_account() -> None:

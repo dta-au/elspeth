@@ -165,9 +165,9 @@ async def test_batch_with_two_staged_edits_is_refused_before_effects_then_one_co
             "recorded as a proposal, and the errors clear with the last change" in message
         )
         assert (
-            "A set_pipeline or splice_transform must leave the whole pipeline valid, or it is refused with no "
-            "proposal; for a splice_transform, that includes errors that were there before it, unless the insertion "
-            "repairs them. Some other changes also refuse an invalid node configuration anywhere in the pipeline, "
+            "Every set_pipeline or splice_transform call, including a repeated insertion, must leave the whole pipeline valid "
+            "or it is refused with no proposal, so an insertion must fix any earlier errors. "
+            "Some other changes also refuse an invalid node configuration anywhere in the pipeline, "
             "even one already there." in message
         )
         assert "a splice_transform is refused even for errors that were there before it" not in message
@@ -207,6 +207,24 @@ async def test_batch_with_two_staged_edits_is_refused_before_effects_then_one_co
         ("call_complete", "set_pipeline", "pending")
     ]
     assert _count_rows(harness.engine, composition_states_table) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_change_without_usable_arguments_counts_and_gets_its_own_code(tmp_path: Path) -> None:
+    """Two changes are refused as a whole. The one whose arguments are no object is told that instead."""
+    harness = _harness(tmp_path)
+    state = _incremental_base_state(tmp_path)
+    broken = {"id": "call_broken", "name": "set_metadata", "arguments": []}
+    llm = _ScriptedLLM(
+        _fake_llm_response(tool_calls=(_metadata_call("call_whole", "first"), broken)),
+        _fake_llm_response(content="Refused."),
+    )
+    await _compose(harness, llm, state)
+
+    message = _assert_refused(_tool_feedback(llm, 1, "call_whole"), error_code="approval_batch_not_atomic", version=state.version)
+    assert "carried 2 pipeline-change calls" in message
+    assert _tool_feedback(llm, 1, "call_broken")["error_code"] == "wire_not_object"
+    assert await harness.sessions.list_composition_proposals(UUID(harness.session_id)) == []
 
 
 @pytest.mark.asyncio
@@ -530,6 +548,7 @@ async def test_destructive_blob_proposals_keep_staging_beside_one_composition_pr
                 f"retained-{index}.txt",
                 b"original",
                 "text/plain",
+                created_by="assistant",
                 session_operation_context=operation,
                 origin=UserRequest(),
             )
@@ -574,6 +593,7 @@ async def test_pending_proposal_cap_still_bounds_blob_proposals_and_excludes_imm
                 f"retained-{index}.txt",
                 b"original",
                 "text/plain",
+                created_by="assistant",
                 session_operation_context=operation,
                 origin=UserRequest(),
             )
@@ -612,7 +632,13 @@ async def test_pending_blob_only_proposal_does_not_block_a_composition_proposal(
     state = _incremental_base_state(tmp_path)
     with fenced_operation_context(harness.engine, harness.session_id, operation_kind=SessionOperationKind.CREATE) as operation:
         blob = await BlobServiceImpl(harness.engine, tmp_path).create_blob(
-            UUID(harness.session_id), "retained.txt", b"original", "text/plain", session_operation_context=operation, origin=UserRequest()
+            UUID(harness.session_id),
+            "retained.txt",
+            b"original",
+            "text/plain",
+            created_by="assistant",
+            session_operation_context=operation,
+            origin=UserRequest(),
         )
     llm = _ScriptedLLM(
         _tool_turn("call_blob", "delete_blob", {"blob_id": str(blob.id)}),
@@ -646,7 +672,7 @@ async def test_stale_pending_proposal_is_named_as_reject_only(tmp_path: Path) ->
         rationale="Drawn against a state that is no longer the base of this request.",
         affects=("metadata",),
         arguments_json={"patch": {"name": "stale"}},
-        arguments_redacted_json={"patch": {"name": "stale"}},
+        arguments_redacted_json={"patch": "<metadata-patch:name>"},
         base_state_id=earlier.id,
         actor="test",
     )
@@ -691,7 +717,7 @@ async def test_baseless_pending_proposal_is_reject_only_once_a_state_exists(tmp_
         rationale="Its base is no state at all.",
         affects=("metadata",),
         arguments_json={"patch": {"name": "baseless"}},
-        arguments_redacted_json={"patch": {"name": "baseless"}},
+        arguments_redacted_json={"patch": "<metadata-patch:name>"},
         base_state_id=None,
         actor="test",
     )

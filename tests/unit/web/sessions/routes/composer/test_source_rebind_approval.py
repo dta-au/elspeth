@@ -14,7 +14,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -31,6 +31,7 @@ from tests.unit.web.sessions.routes.composer.test_explicit_approve_accept_review
 
 from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.web.composer.state import CompositionState
 from elspeth.web.sessions.converters import state_from_record
 
 _TOOL = "set_source_from_blob"
@@ -59,21 +60,51 @@ async def _source_options(harness: _Harness) -> dict[str, Any]:
     return dict(deep_thaw(source.options))
 
 
-async def _rebind_turn(harness: _Harness, blob_id: UUID, options: Mapping[str, Any] | None = None) -> dict[str, Any]:
+async def _rebind_turn(
+    harness: _Harness, blob_id: UUID, options: Mapping[str, Any] | None = None, *, plugin: str | None = None
+) -> dict[str, Any]:
     """One turn that rebinds the source. Returns what the tool answered."""
     head = await harness.service.get_current_state(harness.session_id)
     ((name, source),) = state_from_record(head).sources.items()
     arguments = {"blob_id": str(blob_id), "source_name": name, "on_success": source.on_success, "on_validation_failure": "discard"}
+    if plugin is not None:
+        arguments["plugin"] = plugin
     if options is not None:
         arguments["options"] = dict(options)
     seen: dict[str, Any] = {}
 
     def after(messages: list[dict[str, Any]]) -> Any:
         seen.update(_last_tool_payload(messages))
-        return _call("get_pipeline_state", {}, f"read-{blob_id}")
+        return _call("get_pipeline_state", {}, f"read-{uuid4()}")
 
-    await _compose_turn(harness, lambda _state, _state_id: (_call(_TOOL, arguments, f"bind-{blob_id}"), after), "Use the new file")
+    await _compose_turn(harness, lambda _state, _state_id: (_call(_TOOL, arguments, f"bind-{uuid4()}"), after), "Use the new file")
     return seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-32"])
+@pytest.mark.parametrize(("plugin", "content"), [("csv", "text\nhi\n"), ("json", '[{"text":"hi"}]'), ("text", "hi\nho\n")])
+async def test_missing_byte_order_mark_refuses_and_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, encoding: str, plugin: str, content: str
+) -> None:
+    harness = await _harness(tmp_path, monkeypatch, "auto_commit")
+    options = {"schema": {"mode": "observed"}, **({"column": "text"} if plugin == "text" else {})}
+    first = await _upload(harness, "first.csv", content.encode(encoding))
+    assert (await _rebind_turn(harness, first, {**options, "encoding": encoding}, plugin=plugin))["success"]
+    before = await _source_options(harness)
+    assert before["encoding"] == encoding
+    second = await _upload(harness, "second.csv", content.encode())
+    answer = await _rebind_turn(harness, second, plugin=plugin)
+    assert not answer["success"] and await _source_options(harness) == before
+    (error,) = [entry for entry in answer["validation"]["errors"] if entry["error_code"] == "source_options_file_mismatch"]
+    assert error["message"] == (
+        "The kept encoding cannot read the new file. Nothing was changed. "
+        "Retry with all source options except blob_ref, including schema, and set encoding to 'utf-8'. "
+        "If the encoding is right and the file is damaged, send the same encoding."
+    )
+    assert (await _rebind_turn(harness, second, {**options, "encoding": "utf-8"}, plugin=plugin))["success"]
+    saved = await _source_options(harness)
+    assert saved["blob_ref"] == str(second) and saved["encoding"] == "utf-8"
 
 
 async def _bound(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trust_mode: str) -> _Harness:
@@ -128,14 +159,40 @@ async def test_a_turn_is_told_when_the_new_header_could_not_be_read(tmp_path: Pa
 
 
 @pytest.mark.asyncio
+async def test_unreadable_bytes_require_a_corrected_binding_before_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = await _bound(tmp_path, monkeypatch, "explicit_approve")
+    before = await _source_options(harness)
+    second = await _upload(harness, "b.csv", "text;note\nhello;caf\u00e9\n".encode("latin-1"))
+
+    def script(state: CompositionState, _state_id: UUID) -> tuple[Any, ...]:
+        args = {"blob_id": str(second), "on_success": state.sources["source"].on_success, "on_validation_failure": "discard"}
+
+        def correct(messages: list[dict[str, Any]]) -> Any:
+            answer = _last_tool_payload(messages)
+            assert not answer["success"]
+            assert "set encoding to the file's encoding" in str(answer["validation"]["errors"])
+            return _call(_TOOL, {**args, "options": {**_KEPT, "encoding": "latin-1"}}, "correct-encoding")
+
+        return _call(_TOOL, args, "try-kept-encoding"), correct
+
+    await _compose_turn(harness, script, "Use the new file")
+    assert await _source_options(harness) == before
+    proposal = await _only_pending_proposal(harness, _TOOL)
+    assert proposal.arguments_json["options"]["encoding"] == "latin-1"
+    accepted = await _accept(harness, proposal.id)
+    assert accepted.status_code == 200, accepted.text
+    options = await _source_options(harness)
+    assert (options["blob_ref"], options["encoding"], options["delimiter"]) == (str(second), "latin-1", ";")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("content", "note"),
     [
         (b"\n\n", "were not checked against the new file"),
-        ("text;note\nhello;caf\u00e9\n".encode("latin-1"), "were not checked against the new file"),
         (_SAME_LAYOUT + b"bye;b\n", None),
     ],
-    ids=["no-header", "undecodable", "fits"],
+    ids=["no-header", "fits"],
 )
 async def test_the_planner_and_the_approver_are_told_when_kept_options_were_not_checked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: bytes, note: str | None
@@ -151,7 +208,7 @@ async def test_the_planner_and_the_approver_are_told_when_kept_options_were_not_
     # The planner reads the sentence with its note; the approval card shows the same one, then a line per change.
     sentence, *changes = shown["summary"].split("\n")
     assert answer["data"]["summary"] == sentence
-    assert changes == ['Source "source": options change (values not shown).']
+    assert changes == ['Source "source": other settings change. Their values are hidden.']
     assert "set_source_from_blob" in shown["summary"]
     if note is None:
         assert "checked" not in shown["summary"]

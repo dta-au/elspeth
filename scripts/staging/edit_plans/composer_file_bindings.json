@@ -4,6 +4,9 @@
   "description": "Connect and reconnect files, from an empty pipeline: a source re-pointed at three other files, a reference join re-pointed three times, an LLM step whose prompt and system prompt are bound to files and re-bound (uploaded files and files the Composer writes), a query template, a file_inject entry and a named reference table each bound and re-bound twice, a one-row-per-file source re-pointed once, then every component removed. The battery uploads each file as the user would before the message that names it.",
   "start": "empty",
   "pass_rule": "all_passed_as_found",
+  "decisions": [
+    "prompt_injection_shield_recommendation"
+  ],
   "forbidden_tools": [
     "set_pipeline"
   ],

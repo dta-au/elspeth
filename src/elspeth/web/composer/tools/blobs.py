@@ -29,12 +29,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Final, Literal, NotRequired, TypedDict, TypeGuard, cast
+from typing import Any, Final, Literal, NotRequired, TypedDict, cast
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from pydantic import ValidationError as PydanticValidationError
-from sqlalchemy import Engine, func, select, true
+from sqlalchemy import Connection, Engine, func, select, true
 
 from elspeth.contracts.blobs import ALLOWED_MIME_TYPES, BlobCreator, BlobStatus, names_same_blob
 from elspeth.contracts.blobs_inline import (
@@ -53,7 +53,8 @@ from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.contracts.trust_boundary import trust_boundary
-from elspeth.core.templates import MAX_JINJA_TEMPLATE_BYTES, template_size_refusal
+from elspeth.core.blobs_inline import BLOB_INLINE_PER_REF_BYTE_CAP
+from elspeth.core.templates import MAX_JINJA_TEMPLATE_BYTES
 from elspeth.web.blobs.prompt_editor import is_template_binding_path
 from elspeth.web.blobs.protocol import (
     AllowedMimeType,
@@ -75,8 +76,11 @@ from elspeth.web.blobs.service import (
     content_hash,
     sanitize_filename,
 )
-from elspeth.web.composer._attachment_response import READ_ATTACHMENT_RESPONSE_CONTRACT
+from elspeth.web.composer._attachment_response import READ_ATTACHMENT_RESPONSE_CONTRACT, AttachmentContentPayload
+from elspeth.web.composer._state_json import project_composition_json_object
+from elspeth.web.composer.pipeline_custody import storage_quota_message
 from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.redaction import (
     ATTACHMENT_CONTENT_MAX_BYTES,
     READ_ATTACHMENT_MAX_UTF8_BYTES,
@@ -106,9 +110,10 @@ from elspeth.web.composer.tools._common import (
     _failure_result,
     _mutation_result,
     _options_with_default_prompt_template_review,
+    _saved_graph_rejection_result,
     review_reconciliation_failure_message,
 )
-from elspeth.web.composer.tools.binding import ReceivedToolArguments, bind_arguments
+from elspeth.web.composer.tools.binding import bind_arguments
 from elspeth.web.composer.tools.blob_mutation_responses import (
     CREATE_BLOB_RESPONSE,
     DELETE_BLOB_RESPONSE,
@@ -119,7 +124,7 @@ from elspeth.web.composer.tools.declarations import (
     ToolDeclaration,
     ToolKind,
 )
-from elspeth.web.credential_guard import CREDENTIAL_REFUSAL_DETAIL, CredentialMaterialRefused, require_no_credential_material
+from elspeth.web.credential_guard import CredentialMaterialRefused, require_no_credential_material
 from elspeth.web.credential_scan import CredentialScanSurface
 from elspeth.web.execution._validation_materialization import (
     FILE_INJECT_PLUGIN,
@@ -138,6 +143,7 @@ from elspeth.web.interpretation_state import (
     PromptPart,
     _prompt_parts,
     _requirements_by_id,
+    parse_interpretation_requirements,
     prompt_review_anchor_hash_from_options,
     reconcile_authoritative_reviews,
     serialize_authoring_review_options,
@@ -166,10 +172,10 @@ def _credential_safe_blob_discovery_result(
     """Return a fixed tool refusal when legacy blob output is unsafe."""
     try:
         require_no_credential_material(payload, surface=surface)
-    except CredentialMaterialRefused:
+    except CredentialMaterialRefused as exc:
         return _failure_result(
             state,
-            CREDENTIAL_REFUSAL_DETAIL,
+            exc.detail,
             error_code="credential_material_rejected",
         )
     return None
@@ -220,6 +226,10 @@ class BlobInlineDescriptor(TypedDict):
     size_bytes: int
     content_hash: str
     filename: str
+
+
+class ComposerBlobsPayload(TypedDict):
+    blobs: list[BlobInlineDescriptor]
 
 
 class BlobMetadataPayload(TypedDict):
@@ -363,7 +373,7 @@ def _parse_composer_blobs_response(value: object) -> _ComposerBlobsResponse:
     return _ComposerBlobsResponse(blobs=tuple(_parse_blob_inline_response(item) for item in items))
 
 
-def _encode_blob_metadata_response(value: _BlobMetadataResponse) -> JsonValue:
+def _encode_blob_metadata_response(value: _BlobMetadataResponse) -> BlobMetadataPayload:
     return {
         "id": value.id,
         "filename": value.filename,
@@ -374,8 +384,8 @@ def _encode_blob_metadata_response(value: _BlobMetadataResponse) -> JsonValue:
     }
 
 
-def _encode_blob_content_response(value: _BlobContentResponse) -> JsonValue:
-    payload: dict[str, JsonValue] = {
+def _encode_blob_content_response(value: _BlobContentResponse) -> BlobContentPayload:
+    payload: BlobContentPayload = {
         "blob_id": value.blob_id,
         "filename": value.filename,
         "mime_type": value.mime_type,
@@ -392,10 +402,11 @@ def _encode_blob_content_response(value: _BlobContentResponse) -> JsonValue:
     }
     if value.read_attachment_suggestion is not None:
         payload["read_attachment_suggestion"] = value.read_attachment_suggestion
+    project_composition_json_object(payload, "blob content")
     return payload
 
 
-def _encode_blob_inventory_response(value: tuple[_BlobInventoryItem, ...]) -> JsonValue:
+def _encode_blob_inventory_response(value: tuple[_BlobInventoryItem, ...]) -> list[BlobInventoryPayload]:
     return [
         {
             "id": item.id,
@@ -410,7 +421,7 @@ def _encode_blob_inventory_response(value: tuple[_BlobInventoryItem, ...]) -> Js
     ]
 
 
-def _encode_composer_blobs_response(value: _ComposerBlobsResponse) -> JsonValue:
+def _encode_composer_blobs_response(value: _ComposerBlobsResponse) -> ComposerBlobsPayload:
     return {
         "blobs": [
             {
@@ -449,57 +460,6 @@ class BlobCreatePayload(TypedDict):
     size_bytes: int
     content_hash: str
     originated_in: Literal["this_tool_call"]
-
-
-class AttachmentContentPayload(TypedDict):
-    """Closed common content/provenance fields shared by both text readers.
-
-    ``created_by`` and ``creation_modality`` are the read-back half of the
-    self-authorship marker on :class:`BlobCreatePayload` (elspeth-47eba5cced).
-    ``originated_in`` can only speak for the tool call that created the blob;
-    a later ``get_blob_content`` is a different call, and custody rewrites
-    have by then excised the planner's own inline bytes from the live
-    transcript.  Without these two fields the read-back result carried no
-    origin facts at all, so a planner reading back content it fabricated
-    earlier saw a discovery-shaped result and could narrate its own invention
-    as something the system produced.
-
-    Both are stored columns, not derived classifications: each is a closed
-    vocabulary (``BLOB_CREATORS`` / :class:`CreationModality`) mirrored by a
-    DB CHECK and re-checked on every read by ``_guard_blob_row_literals``.
-    They are typed ``str`` here to match :class:`BlobToolRecord`, whose
-    values that guard has already narrowed.
-
-    Read them as a PAIR.  ``creation_modality`` alone is not an authorship
-    statement: three unrelated paths write ``verbatim`` — the composer, for
-    content copied out of the user's own message; ``create_blob`` behind the
-    upload route; and the authority facet's ``reserve_pending_output_blob``
-    for pipeline output.  ``created_by`` is what separates them.
-    ``copy_blobs_for_fork`` preserves both fields and the five ``creating_*``
-    columns of its source.
-
-    Both fields report what the row RECORDS, which is not always what
-    happened: until dta-au/elspeth#365 the fork writer reset the modality to
-    ``verbatim`` and nulled the ``creating_*`` columns, so a fork copy made
-    before that fix of an LLM-generated blob still records as verbatim.
-    This read path cannot detect such a row — and it is the reason no derived
-    "the assistant authored this" flag is offered here: such a flag would
-    confidently deny authorship of content the assistant really did invent.
-    """
-
-    blob_id: str
-    filename: str
-    mime_type: str
-    content: str
-    truncated: bool
-    size_bytes: int
-    created_by: str
-    creation_modality: str
-    content_hash: str
-    total_chars: int
-    start_char: int
-    end_char: int
-    next_offset_chars: int | None
 
 
 class BlobContentPayload(AttachmentContentPayload):
@@ -550,8 +510,7 @@ def _sync_get_blob(engine: Engine, blob_id: str, session_id: str | None = None) 
 _BLOB_ID_UUID_ERROR = (
     "blob_id is not a valid UUID. Use list_blobs or "
     "list_composer_blobs to select an uploaded blob, ask the user to "
-    "upload the source file, or use create_blob for inline content "
-    "before calling this tool."
+    "upload the source file, or submit inline text if supported."
 )
 
 
@@ -577,15 +536,15 @@ _BLOB_LIST_SCHEMA: Final = {
 }
 _BLOB_LIST_GUIDANCE: Final[str] = (
     "At most 50 per page, newest first. Start at `offset` 0. In `post_call_hints`, "
-    "`Incomplete list:` gives this tool's next offset or End of list. "
-    "An unlisted file still works by its id; no tool finds a file by name."
+    "`Incomplete list:` gives the next offset or End of list. "
+    "Use eligible ready files on other pages by ID. No tool finds a file by name."
 )
 
 # Fixed lead-in of the one hint that marks a listing as incomplete. It is the
 # marker: ``blob_list_is_incomplete`` and the planner recognise the hint by it
 # alone, so the wording after it can change without touching either.
 _BLOB_LIST_INCOMPLETE_PREFIX: Final[str] = "Incomplete list: "
-_BLOB_LIST_BY_ID: Final[str] = "A file that is not listed still exists and still works by its id. No tool finds a file by name."
+_BLOB_LIST_BY_ID: Final[str] = "Use eligible ready files on other pages by ID. No tool finds a file by name."
 
 
 def _blob_list_incomplete_hint(*, total: int, ready_only: bool, offset: int = 0) -> ComposerHint:
@@ -789,7 +748,7 @@ _LIST_COMPOSER_BLOBS_DECLARATION = ToolDeclaration(
     kind=ToolKind.BLOB_DISCOVERY,
     response_contract=_COMPOSER_BLOBS_RESPONSE,
     description=(
-        "List ready blobs available for audited inline-content authoring. "
+        "List ready files. Only text files can be used inline. "
         "Returns a `blobs` list whose entries carry only `blob_id`, `mime_type`, `size_bytes`, `content_hash`, "
         "and `filename`; never content bytes. " + _BLOB_LIST_GUIDANCE
     ),
@@ -901,10 +860,22 @@ def _set_nested_option(
     return container
 
 
+class InlineContentMarker(TypedDict):
+    blob_ref: str
+    mode: Literal["inline_content"]
+    sha256: str
+    encoding: NotRequired[ContentEncoding]
+
+
+class BlobReferenceNotes(TypedDict):
+    field_path: str
+    superseded_review_ids: NotRequired[list[str]]
+
+
 def _apply_inline_blob_marker(
     state: CompositionState,
     field_path: str,
-    marker: dict[str, Any],
+    marker: InlineContentMarker,
     *,
     replace_existing: bool = True,
 ) -> CompositionState:
@@ -1125,6 +1096,35 @@ def _inline_content_marker_blob_ids(value: object, option_path: str) -> list[tup
     return found
 
 
+def prompt_file_size_error(field_path: str, size: int) -> str | None:
+    scalar = llm_prompt_file_scalar_field(field_path)
+    if scalar is None:
+        return None
+    template = is_template_binding_path(scalar[1])
+    limit = MAX_JINJA_TEMPLATE_BYTES if template else BLOB_INLINE_PER_REF_BYTE_CAP
+    if size <= limit:
+        return None
+    return (
+        f"Prompt file for {field_path} is {size} bytes. The limit for one prompt template is "
+        f"{MAX_JINJA_TEMPLATE_BYTES} bytes and the per-file limit is {BLOB_INLINE_PER_REF_BYTE_CAP} bytes "
+        f"({BLOB_INLINE_PER_REF_BYTE_CAP // 1024} KiB). Shorten this file to {limit} bytes or less."
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _PromptBindingRefusal:
+    message: str
+    oversized: bool = False
+
+    def on_saved_graph(self, state: CompositionState, node_ref: str) -> ToolResult:
+        return _saved_graph_rejection_result(
+            state,
+            self.message,
+            error_code="prompt_file_too_large" if self.oversized else "llm_authored_inline_blob_content",
+            rejected_component=node_ref,
+        )
+
+
 @trust_boundary(
     tier=3,
     source=(
@@ -1134,8 +1134,8 @@ def _inline_content_marker_blob_ids(value: object, option_path: str) -> list[tup
     suppresses=(),
     invariant=(
         "parses each widened inline_content marker with is_widened_blob_ref into an owned WidenedBlobRefShape; "
-        "returns the wire tool's repairable refusal text when a marker in an llm prompt surface or model names "
-        "an LLM-authored blob in this session, and None for every other options shape; never raises on options"
+        "returns a repairable refusal when a marker in an llm prompt surface or model names "
+        "an oversized prompt file or an LLM-authored blob in this session, and None for every other options shape; never raises on options"
     ),
     non_raising=True,
 )
@@ -1146,8 +1146,8 @@ def _llm_authored_inline_prompt_surface_error(
     node_id: str,
     plugin: str | None,
     options: Mapping[str, Any],
-) -> str | None:
-    """Refuse unsupported LLM prompt markers in a node-option write.
+) -> _PromptBindingRefusal | None:
+    """Refuse unsupported prompt markers at the point of binding.
 
     ``wire_blob_inline_ref`` is not the only way an ``inline_content`` marker
     reaches node options: ``upsert_node``, ``patch_node_options``,
@@ -1171,20 +1171,25 @@ def _llm_authored_inline_prompt_surface_error(
             if llm_prompt_surface_field(field_path) is None:
                 continue
             if llm_prompt_file_scalar_field(field_path) is None:
-                return "File-backed LLM prompts bind only to prompt_template, system_prompt, or a query template."
+                return _PromptBindingRefusal("File-backed LLM prompts bind only to prompt_template, system_prompt, or a query template.")
             blob = _sync_get_blob(session_engine, str(blob_id), session_id)
             if blob is None:
                 continue
+            size_error = prompt_file_size_error(field_path, blob["size_bytes"])
+            if size_error is not None:
+                return _PromptBindingRefusal(size_error, oversized=True)
             if is_llm_authored_prompt_surface_binding(
                 field_path,
                 node_plugins={node_id: plugin},
                 creation_modality=CreationModality(blob["creation_modality"]),
             ):
-                return _llm_authored_prompt_surface_message(
-                    tool_name=tool_name,
-                    blob_id=blob_id,
-                    node_id=node_id,
-                    option_path=option_path,
+                return _PromptBindingRefusal(
+                    _llm_authored_prompt_surface_message(
+                        tool_name=tool_name,
+                        blob_id=blob_id,
+                        node_id=node_id,
+                        option_path=option_path,
+                    )
                 )
     return None
 
@@ -1304,42 +1309,6 @@ def _file_inject_wired_marker_error(state: CompositionState, field_path: str) ->
     return None
 
 
-def _is_vague_term_requirement(row: object) -> TypeGuard[Mapping[str, JsonValue]]:
-    return isinstance(row, Mapping) and row.get("kind", InterpretationKind.VAGUE_TERM.value) == InterpretationKind.VAGUE_TERM.value
-
-
-def _vague_term_requirement_ids(options: Mapping[str, JsonValue]) -> tuple[str, ...]:
-    """Ids of the vague-term requirements a replacement of the prompt supersedes."""
-    requirements = options.get(INTERPRETATION_REQUIREMENTS_KEY)
-    if not isinstance(requirements, (list, tuple)):
-        return ()
-    return tuple(str(row["id"]) for row in requirements if isinstance(row, Mapping) and _is_vague_term_requirement(row) and "id" in row)
-
-
-def _options_for_prompt_replacement(options: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
-    """Options with the prompt_template's own review state removed, ready for a new prompt.
-
-    The one strip every whole-prompt replacement uses, whether the new prompt
-    is a file (``wire_blob_inline_ref``) or new text (``patch_node_options``,
-    ``upsert_node``, ``set_pipeline``). Replacing the prompt takes everything
-    that reviewed the old text with it: ``prompt_template_parts`` and every
-    vague-term requirement (pending or resolved, slotted or not), because each
-    one defines a term of the text being replaced. The single card left is the
-    new prompt's own, re-derived by ``_options_with_default_prompt_template_review``.
-    Other kinds (model choice, pipeline decisions) are not about the prompt
-    text and are kept.
-    """
-    remaining: dict[str, JsonValue] = {key: value for key, value in options.items() if key != PROMPT_TEMPLATE_PARTS_KEY}
-    requirements = options.get(INTERPRETATION_REQUIREMENTS_KEY)
-    if isinstance(requirements, (list, tuple)):
-        kept = [row for row in requirements if not _is_vague_term_requirement(row)]
-        if kept:
-            remaining[INTERPRETATION_REQUIREMENTS_KEY] = kept
-        else:
-            remaining.pop(INTERPRETATION_REQUIREMENTS_KEY, None)
-    return remaining
-
-
 @dataclass(frozen=True, slots=True)
 class _PromptReplacement:
     """One llm node's stored options with the replaced prompt's review state removed."""
@@ -1353,10 +1322,20 @@ class _PromptReplacement:
 
 def _prompt_replacement(stored_options: Mapping[str, JsonValue]) -> _PromptReplacement:
     """The replacement every whole-prompt writer applies to the node it names."""
-    return _PromptReplacement(
-        base_options=_options_for_prompt_replacement(stored_options),
-        superseded_review_ids=_vague_term_requirement_ids(stored_options),
-    )
+    # Replace retained rows in place so the serialized options keep their key order.
+    remaining = {key: value for key, value in stored_options.items() if key != PROMPT_TEMPLATE_PARTS_KEY}
+    superseded: list[str] = []
+    kept: list[InterpretationRequirement] = []
+    for row in parse_interpretation_requirements(stored_options) or ():
+        if row["kind"] == InterpretationKind.VAGUE_TERM.value:
+            superseded.append(row["id"])
+        else:
+            kept.append(row)
+    if kept:
+        remaining[INTERPRETATION_REQUIREMENTS_KEY] = deep_thaw(kept)
+    elif INTERPRETATION_REQUIREMENTS_KEY in remaining:
+        del remaining[INTERPRETATION_REQUIREMENTS_KEY]
+    return _PromptReplacement(base_options=remaining, superseded_review_ids=tuple(superseded))
 
 
 def _whole_prompt_text_replacement(
@@ -1401,8 +1380,10 @@ def _written_options_for_prompt_replacement(
     requirements = written[INTERPRETATION_REQUIREMENTS_KEY] if INTERPRETATION_REQUIREMENTS_KEY in written else None
     if isinstance(requirements, (list, tuple)):
         stored = _requirements_by_id(stored_options)
+        kept = []
         for row in requirements:
-            if not _is_vague_term_requirement(row):
+            if not isinstance(row, Mapping) or "kind" not in row or row["kind"] != InterpretationKind.VAGUE_TERM.value:
+                kept.append(row)
                 continue
             identity = row["id"] if "id" in row else None
             if type(identity) is str and identity in stored:
@@ -1421,7 +1402,7 @@ def _written_options_for_prompt_replacement(
                 "Send the new prompt_template_parts with an interpretation_ref for the definition, "
                 "or omit the term row to replace the whole prompt with plain text."
             )
-        remaining[INTERPRETATION_REQUIREMENTS_KEY] = [row for row in requirements if not _is_vague_term_requirement(row)]
+        remaining[INTERPRETATION_REQUIREMENTS_KEY] = kept
     return remaining, None
 
 
@@ -1545,14 +1526,11 @@ def _count_pending_terms_stranded_by_query_file(
     Comparing before with after keeps a node that was already stranded from
     refusing a wire that did not strand it.
     """
-    requirements = after.get(INTERPRETATION_REQUIREMENTS_KEY)
-    if not isinstance(requirements, (list, tuple)):
-        return 0
     stranded = 0
-    for row in requirements:
-        if not isinstance(row, Mapping) or not _is_vague_term_requirement(row) or row["status"] != "pending":
+    for row in parse_interpretation_requirements(after) or ():
+        if row["kind"] != InterpretationKind.VAGUE_TERM.value or row["status"] != "pending":
             continue
-        user_term = str(row["user_term"])
+        user_term = row["user_term"]
         if vague_term_wiring_count(before, user_term=user_term) == 1 and vague_term_wiring_count(after, user_term=user_term) != 1:
             stranded += 1
     return stranded
@@ -1630,7 +1608,7 @@ def _structured_prompt_template_refusal(
         return (
             f"Node '{node_id}' has a structured prompt with interpretation slots, and this path cannot put a file on it. "
             f"To replace the whole prompt with a file, call wire_blob_inline_ref on node:{node_id}.options.prompt_template: "
-            "it removes the structured parts and the old prompt's term reviews, and the file gets its own review card. "
+            "it removes the structured parts and the old prompt's term reviews, and the file gets its own approval card. "
             "To keep the structured prompt, edit its text parts in place with change_substring or patch_node_options on "
             "prompt_template_parts, preserving interpretation_ref entries."
         )
@@ -1659,11 +1637,10 @@ def _structured_prompt_template_refusal(
             f"Node '{node_id}' has a structured prompt, and this call sends different prompt_template text without "
             "prompt_template_parts. Nothing was changed. If you are NOT replacing this prompt (for example the node was "
             "re-sent while changing something else), make the other change with a narrower tool that leaves this node "
-            "alone, or send the node whole and unedited as get_pipeline_state(component='set_pipeline_arguments') returns "
+            "alone, or send the node whole and unedited if get_pipeline_state(component='set_pipeline_arguments') returns "
             "it. To keep the term, edit the text in prompt_template_parts and preserve its interpretation_ref entries. "
             "Only to REPLACE the whole prompt with new text, send prompt_template together with "
-            "prompt_template_parts: null; the old prompt's term reviews are removed and the new text gets its own review "
-            "card."
+            "prompt_template_parts: null; the old prompt's term reviews are removed and the new text gets a review card."
         )
     return None
 
@@ -1732,17 +1709,15 @@ def _execute_wire_blob_inline_ref(
                     "File-backed LLM prompts bind only to prompt_template, system_prompt, or a query template.",
                     error_code="inline_blob_field_path_invalid",
                 )
-            # A template position parses the file as Jinja, which refuses text over
-            # the template bound at every run; refuse the binding now, from the
-            # recorded size (the UTF-8 file's bytes are the template's bytes), so
-            # the user is never asked to approve a card for a binding that cannot
-            # run. system_prompt is plain text and is not bounded here.
-            scalar = llm_prompt_file_scalar_field(ref.field_path)
-            if scalar is not None and is_template_binding_path(scalar[1]) and blob["size_bytes"] > MAX_JINJA_TEMPLATE_BYTES:
+            size_error = prompt_file_size_error(ref.field_path, blob["size_bytes"])
+            if size_error is not None:
+                scalar = llm_prompt_file_scalar_field(ref.field_path)
                 return _failure_result(
                     state,
-                    template_size_refusal(f"{scalar[1]} on step {node_id}", blob["size_bytes"], MAX_JINJA_TEMPLATE_BYTES),
-                    error_code="plugin_options_invalid",
+                    size_error,
+                    error_code="plugin_options_invalid"
+                    if scalar is not None and is_template_binding_path(scalar[1])
+                    else "prompt_file_too_large",
                 )
             if ref.field_path == f"node:{node_id}.options.prompt_template":
                 # Binding a file REPLACES the prompt, whatever form it had, and
@@ -1779,7 +1754,7 @@ def _execute_wire_blob_inline_ref(
     if file_inject_blob_error is not None:
         return _failure_result(state, file_inject_blob_error, error_code="file_inject_content_not_uploaded")
 
-    marker: dict[str, Any] = {
+    marker: InlineContentMarker = {
         "blob_ref": str(blob_id),
         "mode": "inline_content",
         "sha256": pinned_hash,
@@ -1865,7 +1840,7 @@ def _execute_wire_blob_inline_ref(
                     _query_file_stranded_term_refusal(node_id, ref.field_path, stranded_count, node_index=node_index),
                     error_code="vague_term_query_override",
                 )
-    data: dict[str, JsonValue] = {"field_path": ref.field_path}
+    data: BlobReferenceNotes = {"field_path": ref.field_path}
     if superseded_review_ids:
         # The replaced prompt's vague-term reviews, named so the model can tell
         # the user which definitions no longer apply.
@@ -1882,13 +1857,15 @@ _WIRE_BLOB_INLINE_REF_DECLARATION = ToolDeclaration(
         "Author a widened blob_ref inline_content marker at a canonical field_path. "
         "Composer pins sha256 from blob metadata; callers must not pass content bytes. "
         "Only inline-text MIME is accepted; upload or create a plain-text .txt or .md file for a prompt. "
-        "A user-created or agent-authored UTF-8 prompt file opens a mandatory full-content llm_prompt_template review card; changes require review again. "
+        f"Each prompt file must fit {BLOB_INLINE_PER_REF_BYTE_CAP} bytes. Templates must also fit {MAX_JINJA_TEMPLATE_BYTES} bytes. "
+        "User and agent UTF-8 prompt files need full-content llm_prompt_template approval after binding or changes. "
+        "One card covers all prompt text of the step and appears once no prompt is missing. "
         "Only prompt_template, system_prompt, and individual query templates accept prompt files, never model or whole queries. "
-        "Wiring a file onto prompt_template REPLACES the whole prompt, whatever was there: prompt_template_parts and every vague-term review of the old text (pending or accepted) are removed, and the file gets its own review card. "
+        "Wiring a file onto prompt_template REPLACES the whole prompt, whatever was there: prompt_template_parts and every vague-term review of the old text (pending or accepted) are removed, and the file needs approval. "
         "Wiring a file onto system_prompt or one query template replaces only that text and removes no term review. "
         "A query template is refused (vague_term_query_override) if the wire would strand pending node-level term reviews. "
         "The refusal names the repairs. "
-        "Returns the `field_path` that was wired, plus `superseded_review_ids` when the file superseded reviews of the old prompt."
+        "Once applied, returns `field_path` and, for removed prompt reviews, `superseded_review_ids`."
     ),
     json_schema={
         "type": "object",
@@ -1953,7 +1930,7 @@ class _PreparedBlobCreate:
     content_bytes: bytes = field(repr=False)
     content_hash: str
     storage_path: Path
-    description: Any | None
+    description: str | None
     creation_modality: CreationModality
     created_from_message_id: str | None
     creating_model_identifier: str | None
@@ -2139,7 +2116,7 @@ def _blob_storage_path(data_dir: str, session_id: str, blob_id: str, filename: s
 
 
 def _check_blob_quota(
-    conn: Any,
+    conn: Connection,
     session_id: str,
     additional_bytes: int,
     *,
@@ -2155,7 +2132,7 @@ def _check_blob_quota(
         _lock_session_for_blob_quota(conn, session_id)
     current_total = conn.execute(
         select(func.coalesce(func.sum(blobs_table.c.size_bytes), 0)).where(blobs_table.c.session_id == session_id)
-    ).scalar()
+    ).scalar_one()
     current_total = int(current_total)
     resolved_quota = _resolve_blob_quota_bytes(quota_bytes)
     if current_total + additional_bytes > resolved_quota:
@@ -2287,6 +2264,7 @@ def _require_blob_tool_authority(context: ToolContext) -> tuple[SessionOperation
 def _persist_prepared_blob_create(
     prepared: _PreparedBlobCreate,
     *,
+    already_reserved: bool = False,
     session_engine: Engine,
     session_id: str,
     origin: EffectOrigin,
@@ -2323,17 +2301,14 @@ def _persist_prepared_blob_create(
             creating_provider=prepared.creating_provider,
             creating_composer_skill_hash=prepared.creating_composer_skill_hash,
             creating_arguments_hash=prepared.creating_arguments_hash,
-            idempotent=False,
+            idempotent=already_reserved,
             origin=origin,
             effect_arguments=effect_arguments,
             session_operation_context=session_operation_context,
             session_operation_authority=session_operation_authority,
         )
     except BlobQuotaExceededError as exc:
-        return (
-            f"Session blob quota exceeded: {exc.current_bytes + len(prepared.content_bytes)} bytes "
-            f"would exceed {exc.limit_bytes} byte limit."
-        )
+        return storage_quota_message(exc.current_bytes, len(prepared.content_bytes), exc.limit_bytes)
     return None
 
 
@@ -2501,13 +2476,65 @@ def _blob_update_type_refusal(state: CompositionState, record: BlobRecord) -> To
     )
 
 
+def _replacement_quota_refusal(state: CompositionState, exc: BlobQuotaExceededError, growth: int) -> ToolResult:
+    return _failure_result(
+        state,
+        f"Storage quota exceeded. {exc.current_bytes} bytes used, {max(0, growth)} more bytes needed, limit {exc.limit_bytes} bytes. "
+        "The file is unchanged. Shorten the replacement or delete unused files you created.",
+    )
+
+
+def _blob_mutation_refusal(state: CompositionState, record: BlobRecord, *, deleting: bool) -> ToolResult | None:
+    key = str(record.id)
+    bound = _state_references_blob(state, key, record.storage_path)
+    if record.created_by == "user":
+        reason = f"File '{key}' belongs to the user. "
+        if bound:
+            reason += "The current composition uses this file. "
+        if deleting:
+            return _failure_result(
+                state, reason + "Only the user can delete it, on the page.", error_code="blob_bound_delete" if bound else None
+            )
+        if record.mime_type not in ALLOWED_MIME_TYPES:
+            reason += f"update_blob changes text files only, so nothing was changed ({record.mime_type}). "
+        if bound and any(
+            node.plugin == "file_inject"
+            and _state_options_reference_blob(node.options, key, record.storage_path, owner=f"Node '{node.id}'")
+            for node in state.nodes
+        ):
+            return _failure_result(
+                state,
+                reason + "Ask the user to upload the changed file. Connect that upload with wire_blob_inline_ref.",
+                error_code="blob_bound_update",
+            )
+        return _failure_result(
+            state,
+            reason + "Use create_blob to save changed content as a new file and connect that file. "
+            "The user can delete the original on the page.",
+            error_code="blob_bound_update" if bound else None,
+        )
+    if bound:
+        reason = f"Blob '{key}' is referenced by the current composition and cannot be "
+        if deleting:
+            return _failure_result(
+                state,
+                reason + "deleted. Use create_blob for changed content and connect the new file. "
+                "Delete the old file in a later turn once the saved pipeline no longer uses it.",
+                error_code="blob_bound_delete",
+            )
+        return _failure_result(
+            state,
+            reason + "updated. Use create_blob to save changed content as a new file and connect that file.",
+            error_code="blob_bound_update",
+        )
+    return None if deleting else _blob_update_type_refusal(state, record)
+
+
 def _blob_replacement_record(
     expected: BlobRecord, content_bytes: bytes, provenance: _BlobCreationProvenance, context: ToolContext
 ) -> BlobRecord:
     return replace(
         expected,
-        # An agent write is an agent write: a rewrite of a user upload (or any
-        # other blob) makes it the assistant's file, as a newly created one is.
         created_by="assistant",
         size_bytes=len(content_bytes),
         content_hash=content_hash(content_bytes),
@@ -2600,16 +2627,9 @@ def admit_blob_mutation(
             return _failure_result(state, f"Blob '{blob_id}' not found.")
         if expected.status != "ready":
             return _failure_result(state, f"Blob '{blob_id}' is not ready and cannot be proposed for mutation.")
-        if not deleting:
-            refusal = _blob_update_type_refusal(state, expected)
-            if refusal is not None:
-                return refusal
-        if _state_references_blob(state, blob_id, expected.storage_path):
-            return _failure_result(
-                state,
-                f"Blob '{blob_id}' is referenced by the current composition and cannot be {'deleted' if deleting else 'updated'}; unbind it first.",
-                error_code="blob_bound_delete" if deleting else "blob_bound_update",
-            )
+        refusal = _blob_mutation_refusal(state, expected, deleting=deleting)
+        if refusal is not None:
+            return refusal
         try:
             if deleting:
                 present, size, digest = service._observe_blob_deletion_content(expected)
@@ -2638,7 +2658,11 @@ def admit_blob_mutation(
                         accepting_proposal_id=None,
                     ),
                 )
-        except (BlobActiveRunError, BlobPendingProposalError, BlobInProgressForkError, BlobQuotaExceededError, BlobStateError) as exc:
+        except BlobQuotaExceededError as exc:
+            if content_bytes is None:
+                raise
+            return _replacement_quota_refusal(state, exc, len(content_bytes) - expected.size_bytes)
+        except (BlobActiveRunError, BlobPendingProposalError, BlobInProgressForkError, BlobStateError) as exc:
             return _failure_result(state, str(exc))
     return None
 
@@ -2672,15 +2696,9 @@ def _execute_update_blob(
             operation,
             lambda transaction: transaction.blobs.read_blob(blob_id=UUID(blob_id)),
         )
-        refusal = _blob_update_type_refusal(state, expected)
+        refusal = _blob_mutation_refusal(state, expected, deleting=False)
         if refusal is not None:
             return refusal
-        if _state_references_blob(state, blob_id, expected.storage_path):
-            return _failure_result(
-                state,
-                f"Blob '{blob_id}' is referenced by the current composition and cannot be updated; unbind it first.",
-                error_code="blob_bound_update",
-            )
         replacement = _blob_replacement_record(expected, content_bytes, provenance, context)
         result = driver.replace_blob(
             expected=expected,
@@ -2693,7 +2711,9 @@ def _execute_update_blob(
         )
     except SessionDerivedCustodyError:
         return _failure_result(state, f"Blob '{blob_id}' not found.")
-    except (BlobActiveRunError, BlobPendingProposalError, BlobInProgressForkError, BlobQuotaExceededError, BlobStateError) as exc:
+    except BlobQuotaExceededError as exc:
+        return _replacement_quota_refusal(state, exc, len(content_bytes) - expected.size_bytes)
+    except (BlobActiveRunError, BlobPendingProposalError, BlobInProgressForkError, BlobStateError) as exc:
         return _failure_result(state, str(exc))
     return _discovery_result(
         state,
@@ -2718,7 +2738,9 @@ _UPDATE_BLOB_DECLARATION = ToolDeclaration(
     ),
     kind=ToolKind.BLOB_MUTATION,
     description=(
-        "Replace a text file's content; for a PDF or image, create a new text file. Keeps name and MIME type; content you write "
+        "Replace an assistant text file only if neither the saved pipeline nor the draft uses it. For file_inject, ask the user to upload "
+        "the changed file and connect that upload with wire_blob_inline_ref. For other user files, bound files, PDFs or images, "
+        "use create_blob and connect the new file. Keeps name and MIME type; content you write "
         "makes the file yours, not the user's, so binding it as a source needs the user's review. "
         "Returns `blob_id`, `filename`, `mime_type`, `content_hash`, `size_bytes`."
     ),
@@ -2774,19 +2796,17 @@ def _execute_delete_blob(
             # The shared driver distinguishes an absent row from a durable
             # committed deletion whose filesystem cleanup still needs retry.
             record = None
-        if record is not None and _state_references_blob(state, blob_id, record.storage_path):
-            return _failure_result(
-                state,
-                f"Blob '{blob_id}' is referenced by the current composition and cannot be deleted; unbind it first.",
-                error_code="blob_bound_delete",
-            )
+        if record is not None:
+            refusal = _blob_mutation_refusal(state, record, deleting=True)
+            if refusal is not None:
+                return refusal
         try:
             service._delete_blob_with_ledger(
                 blob_id=UUID(blob_id),
                 context=operation,
                 origin=origin,
             )
-        except (BlobNotFoundError, BlobActiveRunError, BlobPendingProposalError, BlobInProgressForkError) as exc:
+        except (BlobNotFoundError, BlobActiveRunError, BlobPendingProposalError, BlobInProgressForkError, BlobStateError) as exc:
             return _failure_result(state, str(exc))
     return _discovery_result(state, {"blob_id": blob_id, "deleted": True})
 
@@ -2796,7 +2816,9 @@ _DELETE_BLOB_DECLARATION = ToolDeclaration(
     response_contract=DELETE_BLOB_RESPONSE,
     binding=bind_arguments(BlobIdArgumentsModel, _execute_delete_blob, label="delete_blob arguments"),
     kind=ToolKind.BLOB_MUTATION,
-    description="Delete a blob (file) and its storage. Returns the deleted `blob_id` and `deleted`: true.",
+    description="Delete an unbound blob belonging to the assistant and its storage. Neither the draft nor the saved pipeline may use it. "
+    "For changes, use create_blob and connect the new file. Delete the old file in a later turn. "
+    "Only the user can delete a user file, on the page. Returns the deleted `blob_id` and `deleted`: true.",
     json_schema={
         "type": "object",
         "properties": {

@@ -17,6 +17,7 @@ from pydantic import SecretBytes
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.sessions.protocol import CompositionStateData
 from tests.fixtures.identities import wire_test_pipeline_user_authority
+from tests.helpers.web_sources import upload_source
 from tests.integration.web.conftest import (
     _TEST_AUTHED_USER_ID,
     _lifespan_test_client,
@@ -79,10 +80,7 @@ def _seed(client: Any, options: dict[str, Any], *, misplaced_aggregation: bool =
 
     async def save() -> tuple[UUID, UUID]:
         record = await service.create_session(user_id=_TEST_AUTHED_USER_ID, title="validation", auth_provider_type=settings.auth_provider)
-        blobs = settings.data_dir / "blobs" / str(record.id)
-        blobs.mkdir(parents=True, exist_ok=True)
-        source_path = blobs / "input.csv"
-        source_path.write_text("text\nhello\n", encoding="utf-8")
+        source = await upload_source(client.app.state.session_engine, settings.data_dir, record.id, b"text\nhello\n")
         nodes: tuple[NodeSpec, ...] = ()
         if misplaced_aggregation:
             nodes = (
@@ -106,7 +104,7 @@ def _seed(client: Any, options: dict[str, Any], *, misplaced_aggregation: bool =
             source=SourceSpec(
                 plugin="csv",
                 on_success="summary_in" if misplaced_aggregation else "out",
-                options={"path": str(source_path), "schema": _SCHEMA},
+                options={"path": source.storage_path, "blob_ref": str(source.id), "schema": _SCHEMA},
                 on_validation_failure="discard",
             ),
             nodes=nodes,

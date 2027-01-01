@@ -1,19 +1,26 @@
 import json
 import math
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
+from types import UnionType
+from typing import Annotated, Any, ReadOnly, Required, TypeAliasType, Union, get_args, get_origin, get_type_hints
 from unittest.mock import patch
 
 import pytest
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic_core import PydanticSerializationError
 
-from elspeth.contracts.errors import FrameworkBugError
+from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
+from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.plugin_assistance import PluginAssistanceExample
+from elspeth.contracts.tool_calls import StoredAssistantToolCall, StoredToolCallFunction
 from elspeth.web.composer.state import CompositionRestoreError, CompositionState, SourceSpec, ValidationEntry, ValidationSummary
 from elspeth.web.composer.tools import _generation_responses as responses
 from elspeth.web.composer.tools import generation
 from elspeth.web.composer.tools._common import diff_states
+from elspeth.web.composer.tools.generation import ProofEvaluated, ProofUnavailable
 from tests.unit.web.composer.test_state_response_contracts import state_cases
 from tests.unit.web.composer.test_tools import (
     _empty_state,
@@ -225,17 +232,31 @@ def test_preview_contract_admits_declared_input_type_budget_evidence(producer_re
         responses.PREVIEW_PIPELINE_RESPONSE_CONTRACT.admit(raw)
 
 
-def test_failed_diff_stays_validation_only():
+def test_failed_diff_has_one_closed_answer_on_all_surfaces(tmp_path):
+    from elspeth.composer_mcp.server import _dispatch_tool
     from elspeth.web.composer.discovery_response import admit_discovery_result
+    from elspeth.web.composer.pipeline_planner import _ParsedToolCall, _serialize_provider_discovery_result
+    from elspeth.web.composer.received_arguments import ReceivedToolArguments
+    from elspeth.web.dependencies import create_catalog_service
 
-    result = execute_tool("diff_pipeline", {}, _empty_state(), _mock_catalog())
-    assert not result.success
-    assert result.data is None
+    state = _empty_state()
+    result = execute_tool("diff_pipeline", {}, state, _mock_catalog())
     admitted = admit_discovery_result("diff_pipeline", result)
-    assert "data" not in admitted.to_dict()
-    assert any(entry["error_code"] == "diff_baseline_unavailable" for entry in admitted.to_dict()["validation"]["errors"])
+    expected = {"error": "No comparison baseline is available.", "error_code": "diff_baseline_unavailable"}
+    call = _ParsedToolCall(call_id="diff", name="diff_pipeline", raw_arguments="{}", arguments=ReceivedToolArguments({}))
+    planner = json.loads(_serialize_provider_discovery_result(call=call, result=admitted))
+    mcp = _dispatch_tool("diff_pipeline", {}, state, create_catalog_service(), tmp_path)
+    for wire in (result.to_dict(), admitted.to_dict(), planner, mcp):
+        assert wire["success"] is False
+        assert wire["validation"]["errors"][0]["error_code"] == expected["error_code"]
+        assert wire["data"] == expected
+    for bad in (None, {"error_code": expected["error_code"]}, expected | {"extra": True}, expected | {"error": "other"}):
+        with pytest.raises(FrameworkBugError):
+            admit_discovery_result("diff_pipeline", replace(result, data=bad))
     with pytest.raises(FrameworkBugError, match="Failed discovery response has unexpected data"):
-        admit_discovery_result("diff_pipeline", replace(result, data={"error_code": "diff_baseline_unavailable"}))
+        admit_discovery_result("get_pipeline_state", result)
+    with pytest.raises(FrameworkBugError, match="Failed discovery response has unexpected data"):
+        admit_discovery_result("diff_pipeline", replace(result, validation=state.validate()))
 
 
 @pytest.mark.parametrize(
@@ -250,6 +271,60 @@ def test_successful_explanation_code_survives(producer_results, case, code):
 def test_unknown_explanation_does_not_acquire_a_code(producer_results):
     wire = responses.EXPLAIN_VALIDATION_ERROR_RESPONSE_CONTRACT.admit(producer_results["explain_none"].data).to_wire()
     assert "error_code" not in wire
+
+
+def test_assistance_example_wire_has_fresh_containers() -> None:
+    expected = {
+        "plugin_type": "source",
+        "plugin_name": "csv",
+        "issue_code": None,
+        "summary": None,
+        "suggested_fixes": [],
+        "examples": [
+            {"title": "Fields", "before": {"fields": ["a"]}, "after": {"fields": ["b"]}},
+            {"title": "Empty", "before": {}, "after": None},
+        ],
+        "composer_hints": [],
+    }
+    expected_json = json.dumps(expected)
+    response = responses.AssistanceResponse.model_validate(json.loads(expected_json))
+    first = response.model_dump(mode="json")
+    second = response.model_dump(mode="json")
+    assert TypeAdapter(responses.AssistanceExample).json_schema(mode="serialization") == {
+        "$defs": {"JsonValue": {}},
+        "$ref": "#/$defs/JsonValue",
+    }
+    assert first == second == expected
+    assert json.dumps(first) == json.dumps(second) == expected_json
+    assert first is not second
+    for key in ("examples", "suggested_fixes", "composer_hints"):
+        assert first[key] is not second[key]
+    for left, right in zip(first["examples"], second["examples"], strict=True):
+        assert left is not right
+        for key in ("before", "after"):
+            if left[key] is not None:
+                assert left[key] is not right[key]
+                assert all(left[key][name] is not right[key][name] for name in left[key])
+
+
+@pytest.mark.parametrize("side", ["before", "after"])
+@pytest.mark.parametrize("damaged", ["text", 1, ("a",)])
+def test_assistance_example_that_is_neither_object_nor_null_is_refused(side: str, damaged: object) -> None:
+    response = responses.AssistanceResponse.model_validate(
+        {
+            "plugin_type": "source",
+            "plugin_name": "csv",
+            "issue_code": None,
+            "summary": None,
+            "suggested_fixes": [],
+            "examples": [{"title": "Fields", "before": {"fields": ["a"]}, "after": None}],
+            "composer_hints": [],
+        }
+    )
+    object.__setattr__(response.examples[0], side, damaged)
+    # Pydantic wraps what a serializer raises.
+    with pytest.raises(PydanticSerializationError, match=f"FrameworkBugError: .* {side} is neither an object nor null"):
+        responses.PLUGIN_ASSISTANCE_RESPONSE_CONTRACT.encode(response)
 
 
 def test_assistance_reuses_owned_examples_and_closes_json_leaves(producer_results):
@@ -410,3 +485,71 @@ def test_raw_diff_refuses_unchecked_in_memory_component_identity(identity: str, 
     validation = ValidationSummary(True, (), ())
     with pytest.raises(CompositionRestoreError, match=rf"{field} must be text"):
         diff_states(baseline, current, baseline_validation=validation, current_validation=validation)
+
+
+_ADMITTED_AS: dict[Any, Any] = {
+    responses.ProofEvidencePayload: responses.ProofEvidence,
+    responses.ProofDiagnosticPayload: responses.ProofDiagnostic,
+    responses.StructuralCheckPayload: responses.StructuralCheck,
+    responses.StructuralErrorPayload: responses.StructuralError,
+    responses.StructuralPreviewPayload: responses.StructuralPreview,
+}
+
+
+def _value_types(annotation: Any) -> frozenset[Any]:
+    """The types a field takes, without what only one form has: its qualifiers, its validator, list or tuple."""
+    if type(annotation) is TypeAliasType:
+        return _value_types(annotation.__value__)
+    origin, arguments = get_origin(annotation), get_args(annotation)
+    if origin in (ReadOnly, Required, Annotated):
+        return _value_types(arguments[0])
+    if origin in (Union, UnionType):
+        return frozenset().union(*map(_value_types, arguments))
+    if origin in (list, tuple, Sequence):
+        return frozenset({("several", _value_types(arguments[0]))})
+    return frozenset({_ADMITTED_AS.get(annotation, annotation)})
+
+
+@pytest.mark.parametrize(("built", "admitted"), _ADMITTED_AS.items())
+def test_a_built_preview_record_has_the_fields_its_admission_expects(built: Any, admitted: Any) -> None:
+    assert tuple(built.__annotations__) == tuple(admitted.model_fields)
+    required, optional = resolve_payload_schema_key_sets(built)
+    assert required == {name for name, field in admitted.model_fields.items() if field.is_required()}
+    absent = {type(None)}  # The admission holds None for a key that was left out.
+    built_types = {name: _value_types(hint) for name, hint in get_type_hints(built, include_extras=True).items()}
+    assert {name: types | absent if name in optional else types for name, types in built_types.items()} == {
+        name: _value_types(field.annotation) for name, field in admitted.model_fields.items()
+    }
+    assert {name for name in optional if absent <= built_types[name]} == ({"plugin", "field"} if optional else set())
+
+
+@pytest.mark.parametrize(
+    "record",
+    [responses.ProofEvidencePayload, responses.ProofDiagnosticPayload, StoredToolCallFunction, StoredAssistantToolCall],
+)
+def test_a_record_that_is_held_frozen_declares_every_field_read_only(record: Any) -> None:
+    hints = get_type_hints(record, include_extras=True)
+    outside_required = {name: get_args(hint)[0] if get_origin(hint) is Required else hint for name, hint in hints.items()}
+    assert {name for name, hint in outside_required.items() if get_origin(hint) is not ReadOnly} == set()
+
+
+def _proof_diagnostic(**changed: Any) -> dict[str, Any]:
+    return {
+        "code": "source_blob_unavailable",
+        "severity": "blocking",
+        "message": "Not available.",
+        "suggested_repair": None,
+        "evidence_locator": {"source": "blob"},
+    } | changed
+
+
+@pytest.mark.parametrize("outcome", [ProofEvaluated, ProofUnavailable])
+@pytest.mark.parametrize("missing", [*responses.ProofDiagnosticPayload.__annotations__, "source"])
+def test_a_proof_outcome_refuses_an_incomplete_diagnostic(outcome: Any, missing: str) -> None:
+    sound = _proof_diagnostic()
+    assert len(outcome((sound,)).diagnostics) == 1
+    damaged = (
+        {name: value for name, value in sound.items() if name != missing} if missing != "source" else _proof_diagnostic(evidence_locator={})
+    )
+    with pytest.raises(AuditIntegrityError, match="lacks a required field"):
+        outcome((sound, damaged))

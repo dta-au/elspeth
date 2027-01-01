@@ -80,10 +80,10 @@ inputs before starting work. They import their policy from
    outcomes, artifact evidence, and run accounting. Checkpoints and durable
    work records support eligible recovery and resume.
 
-Finite CSV/JSON sources can opt into a sealed emission snapshot. The engine
-parses and validates the complete single-source input before downstream work,
-records the snapshot through the source-load operation, and resumes from those
-retained bytes rather than reopening a mutable file. This preserves source
+Finite CSV/JSON sources can opt into a sealed emission snapshot. Before
+downstream work, the source-load operation records the rows emitted by the
+single source and the reason for any early stop. Resume reads the snapshot
+without reopening the input file. This preserves source
 identity and quarantine evidence; it does not make uncertain external effects
 safe to retry. The [resume runbook](docs/runbooks/resume-failed-run.md) gives
 configuration, bounds, and refusal conditions.
@@ -91,7 +91,8 @@ configuration, bounds, and refusal conditions.
 HTTP enrichment belongs to the shared audited client. `web_scrape` handles
 bounded request bodies, response admission, structured extraction, provenance,
 and GET pagination; each fetched destination passes origin and SSRF checks.
-POST retrieval has no automatic retry or redirect and blocks automatic resume.
+POST retrieval has no automatic retry or redirect. Resuming an unfinished
+retrieval can send the POST again.
 Authenticated fetches remain disabled pending a protected response-evidence
 boundary. Browser admission/archive contracts exist in
 [`core/browser`](src/elspeth/core/browser/), but no live browser plugin or
@@ -318,7 +319,7 @@ for current platform status, limitations, and runbooks.
 ## Further reading
 
 - [Architecture decision records](docs/architecture/adr/README.md)
-- [Engine and subsystem map](docs/architecture/subsystems.md)
+- [Code boundaries](#code-boundaries)
 - [Plugin author guide](PLUGIN.md)
 - [Configuration reference](docs/reference/configuration.md)
 - [Deployment security assurance](docs/security-assurance/README.md)

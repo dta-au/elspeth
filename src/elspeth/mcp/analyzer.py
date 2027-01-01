@@ -140,8 +140,8 @@ class LandscapeAnalyzer:
             return {"error": "Token or row not found, or no terminal tokens exist yet"}
         return result  # type: ignore[return-value]
 
-    def get_errors(self, run_id: str, error_type: str = "all", limit: int = 100) -> ErrorsReport:
-        return queries.get_errors(self._db, self._factory, run_id, error_type=error_type, limit=limit)  # type: ignore[return-value]
+    def get_errors(self, run_id: str, error_type: str = "all", limit: int = 100) -> ErrorsReport | ErrorResult:
+        return queries.get_errors(self._db, self._factory, run_id, error_type=error_type, limit=limit)
 
     def get_node_states(
         self,

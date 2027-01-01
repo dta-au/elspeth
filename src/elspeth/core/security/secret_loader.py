@@ -102,7 +102,7 @@ def _get_keyvault_client(vault_url: str) -> SecretClient:
         ) from e
 
     credential = DefaultAzureCredential()
-    return SecretClient(vault_url=vault_url, credential=credential)
+    return SecretClient(vault_url=vault_url, credential=credential, permit_redirects=False)
 
 
 def _is_azure_resource_not_found(exc: Exception) -> bool:

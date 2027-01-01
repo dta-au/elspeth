@@ -58,6 +58,7 @@ from elspeth.web.sessions.protocol import CompositionStateData
 from elspeth.web.sessions.routes._helpers import _persist_turn_audit_cohort
 from tests.helpers.composer_effect_receipts import read_tool_audit
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.web_sources import csv_source, upload_source
 from tests.integration.web.composer.test_freeform_proposal_prevalidation import (
     _approval_job,
     _clean_advisor_checkpoint,
@@ -73,17 +74,9 @@ from tests.unit.web.composer.conftest import _make_settings
 from tests.unit.web.sessions.test_routes import _async_return, _make_app
 
 
-def _pipeline_args(tmp_path: Path, session_id: UUID, *, name: str = "Proposed pipeline") -> dict[str, Any]:
-    source = tmp_path / "blobs" / str(session_id) / "input.csv"
-    source.parent.mkdir(parents=True, exist_ok=True)
-    source.write_text("value\n1\n", encoding="utf-8")
+def _pipeline_args(tmp_path: Path, session_id: UUID, blob_id: UUID, *, name: str = "Proposed pipeline") -> dict[str, Any]:
     return {
-        "source": {
-            "plugin": "csv",
-            "on_success": "main",
-            "options": {"path": str(source), "schema": {"mode": "observed"}},
-            "on_validation_failure": "discard",
-        },
+        "source": csv_source(blob_id, "main"),
         "nodes": [],
         "edges": [],
         "outputs": [
@@ -113,10 +106,12 @@ async def _workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, seeded:
     await sessions.update_composer_preferences(session.id, trust_mode="explicit_approve", density_default="high", actor="user:alice")
     message = await sessions.add_message(session.id, "user", "Change the pipeline.", writer_principal="route_user_message")
     record = None
+    blob = await upload_source(sessions._engine, tmp_path, session.id)
     state = CompositionState(source=None, nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(), version=1)
     if seeded:
         # A nonempty base keeps the request on the compose loop rather than the planner.
-        source = _pipeline_args(tmp_path, session.id)["source"]
+        source = _pipeline_args(tmp_path, session.id, blob.id)["source"]
+        source["options"].update(path=blob.storage_path, blob_ref=source.pop("blob_id"))
         record = await sessions.save_composition_state(
             session.id,
             CompositionStateData(
@@ -158,6 +153,7 @@ async def _workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, seeded:
         app=app,
         sessions=sessions,
         session=session,
+        source_id=blob.id,
         message=message,
         record=record,
         state=state,
@@ -195,6 +191,7 @@ async def _blob_deletions(ws: SimpleNamespace, count: int) -> Sequence[dict[str,
                 f"retained-{index}.txt",
                 b"original",
                 "text/plain",
+                created_by="assistant",
                 session_operation_context=operation,
                 origin=UserRequest(),
             )
@@ -214,7 +211,7 @@ async def test_staged_pipeline_retained_by_an_interrupted_batch_can_still_be_acc
     async with _workspace(tmp_path, monkeypatch) as ws:
         batch = _raw_fake_llm_response(
             tool_calls=(
-                {"id": "call_pipeline", "name": "set_pipeline", "arguments": _pipeline_args(tmp_path, ws.session.id)},
+                {"id": "call_pipeline", "name": "set_pipeline", "arguments": _pipeline_args(tmp_path, ws.session.id, ws.source_id)},
                 *await _blob_deletions(ws, 10),
             )
         )
@@ -250,7 +247,7 @@ async def test_staged_pipeline_retained_by_an_interrupted_batch_can_still_be_acc
 @pytest.mark.asyncio
 async def test_staged_pipeline_is_accepted_after_an_ordinary_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     async with _workspace(tmp_path, monkeypatch) as ws:
-        await _compose(ws, _raw_tool_turn("call_pipeline", "set_pipeline", _pipeline_args(tmp_path, ws.session.id)))
+        await _compose(ws, _raw_tool_turn("call_pipeline", "set_pipeline", _pipeline_args(tmp_path, ws.session.id, ws.source_id)))
         (proposal,) = await ws.sessions.list_composition_proposals(ws.session.id)
         response = _accept(ws, proposal)
         assert response.status_code == 200, response.text
@@ -294,7 +291,7 @@ def _derived_from_the_arguments(engine: Any, session_id: Any, operation: Admitte
     """Name every stored record that holds something computed from the arguments the call was admitted with."""
     found = []
     with engine.connect() as conn:
-        for table in metadata.sorted_tables:
+        for table in metadata.tables.values():
             if "session_id" not in table.c:
                 continue
             for row in conn.execute(select(table).where(table.c.session_id == str(session_id))).mappings():
@@ -387,7 +384,7 @@ async def test_pipeline_admission_keeps_the_authored_arguments_through_preparati
     """Custody rewrites the stored pipeline; the admission stays with what the model sent."""
     async with _workspace(tmp_path, monkeypatch) as ws:
         await ws.sessions.update_composer_preferences(ws.session.id, trust_mode=trust_mode, density_default="high", actor="user:alice")
-        arguments = _pipeline_args(tmp_path, ws.session.id)
+        arguments = _pipeline_args(tmp_path, ws.session.id, ws.source_id)
         if inline:
             arguments["source"] = _inline_pipeline_args(tmp_path)["source"]
         result = await _compose(ws, _raw_tool_turn("call_pipeline", "set_pipeline", arguments))
@@ -472,7 +469,7 @@ def _staged_arguments(tmp_path: Path, ws: SimpleNamespace, tool_name: str, blob_
         return {"patch": {"name": "Renamed"}}
     if tool_name == "update_blob":
         return {"blob_id": blob_id, "content": "replaced"}
-    return _pipeline_args(tmp_path, ws.session.id)
+    return _pipeline_args(tmp_path, ws.session.id, ws.source_id)
 
 
 async def _staged(ws: SimpleNamespace, tool_name: str) -> tuple[Any, Any]:
@@ -575,7 +572,7 @@ async def test_acceptance_refuses_a_proposal_detached_from_its_creation(
                 if tool_name == "set_metadata":
                     values = {"arguments_json": {"patch": {"name": "Another name"}}}
                 elif tool_name == "set_pipeline":
-                    values = {"arguments_json": _pipeline_args(tmp_path, ws.session.id, name="Another name")}
+                    values = {"arguments_json": _pipeline_args(tmp_path, ws.session.id, ws.source_id, name="Another name")}
             with ws.sessions._engine.begin() as conn:
                 conn.execute(update(composition_proposals_table).values(**values))
         before = _graph(ws)

@@ -23,6 +23,8 @@ from typing import Any, get_args
 import pytest
 from pydantic import ValidationError
 
+from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
+from elspeth.contracts.plugin_capabilities import ControlMode, PluginCapability
 from elspeth.core.config import (
     _MAX_CONNECTION_NAME_LENGTH,
     _MAX_NODE_NAME_LENGTH,
@@ -32,6 +34,7 @@ from elspeth.core.config import (
 )
 from elspeth.plugins.infrastructure.config_base import OutputCollisionPolicy
 from elspeth.plugins.transforms.llm.base import LLMConfig
+from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.error_codes import REGISTERED_ERROR_CODES
 from elspeth.web.composer.pipeline_planner import _PLANNER_DECLARED_TOOL_NAMES, _allowlisted_candidate_feedback
 from elspeth.web.composer.state import COMPOSER_NODE_TYPES, CompositionState
@@ -39,6 +42,7 @@ from elspeth.web.composer.tools import build_set_pipeline_candidate, generation,
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.composer.tools.generation import explain_validation_code, validation_guidance_items
 from elspeth.web.composer.tools.sessions import SetPipelineCandidate
+from elspeth.web.dependencies import create_catalog_service
 from tests.unit.web.composer.repair_cases import (
     _AFTER,
     _ARMS,
@@ -65,14 +69,22 @@ from tests.unit.web.composer.test_set_pipeline_candidate import _empty_state, _t
 from tests.unit.web.composer.test_tools import _mock_catalog, execute_tool
 
 
-def _propose(args: Args, tmp_path: Path) -> SetPipelineCandidate:
-    return build_set_pipeline_candidate(args, _empty_state(), _trained_context(data_dir=tmp_path))
+def _propose(args: Args, tmp_path: Path, mode: ControlMode | None = None) -> SetPipelineCandidate:
+    context = _trained_context(
+        session_id=None,
+        mcp_root_authority=McpConfiguredRootAuthority(root=tmp_path.resolve()),
+    )
+    if mode is not None:
+        snapshot = replace(context.plugin_snapshot, control_modes=((PluginCapability.CONTENT_SAFETY, mode),))
+        catalog = PolicyCatalogView.for_trained_operator(create_catalog_service(), snapshot)
+        context = replace(context, plugin_snapshot=snapshot, catalog=catalog)
+    return build_set_pipeline_candidate(args, _empty_state(), context)
 
 
 def _outcome(case: RepairCase, args: Args, accepted: Args, tmp_path: Path) -> ToolResult:
     """The proposal's own result, or for a ``stored`` case the same node options validated as saved state."""
     if not case.stored:
-        return _propose(args, tmp_path).result
+        return _propose(args, tmp_path, case.content_safety_mode).result
     candidate = _propose(accepted, tmp_path)
     assert candidate.acceptable, candidate.result.validation.errors
     saved = candidate.result.updated_state
@@ -106,7 +118,12 @@ def test_following_the_taught_repair_gives_an_acceptable_proposal(case: RepairCa
     assert served, [(entry["component"], entry["error_code"]) for entry in entries]
     assert (served[0]["explanation"], served[0]["suggested_fix"]) == explain_validation_code(case.code)
 
-    repaired = _propose(accepted, tmp_path)
+    if case.content_safety_mode is not None:
+        assert not rejected.validation.is_valid
+        (refusal,) = [error.message for error in rejected.validation.errors if error.error_code == case.code]
+        assert "send rejected rows to a separate output or discard them." in refusal.lower()
+        assert ("Remove the step" in refusal) is (case.content_safety_mode is ControlMode.RECOMMEND)
+    repaired = _propose(accepted, tmp_path, case.content_safety_mode)
     assert repaired.acceptable, [(e.component, e.error_code, e.message) for e in repaired.result.validation.errors]
 
     for phrase in case.taught:

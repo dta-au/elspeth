@@ -16,22 +16,26 @@ from functools import lru_cache
 from typing import Any, Final
 
 from elspeth.contracts.composer_messages import AssistantMessage, ComposerMessage, SystemMessage, UserMessage
-from elspeth.contracts.composer_state import CompositionStatePayload
+from elspeth.contracts.composer_state import CompositionNodePayload, CompositionStatePayload
+from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardTrust
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.capability_skill import render_with_pipeline_capabilities
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.planner_authoring_aids import build_planner_authoring_aids, build_schema_contract_evidence
-from elspeth.web.composer.prompt_guard_rendering import json_content_parts
+from elspeth.web.composer.prompt_guard_rendering import JsonPath, json_content_parts
 from elspeth.web.composer.protocol import ComposerHistoryMessage
 from elspeth.web.composer.redaction import redact_source_storage_path
 from elspeth.web.composer.skills import load_deployment_skill, load_skill_with_hash
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
+    PLANNER_CONTEXT_INTERPRETATION_REQUIREMENT_FIELDS,
     PROMPT_TEMPLATE_PARTS_KEY,
+    _coerce_requirement,
     project_planner_context_interpretation_requirement,
+    structured_prompt_segments,
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.plugin_policy.validation import _PROFILE_LOWERING_METADATA_OPTION_KEYS
@@ -287,7 +291,7 @@ _SERVER_OWNED_DROPPED_OPTION_KEYS: Final[frozenset[str]] = _PROFILE_LOWERING_MET
     invariant="returns the projected copy, or the input unchanged when it is not a mapping; a malformed "
     "interpretation_requirements row is passed through rather than reduced — never raises",
 )
-def _project_component_options(options: Any) -> Any:
+def _project_component_options(options: Any, *, sink: bool = False) -> Any:
     """Project one serialized component's options for planner consumption."""
     if not isinstance(options, Mapping):
         return options
@@ -295,8 +299,41 @@ def _project_component_options(options: Any) -> Any:
     for key, value in options.items():
         if key in _SERVER_OWNED_DROPPED_OPTION_KEYS:
             continue
+        if key == INTERPRETATION_REQUIREMENTS_KEY and sink:
+            # Sinks have no review writer. YAML can carry arbitrary plugin
+            # JSON here, even in an unfinished draft. Keep the planner field
+            # filter without interpreting sink options as review evidence.
+            if isinstance(value, list):
+                projected[key] = [
+                    {
+                        "historical_draft" if field == "draft" and "status" in item and item["status"] == "resolved" else field: deep_thaw(
+                            item[field]
+                        )
+                        for field in PLANNER_CONTEXT_INTERPRETATION_REQUIREMENT_FIELDS
+                        if field in item
+                    }
+                    if isinstance(item, Mapping)
+                    else item
+                    for item in value
+                ]
+            else:
+                projected[key] = value
+            continue
         if key == INTERPRETATION_REQUIREMENTS_KEY and isinstance(value, list):
-            projected[key] = [project_planner_context_interpretation_requirement(row) if isinstance(row, Mapping) else row for row in value]
+            # This projection also accepts direct, unfinished serializations.
+            # A malformed item cannot prevent reduction of its valid peers.
+            reviews = []
+            for item in value:
+                if isinstance(item, Mapping):
+                    try:
+                        row = _coerce_requirement(item)
+                    except (KeyError, TypeError, ValueError):
+                        reviews.append(item)
+                    else:
+                        reviews.append(project_planner_context_interpretation_requirement(row))
+                else:
+                    reviews.append(item)
+            projected[key] = reviews
             continue
         projected[key] = value
     return projected
@@ -312,7 +349,7 @@ def _project_component_options(options: Any) -> Any:
     invariant="returns a projected copy; any component whose shape is not the expected mapping/list is "
     "carried through unprojected rather than dropped or coerced — never raises",
 )
-def project_server_owned_option_metadata(serialized: CompositionStatePayload) -> dict[str, Any]:
+def project_server_owned_option_metadata(serialized: CompositionStatePayload) -> CompositionStatePayload:
     """Project server-owned option metadata out of a serialized state dict.
 
     Applied between ``CompositionState.to_dict()`` and any planner-facing
@@ -331,7 +368,7 @@ def project_server_owned_option_metadata(serialized: CompositionStatePayload) ->
 
     Returns a copied dict; the input is not mutated.
     """
-    projected = dict(serialized)
+    projected = serialized.copy()
     sources = serialized["sources"] if "sources" in serialized else None
     if isinstance(sources, Mapping):
         projected["sources"] = {
@@ -342,22 +379,27 @@ def project_server_owned_option_metadata(serialized: CompositionStatePayload) ->
             )
             for name, source in sources.items()
         }
-    for component_key, components in (
-        ("nodes", serialized["nodes"] if "nodes" in serialized else None),
-        ("outputs", serialized["outputs"] if "outputs" in serialized else None),
-    ):
-        if isinstance(components, list):
-            projected[component_key] = [
-                (
-                    {**component, "options": _project_component_options(component["options"])}
-                    if isinstance(component, Mapping) and "options" in component
-                    else component
-                )
-                for component in components
-            ]
+    nodes = serialized["nodes"] if "nodes" in serialized else None
+    if isinstance(nodes, list):
+        projected["nodes"] = [
+            ({**node, "options": _project_component_options(node["options"])} if isinstance(node, Mapping) and "options" in node else node)
+            for node in nodes
+        ]
+    outputs = serialized["outputs"] if "outputs" in serialized else None
+    if isinstance(outputs, list):
+        projected["outputs"] = [
+            (
+                {**output, "options": _project_component_options(output["options"], sink=True)}
+                if isinstance(output, Mapping) and "options" in output
+                else output
+            )
+            for output in outputs
+        ]
     metadata = serialized["metadata"] if "metadata" in serialized else None
     if isinstance(metadata, Mapping):
-        projected["metadata"] = {key: value for key, value in metadata.items() if key != "owed_decisions"}
+        projected["metadata"] = {**metadata}
+        if "owed_decisions" in projected["metadata"]:
+            del projected["metadata"]["owed_decisions"]
     return projected
 
 
@@ -368,6 +410,7 @@ def build_context_string(
     plugin_snapshot: PluginAvailabilitySnapshot,
     schemas_loaded: frozenset[tuple[str, str]] = _SCHEMAS_LOADED_UNSET,
     conversation_omissions: Mapping[str, int] | None = None,
+    prompt_parts: dict[JsonPath, tuple[PromptGuardContentPart, ...]] | None = None,
 ) -> str:
     """Build the session-varying context message: state, progress, evidence.
 
@@ -411,6 +454,7 @@ def build_context_string(
             ``prior_assistant_messages_omitted``. Emitted as a top-level
             ``conversation_omissions`` object only when either count is
             above zero. Numbers only: the server writes no recap.
+        prompt_parts: When supplied, collect exact string boundaries from the emitted graph.
 
     Returns:
         A string with state and plugin info, suitable for a lower-priority
@@ -421,8 +465,8 @@ def build_context_string(
     # metadata BEFORE the storage-path redaction so what the planner reads can
     # be written back through set_pipeline without tripping the reserved-key
     # gates.
-    serialized = project_server_owned_option_metadata(state.to_dict())
-    serialized = redact_source_storage_path(serialized)  # B4: hide blob storage paths
+    projected = project_server_owned_option_metadata(state.to_dict())
+    serialized = redact_source_storage_path(dict(projected))  # B4: hide blob storage paths
     validation = catalog.validate_composition_state(state).validation
     serialized["validation"] = {
         "is_valid": validation.is_valid,
@@ -515,7 +559,37 @@ def build_context_string(
                 "prior_assistant_messages_omitted": assistant_messages_omitted,
             }
 
+    if prompt_parts is not None:
+        prompt_parts.update(state_prompt_parts(state, serialized.get("nodes")))
     return f"{STATE_CONTEXT_PREFIX}\n{json.dumps(context, separators=_COMPACT_JSON_SEPARATORS)}"
+
+
+def state_prompt_parts(
+    state: CompositionState, projected_nodes: list[CompositionNodePayload] | None
+) -> dict[JsonPath, tuple[PromptGuardContentPart, ...]]:
+    """Use stored boundaries only for the exact scalar at its projected position.
+
+    A withheld or replaced value gets the ordinary JSON inspection of the
+    projection. Never reintroduce draft text through the inspection parts.
+    """
+    parts: dict[JsonPath, tuple[PromptGuardContentPart, ...]] = {}
+    if not projected_nodes:
+        return parts
+    originals = {node.id: node for node in state.nodes if node.plugin == "llm"}
+    for index, projected in enumerate(projected_nodes):
+        node = originals.get(projected.get("id", ""))
+        options = projected.get("options")
+        if node is None or not isinstance(options, Mapping):
+            continue
+        value = options.get("prompt_template")
+        if type(value) is not str or value != node.options.get("prompt_template"):
+            continue
+        segments = structured_prompt_segments(node)
+        if segments:
+            parts[("current_state", "nodes", index, "options", "prompt_template")] = tuple(
+                PromptGuardContentPart(text) for text, _ in segments if text
+            )
+    return parts
 
 
 def build_state_context_message(
@@ -527,12 +601,14 @@ def build_state_context_message(
     conversation_omissions: Mapping[str, int] | None = None,
 ) -> UserMessage:
     """Build the state context user message, with its prompt-guard content parts."""
+    prompt_parts: dict[JsonPath, tuple[PromptGuardContentPart, ...]] = {}
     context_str = build_context_string(
         state,
         catalog,
         plugin_snapshot=plugin_snapshot,
         schemas_loaded=schemas_loaded,
         conversation_omissions=conversation_omissions,
+        prompt_parts=prompt_parts,
     )
     prefix = STATE_CONTEXT_PREFIX + "\n"
     return UserMessage(
@@ -542,6 +618,7 @@ def build_state_context_message(
             *json_content_parts(
                 context_str[len(prefix) :],
                 reference_paths=frozenset({("schema_contract_evidence", "schemas")}),
+                string_parts=prompt_parts,
                 separators=_COMPACT_JSON_SEPARATORS,
             ),
         ),

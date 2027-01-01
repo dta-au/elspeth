@@ -32,17 +32,20 @@ from elspeth.engine.orchestrator.types import PipelineConfig
 from elspeth.web.blobs.protocol import BlobFinalizationResult, BlobIntegrityError, BlobNotFoundError, BlobServiceProtocol
 from elspeth.web.composer.state import CompositionRestoreError
 from elspeth.web.coordination.contracts import StartPermitState
+from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.execution.errors import ExecutionApprovalRequired, PipelineValidationError
 from elspeth.web.execution.protocol import FrozenRunSettings
 from elspeth.web.execution.secret_guard import ExecutionSecretApprovalRequired
 from elspeth.web.execution.secret_sites import SecretSiteAdmissionDiverged
-from elspeth.web.execution.service import ExecutionServiceImpl
+from elspeth.web.execution.service import ExecutionServiceImpl, RunBridgeUnsettledError
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId
 from elspeth.web.secrets.wiring_policy import SecretWiringPolicy, SecretWiringRule
 from elspeth.web.sessions.converters import state_from_committed_record
 from tests.helpers.execution_custody import ExecutionTestCustody
+from tests.helpers.secret_audit import recorded_scoped_secret_accesses
 from tests.helpers.session_fences import make_blob_read_context
+from tests.helpers.web_sources import graph_source
 from tests.unit.web.execution import test_service as _service_tests
 from tests.unit.web.execution.test_service import (
     _TEST_PIPELINE_YAML,
@@ -54,6 +57,7 @@ from tests.unit.web.execution.test_service import (
     _coalesce_node,
     _collector_marker_node,
     _composition_state_record,
+    _connect_execution_inputs,
     _execute,
     _execute_lease,
     _execution_graph_stub,
@@ -73,6 +77,7 @@ from tests.unit.web.execution.test_service import (
     _successful_core_validation_result,
     _text_source,
     _WebSettingsStub,
+    _with_accepted_shield_review,
     _YamlGeneratorStub,
 )
 
@@ -165,8 +170,8 @@ class TestAuthoritativeProofDiagnostics:
         assert result.readiness.execution_ready is False
         assert result.readiness.completion_ready is False
         assert result.readiness.authoring_valid is (mode == "availability_only")
-        assert result.checks[23].name == "proof_diagnostics"
-        assert result.checks[23].passed is False
+        assert result.checks[22].name == "proof_diagnostics"
+        assert result.checks[22].passed is False
         if mode == "configuration_after_cap":
             assert len(result.errors) == 16
             assert all(error.error_code == "source_blob_unavailable" for error in result.errors)
@@ -210,8 +215,8 @@ class TestAuthoritativeProofDiagnostics:
             result = await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)
 
         assert result.is_valid is False
-        assert result.checks[23].name == "proof_diagnostics"
-        assert result.checks[23].passed is False
+        assert result.checks[22].name == "proof_diagnostics"
+        assert result.checks[22].passed is False
         assert [error.error_code for error in result.errors] == ["source_blob_unavailable"]
         assert result.readiness.authoring_valid is True
         blob_service.get_blob.assert_awaited_once_with(blob_id, session_operation_context=context)
@@ -243,8 +248,8 @@ class TestAuthoritativeProofDiagnostics:
             result = await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)
 
         assert result.is_valid is False
-        assert result.checks[23].name == "proof_diagnostics"
-        assert result.checks[23].passed is False
+        assert result.checks[22].name == "proof_diagnostics"
+        assert result.checks[22].passed is False
         assert [error.error_code for error in result.errors] == ["gate_expression_type_mismatch_against_source_schema"]
         blob_service.get_blob.assert_awaited_once_with(blob_id, session_operation_context=context)
         blob_service.read_blob_content_prefix_verified.assert_awaited_once_with(
@@ -252,6 +257,120 @@ class TestAuthoritativeProofDiagnostics:
             prefix_bytes=8 * 1024,
             session_operation_context=context,
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("sound", [True, False])
+    async def test_a_file_that_needs_review_does_not_hide_an_independent_finding(
+        self, service: ExecutionServiceImpl, tmp_path: Path, sound: bool
+    ) -> None:
+        session_id = uuid4()
+        blob_id = uuid4()
+        path = tmp_path / "amounts.csv"
+        path.write_text("amount\n750.00\n", encoding="utf-8")
+        condition = "row['amount'] == '750.00'" if sound else "row['amount'] * 2 == '55'"
+        state = _proof_gate_state(source_path=path, blob_id=blob_id, condition=condition)
+        blob_service = _install_ready_proof_blob(service, session_id=session_id, blob_id=blob_id, source_path=path)
+        blob_service.get_blob.return_value = replace(blob_service.get_blob.return_value, creation_modality=CreationModality.LLM_GENERATED)
+        with patch("elspeth.web.execution.validation.validate_pipeline", return_value=_successful_core_validation_result()):
+            context = make_blob_read_context(session_id)
+            result = await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)
+
+        codes = [error.error_code for error in result.errors]
+        assert codes == [*([] if sound else ["gate_expression_unbounded_string_amplification"]), "source_file_review_required"]
+        assert [blocker.code for blocker in result.readiness.blockers] == codes
+        assert result.is_valid is False
+        assert result.readiness.authoring_valid is sound
+        assert result.readiness.execution_ready is False
+        assert result.readiness.completion_ready is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", [OSError("storage busy"), RunBridgeUnsettledError("gave_up", operation="read"), "pending"])
+    @pytest.mark.parametrize("read", ["get_blob", "read_blob_content_prefix_verified"])
+    async def test_a_file_that_was_not_read_is_refused_although_a_later_read_succeeds(
+        self, service: ExecutionServiceImpl, tmp_path: Path, read: str, failure: Exception | str
+    ) -> None:
+        session_id, blob_id = uuid4(), uuid4()
+        path = tmp_path / "amounts.csv"
+        path.write_text("amount\n750.00\n", encoding="utf-8")
+        state = _proof_gate_state(source_path=path, blob_id=blob_id, condition="row['amount'] == '750.00'")
+        blob_service = _install_ready_proof_blob(service, session_id=session_id, blob_id=blob_id, source_path=path)
+        record = replace(blob_service.get_blob.return_value, creation_modality=CreationModality.LLM_GENERATED)
+        blob_service.get_blob.return_value = record
+        if pending := failure == "pending":
+            read, failure = "get_blob", cast(Any, replace(record, status="pending"))
+        reader = blob_service.get_blob if read == "get_blob" else blob_service.read_blob_content_prefix_verified
+        reader.side_effect = [failure, *[reader.return_value] * 5]
+        with patch("elspeth.web.execution.validation.validate_pipeline", return_value=_successful_core_validation_result()):
+            context = make_blob_read_context(session_id)
+            first = await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)
+            second = await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)
+
+        [error] = first.errors
+        assert (error.error_code, error.component_id) == ("source_blob_unavailable", "source")
+        again = "Source 'source' could not be read now. Try again."
+        assert error.message == again + (" If that does not help, ask Composer to connect its file to 'source' again." if pending else "")
+        assert first.is_valid is False
+        assert first.readiness.execution_ready is False
+        assert first.readiness.completion_ready is False
+        # The failed read is not remembered: the next look asks for the review.
+        assert [error.error_code for error in second.errors] == ["source_file_review_required"]
+
+    @pytest.mark.asyncio
+    async def test_each_refused_file_is_named_once_beside_an_independent_finding(
+        self, service: ExecutionServiceImpl, tmp_path: Path
+    ) -> None:
+        session_id = uuid4()
+        ids = {name: uuid4() for name in ("sound", "gone", "unreviewed")}
+        paths = {name: tmp_path / f"{name}.csv" for name in ids}
+        for path in paths.values():
+            path.write_text("amount\n750.00\n", encoding="utf-8")
+        base = _proof_gate_state(source_path=paths["sound"], blob_id=ids["sound"], condition="row['amount'] * 2 == '55'")
+        source = base.sources["source"]
+        sources = {name: replace(source, options={**source.options, "path": str(paths[name]), "blob_ref": str(ids[name])}) for name in ids}
+        state = replace(
+            base,
+            sources={name: value if name == "sound" else replace(value, on_success="more") for name, value in sources.items()},
+            nodes=(*base.nodes, _queue_node("more"), replace(base.nodes[0], id="other_gate", input="more")),
+        )
+        blob_service = _install_ready_proof_blobs(service, session_id=session_id, bindings={ids[name]: paths[name] for name in ids})
+        ready = blob_service.get_blob.side_effect
+
+        def get_blob(blob_id: UUID, *, session_operation_context: Any) -> Any:
+            if blob_id == ids["gone"]:
+                raise BlobNotFoundError(str(blob_id))
+            record = ready(blob_id, session_operation_context=session_operation_context)
+            return replace(record, creation_modality=CreationModality.LLM_GENERATED) if blob_id == ids["unreviewed"] else record
+
+        blob_service.get_blob.side_effect = get_blob
+        with patch("elspeth.web.execution.validation.validate_pipeline", return_value=_successful_core_validation_result()):
+            context = make_blob_read_context(session_id)
+            result = await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)
+
+        found = [(error.error_code, error.component_id) for error in result.errors]
+        assert ("gate_expression_unbounded_string_amplification", "amount_gate") in found
+        assert found[-2:] == [("source_blob_unavailable", "source:gone"), ("source_file_review_required", "source:unreviewed")]
+        assert [entry for entry in found if entry[0] == "source_blob_unavailable"] == found[-2:-1]
+        missing = result.errors[-2]
+        assert missing.message == "Source 'gone' is missing its file. Upload it again, then ask Composer to connect it to 'gone'."
+        assert missing.suggestion == "Upload the file, then connect it."
+        assert [(blocker.code, blocker.component_id) for blocker in result.readiness.blockers] == found
+        assert result.readiness.blockers[-2].detail == missing.message
+        assert result.readiness.blockers[-2].suggestion == missing.suggestion
+
+    @pytest.mark.asyncio
+    async def test_a_failed_check_without_a_refusal_is_not_a_valid_result(self, service: ExecutionServiceImpl, tmp_path: Path) -> None:
+        session_id, blob_id = uuid4(), uuid4()
+        path = tmp_path / "amounts.csv"
+        path.write_text("amount\n750.00\n", encoding="utf-8")
+        state = _proof_gate_state(source_path=path, blob_id=blob_id, condition="row['amount'] == '750.00'")
+        _install_ready_proof_blob(service, session_id=session_id, blob_id=blob_id, source_path=path)
+        with (
+            patch("elspeth.web.execution.validation.validate_pipeline", return_value=_successful_core_validation_result()),
+            patch("elspeth.web.composer.tools.generation.compute_proof_diagnostics", side_effect=OSError("storage busy")),
+            pytest.raises(OSError, match="storage busy"),
+        ):
+            context = make_blob_read_context(session_id)
+            await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -293,9 +412,12 @@ class TestAuthoritativeProofDiagnostics:
             result = await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)
 
         assert result.is_valid is False
-        assert result.checks[23].name == "proof_diagnostics"
-        assert result.checks[23].passed is False
+        assert result.checks[22].name == "proof_diagnostics"
+        assert result.checks[22].passed is False
         assert [error.error_code for error in result.errors] == ["source_blob_unavailable"]
+        [blocker] = result.readiness.blockers
+        assert blocker.component_id == result.errors[0].component_id == "source"
+        assert blocker.detail == result.errors[0].message
         assert result.readiness.authoring_valid is True
         blob_service.get_blob.assert_awaited_once_with(blob_id, session_operation_context=context)
         blob_service.read_blob_content_prefix_verified.assert_not_awaited()
@@ -315,6 +437,8 @@ class TestAuthoritativeProofDiagnostics:
         source_path = tmp_path / "queued-amounts.csv"
         source_path.write_text("amount\n250.00\n750.00\n", encoding="utf-8")
         direct_state = _proof_gate_state(source_path=source_path, blob_id=blob_id)
+        other = graph_source("inbound", key="other.csv")
+        other["options"]["schema"] = {"mode": "fixed", "fields": ["amount: float"]}
         state = replace(
             direct_state,
             sources={
@@ -322,15 +446,7 @@ class TestAuthoritativeProofDiagnostics:
                     direct_state.sources["source"],
                     on_success="inbound",
                 ),
-                "other": SourceSpec(
-                    plugin="csv",
-                    on_success="inbound",
-                    options={
-                        "path": str(tmp_path / "other.csv"),
-                        "schema": {"mode": "fixed", "fields": ["amount: float"]},
-                    },
-                    on_validation_failure="discard",
-                ),
+                "other": SourceSpec(**other),
             },
             nodes=(
                 _queue_node("inbound"),
@@ -391,7 +507,7 @@ class TestAuthoritativeProofDiagnostics:
             result = await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)
 
         assert result.is_valid is False
-        assert [error.error_code for error in result.errors] == ["source_inspection_failed"]
+        assert [error.error_code for error in result.errors] == ["source_inspection_failed", *["source_blob_unavailable"] * 16]
 
     @pytest.mark.asyncio
     async def test_observed_csv_numeric_gate_after_passthrough_is_rejected(
@@ -578,9 +694,9 @@ class TestAuthoritativeProofDiagnostics:
             context = make_blob_read_context(session_id)
             result = await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)
 
-        assert [check.name for check in result.checks[:23]] == [check.name for check in _successful_core_validation_result().checks]
-        assert result.checks[23].name == "proof_diagnostics"
-        assert result.checks[23].passed is False
+        assert [check.name for check in result.checks[:22]] == [check.name for check in _successful_core_validation_result().checks]
+        assert result.checks[22].name == "proof_diagnostics"
+        assert result.checks[22].passed is False
         assert [error.error_code for error in result.errors] == ["gate_expression_type_mismatch_against_source_schema"]
         assert result.is_valid is False
         assert result.readiness.authoring_valid is False
@@ -708,8 +824,8 @@ class TestAuthoritativeProofDiagnostics:
             result = await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)
 
         assert result.is_valid is True
-        assert result.checks[23].name == "proof_diagnostics"
-        assert result.checks[23].passed is True
+        assert result.checks[22].name == "proof_diagnostics"
+        assert result.checks[22].passed is True
         assert result.errors == []
 
     @pytest.mark.asyncio
@@ -742,8 +858,8 @@ class TestAuthoritativeProofDiagnostics:
             result = await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)
 
         assert result.is_valid is True
-        assert result.checks[23].name == "proof_diagnostics"
-        assert result.checks[23].passed is True
+        assert result.checks[22].name == "proof_diagnostics"
+        assert result.checks[22].passed is True
 
     @pytest.mark.asyncio
     async def test_uninspectable_claimed_blob_source_fails_closed(
@@ -768,8 +884,8 @@ class TestAuthoritativeProofDiagnostics:
             result = await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)
 
         assert result.is_valid is False
-        assert result.checks[23].name == "proof_diagnostics"
-        assert result.checks[23].passed is False
+        assert result.checks[22].name == "proof_diagnostics"
+        assert result.checks[22].passed is False
         assert [error.error_code for error in result.errors] == ["source_blob_unavailable"]
         assert result.readiness.authoring_valid is True
 
@@ -814,8 +930,8 @@ class TestAuthoritativeProofDiagnostics:
             result = await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)
 
         assert result.is_valid is False
-        assert result.checks[23].name == "proof_diagnostics"
-        assert result.checks[23].passed is False
+        assert result.checks[22].name == "proof_diagnostics"
+        assert result.checks[22].passed is False
         assert [error.error_code for error in result.errors] == ["source_blob_unavailable"]
         assert result.readiness.authoring_valid is True
         blob_service.read_blob_content_prefix_verified.assert_not_awaited()
@@ -1089,7 +1205,7 @@ class TestPowerAutomateCurrentAddress:
 
 class TestExecutionFanoutGuard:
     @pytest.mark.asyncio
-    async def test_launch_uses_the_managed_identity_address_admitted_without_a_secret_service(
+    async def test_launch_uses_the_managed_identity_address_admitted_without_a_user_id(
         self,
         service: ExecutionServiceImpl,
         mock_session_service: MagicMock,
@@ -1134,7 +1250,7 @@ class TestExecutionFanoutGuard:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("managed_identity_value", ["yes", 1])
-    async def test_launch_rechecks_blob_managed_identity_origin_without_a_secret_service(
+    async def test_launch_rechecks_blob_managed_identity_origin_without_a_user_id(
         self,
         service: ExecutionServiceImpl,
         mock_session_service: MagicMock,
@@ -1190,6 +1306,8 @@ class TestExecutionFanoutGuard:
             pass
 
         class _Store(WebSecretResolver):
+            access_recorder = staticmethod(recorded_scoped_secret_accesses)
+
             def list_refs(self, user_id: str) -> list[SecretInventoryItem]:
                 return [SecretInventoryItem("BLOB_KEY", "user", True)]
 
@@ -1305,7 +1423,7 @@ class TestExecutionFanoutGuard:
         source_path = blob_dir / "input.txt"
         source_path.write_text("alpha\nbeta\n", encoding="utf-8")
         mock_settings.data_dir = data_dir
-        mock_session_service.get_current_state.return_value = _composition_state_record(
+        record = _composition_state_record(
             session_id=session_id,
             source_path=source_path,
             output_path=output_dir / "out.jsonl",
@@ -1335,6 +1453,10 @@ class TestExecutionFanoutGuard:
             ],
         )
 
+        record, owner = await _connect_execution_inputs(service, execution_fixture, record, data_dir)
+        mock_session_service.get_current_state.return_value = _with_accepted_shield_review(
+            record, "classify_line", service._plugin_snapshot_for_user(None, operation="fanout test")
+        )
         with (
             patch.object(service, "_run_pipeline"),
             patch("elspeth.web.execution.service.validate_semantic_contracts", return_value=((), (), ())),
@@ -1343,10 +1465,11 @@ class TestExecutionFanoutGuard:
             # first (elspeth-f3c1aafd25); acknowledge it to reach the fanout
             # guard under test.
             with pytest.raises(ExecutionSecretApprovalRequired) as secret_raised:
-                await _execute(service, session_id=session_id, execution_fixture=execution_fixture)
+                await _execute(service, session_id=session_id, execution_fixture=execution_fixture, authority=owner)
             with pytest.raises(ExecutionFanoutGuardRequired) as raised:
                 await _execute(
                     service,
+                    authority=owner,
                     session_id=session_id,
                     secret_ack_token=secret_raised.value.guard.ack_token,
                     execution_fixture=execution_fixture,
@@ -1382,7 +1505,7 @@ class TestExecutionFanoutGuard:
         source_path.write_text("alpha\nbeta\n", encoding="utf-8")
         session_id = uuid4()
         mock_settings.data_dir = data_dir
-        mock_session_service.get_current_state.return_value = _composition_state_record(
+        record = _composition_state_record(
             session_id=session_id,
             source_path=source_path,
             output_path=output_dir / "out.jsonl",
@@ -1412,16 +1535,21 @@ class TestExecutionFanoutGuard:
             ],
         )
 
+        record, owner = await _connect_execution_inputs(service, execution_fixture, record, data_dir)
+        mock_session_service.get_current_state.return_value = _with_accepted_shield_review(
+            record, "classify_line", service._plugin_snapshot_for_user(None, operation="fanout test")
+        )
         with (
             patch.object(service, "_run_pipeline"),
             patch("elspeth.web.execution.service.validate_semantic_contracts", return_value=((), (), ())),
         ):
             # Secret approval (elspeth-f3c1aafd25) gates first, then fanout.
             with pytest.raises(ExecutionSecretApprovalRequired) as secret_raised:
-                await _execute(service, session_id=session_id, execution_fixture=execution_fixture)
+                await _execute(service, session_id=session_id, execution_fixture=execution_fixture, authority=owner)
             with pytest.raises(ExecutionFanoutGuardRequired) as raised:
                 await _execute(
                     service,
+                    authority=owner,
                     session_id=session_id,
                     secret_ack_token=secret_raised.value.guard.ack_token,
                     execution_fixture=execution_fixture,
@@ -1433,7 +1561,7 @@ class TestExecutionFanoutGuard:
         # line_explode now correctly fails the independent UNKNOWN semantic
         # contract gate, so keep that sibling gate stubbed on the accepted
         # retry just as it is on the initial guard-producing call above.
-        authority = execution_fixture.observe_authority(session_id)
+        authority = execution_fixture.observe_existing_authority(SQLiteLocalSessionOperationAuthority(owner.authority._engine), session_id)
         with (
             patch.object(service, "_run_pipeline") as run_pipeline,
             patch.object(service, "_loop", asyncio.get_running_loop()),
@@ -1489,7 +1617,7 @@ class TestExecutionFanoutGuard:
         source_path.write_text("alpha\nbeta\n", encoding="utf-8")
         session_id = uuid4()
         mock_settings.data_dir = data_dir
-        mock_session_service.get_current_state.return_value = _composition_state_record(
+        record = _composition_state_record(
             session_id=session_id,
             source_path=source_path,
             output_path=output_dir / "out.jsonl",
@@ -1510,7 +1638,10 @@ class TestExecutionFanoutGuard:
             ],
         )
 
-        authority = execution_fixture.observe_authority(session_id)
+        record, owner = await _connect_execution_inputs(service, execution_fixture, record, data_dir)
+        mock_session_service.get_current_state.return_value = _with_accepted_shield_review(
+            record, "classify_row", service._plugin_snapshot_for_user(None, operation="fanout test")
+        )
         with (
             patch.object(service, "_run_pipeline"),
             patch.object(service, "_loop", asyncio.get_running_loop()),
@@ -1520,7 +1651,10 @@ class TestExecutionFanoutGuard:
                 # The wired secret still requires its own out-of-band approval
                 # (elspeth-f3c1aafd25); low cardinality only removes the FANOUT ack.
                 with pytest.raises(ExecutionSecretApprovalRequired) as secret_raised:
-                    await _execute(service, session_id=session_id, execution_fixture=execution_fixture)
+                    await _execute(service, session_id=session_id, execution_fixture=execution_fixture, authority=owner)
+                authority = execution_fixture.observe_existing_authority(
+                    SQLiteLocalSessionOperationAuthority(owner.authority._engine), session_id
+                )
                 run_id = await _execute(
                     service,
                     session_id=session_id,
@@ -1564,7 +1698,7 @@ class TestExecutionFanoutGuard:
         orders_path.write_text("one\n", encoding="utf-8")
         refunds_path.write_text("\n".join(f"refund-{i}" for i in range(101)) + "\n", encoding="utf-8")
         mock_settings.data_dir = data_dir
-        mock_session_service.get_current_state.return_value = _composition_state_record(
+        record = _composition_state_record(
             session_id=session_id,
             source_path=orders_path,
             output_path=output_dir / "out.jsonl",
@@ -1599,16 +1733,21 @@ class TestExecutionFanoutGuard:
             ],
         )
 
+        record, owner = await _connect_execution_inputs(service, execution_fixture, record, data_dir)
+        mock_session_service.get_current_state.return_value = _with_accepted_shield_review(
+            record, "classify_refund", service._plugin_snapshot_for_user(None, operation="fanout test")
+        )
         with (
             patch.object(service, "_run_pipeline"),
             patch("elspeth.web.execution.service.validate_semantic_contracts", return_value=((), (), ())),
         ):
             # Acknowledge the wired-secret approval first (elspeth-f3c1aafd25).
             with pytest.raises(ExecutionSecretApprovalRequired) as secret_raised:
-                await _execute(service, session_id=session_id, execution_fixture=execution_fixture)
+                await _execute(service, session_id=session_id, execution_fixture=execution_fixture, authority=owner)
             with pytest.raises(ExecutionFanoutGuardRequired) as raised:
                 await _execute(
                     service,
+                    authority=owner,
                     session_id=session_id,
                     secret_ack_token=secret_raised.value.guard.ack_token,
                     execution_fixture=execution_fixture,
@@ -2151,6 +2290,8 @@ class TestGovernedExecutionAdmission:
         lookups: list[str] = []
 
         class _Store(WebSecretResolver):
+            access_recorder = staticmethod(recorded_scoped_secret_accesses)
+
             def list_refs(self, user_id: str) -> list[SecretInventoryItem]:
                 return [SecretInventoryItem("ACCESS", "user", True)]
 
@@ -2215,6 +2356,8 @@ class TestGovernedExecutionAdmission:
         service.set_openrouter_catalog_snapshot(sha256="b" * 64, source="bundled")
 
         class _Store(WebSecretResolver):
+            access_recorder = staticmethod(recorded_scoped_secret_accesses)
+
             def list_refs(self, user_id: str) -> list[SecretInventoryItem]:
                 return [SecretInventoryItem("ACCESS", "user", True)]
 
@@ -2802,6 +2945,10 @@ class TestExecuteSemanticContractViolation:
             session_id=session_id,
             scrape_options={"text_separator": "\n"},
         )
+        state = mock_session_service.get_current_state.return_value
+        entry = graph_source("scrape_in")
+        entry["options"]["schema"] = {"mode": "fixed", "fields": ["url: str"]}
+        state.sources = {"source": entry}
 
         with patch.object(service, "_run_pipeline"):
             run_id = await _execute(service, session_id=session_id, execution_fixture=execution_fixture)

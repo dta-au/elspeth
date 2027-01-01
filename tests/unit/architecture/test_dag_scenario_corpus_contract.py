@@ -85,6 +85,7 @@ from tests.fixtures.dag_scenario_corpus.schema import (
     SummaryRunExpectation,
     Workflow,
 )
+from tests.helpers.child_environment import child_environment
 
 EXPECTED_DIMENSION_VALUES = (
     "config",
@@ -1168,7 +1169,19 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # Previous registry pin 30e631c0...
 # The JSON source of both halves of round 2 is one file again: its digest moves in
 # one node record. Previous registry pins e0f57df2... and ead3205d...
-EXPECTED_CASE_REGISTRY_SHA256 = "788700b546a116fb594a56b0ce1f5cfa9aafc082fe54c0dddc1c9168208f2b84"
+# The JSON output refuses one row whose fields need the same key: its plugin
+# digest moves in seventeen places, and with it the reopen-resume full history
+# (bddb92f6... -> a8f8d27a..., measured by the production harness; with the former
+# digest put back the former history holds). Previous registry pin 788700b5...
+# The default call rate is 200 a minute: fourteen settings digests move, and with
+# them the reopen-resume full history (a8f8d27a... -> 41447968..., measured by the
+# production harness; with a default of 60 put back every former value holds).
+# Previous registry pin 935370f7...
+# The JSON source refuses repeated keys and the JSON output checks how a file
+# ends: two plugin digests move, and with the output's the reopen-resume full
+# history (41447968... -> b5415421..., measured by the production harness).
+# Previous registry pin c29e26dd...
+EXPECTED_CASE_REGISTRY_SHA256 = "5b89a677a88e552d93ccd48b6c30790867e0ac060ce852b1ff9f2ae003f48e94"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",
@@ -3975,6 +3988,17 @@ def test_completed_coalesce_projection_requires_exact_lost_branch_complement() -
         corpus_schema.StableRunProjection.model_validate(values)
 
 
+def test_completed_union_projection_refuses_value_material() -> None:
+    values = _completed_coalesce_projection().model_dump(mode="python")
+    for state in values["node_states"]:
+        if state["status"] == "completed" and state["node_key"].startswith("coalesce:"):
+            context = json.loads(state["context_after"])
+            context["union_field_collision_values"] = {"id": [["path_a", {}], ["path_b", {}]]}
+            state["context_after"] = json.dumps(context, sort_keys=True, separators=(",", ":"))
+    with pytest.raises(ValidationError, match="collision values"):
+        corpus_schema.StableRunProjection.model_validate(values)
+
+
 def test_completed_union_projection_rejects_provenance_from_lost_branch() -> None:
     values = _completed_coalesce_projection(lost_branch=True).model_dump(mode="python")
     states = cast(tuple[dict[str, object], ...], values["node_states"])
@@ -6373,9 +6397,12 @@ def test_manifest_pytest_evidence_batch_collects_without_running_suites() -> Non
             "0",
             "-p",
             "no:cacheprovider",
+            "-p",
+            "no:dotenv",
             *(reference.locator for reference in manifest.evidence if reference.kind == "pytest"),
         ],
         cwd=REPOSITORY_ROOT,
+        env=child_environment(),
         check=False,
         capture_output=True,
         text=True,

@@ -16,12 +16,14 @@ shape (so a future refactor cannot silently re-author the LLM-facing schema).
 
 from __future__ import annotations
 
+from dataclasses import FrozenInstanceError
 from pathlib import Path
 
 import pytest
 from jsonschema import Draft202012Validator
 
 from elspeth.contracts.blobs import ALLOWED_MIME_TYPES
+from elspeth.contracts.composer_provider_request import FrozenToolDefinition, ToolDefinition
 from elspeth.web.composer.redaction import (
     CreateBlobArgumentsModel,
     SetSourceArgumentsModel,
@@ -88,9 +90,11 @@ _EXPECTED_CREATE_BLOB_DEFINITION: dict[str, object] = {
 _EXPECTED_UPDATE_BLOB_DEFINITION: dict[str, object] = {
     "name": "update_blob",
     "description": (
-        "Replace a text file's content; for a PDF or image, create a new text file. Keeps name and MIME type; content you write "
-        "makes the file yours, not the user's, so binding it as a source needs the user's review. "
-        "Returns `blob_id`, `filename`, `mime_type`, `content_hash`, `size_bytes`."
+        "Replace an assistant text file only if neither the saved pipeline nor the draft uses it. For file_inject, ask the user to upload the "
+        "changed file and connect that upload with wire_blob_inline_ref. For other user files, bound files, PDFs or images, use "
+        "create_blob and connect the new file. Keeps name and MIME type; content you write makes the file yours, not the user's, "
+        "so binding it as a source needs the user's review. Returns `blob_id`, `filename`, `mime_type`, `content_hash`, "
+        "`size_bytes`."
     ),
     "parameters": {
         "type": "object",
@@ -112,7 +116,11 @@ _EXPECTED_UPDATE_BLOB_DEFINITION: dict[str, object] = {
 
 _EXPECTED_DELETE_BLOB_DEFINITION: dict[str, object] = {
     "name": "delete_blob",
-    "description": "Delete a blob (file) and its storage. Returns the deleted `blob_id` and `deleted`: true.",
+    "description": (
+        "Delete an unbound blob belonging to the assistant and its storage. Neither the draft nor the saved pipeline may use it. "
+        "For changes, use create_blob and connect the new file. Delete the old file in a later turn. Only the user can "
+        "delete a user file, on the page. Returns the deleted `blob_id` and `deleted`: true."
+    ),
     "parameters": {
         "type": "object",
         "properties": {
@@ -198,14 +206,14 @@ class TestSetSourceFromBlobMigration:
         expected = {
             "name": "set_source_from_blob",
             "description": (
-                "Wire a blob as the pipeline source. Resolves the blob's storage path "
-                "internally and infers the source plugin from its MIME type. "
-                "Use 'options' for plugin-specific config (e.g., 'column' and 'schema' for text sources). "
-                "Rebinding a source: omit 'options' to keep its configured options when the source plugin stays the same; "
-                "options you send replace all of them. The file binding, its reviews and what was derived from the earlier file "
-                "always follow the new file. "
-                "Look at the new file first and send options if its layout differs: "
-                "kept settings that do not fit its header are refused by name."
+                "Wire a blob as the pipeline source. Resolves the blob's storage path internally and infers the source plugin from its "
+                "MIME type. Use 'options' for plugin-specific config (e.g., 'column' and 'schema' for text sources). Rebinding with the "
+                "same plugin: omit 'options' to reuse settings except file-specific ones. Check what was kept. The binding and reviews "
+                "follow the new file. Supplied options replace all settings. Set on_validation_failure outside options. "
+                "A drawn output edge follows on_success or disappears for a processing connection. "
+                "Inspect first. If refused, check the named setting and "
+                "send options for the new file. Stored delimiters and formats stay. Column guarantees can drop. "
+                "Check unverified settings yourself."
             ),
             "parameters": {
                 "type": "object",
@@ -213,7 +221,7 @@ class TestSetSourceFromBlobMigration:
                     "blob_id": {"type": "string", "description": "Blob ID to use as source."},
                     "source_name": {
                         "type": "string",
-                        "description": "Source root name to bind. Defaults to 'source' for legacy single-source pipelines.",
+                        "description": "Source root name to bind. Defaults to 'source'.",
                     },
                     "plugin": {
                         "type": "string",
@@ -222,10 +230,7 @@ class TestSetSourceFromBlobMigration:
                     "on_success": {
                         "type": "string",
                         "description": (
-                            "Connection-name string the source PUBLISHES. Some downstream consumer "
-                            "(node 'input' or output 'sink_name') MUST equal this value. Despite the "
-                            "field name, this is NOT a node id — connections match by string, not by "
-                            "topology."
+                            "Published connection. Match a downstream 'input', 'branches' value or 'sink_name' by name, not node ID."
                         ),
                         "examples": ["raw_url_rows", "csv_rows", "fetched_text"],
                     },
@@ -305,20 +310,20 @@ class TestStep3DiscoveryTierMigration:
     schema.
     """
 
-    def _get(self, name: str) -> dict[str, object]:
+    def _get(self, name: str) -> ToolDefinition:
         return next(d for d in get_tool_definitions() if d["name"] == name)
 
     def test_list_sources(self) -> None:
         assert self._get("list_sources") == {
             "name": "list_sources",
             "description": (
-                "List available source plugins. Each entry carries its full `config_fields` "
+                "List available source plugins. Each entry summarizes its options in `config_fields` "
                 "(name, type, required, description, default per option), usage guidance, "
                 "and `secret_requirements`. "
                 "The result's `prohibited` array names any source categorically banned from "
                 "the web authoring surface by security policy, with its closed reason and "
                 "explanation — cite it when a user asks why a specific plugin is unavailable. "
-                "The request's `authoring_aids.discovery_digest` is the plugin index: call this listing "
+                "If the request carries `authoring_aids.discovery_digest`, that is the plugin index: call this listing "
                 "only for a fact it lacks. Call get_plugin_schema for a chosen plugin's option contract and hints."
             ),
             "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
@@ -342,7 +347,7 @@ class TestStep3DiscoveryTierMigration:
                 "The result's `prohibited` array names any transform categorically banned from "
                 "the web authoring surface by security policy, with its closed `reason` and "
                 "`explanation` — cite it when a user asks why a specific plugin is unavailable. "
-                "The request's `authoring_aids.discovery_digest` is the plugin index: call this listing "
+                "If the request carries `authoring_aids.discovery_digest`, that is the plugin index: call this listing "
                 "only for a fact it lacks."
             ),
             "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
@@ -358,13 +363,13 @@ class TestStep3DiscoveryTierMigration:
         assert self._get("list_sinks") == {
             "name": "list_sinks",
             "description": (
-                "List available sink plugins. Each entry carries its full `config_fields` "
+                "List available sink plugins. Each entry summarizes its options in `config_fields` "
                 "(name, type, required, description, default per option), usage guidance, "
                 "and `secret_requirements`. "
                 "The result's `prohibited` array names any sink categorically banned from "
                 "the web authoring surface by security policy, with its closed reason and "
                 "explanation — cite it when a user asks why a specific plugin is unavailable. "
-                "The request's `authoring_aids.discovery_digest` is the plugin index: call this listing "
+                "If the request carries `authoring_aids.discovery_digest`, that is the plugin index: call this listing "
                 "only for a fact it lacks. Call get_plugin_schema for a chosen plugin's option contract and hints."
             ),
             "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
@@ -379,15 +384,13 @@ class TestStep3DiscoveryTierMigration:
         assert self._get("get_plugin_schema") == {
             "name": "get_plugin_schema",
             "description": (
-                "Get a plugin's configuration schema. Both `data` shapes share "
-                "`json_schema`, `knob_schema`, `composer_hints`, `aggregation_output_modes`, `usage_when_not_to_use`, "
-                "`web_config_authority`, `secret_requirements`. Compact results add `plugin_id` and `schema_hash`. "
-                "Full results add `name`, `plugin_type` and `description`. "
-                "`usage_when_not_to_use` is the plugin's own stated "
-                "prohibition, binding on selection, and is null when it states none. "
-                "`web_config_authority` tells you how to configure the plugin (`user_configurable` — author raw `options` directly; "
-                "`user_configurable_with_policy` — author raw `options` the same way; `operator_profiled` — do not "
-                "author raw options, author `options.profile` instead)."
+                "Get a plugin's configuration schema. Both `data` shapes share `json_schema`, `knob_schema`, `composer_hints`, "
+                "`aggregation_output_modes`, `usage_when_not_to_use`, `web_config_authority`, `secret_requirements`. Compact results add"
+                " `plugin_id` and `schema_hash`. Full results add `name`, `plugin_type` and `description`. `usage_when_not_to_use` is "
+                "binding on selection. It may come from a profile and is null if none applies. `web_config_authority` tells you how to "
+                "configure the plugin (`user_configurable` — author raw `options` directly; `user_configurable_with_policy` — author raw"
+                " `options` the same way; `operator_profiled` — supply `options.profile` and any other required public fields. Leave "
+                "profile-managed settings alone)."
             ),
             "parameters": {
                 "type": "object",
@@ -410,23 +413,22 @@ class TestStep3DiscoveryTierMigration:
     def test_get_expression_grammar(self) -> None:
         assert self._get("get_expression_grammar") == {
             "name": "get_expression_grammar",
-            "description": "Get the gate expression syntax reference. The result carries the full reference text under `grammar`.",
+            "description": "Get the expression syntax reference for gate conditions, value_transform expressions and LLM result_checks. The result carries the full reference text under `grammar`.",
             "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
         }
 
     def test_explain_validation_error(self) -> None:
         assert self._get("explain_validation_error") == {
             "name": "explain_validation_error",
-            "description": "Get a human-readable explanation of a validation error "
-            "with suggested fixes. Pass the entry's `error_code`; only an entry without one "
-            "is looked up by its full `message`. Returns the `error_text` echoed, an `explanation`, a "
-            "`suggested_fix`, and — when the text matched a closed code — the `error_code`.",
+            "description": "Get a human-readable explanation of a validation error with suggested fixes. Pass the entry's `error_code` "
+            "first. A full `message` or embedded code can also match. Returns the `error_text` echoed, an `explanation`, "
+            "a `suggested_fix`, and — when the text matched a closed code — the `error_code`.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "error_text": {
                         "type": "string",
-                        "description": "The entry's exact error_code, or its full message when it has no code.",
+                        "description": "Prefer the exact error_code. You can also pass the full message.",
                     },
                 },
                 "required": ["error_text"],
@@ -438,19 +440,13 @@ class TestStep3DiscoveryTierMigration:
         assert self._get("get_plugin_assistance") == {
             "name": "get_plugin_assistance",
             "description": (
-                "Retrieve plugin-owned guidance for a source, transform, or sink. "
-                "Two modes by ``issue_code``:\n"
-                "  * Omit ``issue_code`` (or pass null) to get discovery-time guidance "
-                "    — a `summary` of the plugin and its `composer_hints`. "
-                "get_plugin_schema also returns these hints for the chosen plugin. `examples` "
-                "    may also be populated in this mode — it is plugin-defined, not exclusive "
-                "    to failure mode.\n"
-                "  * Pass an ``issue_code`` (validators emit these as requirement_code "
-                "    on semantic_contracts entries) to get failure-time guidance — "
-                "    `summary`, `suggested_fixes`, and `examples` — each a `title` with the "
-                "    `before` and `after` configurations it contrasts.\n"
-                "Every result names the `plugin_name` and `plugin_type` it describes; a plugin with no published "
-                "guidance returns `summary` null and empty lists."
+                "Retrieve plugin-owned guidance for a source, transform, or sink. Two modes by ``issue_code``:\n  * Omit ``issue_code`` "
+                "(or pass null) to get discovery-time guidance     — a `summary` of the plugin and its `composer_hints`. Check "
+                "get_plugin_schema for profile-specific hints. `examples`     may also be populated in this mode — it is plugin-defined,"
+                " not exclusive     to failure mode.\n  * Pass an ``issue_code`` (validators emit these as requirement_code     on "
+                "semantic_contracts entries) to get failure-time guidance —     `summary`, `suggested_fixes` (strings), and `examples` "
+                "with a `title`. Either `before` or `after` can be null.\nEvery result names the `plugin_name` and `plugin_type` it "
+                "describes; a plugin with no published guidance returns `summary` null and empty lists."
             ),
             "parameters": {
                 "type": "object",
@@ -515,17 +511,12 @@ class TestStep3DiscoveryTierMigration:
         assert self._get("get_audit_info") == {
             "name": "get_audit_info",
             "description": (
-                "Return facts about ELSPETH's Landscape audit trail. Call this BEFORE "
-                "answering any user question that mentions audit logging, audit "
-                "database, SQLite/Postgres audit, audit backend, audit export, "
-                "Landscape, or 'how do I record what the pipeline did'. Audit is "
-                "mandatory and operator-managed; the composer cannot configure the "
-                "backend (security boundary — see yaml_generator.py:179, fix S1). "
-                "Returns `enabled`, the `composer_modifiable` flag, a canonical "
-                "`summary` to paraphrase, and `audit_export_summary` (the optional "
-                "operator-configured export feature, also not composer-controllable). "
-                "Does NOT return the audit URL/path/DSN — "
-                "that is operator-internal and intentionally not surfaced to the LLM."
+                "Return facts about ELSPETH's Landscape audit trail. Call this BEFORE answering any user question that mentions audit "
+                "logging, audit database, SQLite/Postgres audit, audit backend, audit export, Landscape, or 'how do I record what the "
+                "pipeline did'. Audit is mandatory and operator-managed; the composer cannot configure the backend. Returns `enabled`, "
+                "the `composer_modifiable` flag, a canonical `summary` to paraphrase, and `audit_export_summary` (the optional "
+                "operator-configured export feature, also not composer-controllable). Does NOT return the audit URL/path/DSN — that is "
+                "operator-internal and intentionally not surfaced to the LLM."
             ),
             "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
         }
@@ -548,7 +539,7 @@ class TestStep3DiscoveryTierMigration:
                     "field_path": {
                         "type": "string",
                         "maxLength": 512,
-                        "description": "Exact JSON pointer: node /input or /options/system_prompt; output /options/<key>. Wrapper /node/input works. Source /sources/<name>/on_success or /on_success. Empty reads bounded pages.",
+                        "description": "Exact JSON pointer: node /input or /options/system_prompt; output /options/<key>. Wrapper /node/input works. Source /sources/<name>/on_success. Use /on_success only for a sole source in a source read. Empty reads bounded pages.",
                     },
                     "offset_chars": {
                         "type": "integer",
@@ -562,18 +553,17 @@ class TestStep3DiscoveryTierMigration:
                     },
                     "since_start": {
                         "type": "boolean",
-                        "description": "Return `changes` from `baseline_kind` request_start and `from_version`: each `operation` has a `path` and optional `value`. The `projection` keys components by ID. Do not combine with component; default false.",
+                        "description": "Requires request_start. Return `changes` with `baseline_kind` and `from_version`: each `operation` has a `path` and optional `value`. The `projection` keys components by ID. Do not combine with component; default false.",
                     },
                     "component": {
                         "type": "string",
                         "description": (
-                            "Optional: return only one component — 'source', a node ID, or an output name. "
-                            "Accepted full-state aliases: omit component, pass 'full', 'all', 'pipeline', "
-                            "or pass the empty string. Use 'set_pipeline_arguments' for the flat authoring document; "
-                            'the web set_pipeline call requires {"pipeline": <document>}. '
-                            "That document is refused when a source bound with set_source_from_blob is named other than 'source' "
-                            "or sits beside other sources; then read the node or output by its id instead. "
-                            "Ordinary inspection output is diagnostic only."
+                            "Use 'source' for all sources. Exact node IDs, output names and source names take precedence over full-state aliases. For "
+                            "full state omit component, or pass 'full', 'all', 'pipeline', or pass the empty string. Use "
+                            "'set_pipeline_arguments' for the flat authoring document; the web set_pipeline call requires {\"pipeline\": "
+                            "<document>}. That document is refused when a source bound with set_source_from_blob is named other than "
+                            "'source' or sits beside other sources; then read the node or output by its id instead. Ordinary inspection "
+                            "output is diagnostic only."
                         ),
                     },
                 },
@@ -585,51 +575,41 @@ class TestStep3DiscoveryTierMigration:
     def test_preview_pipeline(self) -> None:
         assert self._get("preview_pipeline") == {
             "name": "preview_pipeline",
-            "description": "Preview the current pipeline without executing it. The "
-            "envelope's `validation` is the authoring check and `runtime_preflight` "
-            "(top-level, when a runtime check ran) is the dry-run. `data` carries "
-            "`preview_is_valid` (true only when the authoring check, the runtime "
-            "check and the source proof all pass), `preview_errors` (entries only "
-            "the preview stage produces, such as `runtime_preflight_not_run`), "
-            "`edge_contracts` (one entry per producer->consumer pair that was "
-            "checked, and a pair is checked only where the consumer REQUIRES "
-            "fields — through `required_fields`, through a fixed/flexible schema's "
-            "declared fields, or, "
-            "for a sink, through an option naming the field it writes from — so an "
-            "edge requiring none has no entry and an empty "
-            "list is not proof of a satisfied contract: `from`, `to` which is "
-            "`output:<name>` for a sink, the `producer_guarantees` and "
-            "`consumer_requires` field names, the `missing_fields` between them, "
-            "and `satisfied`), `proof_diagnostics`, "
-            "`structural_preview` when present (an advisory re-check whose "
-            "`is_valid` is not the verdict), and a read-only overview: `sources` "
-            "(keyed by source name, each with `plugin`, `on_success` and "
-            "`has_schema_config`), `nodes` (each with `id`, `node_type`, `plugin`), "
-            "`outputs` (each with `name`, `plugin`), `node_count`, "
-            "`output_count`.",
+            "description": "Preview the current pipeline without executing it, checking observed CSV gates with schema or schema_config. "
+            "The envelope's `validation` is the authoring check and "
+            "`runtime_preflight` (top-level, when a runtime check ran) is the dry-run. `data` carries `preview_is_valid` "
+            "(true only when the authoring check, the runtime check and the source proof all pass), `preview_errors` "
+            "(entries only the preview stage produces, such as `runtime_preflight_not_run`), `edge_contracts` (one entry "
+            "per producer->consumer pair that was checked, and a pair is checked only where the consumer REQUIRES fields "
+            "— through `required_fields`, through a fixed/flexible schema's declared fields, or, for a sink, through an "
+            "option naming the field it writes from — so an edge requiring none has no entry and an empty list is not "
+            "proof of a satisfied contract: `from`, `to` which is `output:<name>` for a sink, the `producer_guarantees` "
+            "and `consumer_requires` field names, the `missing_fields` between them, and `satisfied`), "
+            "`proof_diagnostics` (never row data), `structural_preview` when present (an advisory re-check whose"
+            " `is_valid` is not the verdict), and a read-only overview: `sources` (keyed by source name, each with "
+            "`plugin`, `on_success` and `has_schema_config`), `nodes` (each with `id`, `node_type`, `plugin`), `outputs` "
+            "(each with `name`, `plugin`), `node_count`, `output_count`.",
             "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
         }
 
     def test_diff_pipeline(self) -> None:
         assert self._get("diff_pipeline") == {
             "name": "diff_pipeline",
-            "description": "Compare with the newest validated state other than the working state. `baseline_kind`: `last_validated` "
-            "or `request_start` if none is used. In-request edits can compare with request start; planner: `request_start`. "
-            "With no edits yet this turn, `last_validated` compares with the validated version before the current one. "
-            "When available, a broken pipeline compares with its last validated version; a valid one with the previous validated version. "
-            "Name `from_version` and envelope `version`: `version` is the working pipeline's number at this call. "
-            "Give it as the compared version, not the user's final version. "
-            "For `last_validated`, `from_version` is a validated milestone selectable in the version menu, which marks milestones; "
-            "older history may be missing from the menu. "
-            "If `total_changes` is 0 and `baseline_kind` is `last_validated`, say nothing has changed since the compared validated "
-            "version `from_version`. If `total_changes` is 0 and `baseline_kind` is `request_start`, say nothing has changed in this turn. "
-            "`data`: `from_version` (baseline), `sources_changed`, "
-            "`metadata_changed`, `total_changes`, `warnings_introduced`, "
-            "`warnings_resolved`, and per-collection `added` / `removed` / `modified` "
-            "lists under `nodes`, `edges`, `outputs`, and — only when `sources_changed` — `sources`. "
-            "`order_changed` names collections in another order. Without a "
-            "baseline it fails with `error` and "
-            "`error_code` only.",
+            "description": "Compare by identity. Web uses the newest available validated baseline (`baseline_kind` `last_validated`), "
+            "including a valid request start after edits, or falls back to `request_start`. Planner uses `request_start`."
+            " MCP compares from session creation or load without `baseline_kind`. With no edits yet this turn, "
+            "`last_validated` compares with the validated version before the current one. With that history, a broken "
+            "pipeline compares with its last validated version; a valid one with the previous validated version. Name "
+            "`from_version` and envelope `version`: `version` is the working pipeline's number at this call. Give it as "
+            "the compared version, not the user's final version. For `last_validated`, `from_version` is a validated "
+            "milestone selectable in the version menu, which marks milestones; older history may be missing from the "
+            "menu. If `total_changes` is 0, report no component or metadata differences from `from_version` (the "
+            "validated baseline or request start as indicated). `order_changed` names reordered collections. "
+            "Each counts toward `total_changes`. Reordering a merge's branches marks it `modified`. `data`: `from_version` "
+            "(baseline), `sources_changed`, `metadata_changed`, `total_changes`, `warnings_introduced`, "
+            "`warnings_resolved`, and per-collection `added` / `removed` / `modified` lists under `nodes`, `edges`, "
+            "`outputs`, and — only when `sources_changed` — `sources`. Without a baseline, `validation.errors` starts "
+            "with `diff_baseline_unavailable` and the failure gives `error` and `error_code` in `data`.",
             "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
         }
 
@@ -667,7 +647,7 @@ class TestStep3MutationTierMigration:
     LLM uses to wire pipelines, and any drift would break composer convergence.
     """
 
-    def _get(self, name: str) -> dict[str, object]:
+    def _get(self, name: str) -> ToolDefinition:
         return next(d for d in get_tool_definitions() if d["name"] == name)
 
     def test_set_source_kind_and_model(self) -> None:
@@ -716,7 +696,7 @@ class TestStep3MutationTierMigration:
     def test_remove_edge(self) -> None:
         assert self._get("remove_edge") == {
             "name": "remove_edge",
-            "description": "Remove an edge by ID.",
+            "description": "Remove an edge by ID. Removing a source edge leaves its required on_success route in place.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -747,7 +727,7 @@ class TestStep3MutationTierMigration:
             "description": (
                 "Update pipeline metadata (name and description only). Omit description to leave it unchanged. "
                 "Pass an empty string to clear it. Name can only be replaced with a nonblank string. "
-                "Result `changed_fields` lists the fields whose values changed. When it is empty nothing changed, and `message` says so."
+                "When the change is applied, `changed_fields` lists the fields whose values changed. When nothing changed it is empty, and `message` says so."
             ),
             "parameters": {
                 "type": "object",
@@ -881,6 +861,11 @@ class TestStep3MutationTierMigration:
         assert "every promised column must be present; its value may be empty" in skill
         assert "it follows `on_validation_failure`, and the run goes on" in skill
         assert "a guarantee of any other field is refused before a run" in skill
+        assert "An output that declares a field by its header spelling ends the run because the setting is wrong for every row." in skill
+        assert (
+            "A row missing a required field follows the output's `on_write_failure` route unless the build proved the field present."
+            in skill
+        )
         assert "stops the run" not in skill
 
     def test_core_skill_keeps_the_full_rebuild_steer_scoped_to_new_builds(self) -> None:
@@ -908,6 +893,15 @@ class TestStep3MutationTierMigration:
         params = defn["parameters"]
         assert isinstance(params, dict)
         assert params["required"] == ["id", "node_type", "input"]
+
+    def test_gate_routes_match_condition_results_and_pair_fork_fields(self) -> None:
+        node = self._get("upsert_node")
+        fields = node["parameters"]["properties"]
+        assert "Return a boolean or a text route label" in fields["condition"]["description"]
+        assert "both 'true' and 'false' for booleans, or the returned text labels" in fields["routes"]["description"]
+        assert "'fork' with fork_to" in fields["routes"]["description"]
+        assert "exactly when a gate route targets 'fork'" in fields["fork_to"]["description"]
+        assert "Pair a 'fork' destination with fork_to" in node["description"]
 
     def test_upsert_edge_required(self) -> None:
         defn = self._get("upsert_edge")
@@ -946,7 +940,7 @@ class TestStep3MutationTierMigration:
 class TestStep3BlobDiscoveryTierMigration:
     """All blob-discovery tools must carry declarations with byte-identical schemas."""
 
-    def _get(self, name: str) -> dict[str, object]:
+    def _get(self, name: str) -> ToolDefinition:
         return next(d for d in get_tool_definitions() if d["name"] == name)
 
     def test_list_blobs(self) -> None:
@@ -954,10 +948,9 @@ class TestStep3BlobDiscoveryTierMigration:
             "name": "list_blobs",
             "description": (
                 "List uploaded/created files (blobs) in this session with metadata: each entry carries `id`, `filename`, "
-                "`mime_type`, `size_bytes`, `status`, `created_by`, and `creation_modality`. "
-                "At most 50 per page, newest first. Start at `offset` 0. In `post_call_hints`, "
-                "`Incomplete list:` gives this tool's next offset or End of list. "
-                "An unlisted file still works by its id; no tool finds a file by name."
+                "`mime_type`, `size_bytes`, `status`, `created_by`, and `creation_modality`. At most 50 per page, newest "
+                "first. Start at `offset` 0. In `post_call_hints`, `Incomplete list:` gives the next offset or End of list. "
+                "Use eligible ready files on other pages by ID. No tool finds a file by name."
             ),
             "parameters": {
                 "type": "object",
@@ -971,12 +964,10 @@ class TestStep3BlobDiscoveryTierMigration:
         assert self._get("list_composer_blobs") == {
             "name": "list_composer_blobs",
             "description": (
-                "List ready blobs available for audited inline-content authoring. "
-                "Returns a `blobs` list whose entries carry only `blob_id`, `mime_type`, `size_bytes`, `content_hash`, "
-                "and `filename`; never content bytes. "
-                "At most 50 per page, newest first. Start at `offset` 0. In `post_call_hints`, "
-                "`Incomplete list:` gives this tool's next offset or End of list. "
-                "An unlisted file still works by its id; no tool finds a file by name."
+                "List ready files. Only text files can be used inline. Returns a `blobs` list whose entries carry only "
+                "`blob_id`, `mime_type`, `size_bytes`, `content_hash`, and `filename`; never content bytes. At most 50 per "
+                "page, newest first. Start at `offset` 0. In `post_call_hints`, `Incomplete list:` gives the next offset or "
+                "End of list. Use eligible ready files on other pages by ID. No tool finds a file by name."
             ),
             "parameters": {
                 "type": "object",
@@ -1047,25 +1038,23 @@ class TestStep3BlobDiscoveryTierMigration:
         assert self._get("inspect_source") == {
             "name": "inspect_source",
             "description": (
-                "Return bounded structural facts about a blob-backed source: `source_kind`, "
-                "`observed_headers`, `runtime_headers`, `field_name_mapping` (raw CSV labels to runtime row keys), "
-                "`sample_row_count`, `inferred_types` (lexical scalar-type observations per column, not runtime coercions), "
-                "`url_candidates`, and `warnings`, plus `byte_range_inspected` (the byte window "
-                "inspected) and `redacted_identity` (`filename`, `mime_type`, `byte_size`, `blob_id`, "
-                "`content_hash_prefix` — nothing secret). Inspects at most an 8 KiB prefix and parses at most 100 rows; "
-                "streams the full file to verify its integrity hash. Use this "
-                "before declaring a fixed CSV/JSON schema — observed_headers are raw headers. "
-                "For CSV, declare runtime_headers exactly (case_study_ becomes case_study), or the source field_mapping target; "
-                "field_name_mapping preserves the raw-label provenance and headerless columns are carried as written. "
-                "Null runtime_headers means the bounded header could not be resolved reliably because of naming, parsing, "
-                "truncation, or encoding; follow warnings to correct or inspect the input before declaring fields. "
-                "For CSV/TSV, pass encoding when the intended source encoding is known (for example utf-8-sig for a UTF-8 BOM). "
-                "This selects only the inspection's decoding; configure the same encoding on the source separately. "
+                "Return bounded structural facts about a blob-backed source: `source_kind`, `observed_headers`, "
+                "`runtime_headers`, `field_name_mapping` (raw CSV labels to runtime row keys), `sample_row_count`, "
+                "`inferred_types` (lexical scalar-type observations per column, not runtime coercions), `url_candidates`, "
+                "and `warnings`, plus `byte_range_inspected` (the byte window inspected) and `redacted_identity` "
+                "(`filename`, `mime_type`, `byte_size`, `blob_id`, `content_hash_prefix` — nothing secret). Samples up to "
+                "100 rows within the first 8 KiB and streams the full file to verify its integrity hash. Use this before "
+                "declaring a fixed CSV/JSON schema — observed_headers gives the first CSV record (even headerless) or the "
+                "union of sampled JSON/JSONL keys. For headered CSV, declare runtime_headers exactly (case_study_ becomes "
+                "case_study), or the source field_mapping target; field_name_mapping preserves the raw-label provenance and "
+                "headerless columns are carried as written. Expect null runtime_headers outside CSV/TSV. If null for "
+                "CSV/TSV, check warnings about names, parsing, truncation or encoding before declaring fields. For CSV/TSV, "
+                "pass encoding when the intended source encoding is known (for example utf-8-sig for a UTF-8 BOM). This "
+                "selects only the inspection's decoding; configure the same encoding on the source separately. "
                 "Uploaded/path-bound headers are samples, not guaranteed_fields: use a flexible/fixed schema with "
-                "non-optional fields for a runtime contract, or source_data_contract review and user acknowledgement "
-                "for observed-mode guarantees. Inferred types are lexical observations that tell you what numeric coercion is "
-                "needed before any gate or value_transform numeric op. Never returns raw row "
-                "content; only summary facts."
+                "non-optional fields for a runtime contract, or source_data_contract review and user acknowledgement for "
+                "observed-mode guarantees. Numbers and numeric strings can look alike. Check runtime types and convert as "
+                "needed before a numeric gate or value_transform."
             ),
             "parameters": {
                 "type": "object",
@@ -1098,16 +1087,19 @@ class TestStep3BlobDiscoveryTierMigration:
         assert self._get("wire_blob_inline_ref") == {
             "name": "wire_blob_inline_ref",
             "description": (
-                "Author a widened blob_ref inline_content marker at a canonical field_path. "
-                "Composer pins sha256 from blob metadata; callers must not pass content bytes. "
-                "Only inline-text MIME is accepted; upload or create a plain-text .txt or .md file for a prompt. "
-                "A user-created or agent-authored UTF-8 prompt file opens a mandatory full-content llm_prompt_template review card; changes require review again. "
-                "Only prompt_template, system_prompt, and individual query templates accept prompt files, never model or whole queries. "
-                "Wiring a file onto prompt_template REPLACES the whole prompt, whatever was there: prompt_template_parts and every vague-term review of the old text (pending or accepted) are removed, and the file gets its own review card. "
-                "Wiring a file onto system_prompt or one query template replaces only that text and removes no term review. "
-                "A query template is refused (vague_term_query_override) if the wire would strand pending node-level term reviews. "
-                "The refusal names the repairs. "
-                "Returns the `field_path` that was wired, plus `superseded_review_ids` when the file superseded reviews of the old prompt."
+                "Author a widened blob_ref inline_content marker at a canonical field_path. Composer pins sha256 from blob "
+                "metadata; callers must not pass content bytes. Only inline-text MIME is accepted; upload or create a "
+                "plain-text .txt or .md file for a prompt. Each prompt file must fit 262144 bytes. Templates must also fit 65536 bytes. "
+                "User and agent UTF-8 prompt files need full-content "
+                "llm_prompt_template approval after binding or changes. One card covers all prompt text of the step and "
+                "appears once no prompt is missing. Only "
+                "prompt_template, system_prompt, and individual query templates accept prompt files, never model or whole "
+                "queries. Wiring a file onto prompt_template REPLACES the whole prompt, whatever was there: "
+                "prompt_template_parts and every vague-term review of the old text (pending or accepted) are removed, and "
+                "the file needs approval. Wiring a file onto system_prompt or one query template replaces only that text and"
+                " removes no term review. A query template is refused (vague_term_query_override) if the wire would strand "
+                "pending node-level term reviews. The refusal names the repairs. Once applied, returns `field_path` and, for"
+                " removed prompt reviews, `superseded_review_ids`."
             ),
             "parameters": {
                 "type": "object",
@@ -1147,16 +1139,15 @@ class TestStep3BlobDiscoveryTierMigration:
 class TestStep3SecretTierMigration:
     """All 3 secret tools must carry declarations (2 discovery + 1 mutation)."""
 
-    def _get(self, name: str) -> dict[str, object]:
+    def _get(self, name: str) -> ToolDefinition:
         return next(d for d in get_tool_definitions() if d["name"] == name)
 
     def test_list_secret_refs(self) -> None:
         assert self._get("list_secret_refs") == {
             "name": "list_secret_refs",
             "description": (
-                "List available secret references (API keys, credentials). Each entry carries the reference `name`, its "
-                "`scope`, `source_kind`, `available` (true when it resolves for you), and `reason` (why not, when it "
-                "does not); never values."
+                "List secret references by `name`, `scope`, `source_kind`, inventory availability (`available`) and `reason` when "
+                "unavailable. Never returns values. Use validate_secret_ref to check access."
             ),
             "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
         }
@@ -1196,7 +1187,7 @@ class TestStep3SecretTierMigration:
                         "enum": ["source", "node", "output"],
                         "description": "Which component to wire the secret into.",
                     },
-                    "target_id": {"type": "string", "description": "Node ID or output name (required for node/output targets)."},
+                    "target_id": {"type": "string", "description": "Node ID, output name or source name. Optional only for a sole source."},
                     "option_key": {"type": "string", "description": "Top-level config option key to set (e.g. 'api_key')."},
                 },
                 "required": ["name", "target", "option_key"],
@@ -1374,11 +1365,13 @@ class TestToolDeclarationInvariants:
             }
         )
         emitted = derive_tool_definitions_by_name([decl])[decl.name]
-        # Outer entry is frozen.
-        assert isinstance(emitted, MappingProxyType)
+        # The entry is a frozen record.
+        assert type(emitted) is FrozenToolDefinition
+        with pytest.raises(FrozenInstanceError):
+            emitted.__setattr__("parameters", {})
         # Parameters subtree is frozen — caller cannot append to ``required``.
-        assert isinstance(emitted["parameters"], MappingProxyType)
-        assert emitted["parameters"]["required"] == ("x",)  # tuple, not list
+        assert isinstance(emitted.parameters, MappingProxyType)
+        assert emitted.parameters["required"] == ("x",)  # tuple, not list
 
     def test_get_tool_definitions_returns_isolated_mutable_copies(self) -> None:
         """get_tool_definitions hands callers fresh mutable copies on every call.
@@ -1417,13 +1410,10 @@ class TestDerivationHelpers:
         assert derive_name_set_for([_CREATE_BLOB_DECLARATION], ToolKind.BLOB_MUTATION) == {"create_blob"}
 
     def test_tool_definitions_by_name_round_trip(self) -> None:
-        """The frozen derivation result is value-equal to the JSON-shaped
-        expected fixture once deep_thaw is applied — i.e. the migration is
-        round-trip safe through the freeze/thaw boundary."""
-        from elspeth.contracts.freeze import deep_thaw
-
+        """The thawed record is value-equal to the JSON-shaped expected fixture,
+        so it is round-trip safe through the freeze/thaw boundary."""
         result = derive_tool_definitions_by_name([_CREATE_BLOB_DECLARATION])
-        assert deep_thaw(result["create_blob"]) == _EXPECTED_CREATE_BLOB_DEFINITION
+        assert result["create_blob"].thawed() == _EXPECTED_CREATE_BLOB_DEFINITION
 
     def test_blob_store_only_names_includes_create_blob(self) -> None:
         assert derive_blob_store_only_names([_CREATE_BLOB_DECLARATION]) == {"create_blob"}

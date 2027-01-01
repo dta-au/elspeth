@@ -18,6 +18,7 @@ import structlog
 from opentelemetry import metrics
 from sqlalchemy import Connection, Engine, select
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, mint_worker_id
 from elspeth.contracts.enums import RunStatus
@@ -42,6 +43,7 @@ from elspeth.core.landscape.schema import (
     token_outcomes_table,
     token_work_items_table,
 )
+from elspeth.core.landscape.sink_effect_diagnostics import recover_uncertain_writes
 from elspeth.core.payload_ledger.binding import PayloadBindingError
 from elspeth.core.payload_ledger.files import PayloadUnavailableError
 from elspeth.core.payload_ledger.provisioning import PayloadProvisioningError, PayloadRootUnreadableError
@@ -79,7 +81,7 @@ from elspeth.web.execution.settlement import (
     select_recovery_settlement,
     waits_for_a_secret,
 )
-from elspeth.web.landscape_access import audit_store_did_not_answer, record_of_run
+from elspeth.web.landscape_access import audit_store_did_not_answer, record_of_run, store_refuses_writes
 from elspeth.web.sessions.protocol import (
     SESSION_TERMINAL_RUN_STATUS_VALUES,
     DamagedRunRecordError,
@@ -120,6 +122,7 @@ class RecoveryObservation:
     # Whether the run wrote rows to an output. Asked only of an interrupted run,
     # whose user is told that a new run writes those rows again.
     rows_written: bool = False
+    uncertain_outputs: str | None = None
 
 
 # A run is handed over for continuation while its leader epoch is below this,
@@ -130,6 +133,7 @@ class RecoveryObservation:
 # for each server restart, crash or lost session lease while it is in flight.
 # Twenty consecutive leaderships without progress end the run. A gap of at
 # least a day resets the count, even if earlier retries spanned several days.
+# A store that accepts leadership writes but refuses later writes intermittently can still reach this limit.
 RESUME_LEADER_EPOCH_CEILING = 20
 _RESUME_LEADERSHIP_GAP = timedelta(days=1)
 
@@ -483,7 +487,7 @@ def project_terminal(
     else:
         # What was not read is in no count, so the run says it, as an uninterrupted one does.
         cut_short = " ".join(accounting.sources_cut_short)
-        recovered = "Recovered authoritative failed Landscape run"
+        recovered = observation.uncertain_outputs or "Recovered authoritative failed Landscape run"
         if status == "failed":
             error = f"{recovered}: {cut_short}" if cut_short else recovered
         else:
@@ -741,6 +745,8 @@ def recovery_deferral_cause(failure: BaseException) -> RecoveryDeferralCause | N
     """
     if isinstance(failure, RunRecoveryDeferred):
         return failure.cause
+    if isinstance(failure, PoolTimeoutError):
+        return RecoveryDeferralCause.POOL_UNANSWERED
     if isinstance(failure, SessionOperationFenceLost):
         return RecoveryDeferralCause.SESSION_LEASE_LOST if failure.reason in _LEASE_LOST else None
     if isinstance(failure, BaseExceptionGroup):
@@ -776,6 +782,9 @@ class RunOnHold:
 _DEFERRAL_ACTIONS: Mapping[RecoveryDeferralCause, str] = MappingProxyType(
     {
         RecoveryDeferralCause.AUDIT_STORE_UNANSWERED: "none; the next recovery pass looks at this run again",
+        RecoveryDeferralCause.SESSION_STORE_UNANSWERED: "none; the next recovery pass looks at this run again",
+        RecoveryDeferralCause.POOL_UNANSWERED: "none; the next recovery pass looks at this run again",
+        RecoveryDeferralCause.STORE_WRITE_REFUSED: "check free space and write rights on the audit and session databases. Each pass checks again",
         RecoveryDeferralCause.FILE_STORE_UNANSWERED: (
             "restore the file store if it stays away; each recovery pass looks at this run again"
         ),
@@ -973,6 +982,10 @@ class RunRecoveryCoordinator:
     def _leave_for_next_pass(self, run_id: str, failure: Exception) -> None:
         """Put a run that this pass could not finish on the list of runs on hold; log it when its cause is new."""
         cause = recovery_deferral_cause(failure)
+        if cause is None and self._session_engine is not None and store_gave_no_answer(failure, self._session_engine):
+            cause = RecoveryDeferralCause.SESSION_STORE_UNANSWERED
+        if cause is None and self._audit_engine is not None and store_refuses_writes(failure, self._audit_engine):
+            cause = RecoveryDeferralCause.STORE_WRITE_REFUSED
         hold = RunOnHold(RecoveryDeferralCause.VISIT_FAILED, error_type=type(failure).__name__) if cause is None else RunOnHold(cause)
         if cause is not None or self._a_later_try_can_outlive(failure):
             self._undecided_now.add(run_id)
@@ -1039,8 +1052,11 @@ class RunRecoveryCoordinator:
     def _count_handover(self, run_id: str, observation: RecoveryObservation) -> None:
         self._handed_over[run_id] = (observation.leader_epoch, self._handovers_at(run_id, observation.leader_epoch) + 1)
         self._handed_over_since_periodic.add(run_id)
+        # A transfer alone cannot prove the worker can write again.
+        if run_id in self._on_hold and self._on_hold[run_id].cause is RecoveryDeferralCause.STORE_WRITE_REFUSED:
+            self._keeps_logged_state.add(run_id)
 
-    def takeover_got_no_answer(self, run_id: str) -> None:
+    def takeover_got_no_answer(self, run_id: str, cause: RecoveryDeferralCause | None = None) -> None:
         """Take one hand-over out of the count: a store or the run's record kept the engine from the run.
 
         A store gave the worker no answer before it had the engine seat, the
@@ -1053,6 +1069,8 @@ class RunRecoveryCoordinator:
         if run_id in self._handed_over:
             at_epoch, count = self._handed_over[run_id]
             self._handed_over[run_id] = (at_epoch, max(0, count - 1))
+        if cause is not None:
+            self._leave_for_next_pass(run_id, RunRecoveryDeferred(cause))
 
     async def _observe(self, run_id: str) -> RecoveryObservation:
         """Observe one run on its own connection; an audit store that gives no answer defers that run."""
@@ -1111,7 +1129,9 @@ class RunRecoveryCoordinator:
         )
 
     def _defer_if_unanswered(self, failure: DBAPIError | LandscapeRecordError) -> None:
-        """Raise the deferral when ``failure`` is the audit store giving no answer; return otherwise."""
+        """Defer an unanswered request or a write refusal, preserving the cause."""
+        if self._audit_engine is not None and store_refuses_writes(failure, self._audit_engine):
+            raise RunRecoveryDeferred(RecoveryDeferralCause.STORE_WRITE_REFUSED) from failure
         if self._audit_engine is not None and audit_store_did_not_answer(failure, self._audit_engine):
             raise RunRecoveryDeferred(RecoveryDeferralCause.AUDIT_STORE_UNANSWERED) from failure
 
@@ -1651,6 +1671,11 @@ class RunRecoveryCoordinator:
                         False,
                         load_run_accounting_from_db(db, landscape_run_id=str(run.id)),
                         _run_token_usage_entries(db, landscape_run_id=str(run.id)),
+                        uncertain_outputs=recover_uncertain_writes(
+                            db, repositories.execution.sink_effects.get_open_pipeline_effects(str(run.id))
+                        )
+                        if current.status is RunStatus.FAILED
+                        else None,
                     )
                     lease.guard_external_effect()
                     asyncio.run_coroutine_threadsafe(
@@ -1808,13 +1833,18 @@ class RunRecoveryCoordinator:
                 return
             if goes_on and observation.status == RunStatus.INTERRUPTED:
                 await self._require_resume_record(str(run.id))
-            if early and goes_on and str(run.id) in self._handed_over_since_periodic:
+            # Without an audit record only a start that this server tried has to
+            # wait. A run that an earlier server left queued starts now.
+            tried_here = str(run.id) in self._on_hold or str(run.id) in self._execution.get_left_open_runs()
+            if early and ((observation.status is None and tried_here) or (goes_on and str(run.id) in self._handed_over_since_periodic)):
                 self._keeps_logged_state.add(str(run.id))
                 slog.info("run_recovery_left_to_the_periodic_pass", run_id=str(run.id), leader_epoch=observation.leader_epoch)
                 return
             # A run whose audit header is still PREPARED restarts unless its
             # envelope is refused, and then ends the same way.
             transferred = await self._reconcile_or_transfer(run, observation, lease, goes_on=goes_on, settle_drift=True)
+            if transferred and not goes_on:
+                self._keeps_logged_state.add(str(run.id))
             if transferred and goes_on:
                 self._count_handover(str(run.id), observation)
         except DamagedRunRecordError as damage:

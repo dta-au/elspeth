@@ -1,6 +1,7 @@
 import { useMemo } from "react";
 
 import type { CompositionProposal, CompositionState, ToolCall } from "@/types/api";
+import { ToolResultUnavailableNote } from "./ToolResultUnavailableNote";
 import { Button } from "@/components/ui";
 import { ArgumentFields, buildProposalDiff, ProposalChanges } from "./ProposalDiff";
 import { proposalEffectLabel } from "./proposalEffectLabel";
@@ -80,8 +81,17 @@ export function ToolCallCard({
       proposal.tool_name,
       proposal.arguments_redacted_json,
       currentState,
+      proposal.declared_order,
     );
   }, [proposal, isStale, baseChanged, currentState]);
+  if (!proposal && toolCall.result_unavailable) {
+    return (
+      <div className="tool-call-ribbon">
+        <code className="tool-call-ribbon-name">{toolCall.function.name}</code>
+        <ToolResultUnavailableNote />
+      </div>
+    );
+  }
   if (!proposal) {
     // Proposal-less calls carry a server-derived outcome stamped by
     // GET /messages from the Tier-1 tool rows (elspeth-f5e6723133). In
@@ -127,7 +137,7 @@ export function ToolCallCard({
           {appliedVersion !== null && (
             <code
               className="tool-call-ribbon-version"
-              title={`Pipeline advanced to version ${appliedVersion}`}
+              title={`Saved as version ${appliedVersion}`}
             >
               v{appliedVersion}
             </code>
@@ -172,6 +182,7 @@ export function ToolCallCard({
           </code>
         )}
       </header>
+      {toolCall.result_unavailable && <ToolResultUnavailableNote />}
       <ProposalSummaryText summary={proposal.summary} className="tool-call-summary" />
       <p className="tool-call-rationale">
         <strong>Why:</strong> {proposal.rationale}

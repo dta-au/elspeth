@@ -12,7 +12,7 @@ change crosses surfaces.
 | Session or Landscape schema | affected unit/integration tests; all five focused PostgreSQL testcontainers | doctor read-only; explicit initialization only for fresh `MISSING`; durable workflow |
 | Frontend | `npm ci`, typecheck, lint, frontend tests | authenticated browser flow; console/network review |
 | S3 source/sink | targeted S3 unit/integration tests | `verify-s3` or opt-in live S3 tests with disposable prefix |
-| Bedrock LLM/profile/model | targeted profile/composer tests | `verify-bedrock` exits 1 before invoking the model in 0.8.21. Full acceptance is blocked. |
+| Bedrock LLM/profile/model | targeted profile/composer tests | `verify-bedrock` exits 1 before invoking the model in 0.8.22. Full acceptance is blocked. |
 | Bedrock Guardrails | targeted guardrail tests | `verify-bedrock-guardrails` with configured immutable versions |
 | Telemetry | targeted telemetry tests | `verify-operator-telemetry`; CloudWatch signal and application behavior |
 | Auth/OIDC | auth unit/frontend tests | fresh login, `/api/auth/me`, refresh, logout, re-login |
@@ -162,7 +162,7 @@ Classify before acting:
 
 `MISSING` on a new disposable database may permit explicit `--init-schema`.
 `STALE` stops deployment. Preserve both stores and use new databases for
-an upgrade to 0.8.21.
+an upgrade to 0.8.22.
 
 ### 5. ECS rollout
 

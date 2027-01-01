@@ -15,8 +15,10 @@ from tests.unit.web.composer.test_prompt_patch_reviews import _approved_state
 from tests.unit.web.sessions.routes.composer.test_explicit_approve_accept_review_cards import (
     NODE,
     OTHER_MODEL,
+    SHIELD_SITE,
     _accept,
     _call,
+    _card_sites,
     _compose_turn,
     _Harness,
     _harness,
@@ -24,6 +26,7 @@ from tests.unit.web.sessions.routes.composer.test_explicit_approve_accept_review
     _pending_cards,
 )
 
+from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.state import CompositionState, NodeSpec
 from elspeth.web.interpretation_state import (
@@ -80,6 +83,15 @@ async def _decide(harness: _Harness, event_id: UUID) -> Any:
         return await client.post(
             f"/api/sessions/{harness.session_id}/interpretations/{event_id}/resolve", json={"choice": "accepted_as_drafted"}
         )
+
+
+async def _accept_shield_review(harness: _Harness, *alongside: tuple[str, str, InterpretationKind]) -> None:
+    cards = await _pending_cards(harness)
+    assert sorted(_card_sites(cards)) == sorted([SHIELD_SITE, *alongside])
+    [shield] = [card for card in cards if card.kind is InterpretationKind.PIPELINE_DECISION]
+    accepted = await _decide(harness, shield.id)
+    assert accepted.status_code == 200, accepted.text
+    assert sorted(_card_sites(await _pending_cards(harness))) == sorted(alongside)
 
 
 async def _gate_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, *, decided: bool) -> _Harness:

@@ -1,5 +1,5 @@
 # Mutation Testing Workflow
-# Runs weekly as advisory quality telemetry - mutation testing is slow so not run on every PR
+# Started by hand as advisory quality telemetry - mutation testing is slow so not run on every PR
 #
 # Mutation testing introduces artificial bugs (mutants) into the code and checks if tests catch them.
 # A high mutation score means tests actually verify behavior, not just execute code.
@@ -10,9 +10,6 @@
 name: Mutation Testing
 
 on:
-  schedule:
-    # Weekly on Sunday at 2 AM UTC
-    - cron: '0 2 * * 0'
   workflow_dispatch:
     # Allow manual triggering for ad-hoc runs
     inputs:

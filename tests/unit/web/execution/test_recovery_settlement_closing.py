@@ -8,6 +8,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
@@ -32,7 +33,7 @@ from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.coordination.repository import _RepositoryRunMutations
 from elspeth.web.coordination.run_recovery_authority import _recoverable_run_predicate
 from elspeth.web.execution import recovery as recovery_module
-from elspeth.web.execution.envelope import EnvelopeRecoveryReason, ExecutionEnvelopeRefused, RunExecutionInput
+from elspeth.web.execution.envelope import EnvelopeRecoveryReason, ExecutionEnvelopeRefused, PinnedSecretResolver, RunExecutionInput
 from elspeth.web.execution.recovery import (
     _INTERRUPTION_LOOKUP_LEADERSHIPS,
     RecoveryObservation,
@@ -64,6 +65,7 @@ from tests.fixtures.run_payload_admission import WEB_POLICY, promoted
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.recovery_doubles import execution_service_double
+from tests.helpers.secret_audit import scoped_secret_service_without_secrets
 from tests.helpers.session_fences import seed_live_operation_context
 from tests.helpers.start_permits import store_issued_permit
 from tests.unit.web.blobs.test_service import _seed_active_run
@@ -1867,6 +1869,64 @@ async def test_engine_refusal_cancel_arm_finalizes_only_a_running_run(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("number", [17, 1e17, None], ids=["ordinary", "integral-double", "damaged"])
+async def test_prepared_cancel_checks_the_original_settings_hash(
+    world_factory, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, number: float | None
+) -> None:
+    from elspeth.contracts.hashing import canonical_json, stable_hash
+    from elspeth.contracts.run_start import RunStartPermitBinding
+    from elspeth.core.landscape.schema import runs_table as headers
+    from elspeth.core.payload_ledger.permit import stage_for_permit
+    from elspeth.web.config import WebSettings
+    from elspeth.web.coordination.contracts import StartPermitState
+    from elspeth.web.execution import service as service_module
+    from elspeth.web.sessions.protocol import RunStartPermitRecord
+    from tests.fixtures.landscape import make_factory
+
+    world = await world_factory(status="running", finalize_fails=False)
+    world.set_row(cancel_requested_at=datetime.now(UTC), cancellation_source="user", saga_state="cancel_pending")
+    run_id = str(world.run_id)
+    binding = RunStartPermitBinding(run_id, "permit-1", 1, "f" * 64)
+    root = tmp_path / "payloads"
+    with LandscapeDB.from_url(world.landscape_url, create_tables=True) as db:
+        owner = promoted(stage_for_permit(db, root=root, permit=binding, policy=WEB_POLICY), permit=binding)
+        make_factory(db).run_coordination.release_seat(token=owner)
+        config = {"number": number}
+        with db.engine.begin() as conn:
+            conn.execute(
+                update(headers)
+                .where(headers.c.run_id == run_id)
+                .values(settings_json=canonical_json(config) if number is not None else "{", config_hash=stable_hash(config))
+            )
+
+    execution = execution_service_double()
+    execution._settings = Mock(spec=WebSettings)
+    execution._settings.get_payload_store_path.return_value = root
+    execution._session_service = Mock(spec=SessionServiceImpl)
+    execution._session_service.get_run_execution_input.return_value = Mock(spec=RunExecutionInput)
+    execution._session_service.observe_run_start_permit_for_cleanup.return_value = RunStartPermitRecord(
+        run_id, StartPermitState.START_PERMITTED, binding.permit_id, binding.permit_epoch, binding.subject_hash, datetime.now(UTC), None
+    )
+    envelope = SimpleNamespace(
+        user_id="user-1",
+        auth_provider_type="local",
+        openrouter_catalog_sha256="0" * 64,
+        openrouter_catalog_source="bundled",
+        web_plugin_policy_evidence=None,
+    )
+    monkeypatch.setattr(service_module, "read_cancelled_execution_envelope", lambda _: envelope)
+    monkeypatch.setattr(service_module, "_web_payload_policy", lambda _: WEB_POLICY)
+    monkeypatch.setattr(service_module, "open_landscape_db", lambda _: LandscapeDB.from_url(world.landscape_url, create_tables=False))
+    with pytest.raises(ValueError) if number is None else nullcontext():
+        await ExecutionServiceImpl._materialize_durable_cancellation(
+            execution, await world.sessions.get_run(world.run_id), world.lease, effects_may_have_begun=False
+        )
+    with LandscapeDB.from_url(world.landscape_url, create_tables=False) as db:
+        run = make_factory(db).run_lifecycle.get_run(run_id)
+        assert run is not None and run.status is (RunStatus.RUNNING if number is None else RunStatus.INTERRUPTED)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("owner_outcome", [None, RunStatus.FAILED], ids=["still-running", "owner-failed"])
 async def test_pre_start_cancel_fails_closed_on_an_executing_admission(
     world_factory, monkeypatch: pytest.MonkeyPatch, owner_outcome: RunStatus | None, tmp_path: Path
@@ -2120,6 +2180,7 @@ def _resume_worker(world: _World, execution_fixture: ExecutionTestCustody, tmp_p
             broadcaster=Mock(spec=ProgressBroadcaster),
             settings=settings,
             session_service=world.sessions,
+            secret_service=scoped_secret_service_without_secrets(world.engine),
             yaml_generator=_YamlGeneratorStub(),
             telemetry=build_sessions_telemetry(),
             execution_lease_release_registry=execution_fixture.registry(asyncio.get_running_loop()),
@@ -2128,10 +2189,20 @@ def _resume_worker(world: _World, execution_fixture: ExecutionTestCustody, tmp_p
     )
 
 
+def _worker_envelope() -> SimpleNamespace:
+    """These workers load YAML for the test owner and have no pinned secrets."""
+    return SimpleNamespace(
+        settings=None,
+        secret_resolver=PinnedSecretResolver("alice", ()),
+        openrouter_catalog_sha256="0" * 64,
+        openrouter_catalog_source="bundled",
+        web_plugin_policy_evidence=None,
+    )
+
+
 async def _run_refused_resume(execution: ExecutionServiceImpl, world: _World, refusal: BaseException) -> object:
     """Drive the real worker's resume; ``refusal`` is raised at its first Landscape read (the admission observe)."""
     import threading
-    from types import SimpleNamespace
     from unittest.mock import patch
 
     from tests.unit.web.execution.test_service import _TEST_PIPELINE_YAML
@@ -2146,7 +2217,7 @@ async def _run_refused_resume(execution: ExecutionServiceImpl, world: _World, re
                 **_worker_args(world.lease),
                 durable_admission=True,
                 resume_existing=True,
-                restored_envelope=SimpleNamespace(settings=None),
+                restored_envelope=_worker_envelope(),
             )
     observe.assert_called_once()
     return result
@@ -2206,7 +2277,6 @@ async def test_resume_worker_losing_membership_leaves_the_owner_to_settle(
 ) -> None:
     """A departed worker cannot close outputs or replace a peer's decision."""
     import threading
-    from types import SimpleNamespace
     from unittest.mock import patch
 
     from elspeth.contracts.errors import RunWorkerEvictedError
@@ -2243,7 +2313,7 @@ async def test_resume_worker_losing_membership_leaves_the_owner_to_settle(
                 **_worker_args(world.lease),
                 durable_admission=True,
                 resume_existing=True,
-                restored_envelope=SimpleNamespace(settings=None, openrouter_catalog_sha256="0" * 64, openrouter_catalog_source="bundled"),
+                restored_envelope=_worker_envelope(),
             )
     resume.assert_called_once()
     assert result is None
@@ -2270,7 +2340,6 @@ async def test_fresh_web_run_defers_only_its_own_membership_loss(
 ) -> None:
     """Run through the orchestrator, losing the current seat at the first source."""
     import threading
-    from types import SimpleNamespace
     from unittest.mock import patch
 
     from elspeth.contracts.errors import RunMembershipLostError
@@ -2312,12 +2381,7 @@ async def test_fresh_web_run_defers_only_its_own_membership_loss(
                 threading.Event(),
                 **_worker_args(world.lease),
                 durable_admission=True,
-                restored_envelope=SimpleNamespace(
-                    settings=None,
-                    openrouter_catalog_sha256="0" * 64,
-                    openrouter_catalog_source="bundled",
-                    web_plugin_policy_evidence=None,
-                ),
+                restored_envelope=_worker_envelope(),
             )
             if case == "foreign":
                 with pytest.raises(RunMembershipLostError, match="another-run"):
@@ -2340,25 +2404,24 @@ async def test_fresh_web_run_defers_only_its_own_membership_loss(
 
 
 @pytest.mark.asyncio
-async def test_resume_worker_settles_unversioned_checkpoint_as_implementation_drift(
+async def test_resume_worker_settles_changed_engine_version_as_implementation_drift(
     world_factory, execution_fixture: ExecutionTestCustody, tmp_path: Path
 ) -> None:
     """A leaderless run with a complete source reaches engine admission and settles through the worker."""
     import threading
-    from types import SimpleNamespace
     from unittest.mock import patch
 
     from elspeth.core.checkpoint import RecoveryManager
     from elspeth.core.landscape.database import LandscapeDB
     from elspeth.web.coordination.contracts import RecoveryRequiredReason
-    from tests.helpers.checkpoint import remove_recorded_engine_version
+    from tests.helpers.checkpoint import change_recorded_engine_version
 
     world = await _admitted_world(world_factory)
     execution = _resume_worker(world, execution_fixture, tmp_path)
     pipeline_yaml, _owner = _leaderless_checkpoint(world, execution, tmp_path)
     run_id = str(world.run_id)
     with LandscapeDB.from_url(world.landscape_url, create_tables=False) as db:
-        remove_recorded_engine_version(db, run_id)
+        change_recorded_engine_version(db, run_id)
 
     with patch.object(RecoveryManager, "get_resume_point", autospec=True, side_effect=RecoveryManager.get_resume_point) as get_point:
         async with asyncio.timeout(_WORKER_TEST_DEADLINE_SECONDS):
@@ -2370,7 +2433,7 @@ async def test_resume_worker_settles_unversioned_checkpoint_as_implementation_dr
                 **_worker_args(world.lease),
                 durable_admission=True,
                 resume_existing=True,
-                restored_envelope=SimpleNamespace(settings=None, openrouter_catalog_sha256="0" * 64, openrouter_catalog_source="bundled"),
+                restored_envelope=_worker_envelope(),
             )
     assert result is None
     get_point.assert_called_once()
@@ -2387,7 +2450,6 @@ async def test_a_run_whose_saved_progress_is_gone_ends_with_its_message(
 ) -> None:
     """The real worker finds no checkpoint, and the run ends instead of staying recovery-required."""
     import threading
-    from types import SimpleNamespace
 
     from elspeth.core.landscape.database import LandscapeDB
     from elspeth.core.landscape.schema import checkpoints_table
@@ -2408,7 +2470,7 @@ async def test_a_run_whose_saved_progress_is_gone_ends_with_its_message(
             **_worker_args(world.lease),
             durable_admission=True,
             resume_existing=True,
-            restored_envelope=SimpleNamespace(settings=None, openrouter_catalog_sha256="0" * 64, openrouter_catalog_source="bundled"),
+            restored_envelope=_worker_envelope(),
         )
 
     assert result is None
@@ -2444,7 +2506,7 @@ async def test_engine_release_refusal_marks_recovery_required_when_settlement_de
         factory.run_lifecycle.begin_run({}, CANONICAL_VERSION, run_id=run_id)
         factory.run_coordination.release_seat(token=leader_token_for(db, run_id))
         manifest = canonical_json_loads(factory.run_lifecycle.get_runtime_val_manifest(run_id))
-        manifest.pop("engine_version", None)
+        manifest["engine_version"] = "0.0.1"
         with db.engine.begin() as conn:
             conn.execute(
                 update(landscape_runs).where(landscape_runs.c.run_id == run_id).values(runtime_val_manifest_json=canonical_json(manifest))
@@ -2538,7 +2600,6 @@ async def test_each_worker_refusal_arm_takes_the_refusal_decision(
         (ResumeRefusalCause.RATE_LIMIT_POLICY_CHANGED, RATE_LIMITS_CHANGED),
         (ResumeRefusalCause.CHECKPOINT_FORMAT_MISSING, PROGRESS_UNUSABLE),
         (ResumeRefusalCause.GROUP_UNSATISFIABLE, PROGRESS_UNUSABLE),
-        (ResumeRefusalCause.UNCERTAIN_REMOTE_EFFECT, None),
     ],
 )
 async def test_an_engine_refusal_ends_the_run_or_holds_it_for_its_user(

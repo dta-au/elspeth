@@ -30,7 +30,6 @@ jobs:
       PROOF_TIMEOUT_SECONDS: ${{ matrix.execution-timeout-seconds }}
     strategy:
       fail-fast: false
-      max-parallel: 3
       matrix:
         # Provisional per-case historical budgets, not isolated optimized timings.
         # Final budgets and runtime qualification remain coordinator-owned.

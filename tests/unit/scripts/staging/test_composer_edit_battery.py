@@ -791,6 +791,21 @@ def test_a_turn_that_did_not_complete_fails(tmp_path: Path) -> None:
     assert saved(run)["results"][0]["findings"][0].startswith("turn_not_completed:failed")
 
 
+def test_unfinished_rename_fails_its_edit_and_leaves_the_next_edit_on_the_same_base(tmp_path: Path) -> None:
+    composer = FakeComposer()
+    composer.status = {1: "failed"}
+    run, _, _ = make(tmp_path, composer, keep_going=True)
+    summary = run.run()
+    checkpoint = saved(run)
+    failed, following, *_ = checkpoint["results"]
+    assert failed["passed"] is False
+    assert failed["findings"][0].startswith("turn_not_completed:failed")
+    assert failed["state_id_after"] == following["base_state_id"] == checkpoint["baseline"]["id"]
+    assert checkpoint["last_state"]["metadata"]["name"] == checkpoint["baseline"]["metadata"]["name"]
+    assert following["passed"] is True
+    assert summary["first_failure"] == 1
+
+
 @pytest.mark.parametrize(
     ("error_type", "suffix"),
     [("database_unavailable", ":database_unavailable"), (None, ""), ("unlisted_word", ""), ("private refusal text", "")],

@@ -9,8 +9,9 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, TypeGuard
 
+from elspeth.contracts.composer_provider_request import ProviderMessage
 from elspeth.contracts.composer_result_origin import ToolResultOrigin
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_freeze
@@ -122,11 +123,18 @@ class _ToolTransportBinding:
     content_parts: tuple[PromptGuardContentPart, ...] | None = field(repr=False)
 
 
+def _equals_lowered_message(message: object, lowered: object) -> TypeGuard[ProviderMessage]:
+    """Whether ``message`` equals the row its producer lowered, which is a provider message."""
+    equal: bool = deep_freeze(message) == lowered
+    return equal
+
+
 @dataclass(frozen=True, slots=True)
 class DetachedPromptGuardEvidence:
     """Immutable inspection evidence bound to the exact projected message values."""
 
     trusted_message_indexes: frozenset[int]
+    credential_scan_message_indexes: frozenset[int]
     content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] = field(repr=False)
     tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] = field(repr=False)
     thinking_parts: tuple[PromptGuardThinkingParts | None, ...] = field(repr=False)
@@ -137,8 +145,15 @@ class DetachedPromptGuardEvidence:
         # A caller may retain aliases to the detached SDK containers. Capture
         # the complete subject of trust before any of those containers escape.
         object.__setattr__(self, "_bound_messages", deep_freeze(self._bound_messages))
+        bound = self._bound_messages
+        if any(type(row) is not MappingProxyType for row in bound):
+            raise AuditIntegrityError("Prompt guard evidence requires a message object for every bound row")
+        if type(self.credential_scan_message_indexes) is not frozenset or any(
+            type(index) is not int or index < 0 or index >= len(bound) for index in self.credential_scan_message_indexes
+        ):
+            raise AuditIntegrityError("Credential-scan evidence lacks exact message positions")
 
-    def for_transport(self, messages: Sequence[dict[str, object]]) -> list[dict[str, object]]:
+    def for_transport(self, messages: Sequence[Mapping[str, object]]) -> list[ProviderMessage]:
         """Check the prepared wire against producer evidence without serializing it.
 
         The intermediate wire copy can acquire cache markers or pass through
@@ -167,16 +182,18 @@ class DetachedPromptGuardEvidence:
         validate_prompt_guard_content_parts(messages, self.content_parts)
         validate_prompt_guard_tool_argument_parts(messages, self.tool_argument_parts)
         validate_prompt_guard_thinking_parts(messages, self.thinking_parts)
+        transport: list[ProviderMessage] = []
         for message, original in zip(messages, self._bound_messages, strict=True):
             if type(message) is not dict:
                 raise AuditIntegrityError("Expected an exact wire message before physical dispatch")
+            expected = original
             if "cache_control" not in original and "cache_control" in message and message["cache_control"] == {"type": "ephemeral"}:
                 # A cache breakpoint may be added between inspection and send.
-                message = message.copy()
-                del message["cache_control"]
-            if deep_freeze(message) != original:
+                expected = {**original, "cache_control": message["cache_control"]}
+            if not _equals_lowered_message(message, expected):
                 raise AuditIntegrityError("Message changed before physical dispatch")
-        return list(messages)
+            transport.append(message)
+        return transport
 
 
 def validate_prompt_guard_content_parts(

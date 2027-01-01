@@ -40,6 +40,7 @@ from tests.helpers.composer_pg_http import pg_http_settings
 from tests.helpers.progress_wait import wait_while_progressing
 from tests.helpers.run_progress import landscape_work_counts
 from tests.helpers.session_fences import seed_live_operation_context
+from tests.helpers.web_sources import upload_source
 from tests.testcontainer.web.test_external_deployment_postgres import _DatabasePair, _identifier
 from tests.unit.web.blobs.test_service import _seed_active_run
 from tests.unit.web.blobs.test_service_fencing import _insert_session
@@ -176,17 +177,21 @@ async def _seed(app, data_dir: Path, *, sealed: bool) -> str:
     principal = await provider.authenticate(token)
     sessions = app.state.session_service
     session = await sessions.create_session(principal.user_id, "settlement run", "local")
-    source = data_dir / "blobs" / str(session.id) / "input.csv"
+    rows = "value\n" + "".join(f"row-{n}\n" for n in range(_ROWS))
+    source = await upload_source(app.state.session_engine, data_dir, session.id, rows.encode())
     output = data_dir / "outputs" / str(session.id) / "output.csv"
-    source.parent.mkdir(parents=True)
     output.parent.mkdir(parents=True)
-    source.write_text("value\n" + "".join(f"row-{n}\n" for n in range(_ROWS)))
     schema = {"mode": "fixed", "fields": ["value: str"]}
     state = CompositionState(
         source=SourceSpec(
             plugin="csv",
             on_success="primary",
-            options={"path": str(source), "schema": schema, **({"snapshot_for_resume": True} if sealed else {})},
+            options={
+                "path": source.storage_path,
+                "blob_ref": str(source.id),
+                "schema": schema,
+                **({"snapshot_for_resume": True} if sealed else {}),
+            },
             on_validation_failure="discard",
         ),
         nodes=(),

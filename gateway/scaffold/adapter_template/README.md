@@ -18,7 +18,10 @@ own test suite.
 3. Rename `tests/test_adapter.py.template` to `tests/test_adapter.py` (the
    `.template` suffix exists only so this skeleton is inert inside the
    gateway's own pytest run — see the module docstring in that file).
-4. Pin a real `elspeth-llm-gateway` version in `pyproject.toml`.
+4. In your adapter's virtual environment, install the gateway from the
+   checkout you build against with `uv pip install /path/to/checkout/gateway`.
+   Pin the version from `gateway/pyproject.toml` in your `pyproject.toml`.
+   The release supplies a container image.
 5. Work through the modules in this order, replacing every
    `# TRANSLATION POINT` and every `NotImplementedError`:
    - `descriptor.py` — your adapter's name, version, and declared

@@ -86,7 +86,9 @@ def _row_counts(app: Any) -> dict[str, int]:
     from elspeth.web.sessions.models import metadata as sessions_metadata
 
     with app.state.session_engine.connect() as conn:
-        return {table.name: conn.execute(select(func.count()).select_from(table)).scalar_one() for table in sessions_metadata.sorted_tables}
+        return {
+            table.name: conn.execute(select(func.count()).select_from(table)).scalar_one() for table in sessions_metadata.tables.values()
+        }
 
 
 def _output_files(work_dir: Path) -> list[str]:
@@ -136,6 +138,7 @@ async def _drive(work_dir: Path, edit: StateEdit | None) -> tuple[int, Any, dict
             csv_path = conn.execute(select(blobs_table.c.storage_path).where(blobs_table.c.id == uploaded_csv.json()["id"])).scalar_one()
 
         state = _base_state(csv_path=csv_path, session_id=session_id)
+        state["sources"]["source"]["options"]["blob_ref"] = uploaded_csv.json()["id"]
         if edit is not None:
             edit(state, marker, session_id)
         await _save_composition_state_with_compose_authority(
@@ -230,7 +233,7 @@ async def test_a_file_reference_at_a_local_path_option_is_refused_at_run_admissi
 
     assert status == 422, body
     assert body["detail"]["error_type"] == "pipeline_validation_failure"
-    assert body["detail"]["kind"] == "pipeline_validation_failure"
+    assert "kind" not in body["detail"]
     [error] = body["detail"]["errors"]
     assert (error["component_type"], error["component_id"], error["error_code"]) == (component_type, component_id, None)
     assert option in error["message"]

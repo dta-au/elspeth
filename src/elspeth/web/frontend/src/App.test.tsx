@@ -245,6 +245,7 @@ vi.mock("./hooks/useAuth", () => ({
 // default resolved value (backend up, composer available) so the no-banner
 // state is the default.  Individual tests override with vi.spyOn.
 
+vi.mock("@/api/interpretationHistory", () => import("@/test/interpretationHistoryDouble"));
 vi.mock("./api/client", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/api/client")>(),
   submitComposerOperation: vi.fn(), fetchComposerOperation: vi.fn(),
@@ -383,11 +384,11 @@ describe("App banner roles", () => {
   });
 
   it.each([
-    { name: "earlier-release refusal", code: "session_conversation_earlier_release", blocked: true },
+    { name: "inconsistent session refusal", code: "session_conversation_inconsistent", blocked: true },
     { name: "another conflict with identical prose", code: "other_conflict", blocked: false },
   ])("shows the right session load notice for $name", async ({ code, blocked }) => {
     const sessionId = "20000000-0000-4000-8000-000000000001";
-    const message = "This session was recorded by an earlier release. Start a new session to continue in this release.";
+    const message = "This session contains inconsistent records. Start a new session to continue.";
     vi.mocked(api.fetchMessages).mockImplementationOnce(() => api.parseResponse(new Response(
       JSON.stringify({ detail: { code, message } }),
       { status: 409 },
@@ -429,9 +430,9 @@ describe("App banner roles", () => {
     }
   });
 
-  it("offers the earlier-release actions when an accepted send fails in an already open session", async () => {
+  it("offers the inconsistent actions when an accepted send fails in an already open session", async () => {
     const sessionId = "20000000-0000-4000-8000-000000000001";
-    const message = "This session was recorded by an earlier release. Start a new session to continue in this release.";
+    const message = "This session contains inconsistent records. Start a new session to continue.";
     authenticateComposerCustody({ principalId: "test-001", authProvider: "local" });
     onTestFinished(purgeComposerCustody);
     vi.mocked(api.submitComposerOperation).mockImplementationOnce(async (descriptor) => ({
@@ -442,8 +443,8 @@ describe("App banner roles", () => {
       operation_id: operationId, kind: "compose_message", status: "failed", cancel_requested: false,
       poll_after_ms: 1000, deadline_at: new Date().toISOString(), deadline_remaining_ms: 0, result: null,
       error: {
-        http_status: 409, failure_code: "http_error", error_type: "session_conversation_earlier_release", diagnostic_id: null,
-        body: { detail: { code: "session_conversation_earlier_release", message, request_id: "request-reference" } },
+        http_status: 409, failure_code: "http_error", error_type: "session_conversation_inconsistent", diagnostic_id: null,
+        body: { detail: { code: "session_conversation_inconsistent", message, request_id: "request-reference" } },
       },
     }));
     vi.mocked(api.fetchMessages).mockResolvedValueOnce([]);
@@ -462,7 +463,7 @@ describe("App banner roles", () => {
     expect(within(screen.getByTestId("chat-panel-stub")).queryByRole("alert")).toBeNull();
     expect(useSessionStore.getState().messages).toEqual([
       expect.objectContaining({
-        content: "compose", local_status: "failed", local_failure_code: "session_conversation_earlier_release",
+        content: "compose", local_status: "failed", local_failure_code: "session_conversation_inconsistent",
       }),
     ]);
   });
@@ -1424,16 +1425,18 @@ describe("App composer recovery panel", () => {
     await userEvent.click(screen.getByRole("button", { name: "Send compose" }));
 
     expect(
-      await screen.findByRole("dialog", { name: "Recover partial composer draft" }),
+      await screen.findByRole("dialog", { name: "Restore version 2" }),
     ).toBeInTheDocument();
   });
 
-  it("applies and discards recovery locally without compose retries", async () => {
+  it("restores an unfinished version through the server and discards a later recovery without compose retries", async () => {
     const user = userEvent.setup();
     const recovered = makeState(3);
     const original = makeState(1);
     vi.mocked(api.fetchMessages).mockResolvedValue([]);
-    vi.mocked(api.fetchCompositionState).mockResolvedValue(recovered);
+    const restored = makeState(4);
+    vi.mocked(api.fetchCompositionState).mockResolvedValue(original);
+    vi.spyOn(api, "revertToVersion").mockResolvedValue(restored);
     vi.mocked(api.fetchCompositionProposals).mockResolvedValue([]);
     vi.spyOn(api, "sendMessage").mockRejectedValue({
       status: 500,
@@ -1454,19 +1457,22 @@ describe("App composer recovery panel", () => {
 
     render(<App />);
     await user.click(screen.getByRole("button", { name: "Send compose" }));
-    await screen.findByRole("dialog", { name: "Recover partial composer draft" });
-    await user.click(screen.getByRole("button", { name: "Apply partial draft" }));
+    await screen.findByRole("dialog", { name: "Restore version 3" });
+    expect(useSessionStore.getState().compositionState).toEqual(original);
+    await user.click(screen.getByRole("button", { name: "Restore version 3" }));
 
-    expect(useSessionStore.getState().compositionState).toEqual(recovered);
+    expect(api.revertToVersion).toHaveBeenCalledExactlyOnceWith(original.session_id, recovered.id, expect.any(String), original.id);
+    await waitFor(() => expect(useSessionStore.getState().compositionState).toEqual(restored));
     expect(api.sendMessage).toHaveBeenCalledTimes(1);
     expect(api.recompose).not.toHaveBeenCalled();
     expect(api.fetchMessages).toHaveBeenCalled();
 
+    vi.mocked(api.fetchCompositionState).mockResolvedValue(restored);
     vi.mocked(api.sendMessage).mockRejectedValueOnce({
       status: 500,
       detail: "compose failed again",
       error_type: "composer_plugin_crash",
-      partial_state: makeState(4),
+      partial_state: makeState(5),
       failed_turn: {
         ...recoveryProducerFixtures.recovery[1],
         tool_calls_attempted: 1,
@@ -1475,10 +1481,11 @@ describe("App composer recovery panel", () => {
       },
     });
     await user.click(screen.getByRole("button", { name: "Send compose" }));
-    await screen.findByRole("dialog", { name: "Recover partial composer draft" });
+    await screen.findByRole("dialog", { name: "Restore version 5" });
     await user.click(screen.getByRole("button", { name: "Discard recovery" }));
 
-    expect(useSessionStore.getState().compositionState).toEqual(makeState(4));
+    expect(useSessionStore.getState().compositionState).toEqual(restored);
+    expect(api.revertToVersion).toHaveBeenCalledTimes(1);
     expect(api.sendMessage).toHaveBeenCalledTimes(2);
     expect(api.recompose).not.toHaveBeenCalled();
     expect(api.fetchMessages).toHaveBeenCalled();

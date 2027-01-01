@@ -92,7 +92,7 @@ def test_compose_checkpoint_returns_committed_exact_row_witness_and_distinct_no_
     )
     assert empty.checkpoint_disposition == "empty"
     assert empty.checkpoint is None
-    data = CompositionStateData(sources={}, nodes=[], edges=[], outputs=[], metadata_={"name": "Witness", "description": None})
+    data = CompositionStateData(sources={}, nodes=[], edges=[], outputs=[], metadata_={"name": "Witness", "description": ""})
     outcome = service.persist_compose_turn(
         session_id=session_id,
         assistant_content="Two revisions",
@@ -644,7 +644,15 @@ def test_insert_chat_message_allows_empty_assistant_with_tool_calls(service):
                 role="assistant",
                 content="",
                 raw_content="",
-                tool_calls=[{"id": "tc_1", "type": "function", "function": {"name": "set_source", "arguments": "{}"}}],
+                tool_calls=[
+                    {
+                        "id": "tc_1",
+                        "type": "function",
+                        "function": {"name": "set_source", "arguments": "{}"},
+                        "strict_sent": None,
+                        "wire_conformant": None,
+                    }
+                ],
                 sequence_no=1,
                 writer_principal="compose_loop",
                 composition_state_id=None,
@@ -1379,7 +1387,7 @@ def test_persist_compose_turn_happy_path(service):
                 # held session write lock; the assertion below pins the
                 # allocated value to 1 (first state in this session).
                 composition_state_payload=StatePayload(
-                    data=CompositionStateData(),
+                    data=CompositionStateData(metadata_={"name": "Draft", "description": ""}),
                     derived_from_state_id=None,
                 ),
             ),
@@ -1441,7 +1449,7 @@ def test_persist_compose_turn_rederives_predecessor_lineage(service):
             tool_call_id=tool_call_id,
             content='{"ok": true}',
             composition_state_payload=StatePayload(
-                data=CompositionStateData(),
+                data=CompositionStateData(metadata_={"name": "Draft", "description": ""}),
                 derived_from_state_id=None,
             ),
         )
@@ -2332,7 +2340,7 @@ def test_persist_compose_turn_state_versions_do_not_collide(service):
                 "tc_v1",
                 "{}",
                 StatePayload(
-                    data=CompositionStateData(),
+                    data=CompositionStateData(metadata_={"name": "Draft", "description": ""}),
                     derived_from_state_id=None,
                 ),
             ),
@@ -2362,7 +2370,7 @@ def test_persist_compose_turn_state_versions_do_not_collide(service):
                 "tc_v2",
                 "{}",
                 StatePayload(
-                    data=CompositionStateData(),
+                    data=CompositionStateData(metadata_={"name": "Draft", "description": ""}),
                     derived_from_state_id=None,
                 ),
             ),

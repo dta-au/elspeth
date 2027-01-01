@@ -1,6 +1,8 @@
 import { type JSX, useDeferredValue, useEffect, useId, useMemo, useRef, useState } from "react";
 import { parseDocument } from "yaml";
 import * as api from "@/api/client";
+import { canRetryUpload, uploadRefusalMessage } from "@/stores/blobStore";
+import { UPLOAD_READERS_NOTE } from "@/utils/bytes";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { Button, Input } from "@/components/ui";
 import { useFocusTrap } from "@/hooks/useFocusTrap";
@@ -572,7 +574,7 @@ function ImportYamlSourceBindings({
   isLoading: boolean;
   loadError: string | null;
   uploadPending: Record<string, boolean>;
-  uploadErrors: Record<string, string>;
+  uploadErrors: Record<string, React.ReactNode>;
   onSelectBlob: (candidate: ImportMissingSource, blobId: string) => void;
   onUploadFile: (
     candidate: ImportMissingSource,
@@ -589,6 +591,7 @@ function ImportYamlSourceBindings({
       <div className="import-yaml-source-bindings-heading">
         Source file bindings
       </div>
+      <p className="field-hint">{UPLOAD_READERS_NOTE}</p>
       {isLoading && (
         <p className="field-hint" role="status">
           Loading uploaded files...
@@ -692,7 +695,7 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
   const [blobsLoadError, setBlobsLoadError] = useState<string | null>(null);
   const [sourceBlobBindings, setSourceBlobBindings] = useState<Record<string, string>>({});
   const [sourceUploadPending, setSourceUploadPending] = useState<Record<string, boolean>>({});
-  const [sourceUploadErrors, setSourceUploadErrors] = useState<Record<string, string>>({});
+  const [sourceUploadErrors, setSourceUploadErrors] = useState<Record<string, React.ReactNode>>({});
 
   const [sourceRowFiles, setSourceRowFiles] = useState<Record<string, string[]>>({});
   const [outputNames, setOutputNames] = useState<Record<string, string>>({});
@@ -700,7 +703,7 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
   const [promptAnswers, setPromptAnswers] = useState<Record<string, string>>({});
   const [addedPromptFileIds, setAddedPromptFileIds] = useState<ReadonlySet<string>>(new Set());
   const [promptUploadStatus, setPromptUploadStatus] = useState<string | null>(null);
-  const [promptUploadError, setPromptUploadError] = useState<string | null>(null);
+  const [promptUploadError, setPromptUploadError] = useState<React.ReactNode>(null);
 
   const dialogRef = useRef<HTMLDivElement>(null);
   const errorRef = useRef<HTMLDivElement>(null);
@@ -880,8 +883,8 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
   async function handleSourceFileUpload(
     candidate: ImportMissingSource,
     event: React.ChangeEvent<HTMLInputElement>,
+    files = Array.from(event.target.files ?? []), rowFiles: string[] = [],
   ): Promise<void> {
-    const files = Array.from(event.target.files ?? []);
     event.target.value = "";
     if (files.length === 0 || !activeSessionId) return;
     const candidateKey = sourceBlobBindingKey(candidate);
@@ -893,8 +896,7 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
       return next;
     });
     try {
-      const rowFiles: string[] = [];
-      for (const file of files) {
+      for (const file of files.slice(rowFiles.length)) {
         const blob = await api.uploadBlob(activeSessionId, file);
         setAvailableBlobs((current) => [
           blob,
@@ -906,8 +908,7 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
       // A second choice replaces the first, as a file field does.
       if (candidate.takes === "files") setSourceRowFiles((current) => ({ ...current, [candidateKey]: rowFiles }));
     } catch (err) {
-      const message =
-        err instanceof Error ? err.message : "Could not upload source file.";
+      const message = <>{uploadRefusalMessage(err)} {canRetryUpload(err) && <Button onClick={() => void handleSourceFileUpload(candidate, event, files, rowFiles)}>Retry</Button>}</>;
       setSourceUploadErrors((current) => ({ ...current, [candidateKey]: message }));
     } finally {
       setSourceUploadPending((current) => {
@@ -918,12 +919,11 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
     }
   }
 
-  async function handlePromptFilesAdded(event: React.ChangeEvent<HTMLInputElement>): Promise<void> {
-    const files = Array.from(event.target.files ?? []);
+  async function handlePromptFilesAdded(event: React.ChangeEvent<HTMLInputElement>, files = Array.from(event.target.files ?? [])) {
     event.target.value = "";
     if (files.length === 0 || !activeSessionId) return;
     setPromptUploadError(null);
-    const failed: string[] = [];
+    const failed: {file: File; message: string; error: unknown}[] = [];
     for (const [index, file] of files.entries()) {
       setPromptUploadStatus(`Uploading ${index + 1} of ${files.length}…`);
       try {
@@ -931,13 +931,14 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
         setAvailableBlobs((current) => [blob, ...current.filter((other) => other.id !== blob.id)]);
         setAddedPromptFileIds((current) => new Set([...current, blob.id]));
       } catch (err) {
-        const detail = (err as Partial<ApiError> | null)?.detail;
-        failed.push(typeof detail === "string" && detail !== "" ? `${file.name}: ${detail}` : file.name);
+        failed.push({file, error: err, message: `${file.name}: ${uploadRefusalMessage(err)}`});
       }
     }
     setPromptUploadStatus(null);
     if (failed.length > 0) {
-      setPromptUploadError(`${plural(failed.length, "file was", "files were")} not uploaded. ${failed.join("; ")}`);
+      const retry = failed.filter(f => canRetryUpload(f.error)).map(f => f.file);
+      setPromptUploadError(<>{`${plural(failed.length, "file was", "files were")} not uploaded. ${failed.map(f => f.message).join("; ")}`}
+        {retry.length > 0 && <Button onClick={() => void handlePromptFilesAdded(event, retry)}>Retry</Button>}</>);
     }
   }
 

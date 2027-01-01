@@ -37,6 +37,8 @@ _ERROR_REPO = "core/landscape/data_flow/errors.py:ErrorAuditRepository."
 # A second access in a reviewed function needs review too. Keep the multiplicity.
 _REVIEWED = {
     # Raw transport into models, SQL projections and write-side readback.
+    "core/landscape/execution/calls.py:CallAuditRepository._settle_call": ("outcome.error_json",),
+    "core/landscape/execution/calls.py:CallAuditRepository._settle_on": ("call.error_json",),
     _QUERY + "get_node_states_for_token": (_STATES,),
     _QUERY + "get_node_states_for_tokens": (_STATES,),
     _QUERY + "get_all_node_states_for_run": (_STATES,),
@@ -182,7 +184,7 @@ _REVIEWED = {
         "e.error_details_json",
         "read_transform_verdict(e.error_details_json)",
     ),
-    "mcp/analyzers/reports.py:get_error_analysis": (_TRANSFORM, "read_transform_verdict(r[0])"),
+    "mcp/analyzers/reports.py:get_error_analysis": ("deciding.c.error_details_json", "read_transform_verdict(r[0])"),
     "web/execution/failure_samples.py:load_top_failure_categories": (
         "deciding.c.error_details_json",
         "read_transform_verdict(error_details_json)",
@@ -202,6 +204,7 @@ _REVIEWED = {
         "row.error_json",
         "failed_state_row.error_json",
         "read_node_error(row.error_json)",
+        f"{_RECORDED}.decode_recorded_json(row.success_reason_json, success=True)",
     ),
     "web/execution/diagnostics.py:_node_state_error_correlating_exception": ("read_node_error(error_json)",),
     "tui/screens/explain_screen.py:ExplainScreen._add_execution_state": ("state.error_json", "state.error_json"),

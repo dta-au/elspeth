@@ -11,7 +11,7 @@ export PYTHONPATH="$PWD/src:$PWD/elspeth-lints/src:$PWD"
 
 ## Run the planner tripwires
 
-Use a provisioned Composer account, the deployed service's URL or local Unix socket, and its environment file for the model and budget settings recorded with the capture. Supply login credentials in a mode-600 `~/.elspeth-battery/credentials.json` file with `username` and `password` fields, or through `ELSPETH_EVAL_USER` and `ELSPETH_EVAL_PASS`. Choose a new round name for each measurement. Long-running planner calls need a transport that can wait for the origin's response.
+Use a provisioned Composer account, the deployed service's URL or local Unix socket, and its environment file for the model and budget settings recorded with the capture. Supply login credentials in a mode-600 `~/.elspeth-battery/credentials.json` file with `username` and `password` fields, or through `ELSPETH_EVAL_USER` and `ELSPETH_EVAL_PASS`. Choose a new round name for each measurement. The driver submits each prompt and polls its operation for up to about ten minutes. Live prompts go to the configured provider at the account’s expense. Use approved data and keep the captures private (`umask 077`).
 
 ```bash
 python evals/composer-battery/drive_battery.py --tripwire --round ROUND \

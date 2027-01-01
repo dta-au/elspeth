@@ -373,7 +373,7 @@ class TestExceptionRenderingProperties:
 
     def test_db_failure_log_scrubs_db_error_message(self, caplog: pytest.LogCaptureFixture) -> None:
         """Property: audit completion failure logs do not expose DB exception secrets."""
-        raw_secret = "sk-" + ("a" * 40)
+        raw_secret = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
         raw_db_error = f"database write failed api_key={raw_secret}"
         recorder = FakeRecorder(fail_on_complete=True, complete_error_message=raw_db_error)
         ctx = FakePluginContext()

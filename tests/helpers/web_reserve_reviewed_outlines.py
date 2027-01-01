@@ -245,6 +245,7 @@ OUTLINES = {
                 result = settle_composer_operation_on_connection(
                     conn, running, outcome=attempted_failure, authoritative_failure=True, settled_at=frozen_settled_at
                 )
+                self._publish_settled_turn(conn, running.session_operation_context, result, now)
             ...
             return result
         try:
@@ -264,7 +265,7 @@ OUTLINES = {
         except BaseException as exc:
             raise ComposerTerminalSQLCompletionUnknown(...) from exc
         """,
-        ("settle_composer_operation_on_connection", "self._write_audit_cohort_on_connection", "conn.execute"),
+        ("settle_composer_operation_on_connection", "self._publish_settled_turn", "self._write_audit_cohort_on_connection", "conn.execute"),
     ),
     "complete_composer_async_operation": (
         """
@@ -331,12 +332,17 @@ OUTLINES = {
                     raise _ComposerTerminalRetryStateChanged(...)
                 ...
                 result = settle_composer_operation_on_connection(conn, running, outcome=response, settled_at=frozen_created_at)
+                self._publish_settled_turn(conn, context, result, now)
             ...
             return result
-        return await self._run_composer_terminal_sql(running, _sync, can_retry=_can_retry, required_work=required_work)
+        settled = await self._run_composer_terminal_sql(running, _sync, can_retry=_can_retry, required_work=required_work)
+        if omitted_count and settled.status == "completed":
+            self._log.warning("composer_turn_proposals_unavailable", session_id=sid, count=omitted_count)
+        return settled
         """,
         (
             "settle_composer_operation_on_connection",
+            "self._publish_settled_turn",
             "self._write_audit_cohort_on_connection",
             "self._insert_chat_message",
             "self._run_composer_terminal_sql",
@@ -860,7 +866,10 @@ try:
     )
     started_handoff = True
     await self._run_started(services, running, lease)
-except SessionOperationRecordDamagedError as damage:
+except SessionOperationConflictError as conflict:
+    if conflict.run_detail is None and not isinstance(conflict, SessionOperationRecordDamagedError):
+        await _owned(run_sync_in_worker(self._authority.release_claim, claim))
+        return None
     if running is not None:
         raise
     await _owned(
@@ -868,11 +877,10 @@ except SessionOperationRecordDamagedError as damage:
             self._authority.settle_unstarted,
             claim,
             ...,
-            failure=project_composer_operation_error(damage, request_id=record.request_id),
+            failure=project_composer_operation_error(conflict, request_id=record.request_id),
+            authoritative_failure=conflict.run_detail is not None,
         )
     )
-except SessionOperationConflictError:
-    await _owned(run_sync_in_worker(self._authority.release_claim, claim))
 except ComposerOperationPreconditionRefused as exc:
     await _owned(run_sync_in_worker(self._authority.settle_unstarted, claim, ..., failure=exc.error))
 except ComposerOperationCancelledBeforeStart:
@@ -1017,7 +1025,7 @@ async with ...:
                 run_sync_in_worker(
                     execute_tool,
                     proposal.tool_name,
-                    arguments,
+                    ReceivedToolArguments(arguments),
                     current_state,
                     policy_catalog,
                     ...,
@@ -1197,6 +1205,7 @@ rejection_binding.validate_context(session_operation_context)
 cancellation_state = _DeferredCancellationState()
 if draft_hash != authority.proposal.draft_hash:
     raise HTTPException(status_code=409, detail=...)
+checked_proposal_display(proposal)
 if proposal.status == "committed":
     ...
     replay_cancellation = cancellation_state

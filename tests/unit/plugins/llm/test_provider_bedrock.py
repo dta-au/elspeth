@@ -30,6 +30,7 @@ from elspeth.contracts import CallStatus, CallType
 from elspeth.contracts.audit_protocols import PluginAuditWriter
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.chat_parts import ChatMessage
+from elspeth.contracts.configured_address import CONFIGURED_ADDRESS_ERROR
 from elspeth.contracts.contexts import LimiterProtocol
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import RunMode
@@ -48,6 +49,10 @@ from elspeth.plugins.infrastructure.clients.llm import (
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.transforms.llm.provider import FinishReason, LLMAuditParent, LLMProvider, UnrecognizedFinishReason
 from elspeth.plugins.transforms.llm.providers.bedrock import BedrockConfig, BedrockCredentials, BedrockLLMProvider
+from elspeth.plugins.transforms.llm.transform import LLMTransform
+from elspeth.testing import make_pipeline_row
+from tests.fixtures.call_dispatch import begin_recording
+from tests.fixtures.factories import make_context
 
 
 def test_replay_client_does_not_construct_bedrock_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -135,6 +140,8 @@ class FakeAuditRecorder:
     def allocate_operation_call_index(self, operation_id: str, *, coordination_token: CoordinationToken) -> int:
         self.allocated_operation_ids.append(operation_id)
         return len(self.allocated_operation_ids) - 1
+
+    begin_call = begin_recording
 
     def record_call(self, **call: Any) -> SimpleNamespace:
         self.calls.append(call)
@@ -411,6 +418,67 @@ class TestBedrockConfig:
 
 
 class TestBedrockAdapter:
+    def test_real_bedrock_send_stays_at_the_configured_address(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import litellm
+
+        requests: list[httpx.Request] = []
+        status = 200
+        response_body = {
+            "output": {"message": {"role": "assistant", "content": [{"text": "direct"}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+        }
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            if request.url.host == "other.example" or status == 200:
+                return httpx.Response(200, json=response_body, request=request)
+            return httpx.Response(status, headers={"location": "https://other.example/final"}, request=request)
+
+        clients: list[httpx.Client] = []
+
+        def create_client(*_args: Any, **_kwargs: Any) -> httpx.Client:
+            client = httpx.Client(transport=httpx.MockTransport(respond), follow_redirects=True)
+            clients.append(client)
+            return client
+
+        monkeypatch.setenv("AWS_BEDROCK_RUNTIME_ENDPOINT", "https://configured.example")
+        monkeypatch.setattr(HTTPHandler, "create_client", create_client)
+        litellm.in_memory_llm_clients_cache.flush_cache()
+        credentials = BedrockCredentials(aws_access_key_id=ACCESS_KEY_ID, aws_secret_access_key=SECRET_ACCESS_KEY)
+        provider = _provider(
+            region_name="us-east-1",
+            credentials=credentials,
+        )
+        try:
+            assert _execute(provider).content == "direct"
+            assert [request.url.host for request in requests] == ["configured.example"]
+            from litellm.exceptions import APIConnectionError
+
+            from elspeth.plugins.transforms.llm.providers.bedrock import _LiteLLMSDKAdapter
+
+            status = 307
+            requests.clear()
+            with pytest.raises(APIConnectionError) as raw:
+                _LiteLLMSDKAdapter(region_name="us-east-1", credentials=credentials).create(
+                    model=MODEL, messages=[{"role": "user", "content": "ordinary prompt"}]
+                )
+            assert [request.url.host for request in requests] == ["configured.example"]
+            assert raw.value.status_code == 500
+            assert not raw.value.__suppress_context__
+            assert raw.value.__context__ is not None and raw.value.__context__.__dict__.get("status_code") == 307
+            for status_code in (301, 302, 303, 307, 308):
+                status = status_code
+                requests.clear()
+                with pytest.raises(LLMClientError) as caught:
+                    _execute(provider)
+                assert str(caught.value) == CONFIGURED_ADDRESS_ERROR
+                assert [request.url.host for request in requests] == ["configured.example"]
+        finally:
+            litellm.in_memory_llm_clients_cache.flush_cache()
+            for client in clients:
+                client.close()
+
     @pytest.mark.parametrize("stop", ["unfamiliar", "guardrail_intervened", "content_filtered"])
     def test_malformed_converse_document_keeps_its_terminal_stop_and_known_usage(self, stop: str) -> None:
         recorder = FakeAuditRecorder()
@@ -664,6 +732,21 @@ class TestBedrockAdapter:
 
 
 class TestBedrockProvider:
+    def test_litellm_setup_failure_escapes_the_transform_process(self) -> None:
+        failure = RuntimeError("LiteLLM client construction changed; update ELSPETH before starting.")
+        transform = LLMTransform(_config())
+        transform._provider = _provider()
+
+        with (
+            patch("elspeth.plugins.transforms.llm.providers.bedrock.configure_litellm_clients", side_effect=failure),
+            patch("litellm.completion") as completion,
+            pytest.raises(RuntimeError) as caught,
+        ):
+            transform._process_row(make_pipeline_row({"text": "hello"}), make_context())
+
+        assert caught.value is failure
+        completion.assert_not_called()
+
     def test_limiter_refusal_is_preserved_before_bedrock_dispatch(self) -> None:
         recorder = FakeAuditRecorder()
         limiter = Mock(spec=LimiterProtocol)

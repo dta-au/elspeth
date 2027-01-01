@@ -7,7 +7,7 @@ import hmac
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, TypedDict, cast
+from typing import TYPE_CHECKING, TypedDict
 from uuid import UUID
 
 from sqlalchemy import Connection, select
@@ -22,6 +22,7 @@ from elspeth.contracts.blobs import (
 from elspeth.contracts.blobs_inline import BlobContentResolutionError, BlobInlineRef
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
+from elspeth.contracts.open_mappings import PluginOptions
 from elspeth.core.blobs_inline import (
     BLOB_INLINE_AGGREGATE_BYTE_CAP,
     BLOB_INLINE_PER_REF_BYTE_CAP,
@@ -56,13 +57,17 @@ class InlinePreflightState:
 
 class _DiscoveryNode(TypedDict):
     name: str
-    options: object
+    options: PluginOptions
+
+
+class _DiscoveryOutput(TypedDict):
+    options: PluginOptions
 
 
 class _DiscoveryConfig(TypedDict):
     sources: object
     transforms: list[_DiscoveryNode]
-    outputs: object
+    outputs: dict[str, _DiscoveryOutput]
 
 
 def _inline_discovery_config(state: InlinePreflightState) -> _DiscoveryConfig:
@@ -74,7 +79,7 @@ def _inline_discovery_config(state: InlinePreflightState) -> _DiscoveryConfig:
         for node in nodes
         if type(node) is dict and type(node.get("id")) is str and type(node.get("options")) is dict
     ]
-    projected_outputs = {
+    projected_outputs: dict[str, _DiscoveryOutput] = {
         output["name"]: {"options": output["options"]}
         for output in outputs
         if type(output) is dict and type(output.get("name")) is str and type(output.get("options")) is dict
@@ -89,14 +94,14 @@ def _inline_discovery_config(state: InlinePreflightState) -> _DiscoveryConfig:
 def malformed_inline_blob_marker_paths(config: InlinePreflightState) -> tuple[str, ...]:
     """Field paths of ``blob_ref`` mappings in ``config`` that are not well-formed markers.
 
-    :func:`prepare_session_inline_blob_snapshot` answers ``None`` both for a
+    For an atomic import, :func:`prepare_session_inline_blob_snapshot` answers ``None`` both for a
     state with no inline files and for one whose markers cannot be read at
     all. A caller that was then refused for lack of a snapshot uses this to
     tell the two apart and to name the fields. Paths only: a reason can quote
     a value from the options, and these reach an HTTP response.
     """
     try:
-        _discover_blob_content_refs(cast(dict[str, Any], _inline_discovery_config(config)))
+        _discover_blob_content_refs(_inline_discovery_config(config))
     except BlobContentResolutionError as exc:
         return tuple(field_path for field_path, _reason in exc.malformed)
     return ()
@@ -105,7 +110,7 @@ def malformed_inline_blob_marker_paths(config: InlinePreflightState) -> tuple[st
 def inline_blob_refs(config: InlinePreflightState) -> tuple[BlobInlineRef, ...]:
     """Every inline-content binding in ``config``, one per place a file is bound; empty if a marker is malformed."""
     try:
-        return tuple(_discover_blob_content_refs(cast(dict[str, Any], _inline_discovery_config(config))))
+        return tuple(_discover_blob_content_refs(_inline_discovery_config(config)))
     except BlobContentResolutionError:
         return ()
 
@@ -144,7 +149,7 @@ class SessionInlineBlobSnapshot:
 
     def assert_covers(self, config: InlinePreflightState) -> bool:
         """A changed or newly introduced marker must not reuse prior bytes."""
-        return set(_discover_blob_content_refs(cast(dict[str, Any], _inline_discovery_config(config)))).issubset(self.refs)
+        return set(_discover_blob_content_refs(_inline_discovery_config(config))).issubset(self.refs)
 
     def assert_current_rows(self, conn: Connection, *, session_id: UUID) -> None:
         """Recheck metadata on the existing SESSIONS connection, without custody I/O."""
@@ -197,11 +202,14 @@ def prepare_session_inline_blob_snapshot(
     session_id: UUID,
     read_blob: Callable[[UUID], tuple[BlobRecord, bytes]],
     metadata_hint: Callable[[UUID], tuple[str, str | None, int] | None] | None = None,
+    pending_prompt_review: bool = False,
 ) -> SessionInlineBlobSnapshot | None:
+    # A card on an existing draft needs its own verified files even when
+    # another step has a malformed marker. Count all readable bindings
+    # against the same caps. Atomic writes still require the entire walk.
     try:
-        refs = _discover_blob_content_refs(cast(dict[str, Any], _inline_discovery_config(config)))
+        refs = _discover_blob_content_refs(_inline_discovery_config(config), pending_prompt_review=pending_prompt_review)
     except BlobContentResolutionError:
-        # Runtime validation reports the malformed field in blob_inline_refs.
         return None
     if not refs:
         return None

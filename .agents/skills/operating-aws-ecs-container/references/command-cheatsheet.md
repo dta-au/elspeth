@@ -542,7 +542,7 @@ jq -e '.ready == true' "$WORK/ready.json" >/dev/null
 
 Run checks relevant to the change through the deployed task role:
 
-In 0.8.21 the required `verify-bedrock` check exits 1 before invoking the
+In 0.8.22 the required `verify-bedrock` check exits 1 before invoking the
 model. Stop before provisioning for full acceptance.
 
 ```bash

@@ -289,6 +289,7 @@ export function ChatPanelContent({
   const standaloneFailureOutcomes = useMemo(() => failureOutcomes.filter((item) => !messages.some((message) => message.role === "user" && (message.id === item.user_message_id || message.operation_id === item.operation_id))), [failureOutcomes, messages]);
   const compositionState = useSessionStore((s) => s.compositionState);
   const compositionProposals = useSessionStore((s) => s.compositionProposals);
+  const rowsUnavailable = useSessionStore((s) => s.messagesUnavailable || s.proposalsUnavailable);
   const staleProposalIds = useSessionStore((s) => s.staleProposalIds);
   const proposalActionPendingIds = useSessionStore(
     (s) => s.proposalActionPendingIds,
@@ -319,6 +320,8 @@ export function ChatPanelContent({
   const reviewEventsLoaded = useInterpretationEventsStore((state) =>
     activeSessionId !== null && state.pendingBySession[activeSessionId] !== undefined,
   );
+  const draftRefreshFailed = useSessionStore((state) => state.draftRefreshFailed && !state.compositionStateLoaded);
+  const retryDraftRefresh = useSessionStore((state) => state.retryDraftRefresh);
   const decisionsFailed = useInterpretationEventsStore((state) =>
     activeSessionId !== null && state.refreshFailedBySession[activeSessionId],
   );
@@ -979,13 +982,13 @@ export function ChatPanelContent({
 
   const handleSend = useCallback(
     (content: string) => {
-      sendMessage(content);
+      sendMessage(content, () => setInputText((current) => current ? `${content}\n\n${current}` : content));
       // Explicit send means user has returned to live conversation —
       // force-scroll to bottom and resume auto-scroll.
       setShowScrollButton(false);
       scrollTranscriptToEnd(preferredScrollBehavior());
     },
-    [sendMessage, scrollTranscriptToEnd],
+    [sendMessage, scrollTranscriptToEnd, setInputText],
   );
 
   const handleFork = useCallback(
@@ -1043,6 +1046,12 @@ export function ChatPanelContent({
     ) : null;
   const decisionPanel = (
     <>
+      {rowsUnavailable && <AlertBanner>Some saved items in this session could not be read and are not shown.</AlertBanner>}
+      {draftRefreshFailed && (
+        <AlertBanner action={<Button onClick={() => void retryDraftRefresh()}>Reload draft</Button>}>
+          We couldn't reload your draft. Reload it before sending another message.
+        </AlertBanner>
+      )}
       {decisionsFailed && (
         <AlertBanner action={
           <Button onClick={() => retryDecisions(activeSessionId)}>Retry loading decisions</Button>

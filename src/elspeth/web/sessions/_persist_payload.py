@@ -148,6 +148,7 @@ class RedactedToolRow:
     tool_call_id: str
     content: str  # JSON-serialised redacted response
     composition_state_payload: StatePayload | None  # set iff state advanced
+    # Sessionless dispatches have no durable event. The writer requires one.
     visible_event: VisibleToolEvent | None = None
 
 

@@ -113,6 +113,13 @@ def test_a_row_ends_after_the_last_source_call(mode: RunMode, reason: str) -> No
 
 
 @_BOTH
+@pytest.mark.parametrize(("recorded", "allowed"), [({"max_seconds": 600}, 600), ({}, 3600), ({"max_seconds": "600"}, 3600)])
+def test_the_record_names_the_limit_that_ended_the_row(mode: RunMode, recorded: dict[str, Any], allowed: float) -> None:
+    assert _limit(None).allowed(3600) == 3600
+    assert _limit(_session(mode, {**_ENDED, **recorded})).allowed(3600) == allowed
+
+
+@_BOTH
 def test_the_calls_of_the_source_row_are_read_once(mode: RunMode) -> None:
     calls = [f"call-{index}" for index in range(100)]
     repeated: set[str] = set()

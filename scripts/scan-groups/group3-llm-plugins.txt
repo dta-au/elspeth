@@ -1,7 +1,0 @@
-# Group 3: LLM Plugins (HIGH RISK - External Boundary)
-# Trust boundary code with external APIs
-src/elspeth/plugins/llm/transform.py
-src/elspeth/plugins/llm/azure_batch.py
-src/elspeth/plugins/llm/openrouter_batch.py
-src/elspeth/plugins/clients/llm.py
-src/elspeth/plugins/clients/http.py

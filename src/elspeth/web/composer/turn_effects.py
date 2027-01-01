@@ -5,13 +5,12 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, Final, Literal, cast, final
+from typing import Any, Final, Literal, NotRequired, TypedDict, cast, final
 from uuid import UUID
-
-from pydantic import JsonValue
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus
 from elspeth.contracts.composer_messages import ComposerMessage, ToolResultMessage
+from elspeth.contracts.composer_provider_request import FunctionTool
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.hashing import stable_hash
@@ -25,7 +24,7 @@ from elspeth.web.composer.advisor_abandonment import (
     build_abandonment_review,
     deployment_capability_record,
 )
-from elspeth.web.composer.advisor_output import AdvisorAbandonmentResponse
+from elspeth.web.composer.advisor_output import AbandonmentDecision, AdvisorAbandonmentResponse
 from elspeth.web.composer.advisor_transcript import AdvisorTranscriptHistory, AdvisorTranscriptOwner, AdvisorVisibleTranscript
 from elspeth.web.composer.discovery_response import AdmittedDiscoveryResult, serialize_admitted_discovery_result
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
@@ -65,15 +64,84 @@ def authored_state_hash(state: CompositionState) -> str:
     return composition_content_hash(state)
 
 
+class _AbandonmentDecisionRecord(TypedDict):
+    """A confirmed review and its decision; the semantic form leaves out the last two."""
+
+    reviewed_graph_hash: str
+    policy_snapshot_hash: str
+    decision: AbandonmentDecision
+    reason: str
+    next_action: str | None
+    question: str | None
+    binding: NotRequired[str]
+    evidence_revision: NotRequired[int]
+
+
+class _AuthoringDecisions(TypedDict, total=False):
+    historical_authoring_limitations: list[_AbandonmentDecisionRecord]
+    authoring_stop_review: _AbandonmentDecisionRecord
+
+
+class _InspectionCoverageRecord(TypedDict):
+    blob_id: str
+    content_hash: str
+    total_chars: int
+    ranges: list[list[int]]
+    complete: bool
+
+
+class _SourceMetadataRecord(TypedDict):
+    """One inspect_source receipt; the semantic form leaves out the receipt itself."""
+
+    receipt_envelope_hash: NotRequired[str]
+    blob_id: str
+    total_size_bytes: int
+    byte_range_inspected: list[int]
+    source_kind: SourceKind
+
+
+class _SourceMetadata(TypedDict, total=False):
+    source_metadata_currently_available: list[_SourceMetadataRecord]
+    source_metadata_historically_delivered: list[_SourceMetadataRecord]
+
+
+class _InspectionRecord(_SourceMetadata):
+    # The physical call id and its delivered request hash.
+    current_candidate_call: list[str] | None
+    currently_available: list[_InspectionCoverageRecord]
+    historically_delivered: list[_InspectionCoverageRecord]
+    semantic_equivalence_established: Literal[False]
+
+
+class _SavedEffectsRecord(TypedDict):
+    verification: str
+    saved_revision_count: int
+    latest_committed_state_id: str | None
+    latest_verified_state_id: str | None
+    initial_authored_state_hash: str
+    latest_verified_authored_state_hash: str | None
+    net_changed: bool | None
+    changed_fields: list[str] | None
+    changed_fields_omitted: int | None
+
+
+class _ReviewPayload(_AuthoringDecisions):
+    candidate_reply: str
+    current_request: str
+    current_graph_hash: str
+    saved_effects: _SavedEffectsRecord
+    inspection: _InspectionRecord
+
+
 def _abandonment_decision_projection(
     review: AdvisorAbandonmentReview,
     decision: AdvisorAbandonmentResponse,
     *,
     redact_text: bool = False,
     semantic: bool = False,
-) -> dict[str, JsonValue]:
+) -> _AbandonmentDecisionRecord:
     """Retain decision meaning without treating historical advice as authority."""
-    projection: dict[str, JsonValue] = {
+    projection: _AbandonmentDecisionRecord = {
         "reviewed_graph_hash": review.graph_hash,
         "policy_snapshot_hash": review.policy_hash,
         "decision": decision.decision,
@@ -530,7 +598,7 @@ class TurnEvidence:
         messages: Sequence[Mapping[str, Any]],
         *,
         previous_calls: Sequence[ComposerLLMCall],
-        tools: Sequence[Mapping[str, Any]] | None,
+        tools: Sequence[FunctionTool] | None,
         scope: DeliveryScope,
     ) -> BlobDeliveryAttempt:
         """Invalidate prior availability even if the next dispatch never succeeds."""
@@ -739,7 +807,7 @@ class TurnEvidence:
         # still covers the complete evidence and complete candidate/request.
         field_limit = 64
 
-        def inspection(scope: DeliveryScope | None) -> list[JsonValue]:
+        def inspection(scope: DeliveryScope | None) -> list[_InspectionCoverageRecord]:
             coverage = self.historical_inspection_coverage() if scope is None else self.inspection_coverage(scope)
             return [
                 {
@@ -752,7 +820,7 @@ class TurnEvidence:
                 for item in coverage
             ]
 
-        def source_metadata(scope: DeliveryScope | None) -> list[JsonValue]:
+        def source_metadata(scope: DeliveryScope | None) -> list[_SourceMetadataRecord]:
             selected = tuple(self._historical_pages.values()) if scope is None else self._current_pages[scope]
             return [
                 {
@@ -766,7 +834,7 @@ class TurnEvidence:
                 if type(item) is _RegisteredSourceInspection
             ]
 
-        def semantic_source_metadata(scope: DeliveryScope | None) -> list[JsonValue]:
+        def semantic_source_metadata(scope: DeliveryScope | None) -> list[_SourceMetadataRecord]:
             selected = tuple(self._historical_pages.values()) if scope is None else self._current_pages[scope]
             facts = {
                 (item.blob_id, item.total_size_bytes, item.byte_range_inspected, item.source_kind)
@@ -785,8 +853,8 @@ class TurnEvidence:
 
         current_source_metadata = source_metadata(scope)
         historical_source_metadata = source_metadata(None)
-        source_metadata_projection: dict[str, JsonValue] = {}
-        semantic_source_metadata_projection: dict[str, JsonValue] = {}
+        source_metadata_projection: _SourceMetadata = {}
+        semantic_source_metadata_projection: _SourceMetadata = {}
         if current_source_metadata or historical_source_metadata:
             source_metadata_projection = {
                 "source_metadata_currently_available": current_source_metadata,
@@ -798,7 +866,7 @@ class TurnEvidence:
             }
 
         current_call = self._current_calls[scope]
-        payload: dict[str, JsonValue] = {
+        payload: _ReviewPayload = {
             "candidate_reply": candidate,
             "current_request": request,
             "current_graph_hash": authored_state_hash(current_state),
@@ -821,13 +889,13 @@ class TurnEvidence:
                 **source_metadata_projection,
             },
         }
-        authoring_decisions: dict[str, JsonValue] = {}
-        semantic_authoring_decisions: dict[str, JsonValue] = {}
+        authoring_decisions: _AuthoringDecisions = {}
+        semantic_authoring_decisions: _AuthoringDecisions = {}
         if self._abandonment_limitations:
             authoring_decisions["historical_authoring_limitations"] = [
                 _abandonment_decision_projection(review, decision) for review, decision in self._abandonment_limitations.values()
             ]
-            semantic_limitations: list[JsonValue] = []
+            semantic_limitations: list[_AbandonmentDecisionRecord] = []
             for review, decision in self._abandonment_limitations.values():
                 limitation = _abandonment_decision_projection(review, decision, semantic=True)
                 if limitation not in semantic_limitations:
@@ -844,23 +912,25 @@ class TurnEvidence:
                 semantic_authoring_decisions["authoring_stop_review"] = _abandonment_decision_projection(
                     stop_review, stop_decision, semantic=True
                 )
-        payload.update(authoring_decisions)
-        if self._retained_history is not None:
-            payload.update(json.loads(self._retained_history))
+        if "historical_authoring_limitations" in authoring_decisions:
+            payload["historical_authoring_limitations"] = authoring_decisions["historical_authoring_limitations"]
+        if "authoring_stop_review" in authoring_decisions:
+            payload["authoring_stop_review"] = authoring_decisions["authoring_stop_review"]
         # Preserve owned identities; only authored/provider text is
         # redacted. Scrubbing serialized JSON also corrupts numeric digest runs.
-        provider_payload = payload | {
-            "candidate_reply": _redact_sensitive_content(candidate),
-            "current_request": _redact_sensitive_content(request),
-            "saved_effects": cast(dict[str, JsonValue], payload["saved_effects"])
-            | {"changed_fields": [_redact_sensitive_content(item) for item in fields[:field_limit]] if fields is not None else None},
-            "inspection": cast(dict[str, JsonValue], payload["inspection"])
-            | {
-                "current_candidate_call": (
-                    [_redact_sensitive_content(current_call[0]), current_call[1]] if current_call is not None else None
-                )
-            },
-        }
+        provider_payload = payload.copy()
+        provider_payload["candidate_reply"] = _redact_sensitive_content(candidate)
+        provider_payload["current_request"] = _redact_sensitive_content(request)
+        provider_effects = payload["saved_effects"].copy()
+        provider_effects["changed_fields"] = (
+            [_redact_sensitive_content(item) for item in fields[:field_limit]] if fields is not None else None
+        )
+        provider_payload["saved_effects"] = provider_effects
+        provider_inspection = payload["inspection"].copy()
+        provider_inspection["current_candidate_call"] = (
+            [_redact_sensitive_content(current_call[0]), current_call[1]] if current_call is not None else None
+        )
+        provider_payload["inspection"] = provider_inspection
         if "authoring_stop_review" in authoring_decisions:
             assert self._abandonment_review is not None
             provider_payload["authoring_stop_review"] = _abandonment_decision_projection(*self._abandonment_review, redact_text=True)
@@ -869,15 +939,21 @@ class TurnEvidence:
                 _abandonment_decision_projection(review, decision, redact_text=True)
                 for review, decision in self._abandonment_limitations.values()
             ]
-        if self._retained_history is not None:
+        if self._retained_history is None:
+            payload_json = json.dumps(payload, ensure_ascii=False)
+            provider_payload_json = json.dumps(provider_payload, ensure_ascii=False)
+        else:
+            # The retained outcomes are another owner's closed DTO, added whole after this review's own record.
             history = json.loads(self._retained_history)["retained_operation_history"]
-            provider_payload["retained_operation_history"] = history | {
+            payload_json = json.dumps({**payload, "retained_operation_history": history}, ensure_ascii=False)
+            provider_history = history | {
                 "outcomes": [
                     outcome
                     | {"request_id": _redact_sensitive_content(outcome["request_id"]) if outcome["request_id"] is not None else None}
                     for outcome in history["outcomes"]
                 ]
             }
+            provider_payload_json = json.dumps({**provider_payload, "retained_operation_history": provider_history}, ensure_ascii=False)
         evidence_identity = self.identity
         if scope == "planner":
             evidence_identity = stable_hash(
@@ -933,8 +1009,8 @@ class TurnEvidence:
         return AdvisorPublicationReview(
             binding=binding,
             semantic_repair_key=semantic_repair_key,
-            payload_json=json.dumps(payload, ensure_ascii=False),
-            provider_payload_json=json.dumps(provider_payload, ensure_ascii=False),
+            payload_json=payload_json,
+            provider_payload_json=provider_payload_json,
             transcript=transcript,
             candidate_event_id=self.transcript.candidate_event_id(provider_call_id=self.current_call_id(scope), candidate=candidate),
             capability_record=deployment_capability_record(plugin_snapshot) if plugin_snapshot is not None else None,

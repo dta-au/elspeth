@@ -369,7 +369,17 @@ def test_reconcile_node_review_without_a_hash_raises_typed_integrity_error() -> 
 
 
 def test_reconcile_incoherent_review_evidence_names_the_step_and_kind() -> None:
-    shell = {"id": "model-choice-review", "kind": "llm_model_choice", "user_term": "model", "status": "pending"}
+    shell = {
+        "id": "model-choice-review",
+        "kind": "llm_model_choice",
+        "user_term": "model",
+        "status": "pending",
+        "draft": None,
+        "event_id": None,
+        "accepted_value": None,
+        "accepted_artifact_hash": None,
+        "resolved_prompt_template_hash": None,
+    }
     proposed = _state_with_llm({"model": "another-model", INTERPRETATION_REQUIREMENTS_KEY: [shell]})
     for damage in (
         {"resolved_prompt_template_hash": None},

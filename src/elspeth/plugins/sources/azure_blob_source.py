@@ -23,12 +23,13 @@ from pydantic import BaseModel, Field, JsonValue, ValidationError, field_validat
 
 from elspeth.contracts import CallStatus, CallType, Determinism, PluginSchema, SourceRow
 from elspeth.contracts.audit import ValidationErrorSchemaMode
+from elspeth.contracts.configured_address import CONFIGURED_ADDRESS_ERROR, configured_address_response
 from elspeth.contracts.contexts import SourceContext
 from elspeth.contracts.contract_builder import ContractBuilder, ContractFieldLimitExceeded, ContractRowRejected
-from elspeth.contracts.enums import RunMode
+from elspeth.contracts.enums import CallEffect, RunMode
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.identifiers import validate_field_names
-from elspeth.contracts.json_parser import check_json_depth
+from elspeth.contracts.json_parser import check_json_depth, load_source_json
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
 from elspeth.contracts.schema_contract_factory import create_contract_from_config
@@ -106,6 +107,7 @@ def _azure_provider_exception_types() -> tuple[type[Exception], ...]:
 @dataclass(frozen=True, slots=True)
 class _AzureBlobDownloadFailure:
     provider_error_type: str
+    message: str | None = None
 
 
 # Sentinel distinguishing "iterator exhausted" from a real CSV row when peeking
@@ -169,6 +171,7 @@ class AzureBlobSourceConfig(DataPluginConfig):
         default=None,
         description="Azure Storage connection string",
         repr=False,
+        json_schema_extra={"elspeth_secret_config": True},
     )
 
     # Auth Option 2: SAS token
@@ -176,6 +179,7 @@ class AzureBlobSourceConfig(DataPluginConfig):
         default=None,
         description="Azure Storage SAS token (with or without leading '?')",
         repr=False,
+        json_schema_extra={"elspeth_secret_config": True},
     )
 
     # Auth Option 3: Managed Identity
@@ -209,6 +213,7 @@ class AzureBlobSourceConfig(DataPluginConfig):
         default=None,
         description="Azure AD client secret for Service Principal auth",
         repr=False,
+        json_schema_extra={"elspeth_secret_config": True},
     )
 
     # Blob location (required for all auth methods)
@@ -414,7 +419,7 @@ class AzureBlobSource(BaseSource):
     name = "azure_blob"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:69fea13612406c7a"
+    source_file_hash: str | None = "sha256:57e9a22dec30ed6d"
     config_model = AzureBlobSourceConfig
 
     usage_when_to_use: str = (
@@ -591,7 +596,8 @@ class AzureBlobSource(BaseSource):
         except ImportError:
             raise
         except _azure_provider_exception_types() as error:
-            return _AzureBlobDownloadFailure(provider_error_type=type(error).__name__)
+            message = CONFIGURED_ADDRESS_ERROR if configured_address_response(error) else None
+            return _AzureBlobDownloadFailure(provider_error_type=type(error).__name__, message=message)
 
     def load(self, ctx: SourceContext) -> Iterator[SourceRow]:
         """Load rows from Azure Blob Storage.
@@ -644,6 +650,7 @@ class AzureBlobSource(BaseSource):
         if isinstance(download_result, _AzureBlobDownloadFailure):
             error_data = {"type": download_result.provider_error_type}
             recorded_call = ctx.record_call(
+                effect_class=CallEffect.READS,
                 call_type=CallType.HTTP,
                 status=CallStatus.ERROR,
                 request_data=request_data,
@@ -665,7 +672,8 @@ class AzureBlobSource(BaseSource):
                     live_response_data=None,
                     live_error_data=error_data,
                 )
-            raise RuntimeError(f"Failed to download blob {self._blob_path!r} from container {self._container!r}.") from None
+            message = download_result.message or f"Failed to download blob {self._blob_path!r} from container {self._container!r}."
+            raise RuntimeError(message) from None
 
         blob_data = download_result
         if type(blob_data) is not bytes:
@@ -673,6 +681,7 @@ class AzureBlobSource(BaseSource):
 
         response_data = {"size_bytes": len(blob_data), "content_hash": hashlib.sha256(blob_data).hexdigest()}
         recorded_call = ctx.record_call(
+            effect_class=CallEffect.READS,
             call_type=CallType.HTTP,
             status=CallStatus.SUCCESS,
             request_data=request_data,
@@ -968,7 +977,7 @@ class AzureBlobSource(BaseSource):
             # C decoder raise RecursionError or decodes into rows too deep for
             # the schema walker and audit hashing. Both must quarantine here.
             check_json_depth(text_data, max_depth=MAX_JSON_DEPTH)
-            data = json.loads(text_data, parse_constant=reject_nonfinite_constant)
+            data = load_source_json(text_data, parse_constant=reject_nonfinite_constant)
         except ValueError as e:
             return self._end_early(ctx, json_document_fault(e, encoding))
 
@@ -1041,7 +1050,7 @@ class AzureBlobSource(BaseSource):
                 try:
                     # Same nesting bound as the JSON-array path, per line.
                     check_json_depth(line, max_depth=MAX_JSON_DEPTH)
-                    row = json.loads(line, parse_constant=reject_nonfinite_constant)
+                    row = load_source_json(line, parse_constant=reject_nonfinite_constant)
                 except (json.JSONDecodeError, ValueError) as e:
                     # External data parse failure - quarantine, don't crash
                     # Store raw line + metadata for audit traceability

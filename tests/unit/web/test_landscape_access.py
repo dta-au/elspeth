@@ -5,7 +5,9 @@ from typing import Any, ClassVar
 
 import pytest
 
+from elspeth.contracts.audit import SecretDeclaration
 from elspeth.web.deployment_contract import DeploymentConfigurationError
+from tests.fixtures.landscape import make_landscape_db
 
 _STATE_POLICY_MATRIX = [
     ("default", "sqlite-single", True),
@@ -165,3 +167,28 @@ def test_sqlite_url_gets_no_pool_kwargs() -> None:
 
     _, kwargs = _FakeLandscapeDB.calls[0]
     assert "pool_size" not in kwargs
+
+
+def test_secret_recorders_reuse_the_process_landscape_handle() -> None:
+    from elspeth.web.landscape_access import web_secret_access_recorder
+
+    db = make_landscape_db()
+    occurrence_ids: set[str] = set()
+    for index in range(10):
+        with web_secret_access_recorder(db, "web_validate") as recorder:
+            occurrence_ids.add(recorder.activity.occurrence_id)
+            attempt = recorder.begin(SecretDeclaration(env_var_name=f"DECLARED_{index}", source="env", principal_id="user-1"))
+            attempt.success(source="env")
+
+    assert len(occurrence_ids) == 10
+    assert _FakeLandscapeDB.calls == []
+
+
+def test_secret_recorder_refuses_without_process_landscape_handle() -> None:
+    from elspeth.web.landscape_access import web_secret_access_recorder
+
+    with (
+        pytest.raises(RuntimeError, match="process Landscape handle"),
+        web_secret_access_recorder(None, "web_launch"),
+    ):
+        pytest.fail("a Web secret access must not continue without its process handle")

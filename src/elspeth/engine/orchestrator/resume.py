@@ -28,7 +28,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -49,10 +49,14 @@ from elspeth.contracts.errors import (
     EmptyResumeStateError,
     GracefulShutdownError,
     IncompleteSourceResumeError,
+    MaxRetriesExceeded,
+    ModelCheckStopped,
     OrchestrationInvariantError,
     RunStartStoppedError,
+    RuntimePreflightFailedError,
 )
 from elspeth.contracts.freeze import freeze_fields
+from elspeth.contracts.generation import LLMClientError, ModelCheckRefused
 from elspeth.contracts.payload_admission import PayloadAdmissionError
 from elspeth.contracts.payload_identity import PayloadBinding, PayloadRunMode
 from elspeth.contracts.payload_policy import RunPayloadPolicy
@@ -68,7 +72,6 @@ from elspeth.core.checkpoint.recovery import (
     GroupUnsatisfiableResumeError,
     NonResumableRunError,
     check_group_satisfiability_resumable,
-    check_http_effects_resumable,
     check_run_canonical_version_resumable,
     check_run_engine_version_resumable,
     check_run_status_resumable,
@@ -96,12 +99,13 @@ from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.core.service_waits import ModelWait
 from elspeth.engine._best_effort import best_effort
 from elspeth.engine._tier_1_chain import raise_keeping_own_links
-from elspeth.engine.admission import record_work_prevented, user_stop_requested, work_was_prevented
+from elspeth.engine.admission import caller_latch, record_work_prevented, user_stop_requested, work_was_prevented
 from elspeth.engine.answered_beats import AnsweredBeats
 from elspeth.engine.barrier_coordination import BarrierJournalRestoreContext
-from elspeth.engine.executors.replay_sink_effect import verify_virtual_sink_members
+from elspeth.engine.executors.replay_sink_effect import verify_run_results
 from elspeth.engine.executors.sink import validate_original_header_target
 from elspeth.engine.orchestrator.aggregation import check_aggregation_timeouts
 from elspeth.engine.orchestrator.authority_guard import CallerAuthorityGuard
@@ -131,7 +135,7 @@ from elspeth.engine.orchestrator.run_status import (
     cli_completion_for,
     derive_resume_terminal_status_from_audit,
 )
-from elspeth.engine.orchestrator.runtime_preflight import run_transform_runtime_preflights
+from elspeth.engine.orchestrator.runtime_preflight import run_transform_runtime_preflights, runtime_preflight_round_is_retryable
 from elspeth.engine.orchestrator.shutdown import stop_signal_context
 from elspeth.engine.orchestrator.source_snapshot import load_committed_source_snapshot
 from elspeth.engine.orchestrator.types import (
@@ -141,7 +145,7 @@ from elspeth.engine.orchestrator.unanswered_ending import leaves_run_for_success
 from elspeth.engine.orchestrator.validation import (
     validate_pipeline_route_targets,
 )
-from elspeth.engine.retry import RetryManager
+from elspeth.engine.retry import RetryManager, RetryShutdownRequestedError
 
 if TYPE_CHECKING:
     from elspeth.contracts import SinkProtocol
@@ -155,6 +159,7 @@ if TYPE_CHECKING:
     from elspeth.core.events import EventBusProtocol
     from elspeth.core.landscape import LandscapeDB
     from elspeth.core.landscape.execution_repository import ExecutionRepository
+    from elspeth.engine.admission import CallerLatch
     from elspeth.engine.orchestrator.ceremony import RunCeremony
     from elspeth.engine.orchestrator.checkpointing import CheckpointCoordinator
     from elspeth.engine.orchestrator.run_context_factory import RunContextFactory
@@ -163,6 +168,39 @@ if TYPE_CHECKING:
     from elspeth.engine.spans import SpanFactory
 
 logger = logging.getLogger(__name__)
+
+
+def _repeat_checks(run_id: str, check_services: Callable[[], None], stop: threading.Event | None, latch: CallerLatch | None) -> None:
+    delay = 5
+    with closing(ModelWait(run_id, stop)) as notice:
+        while True:
+            try:
+                return check_services()
+            except (MaxRetriesExceeded, RuntimePreflightFailedError) as error:
+                if (latch is not None and latch.raised(error)) or not runtime_preflight_round_is_retryable(error):
+                    raise
+                failure = error.last_error if isinstance(error, MaxRetriesExceeded) else error
+            cause = failure.cause if isinstance(failure, RuntimePreflightFailedError) else failure
+            if isinstance(cause, LLMClientError):
+                target = (cause.step, cause.key_entry) if isinstance(cause, ModelCheckRefused) else (None, None)
+                if (notice.step, notice.key_entry) != target:
+                    notice.close()
+                    notice.step, notice.key_entry = target
+                notice.retry(away=True, remaining=None, refusal=cause.refusal)
+            else:
+                notice.close()
+            # Web lease loss also sets the event. Check authority before treating it as a user stop.
+            if stop is None:
+                time.sleep(delay)
+            else:
+                stop.wait(delay)
+            if latch is not None:
+                latch()
+            if stop is not None and stop.is_set():
+                if isinstance(cause, LLMClientError):
+                    raise ModelCheckStopped(0, run_id, refusal=cause.refusal)
+                raise RetryShutdownRequestedError("Stopped during the start-up check")
+            delay = min(300, delay * 2)
 
 
 def check_original_header_output_for_resume(
@@ -1112,11 +1150,6 @@ class ResumeCoordinator:
             assert implementation_check.cause is not None
             raise NonResumableRunError(guarded_run_id, implementation_check.reason, cause=implementation_check.cause)
 
-        effect_check = check_http_effects_resumable(graph)
-        if not effect_check.can_resume:
-            assert effect_check.reason is not None and effect_check.cause is not None
-            raise NonResumableRunError(guarded_run_id, effect_check.reason, cause=effect_check.cause)
-
         for sink_name, sink in config.sinks.items():
             if sink.needs_resume_field_resolution:
                 target = check_original_header_output_for_resume(
@@ -1592,24 +1625,32 @@ class ResumeCoordinator:
                 # every token must now be decided or covered before anything is
                 # re-driven or written to a sink.
                 refuse_unaccounted_resume(factory, coordination_token)
-                try:
+                latch = caller_latch(check_coordination_latch)
+
+                def check_services() -> None:
                     run_transform_runtime_preflights(
                         factory,
                         run_id,
                         run_ctx.transforms,
                         run_ctx.ctx,
                         retry_manager=preflight_retry_manager,
+                        require_closed_failure=True,
                         shutdown_event=shutdown_event,
-                        check_coordination_latch=check_coordination_latch,
+                        check_coordination_latch=latch,
                     )
+
+                try:
+                    _repeat_checks(run_id, check_services, shutdown_event, latch)
                     loop_ctx.peer_drain.wait_for_rows_of_open_writes()
-                except GracefulShutdownError:
+                except (GracefulShutdownError, RetryShutdownRequestedError) as stop:
                     # Restore may have remapped batches and rebuilt barrier
                     # scalars. Retain that state without dispatching work or
                     # entering the sink path merely to reach its checkpoint.
                     if check_coordination_latch is not None:
                         check_coordination_latch()
                     self._checkpoints.checkpoint_interrupted_progress(loop_ctx, coordination_token=coordination_token)
+                    if isinstance(stop, RetryShutdownRequestedError):
+                        raise interrupted_run(run_id) from stop
                     raise
             except BaseException as pending_exc:
                 cleanup_plugins(config, run_ctx.ctx, include_source=False, pending_exc=pending_exc, started_transforms=run_ctx.transforms)
@@ -1749,10 +1790,15 @@ class ResumeCoordinator:
                     source_run_id = loop_ctx.ctx.replay_from
                     if source_run_id is None:
                         raise OrchestrationInvariantError("replay sink verification requires a source run")
-                    verify_virtual_sink_members(factory, source_run_id=source_run_id, current_run_id=run_id, mode=loop_ctx.ctx.run_mode)
                     if loop_ctx.ctx.call_mode_session is None:
                         raise OrchestrationInvariantError("replay/verify call session is missing at run completion")
-                    loop_ctx.ctx.call_mode_session.assert_complete()
+                    verify_run_results(
+                        factory,
+                        source_run_id=source_run_id,
+                        current_run_id=run_id,
+                        mode=loop_ctx.ctx.run_mode,
+                        session=loop_ctx.ctx.call_mode_session,
+                    )
 
                 # ADR-019 Phase 4: resumed row processing reaches stable I1a/I1b
                 # postconditions only after resume sink writes finish.

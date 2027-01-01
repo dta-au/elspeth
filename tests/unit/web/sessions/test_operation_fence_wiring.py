@@ -600,7 +600,7 @@ def _assert_auto_title_ownership(public_source: str, helper_source: str) -> None
         hashlib.sha256(
             _stable_ast_bytes(ast.Module(body=main_try.body[: main_try.body.index(invocation_try)], type_ignores=[]))
         ).hexdigest()
-        == "db01c38e438a9b23d874b40a570ea373ef3182f74d6b346c7fd339c5ff6cd0af"
+        == "f9ecda60d961ec7cc1fe1a5b719b062e15b3f17d2efa8a9cad8ca0553b47a505"
     )
     assert (
         hashlib.sha256(
@@ -1479,7 +1479,8 @@ def _assert_background_lease_transfer(execute_source: str, submit_source: str, o
     # path refuses a deferred secret scope before transfer and preserves the
     # original errors when recording a failed submission also fails.
     reviewed_shapes = {
-        "execute": (execute_method, "0a01115e6214291015773c940aa33931b198400c64651fc2ec02c208cba580c7"),
+        # The launch also hands its secret-access occurrence to the worker.
+        "execute": (execute_method, "cd9834493e8fa992b7610e8b118aeee52c422acbe617abb66a10463fbfa79aea"),
         "_submit_owned_pipeline": (submit_method, "a358f1a5c6af74f99a0d46dc62bd51dc9bf93fb0757b0e658576da6347bdd493"),
         "_observe_pipeline_done": (observer_method, "754a630635377e47b41c2ef660ee899473b0ee8df7f9acd52a50068ba25b72c9"),
     }

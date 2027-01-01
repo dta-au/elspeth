@@ -276,6 +276,11 @@ class DataversePageResponse:
         except RecursionError:
             raise self._protocol_error("Dataverse page nesting is too deep. Reduce nested fields in the query.") from None
 
+    @property
+    def announces_more(self) -> bool:
+        cookie_counts = self.more_records is None and self.paging_cookie is not None
+        return self.next_link is not None or self.more_records is True or cookie_counts
+
     def _protocol_error(self, message: str) -> DataverseClientError:
         return DataverseClientError(
             message,
@@ -385,7 +390,7 @@ class DataverseAuthConfig(BaseModel):
     # repr=False on client_secret prevents credential exposure in stack traces
     tenant_id: str | None = None
     client_id: str | None = None
-    client_secret: str | None = Field(default=None, repr=False)
+    client_secret: str | None = Field(default=None, repr=False, json_schema_extra={"elspeth_secret_config": True})
 
     @model_validator(mode="after")
     def validate_auth_fields(self) -> Self:
@@ -1208,7 +1213,9 @@ class DataverseClient:
         """
         return self._send_with_throttle_retry(lambda: self._execute_request("PATCH", url, json_body=body, before_send=before_send))
 
-    def paginate_odata(self, initial_url: str, *, annotations: tuple[str, ...] = ()) -> Iterator[DataversePageResponse]:
+    def paginate_odata(
+        self, initial_url: str | DataversePageResponse, *, annotations: tuple[str, ...] = (), before_send: Callable[[], None] | None = None
+    ) -> Iterator[DataversePageResponse]:
         """Paginate through structured OData query results.
 
         Follows @odata.nextLink URLs with SSRF validation and IP-pinning
@@ -1216,7 +1223,8 @@ class DataverseClient:
         consecutive empty pages (empty-page guard).
 
         Args:
-            initial_url: First page URL
+            initial_url: First page URL or the page already fetched by a member lookup
+            before_send: Member authority check for every subsequent send and retry
             annotations: Instance annotations to request on every page
                 (e.g. ``OData.Community.Display.V1.FormattedValue``)
 
@@ -1233,8 +1241,15 @@ class DataverseClient:
         followed_next_links: set[str] = set()
 
         while True:
-            page = self.get_page(url, annotations=annotations, page_number=current_page)
+            if isinstance(url, DataversePageResponse):
+                page = url
+            else:
+                page = self.get_page(url, annotations=annotations, before_send=before_send, page_number=current_page)
             yield page
+
+            # No more pages
+            if page.next_link is None:
+                break
 
             # Empty-page guard
             if not page.rows:
@@ -1254,10 +1269,6 @@ class DataverseClient:
                     )
             else:
                 consecutive_empty = 0
-
-            # No more pages
-            if page.next_link is None:
-                break
 
             # The nextLink is Tier-3 data and the next request carries this
             # environment's bearer token, so it must stay on the configured
@@ -1365,16 +1376,17 @@ class DataverseClient:
                 # which is indistinguishable from a complete result set. Once
                 # any page carries annotations, Prefer is known to be honoured,
                 # so only page 1 is exposed. Probe page 2 once with simple
-                # paging (page number, no cookie): rows there mean the
-                # annotations were withheld; no rows means the end of results.
+                # paging (page number, no cookie). Only an empty probe
+                # without a continuation confirms the end of results.
                 if current_page == 1 and _fetchxml_page_one_may_be_truncated(root, len(page.rows)):
                     root.set("page", "2")
                     probe = fetch_current(2)
-                    if probe.rows:
+                    if probe.rows or probe.announces_more:
+                        answer = "returned rows" if probe.rows else "returned no rows but indicated more records"
                         raise DataverseClientError(
                             "FetchXML pagination: paging annotations not honoured; refusing to truncate. "
                             "Page 1 was full with no '@Microsoft.Dynamics.CRM.morerecords' annotation, "
-                            "but a simple-paging probe for page 2 returned rows.",
+                            f"but a simple-paging probe for page 2 {answer}.",
                             retryable=False,
                             error_category="protocol_violation",
                             status_code=probe.status_code,

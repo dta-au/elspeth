@@ -11,6 +11,7 @@ import zlib
 from collections.abc import Iterator
 from contextlib import closing, nullcontext
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -18,6 +19,7 @@ import httpcore
 import httpx
 import pytest
 import respx
+from sqlalchemy import select
 
 from elspeth.contracts import Call, CallStatus, CallType, RunMode, RunStatus
 from elspeth.contracts.audit_protocols import CallRecorder
@@ -28,6 +30,7 @@ from elspeth.contracts.chat_parts import ChatMessage, ImagePart, audit_messages,
 from elspeth.contracts.config import RuntimeRetryConfig
 from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
 from elspeth.contracts.contexts import LimiterProtocol
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import (
     AuditIntegrityError,
     LimiterWaitExceeded,
@@ -39,6 +42,7 @@ from elspeth.contracts.events import ExternalCallCompleted, TelemetryEvent
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.core.canonical import stable_hash
+from elspeth.core.landscape.schema import calls_table, metadata
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.rate_limit import RateLimitRegistry
 from elspeth.core.rate_limit.registry import RunRateLimitRegistry
@@ -53,9 +57,12 @@ from elspeth.plugins.infrastructure.clients.llm import (
     EmptyCompletionError,
     LLMClientError,
     MalformedGenerationError,
+    RateLimitError,
+    ServerError,
 )
 from elspeth.plugins.transforms.llm.provider import LLMAuditParent, UnrecognizedFinishReason
 from elspeth.plugins.transforms.llm.providers import gateway, openrouter
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.factories import accept_http_response
 from tests.fixtures.landscape import RecorderSetup
 from tests.fixtures.mock_audit import mock_audit_authority
@@ -86,13 +93,13 @@ def harness(request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.
     events: list[TelemetryEvent] = []
     if request.param == "openrouter":
         provider = openrouter.OpenRouterLLMProvider(
-            api_key="test-key", recorder=setup.factory.execution, run_id=setup.run_id, telemetry_emit=events.append
+            api_key="test-key-of-the-provider", recorder=setup.factory.execution, run_id=setup.run_id, telemetry_emit=events.append
         )
         url = "https://openrouter.ai/api/v1/chat/completions"
     else:
         provider = gateway.GatewayLLMProvider(
             endpoint="https://gateway.example/api/llm/v1",
-            api_key="test-key",
+            api_key="test-key-of-the-provider",
             contract_major=1,
             required_capabilities=(),
             timeout_seconds=30.0,
@@ -114,7 +121,7 @@ def _response(status: int = 200) -> httpx.Response:
             "model": "test-model",
             "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 1, "completion_tokens": 1, "cost": 0.0},
-            "error": {"code": "upstream_unavailable"},
+            **({} if status == 200 else {"error": {"code": "upstream_unavailable"}}),
         },
     )
 
@@ -127,6 +134,7 @@ def _query(harness: _Harness, messages: list[ChatMessage]) -> None:
 @pytest.mark.parametrize("provider", ["openrouter", "gateway"])
 def test_http_provider_bearer_rejects_inadmissible_header_values(provider: str, api_key: str) -> None:
     recorder = Mock(spec=CallRecorder)
+    recorder.begin_call.side_effect = partial(begin_recording, recorder)
     with pytest.raises(InvalidHTTPHeaderValue):
         if provider == "openrouter":
             openrouter.OpenRouterLLMProvider(api_key=api_key, recorder=recorder, run_id="run", telemetry_emit=lambda _: None)
@@ -415,10 +423,37 @@ def test_local_charset_refusal_stays_terminal_for_structured_requests(harness: _
     assert isinstance(caught.value, ContentPolicyError) is (finish == "content_filter")
 
 
+@pytest.mark.parametrize(
+    ("body", "headers"),
+    [
+        *(
+            (json.dumps({"error": {"message": "no", "code": code}}).encode(), {})
+            for code in ("content_policy_rejected", "context_length_exceeded", "internal_error", "upstream_timeout", "a_later_code")
+        ),
+        (b'{"error":{"message":"See our content policy"}}', {}),
+        (b'{"choices":[{"finish_reason":"content_filter"}]}', {}),
+        (b"<html>slow down</html>", {"content-type": "text/html"}),
+        (b'{"error": {"message": "x', {}),
+        (b"{}", {"content-type": "application/json; charset=latin1"}),
+        (b"slow down", {"content-encoding": "br"}),
+    ],
+)
+@respx.mock
+def test_a_429_is_asked_again_whatever_its_body_says(harness: _Harness, body: bytes, headers: dict[str, str]) -> None:
+    answer = {"content-type": "application/json", "X-ELSPETH-LLM-Gateway-Contract": "1", **headers}
+    respx.post(harness.url).mock(
+        side_effect=lambda request: httpx.Response(429, stream=httpx.ByteStream(body), headers=answer, request=request)
+    )
+    with pytest.raises(LLMClientError) as caught:
+        _query(harness, [ChatMessage(role="user", content="hello")])
+    assert type(caught.value) is RateLimitError
+    assert caught.value.retryable and caught.value.service_away
+
+
 @pytest.mark.parametrize("finish", ["content_filter", "unfamiliar"])
 @respx.mock
 def test_http_service_failure_does_not_override_a_declared_stop(harness: _Harness, finish: str) -> None:
-    body = _response().json()
+    body = _response(503).json()
     body["choices"][0]["finish_reason"] = finish
     respx.post(harness.url).respond(503, json=body, headers={"X-ELSPETH-LLM-Gateway-Contract": "1"})
     with pytest.raises(LLMClientError) as caught:
@@ -1006,6 +1041,57 @@ def test_preflight_completion_keeps_transport_and_semantic_verdicts(harness: _Ha
     assert (llm.call_type, llm.status) == (CallType.LLM, CallStatus.SUCCESS if finish == "stop" else CallStatus.ERROR)
 
 
+@pytest.mark.parametrize(
+    ("status", "expected_type", "retryable", "service_away", "refusal"),
+    [
+        (200, LLMClientError, True, False, None),
+        (401, LLMClientError, False, False, "key_refused"),
+        (429, RateLimitError, True, True, None),
+        (503, ServerError, True, True, None),
+    ],
+)
+@respx.mock
+def test_repeated_request_key_preserves_provider_verdict_and_stays_out_of_storage(
+    harness: _Harness,
+    status: int,
+    expected_type: type[LLMClientError],
+    retryable: bool,
+    service_away: bool,
+    refusal: str | None,
+) -> None:
+    sent: list[str] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        key = request.headers["authorization"].removeprefix("Bearer ")
+        sent.append(key)
+        message = "ordinary provider error" if len(sent) == 1 else key
+        return httpx.Response(
+            status,
+            headers={"content-type": "application/json", "X-ELSPETH-LLM-Gateway-Contract": "1"},
+            json={"error": {"message": message}},
+        )
+
+    respx.post(harness.url).mock(side_effect=answer)
+
+    def invoke() -> LLMClientError:
+        with pytest.raises(expected_type) as caught:
+            _query(harness, [ChatMessage(role="user", content="Summarise the text.")])
+        error = caught.value
+        assert (error.retryable, error.service_away, error.refusal) == (retryable, service_away, refusal)
+        return error
+
+    ordinary = invoke()
+    repeated = invoke()
+    assert type(repeated) is type(ordinary)
+    [key] = set(sent)
+    with harness.setup.db.engine.connect() as connection:
+        rows = [row for table in metadata.tables.values() for row in connection.execute(select(table))]
+        refs = connection.execute(select(calls_table.c.request_ref, calls_table.c.response_ref)).all()
+    kept = [harness.store.retrieve(ref) for pair in refs for ref in pair if ref is not None]
+    assert kept and rows and key not in repr((ordinary, repeated, rows, harness.events))
+    assert not any(key.encode() in content for content in kept)
+
+
 @respx.mock
 def test_image_noncanonical_integer_records_bounded_refusal(harness: _Harness) -> None:
     image = ImagePart.from_bytes(format="png", data=b"\x89PNG\r\n\x1a\nprivate-image-marker", blob_ref=None)
@@ -1318,9 +1404,11 @@ def test_response_limit_error_cannot_retain_image_echo_in_headers(
 @respx.mock
 def test_admission_programming_error_propagates_without_audit_or_telemetry(outcome: str) -> None:
     recorder = Mock(spec=CallRecorder)
+    recorder.begin_call.side_effect = partial(begin_recording, recorder)
     recorder.allocate_operation_call_index.return_value = 0
     events: list[TelemetryEvent] = []
     client = AuditedHTTPClient(
+        post_effect=CallEffect.CHANGES,
         execution=recorder,
         state_id=None,
         operation_id="operation-1",
@@ -1536,6 +1624,7 @@ def test_http_audit_projection_also_binds_replay_verify_and_telemetry(
         latency_ms=0.1,
     )
     recorder = Mock(spec=CallRecorder)
+    recorder.begin_call.side_effect = partial(begin_recording, recorder)
     recorder.allocate_operation_call_index.return_value = 0
     call = Mock(spec=Call)
     call.call_id = "current-call"
@@ -1551,6 +1640,7 @@ def test_http_audit_projection_also_binds_replay_verify_and_telemetry(
         network_guard,
         closing(
             AuditedHTTPClient(
+                post_effect=CallEffect.CHANGES,
                 execution=recorder,
                 state_id=None,
                 operation_id="operation-1",

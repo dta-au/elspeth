@@ -62,6 +62,7 @@ from elspeth.web.shareable_reviews.service import ShareableReviewService
 from elspeth.web.shareable_reviews.signer import ShareTokenSigner
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_PUBLIC_DETAIL
+from tests.helpers.secret_audit import recorded_scoped_secret_accesses
 from tests.unit.web.coordination.test_library_authority import _grant
 from tests.unit.web.execution.test_routes import _execution_service
 from tests.unit.web.sessions import test_route_group_reduction_http as group_http
@@ -169,7 +170,9 @@ async def test_explicit_lease_close_presents_integrity_leaf(
     group_route_app.state.settings = _settings(tmp_path, e2e_state_seed_enabled=True, workflow_governance="on")
     blob_service = _install_readiness_and_share_services(group_route_app, operation_store, tmp_path, review_store)
     if path == "/approvals":
-        await _save_test_composition_state(service, sid, CompositionStateData(is_valid=True), provenance="session_seed")
+        await _save_test_composition_state(
+            service, sid, CompositionStateData(metadata_={"name": "Approval", "description": ""}, is_valid=True), provenance="session_seed"
+        )
         # The route compiles its binding through its own protocol, which the execution double lacks.
         compiler = create_autospec(ApprovalBindingCompiler, instance=True, spec_set=True)
         compiler.compile_approval_binding.return_value = create_autospec(ApprovalBinding, instance=True, spec_set=True)
@@ -292,7 +295,11 @@ def _install_readiness_and_share_services(app, operation_store, tmp_path, review
     app.state.execution_service = execution
     secrets = create_autospec(WebSecretService, instance=True, spec_set=True)
     secrets.list_refs.return_value = []
-    resolver = ScopedSecretResolver(secrets, auth_provider_type=settings.auth_provider)
+    resolver = ScopedSecretResolver(
+        secrets,
+        auth_provider_type=settings.auth_provider,
+        secret_recorder_factory=recorded_scoped_secret_accesses,
+    )
     app.state.scoped_secret_resolver = resolver
     readiness = ReadinessService(execution_service=execution, session_service=service, scoped_secret_resolver=resolver)
     app.state.readiness_service = readiness
@@ -349,7 +356,11 @@ async def test_seed_close_presents_integrity_leaf(
     assert isinstance(counter, _FakeCounter)
     secrets = create_autospec(WebSecretService, instance=True, spec_set=True)
     secrets.list_refs.return_value = []
-    group_route_app.state.scoped_secret_resolver = ScopedSecretResolver(secrets, auth_provider_type="local")
+    group_route_app.state.scoped_secret_resolver = ScopedSecretResolver(
+        secrets,
+        auth_provider_type="local",
+        secret_recorder_factory=recorded_scoped_secret_accesses,
+    )
     origin = await _save_test_composition_state(service, sid, group_http._restorable_state(), provenance="session_seed")
     composition = state_from_record(origin)
     original_close = SessionOperationLease.close

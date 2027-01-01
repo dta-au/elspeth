@@ -10,7 +10,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Any, Final, Literal, TypedDict, Unpack, assert_never, final
+from typing import Any, Final, Literal, TypedDict, assert_never, final
 from uuid import UUID
 
 from opentelemetry import metrics
@@ -21,7 +21,7 @@ from elspeth.contracts.contract_builder import ContractBuilder
 from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
-from elspeth.contracts.json_parser import parse_json_strict
+from elspeth.contracts.json_parser import DUPLICATE_JSON_KEY, parse_json_strict
 from elspeth.contracts.plugin_assistance import ComposerHint, ComposerHintWire, PluginAssistanceExample
 from elspeth.contracts.plugin_protocols import SinkProtocol, SourceProtocol, TransformProtocol
 from elspeth.contracts.plugin_roles import require_output_declaring_plugin
@@ -59,6 +59,7 @@ from elspeth.web.composer.hint_requirements import validate_hint_requirements
 from elspeth.web.composer.redaction import _JsonInteger, _OmittableString
 from elspeth.web.composer.response_contracts import SelectedResponseContract
 from elspeth.web.composer.source_inspection import (
+    NESTED_FIELD_WARNING,
     ConfiguredJsonInspection,
     SourceInspectionFacts,
     derive_extra_column_risk,
@@ -119,6 +120,12 @@ from elspeth.web.composer.tools._generation_responses import (
     LIST_MODELS_RESPONSE_CONTRACT,
     PLUGIN_ASSISTANCE_RESPONSE_CONTRACT,
     PREVIEW_PIPELINE_RESPONSE_CONTRACT,
+    ProofDiagnosticPayload,
+    ProofEvidencePayload,
+    StructuralCheckPayload,
+    StructuralErrorPayload,
+    StructuralPreviewPayload,
+    _PluginAssistanceExamplePayload,
 )
 from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_PROMISED_FIELDS, PLUGIN_SCHEMA_RESPONSE_CONTRACT
 from elspeth.web.composer.tools.binding import bind_arguments
@@ -270,7 +277,7 @@ Built-in functions (only these are allowed):
   lower()     Lowercase a string, e.g. lower(row['name'])
   upper()     Uppercase a string
   strip()     Trim whitespace (or given characters: strip(row['x'], 'z'))
-  casefold()  Aggressive lowercase for caseless matching
+  casefold()  For comparing without case
   starts_with(value, prefix)  Exact case-sensitive leading prefix; exactly two strings, no offsets or tuple prefixes
   word_count(value)  Whitespace-delimited token count of a string; punctuation within a token does not split it
   decimal_within(left, right, tolerance)  Inclusive absolute difference of numeric decimal spellings, no epsilon
@@ -280,8 +287,9 @@ It compares the values received; it does not recover source text or undo earlier
 word_count scans the full string and temporarily splits on Python whitespace; empty/all-whitespace text gives zero.
 
 Helpers are function-call form only — row['x'].lower(), .startswith(), .split() and slices are rejected.
-Type coercion functions (int, str, float, bool) are NOT available.
-Types come from upstream declarations (source, conversions, and authored outputs); expressions never coerce.
+int(), str(), float() and bool() are NOT available.
+Types come from upstream (source, conversions, authored outputs). No field is cast, but
+text % x formats x, and True/False count as 1/0.
 A stored value_transform result cannot be a set: use a list. Its target type is
 derived when the expression is provable over declared inputs; otherwise it is any.
 Nested subscript results may be any.
@@ -358,10 +366,10 @@ _GET_PLUGIN_SCHEMA_DECLARATION = ToolDeclaration(
         "Get a plugin's configuration schema. Both `data` shapes share "
         + ", ".join(f"`{field}`" for field in PLUGIN_SCHEMA_PROMISED_FIELDS)
         + ". Compact results add `plugin_id` and `schema_hash`. Full results add `name`, `plugin_type` and `description`. "
-        "`usage_when_not_to_use` is the plugin's own stated prohibition, binding on selection, and is null when it states none. "
+        "`usage_when_not_to_use` is binding on selection. It may come from a profile and is null if none applies. "
         "`web_config_authority` tells you how to configure the plugin (`user_configurable` — author raw `options` directly; "
-        "`user_configurable_with_policy` — author raw `options` the same way; `operator_profiled` — do not "
-        "author raw options, author `options.profile` instead)."
+        "`user_configurable_with_policy` — author raw `options` the same way; `operator_profiled` — supply "
+        "`options.profile` and any other required public fields. Leave profile-managed settings alone)."
     ),
     json_schema={
         "type": "object",
@@ -425,7 +433,10 @@ _GET_EXPRESSION_GRAMMAR_DECLARATION = ToolDeclaration(
     name="get_expression_grammar",
     binding=bind_arguments(EmptyToolArgumentsModel, _handle_get_expression_grammar, label="get_expression_grammar arguments"),
     kind=ToolKind.DISCOVERY,
-    description="Get the gate expression syntax reference. The result carries the full reference text under `grammar`.",
+    description=(
+        "Get the expression syntax reference for gate conditions, value_transform expressions and LLM result_checks. "
+        "The result carries the full reference text under `grammar`."
+    ),
     json_schema={"type": "object", "properties": {}, "required": [], "additionalProperties": False},
     cacheable=True,
 )
@@ -594,7 +605,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"row_union_on_success_invalid",
         "A row_union must publish released rows through an on_success connection with a valid name.",
-        f"Set on_success to a downstream processing connection: a name {_CONNECTION_NAME_RULE}. Give the reader's input the same name.",
+        f"Set on_success to a downstream processing connection {_CONNECTION_NAME_RULE}. Match an input or branches value.",
     ),
     (
         r"row_union_timeout_invalid",
@@ -713,9 +724,8 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"on_error_closer_out_of_region|names closer .* but .* is not inside that closer's bound region",
-        "on_error names a barrier closer, but the failing node is not inside that closer's bound region, "
-        "so the closer has no membership to settle for it.",
-        "From inside a bound region, on_error may name the region's own closer; elsewhere use a sink name or 'discard'.",
+        "The row is outside the group closed by the step named in on_error. That group cannot count this row as lost.",
+        "Use a sink name or 'discard'. Only a step in a group can name the step that closes it.",
     ),
     # ── Collector node kind (barrier-scopes spec §3, Task 12) ──────────────
     (
@@ -779,7 +789,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"collector_on_success_dangling|Collector '(.+)' on_success '(.+)' is neither a sink",
         "The collector's flush destination resolves to neither a declared sink nor a connection any downstream node consumes.",
-        "Set the collector's on_success to a declared sink name, or add a downstream node whose input equals it.",
+        "Set the collector's on_success to a declared sink name, downstream input or branches value.",
     ),
     (
         r"scope_name_duplicate|Scope name '(.+)' is declared twice",
@@ -1011,9 +1021,9 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"coalesce_on_success_must_be_sink|coalesce_on_success_unknown_sink|Coalesce on_success must point to a sink|Coalesce '(.+)' on_success references unknown sink",
-        "A coalesce node's on_success may only name an existing sink; merged rows otherwise flow to whichever node reads the coalesce id as its input. "
+        "A coalesce on_success may name only a sink. Otherwise match its ID to a downstream input or branches value. "
         "For coalesce_on_success_unknown_sink the rejection's 'connectivity' facts, when present, carry the offending value ('dangling_on_success') and the candidate's sink names ('declared_sinks').",
-        "Either set the coalesce on_success to a sink name from outputs[] (the connectivity facts' declared_sinks) exactly, or leave on_success null and give the downstream node input='<coalesce node id>'.",
+        "Either set the coalesce on_success to a sink name from outputs[] exactly (see declared_sinks), or leave on_success null and use the coalesce ID as a downstream input or branches value.",
     ),
     (
         r"coalesce_missing_branches|Coalesce '(.+)' is missing required field 'branches'",
@@ -1038,13 +1048,13 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"gate_missing_condition|Gate '(.+)' is missing required field 'condition'",
-        "A gate node needs a boolean row expression to route on.",
+        "A gate condition must return a boolean or a text route label.",
         "Set condition to a row expression (call get_expression_grammar for syntax); a pure fan-out gate uses condition='True'.",
     ),
     (
         r"gate_missing_routes|Gate '(.+)' is missing required field 'routes'",
         "A gate node needs a routes mapping for its condition outcomes.",
-        "Set routes={'true': <connection-or-'fork'>, 'false': <connection-or-'fork'>}; use 'fork' with fork_to=[...] to fan a row out to several branches.",
+        "Map 'true' and 'false' or each text label to a connection, sink or 'discard'. For fan-out, target 'fork' and set fork_to=[...].",
     ),
     (
         r"fork_branch_no_destination|fork branch '(.+)' with no destination",
@@ -1065,7 +1075,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"pipeline_decision_unregistered",
         "A pipeline_decision interpretation review may only use one of the registered decision kinds — novel decision terms can never be reviewed or resolved.",
-        "Remove the pipeline_decision entry from the node's interpretation_requirements (record the rationale in metadata.description instead), or use an llm_prompt_template review for prompt-shaped decisions. "
+        "Remove the unregistered pipeline_decision entry from the node's interpretation_requirements and record the rationale in metadata.description. "
         f"Registered kinds: {', '.join(sorted(REGISTERED_PIPELINE_DECISION_USER_TERMS))}.",
     ),
     (
@@ -1073,7 +1083,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
         "A node's interpretation_requirements entry is malformed. interpretation_requirements is a list of review entry objects, each carrying string fields kind, user_term, and draft; the server-owned id and status fields are filled automatically.",
         "Correct the malformed entry and send it again: each entry is an object {kind, user_term, draft} with non-empty string values and optional display_title "
         f"(a human-readable name of 1-{DISPLAY_TITLE_MAX_LENGTH} characters)"
-        ' — e.g. {"kind": "pipeline_decision", "user_term": "prompt_injection_shield_recommendation", "draft": "<recommendation text>"} — and never author id, status, or resolved review metadata. Leave out only the reviews of an LLM prompt template and model choice, which the server stages. '
+        ' — e.g. {"kind": "pipeline_decision", "user_term": "prompt_injection_shield_recommendation", "draft": "<recommendation text>"} — and never author id, status, or resolved review metadata. Leave out only the server-owned reviews of an LLM prompt template and model choice; the server adds them when applicable. '
         "Leaving out a gate, web request identity or prompt shield decision does not settle it: it stays open until the user decides on its card.",
     ),
     (
@@ -1092,7 +1102,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"transform_on_success_dangling|aggregation_on_success_dangling|source_on_success_dangling|is neither a sink nor a known connection",
-        "An on_success destination must be an existing sink name or a connection another node reads as its input. "
+        "Match on_success to a sink name, downstream input or branches value. "
         "The rejection's 'connectivity' facts, when present, name the exact mismatch in YOUR rejected candidate: "
         "'dangling_on_success' is the value that matched nothing; 'declared_sinks' and 'consumable_connections' are the only valid destinations.",
         "Re-emit with on_success set to one of the connectivity facts' declared_sinks or consumable_connections, copied exactly — "
@@ -1102,23 +1112,23 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"gate_on_error_unknown_sink",
-        "A gate's node-level on_error policy may name 'discard', an existing sink, or an eligible enclosing "
-        "bound-region closer. Arbitrary processing destinations are forbidden. The rejection's "
+        "A gate's on_error takes 'discard' or a sink. Only the step closing the row's group may also be named. "
+        "The group counts that row as lost. The rejection's "
         "'connectivity' facts carry the offending value as 'dangling_on_error' and the candidate's sink names as "
         "'declared_sinks'.",
         "Set the gate's on_error='discard', or copy one of the connectivity facts' declared_sinks "
-        "exactly. If the intended destination is an eligible enclosing closer, correct that binding instead. "
+        "exactly. For a group loss, correct the name of the step that closes the group. "
         "Preserve the user's retention choices and required-control coverage. Gate evaluation-error routing "
         "is configured on the gate node; do not add an on_error edge.",
     ),
     (
         r"transform_on_error_unknown_sink|references unknown sink",
-        "An on_error destination ordinarily names 'discard' or an existing sink. A transform or gate inside a valid "
-        "bound region may instead name its enclosing closer; aggregations cannot. Required-control coverage still applies. "
+        "Use 'discard' or a sink for on_error. In a group a transform or gate can name the step that closes it "
+        "to count the row as lost. Aggregations cannot. Required-control coverage still applies. "
         "The rejection's 'connectivity' facts, when present, "
         "carry the offending value as 'dangling_on_error' and the candidate's sink names as 'declared_sinks'.",
         "Set on_error='discard', or point it at one of the connectivity facts' declared_sinks (outputs[].sink_name) exactly. "
-        "For a transform or gate whose intended destination is an eligible enclosing closer, correct that binding instead. "
+        "For a transform or gate in a group, check the name of the step that closes it if the row should count as lost. "
         "Preserve the user's retention choices and required-control coverage.",
     ),
     (
@@ -1684,14 +1694,14 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "an existing sink name. The rejection's 'connectivity' facts carry the offending value as 'dangling_on_error' "
         "and the candidate's sink names as 'declared_sinks'.",
         "Set the aggregation's on_error='discard', or copy one of the connectivity facts' declared_sinks exactly. It "
-        "cannot name a coalesce, row_union or collector: an aggregation never sits inside a bound region.",
+        "cannot name a coalesce, row_union or collector. Aggregations run outside groups.",
     ),
     DirectValidationGuidance(
         "gate_missing_on_error",
         "Every gate must say where a row goes if its condition cannot be evaluated or its result is not one of the routes.",
-        "Keep the gate's id, input, condition, routes and any fork_to, and add on_error: a declared sink name when these "
-        "rows matter, or 'discard' to send them to no output. Send the whole gate with upsert_node (where offered), or the "
-        "whole graph with set_pipeline. Ask the user if the choice is unclear.",
+        "Keep id, input, condition, routes and any fork_to. Set on_error to a sink to keep rows or 'discard' for no output. "
+        "In a group, name the step that closes it to count the row as lost. Ask the user if unsure. "
+        "Resend the whole gate if you can edit nodes, otherwise the whole graph.",
     ),
     DirectValidationGuidance(
         "failure_route_required",
@@ -1726,7 +1736,7 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "A gate is a built-in structural node; it has no runtime options contract, so authored options other than "
         "review metadata cannot be preserved and would silently disappear before the pipeline runs.",
         "Remove the named keys from the gate's options. Express the routing decision in the gate's condition and "
-        "routes (plus fork_to and on_error where needed), not in options.",
+        "routes and on_error (plus fork_to when a route targets 'fork'), not in options.",
     ),
     DirectValidationGuidance(
         "node_not_found",
@@ -1763,8 +1773,9 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
     ),
     DirectValidationGuidance(
         "splice_replay_conflict",
-        "The inserted-node ID already names a different splice definition. Only an identical splice can be replayed without advancing the version.",
-        "Inspect the existing inserted node and retry its identical definition if replay is intended. For a different transform, choose an intentional distinct ID and path; do not overwrite the existing splice implicitly.",
+        "The inserted-node ID is already in use. Only an identical splice can be replayed without advancing the version.",
+        "To change the description, repeat the stored on_error value exactly. For an identical replay, inspect and resend "
+        "the existing node's definition. For a different transform, use a distinct ID and path to preserve the existing splice.",
     ),
     DirectValidationGuidance(
         "splice_derivation_conflict",
@@ -1780,13 +1791,12 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "entries that follow this one name each error the insertion added, attributed to the component it concerns in "
         "rejected_component. An entry that shares its error_code with an error the pipeline already had may be that "
         "error, reworded. When no rejected_mutation entry follows, the insertion added no error: the errors were there "
-        "before the splice. Nothing was mutated.",
+        "before the splice. Nothing was mutated. If you repeated an insertion, the step is still in place and unchanged.",
         "Repair each error the insertion added: fix the inserted node's options (for a schema_contract_violation, "
-        "remove or satisfy the fields it names) or splice at a position whose producer supplies those fields. Errors "
-        "that were there before the splice, reworded or not, also refuse it unless the insertion repairs them, and the "
-        "same splice is refused again until they are repaired: repair them first, or, when no node configuration is "
-        "invalid, add the step with upsert_node and use upsert_node with routing_only=true to re-point the successor's "
-        "input.",
+        "remove or satisfy the fields it names) or splice at a position whose producer supplies those fields. Existing "
+        "errors, even reworded, block retries unless the insertion fixes them. Repair them first or, for a new "
+        "insertion where no node configuration is invalid, add the step with upsert_node and use upsert_node with routing_only=true to re-point "
+        "the successor's input. Split any drawn edge with two upsert_edge calls, reusing its ID for the first.",
     ),
     DirectValidationGuidance(
         "batch_dependency_refused",
@@ -1851,7 +1861,7 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "acknowledged stamp unchanged. Either declare a runtime-enforced schema with mode 'flexible' or "
         "'fixed' and non-optional fields using the source's runtime field names, then retry the proposal; "
         "or retain observed mode and call request_interpretation_review (where offered) with (kind='source_data_contract', "
-        "affected_node_id='source' or 'source:<name>', user_term='source_data_contract'), omitting llm_draft, "
+        "affected_node_id='source' or 'source:<name>', user_term='source_data_contract'), omitting llm_draft (pass null if required), "
         "only when the intended source and demanding consumers are already saved and have a pending "
         "source data-contract review site. The review reads the current saved graph, never the rejected "
         "candidate; if that graph is still a scaffold, repair the full candidate with an explicit runtime "
@@ -1885,9 +1895,9 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
     ),
     DirectValidationGuidance(
         "source_path_policy_invalid",
-        "The source path is outside this session's permitted input locations. The candidate was not applied.",
-        "Keep the intended input artifact and use its canonical authenticated blob binding, or preserve an approved "
-        "existing source binding. Do not invent an absolute host directory or replace the input with empty data.",
+        "The Web Composer does not accept source file paths. The candidate was not applied.",
+        "Upload the file if it is missing from this session. Use set_source_from_blob (where offered) or set "
+        "source.blob_id to the file's ID in the proposal. In standalone MCP, use a path inside the configured data root.",
     ),
     DirectValidationGuidance(
         "sink_path_policy_invalid",
@@ -1923,13 +1933,6 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         'entry\'s content to {"blob_ref": "<blob_id>", "mode": "inline_content", "sha256": "<content_hash>"} with the '
         'blob\'s id and content_hash. Instead of default_content use on_miss: "null" (that string) or on_miss: "fail" and handle the '
         "miss downstream. An entry name must start with a letter or '_' and contain only letters, digits, '_' and '-'.",
-    ),
-    DirectValidationGuidance(
-        "llm_retry_budget_policy",
-        "A sequential multi-query LLM transform must use a bounded local capacity-retry budget allowed by Web policy.",
-        "Keep the intended queries and set max_capacity_retry_seconds to a positive value no greater than 30 seconds, "
-        "or use pool_size > 1 for pooled retry handling. Operator-profiled nodes use the profile's supplied retry configuration. Do not change "
-        "planner repair budgets or invent additional attempts to bypass this policy.",
     ),
     DirectValidationGuidance(
         "source_binding_context_unavailable",
@@ -2007,11 +2010,36 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "version. Do not keep a stale hash or change unrelated graph structure.",
     ),
     DirectValidationGuidance(
+        "source_file_review_required",
+        "This source file needs the user's row review before it can run.",
+        "Follow the message: bind the intended file through set_source_from_blob (where offered), then have the user review its rows. "
+        "Upload a finished output first when it is not already in the session's files.",
+    ),
+    DirectValidationGuidance(
+        "source_file_review_stale",
+        "The rows of this source file were approved, and the file is now missing or holds other content.",
+        "Follow the message: reconnect the file the user means to the named source, or create a new file and connect it. "
+        "The user then reviews the rows again. Do not restore the old approval.",
+    ),
+    DirectValidationGuidance(
+        "content_protection_error_route_shares_output",
+        "A content-protection step sends rejected rows to an output its successful rows can also reach.",
+        "Follow the refusal message: send rejected rows to a separate output or discard them. Remove the step only when "
+        "the message offers that choice. If the user requested the shared route, explain that it does not work and ask which "
+        "offered route they want; do not choose silently. If you introduced it, correct it with an offered route and say so. "
+        "Do not change a threshold or another control setting to preserve the shared route.",
+    ),
+    DirectValidationGuidance(
         "outputs_share_write_target",
         "Two outputs name the same file or object, and at least one of them would replace or refuse what the other wrote.",
         "Give each output named in the message its own options.path (key for aws_s3, blob_path for azure_blob). If the user wants one "
         "shared file, set options.mode='append' with collision_policy='append_or_create' on every one of them, where the message offers it. "
         "Or merge them into one output that all steps route to.",
+    ),
+    DirectValidationGuidance(
+        "input_copy_requires_one_source",
+        "Copying the input for resume requires a single source.",
+        "Remove snapshot_for_resume from each source or use one source.",
     ),
     DirectValidationGuidance(
         "source_options_file_mismatch",
@@ -2421,15 +2449,15 @@ _EXPLAIN_VALIDATION_ERROR_DECLARATION = ToolDeclaration(
     ),
     kind=ToolKind.DISCOVERY,
     description="Get a human-readable explanation of a validation error "
-    "with suggested fixes. Pass the entry's `error_code`; only an entry without one "
-    "is looked up by its full `message`. Returns the `error_text` echoed, an `explanation`, a "
+    "with suggested fixes. Pass the entry's `error_code` first. A full `message` "
+    "or embedded code can also match. Returns the `error_text` echoed, an `explanation`, a "
     "`suggested_fix`, and — when the text matched a closed code — the `error_code`.",
     json_schema={
         "type": "object",
         "properties": {
             "error_text": {
                 "type": "string",
-                "description": "The entry's exact error_code, or its full message when it has no code.",
+                "description": "Prefer the exact error_code. You can also pass the full message.",
             },
         },
         "required": ["error_text"],
@@ -2437,13 +2465,6 @@ _EXPLAIN_VALIDATION_ERROR_DECLARATION = ToolDeclaration(
     },
     cacheable=True,
 )
-
-
-class _PluginAssistanceExamplePayload(TypedDict):
-    title: str
-    # Open plugin config; the selected response contract admits the JSON leaves.
-    before: dict[str, object] | None
-    after: dict[str, object] | None
 
 
 class _PluginAssistancePayload(TypedDict):
@@ -2570,13 +2591,13 @@ _GET_PLUGIN_ASSISTANCE_DECLARATION = ToolDeclaration(
         "Two modes by ``issue_code``:\n"
         "  * Omit ``issue_code`` (or pass null) to get discovery-time guidance "
         "    — a `summary` of the plugin and its `composer_hints`. "
-        "get_plugin_schema also returns these hints for the chosen plugin. `examples` "
+        "Check get_plugin_schema for profile-specific hints. `examples` "
         "    may also be populated in this mode — it is plugin-defined, not exclusive "
         "    to failure mode.\n"
         "  * Pass an ``issue_code`` (validators emit these as requirement_code "
         "    on semantic_contracts entries) to get failure-time guidance — "
-        "    `summary`, `suggested_fixes`, and `examples` — each a `title` with the "
-        "    `before` and `after` configurations it contrasts.\n"
+        "    `summary`, `suggested_fixes` (strings), and `examples` with a `title`. "
+        "Either `before` or `after` can be null.\n"
         "Every result names the `plugin_name` and `plugin_type` it describes; a plugin with no published "
         "guidance returns `summary` null and empty lists."
     ),
@@ -2684,9 +2705,7 @@ def _execute_get_audit_info(
         "summary": (
             "Landscape audit is mandatory and always on for every pipeline run. "
             "The audit backend (database type, location, encryption) is configured "
-            "by the operator at deploy time and is intentionally NOT addressable "
-            "from the composer — letting the composer set it would be a security "
-            "regression (audit-DSN injection, encryption bypass, audit split-brain). "
+            "by the operator at deploy time. Composer cannot change it. "
             "When a user asks for 'audit logging', 'SQLite audit', or similar: "
             "acknowledge that audit is already enabled for every run, do NOT add a "
             "sink shape for it, and do NOT silently remove an audit-shaped node by "
@@ -2716,7 +2735,7 @@ _GET_AUDIT_INFO_DECLARATION = ToolDeclaration(
         "database, SQLite/Postgres audit, audit backend, audit export, "
         "Landscape, or 'how do I record what the pipeline did'. Audit is "
         "mandatory and operator-managed; the composer cannot configure the "
-        "backend (security boundary — see yaml_generator.py:179, fix S1). "
+        "backend. "
         "Returns `enabled`, the `composer_modifiable` flag, a canonical "
         "`summary` to paraphrase, and `audit_export_summary` (the optional "
         "operator-configured export feature, also not composer-controllable). "
@@ -2940,6 +2959,8 @@ class UnresolvedClaimedProofBlob:
     negative branch to ``ResolvedProofBlob`` because this marker cannot be subclassed.
     """
 
+    missing: bool = False
+
 
 @final
 @dataclass(frozen=True, slots=True)
@@ -2981,14 +3002,22 @@ class ProofNotApplicable:
     """No source claims scalar blob content; no proof was performed."""
 
 
+def _require_complete_diagnostics(diagnostics: tuple[ProofDiagnosticPayload, ...]) -> None:
+    """A held diagnostic has every field its type names, and its evidence says where it points."""
+    for diagnostic in diagnostics:
+        if diagnostic.keys() != ProofDiagnosticPayload.__annotations__.keys() or "source" not in diagnostic["evidence_locator"]:
+            raise AuditIntegrityError("A source proof diagnostic lacks a required field")
+
+
 @final
 @dataclass(frozen=True, slots=True)
 class ProofEvaluated:
     """Bounded proof diagnostics were evaluated, including configuration faults."""
 
-    diagnostics: tuple[Mapping[str, Any], ...]
+    diagnostics: tuple[ProofDiagnosticPayload, ...]
 
     def __post_init__(self) -> None:
+        _require_complete_diagnostics(self.diagnostics)
         freeze_fields(self, "diagnostics")
 
 
@@ -2997,9 +3026,10 @@ class ProofEvaluated:
 class ProofUnavailable:
     """At least one claimed source could not supply verified ready evidence."""
 
-    diagnostics: tuple[Mapping[str, Any], ...]
+    diagnostics: tuple[ProofDiagnosticPayload, ...]
 
     def __post_init__(self) -> None:
+        _require_complete_diagnostics(self.diagnostics)
         if not any(d["code"] == "source_blob_unavailable" and d["severity"] == "blocking" for d in self.diagnostics):
             raise AuditIntegrityError("Unavailable source proof requires a blocking availability diagnostic")
         freeze_fields(self, "diagnostics")
@@ -3033,26 +3063,20 @@ def _admit_source_proof_claims(state: CompositionState) -> tuple[tuple[str, Sour
     return tuple(claims)
 
 
-class _DiagnosticDetails(TypedDict):
-    code: str
-    message: str
-    suggested_repair: str
-    evidence_locator: Mapping[str, Any]
-
-
-class _BlockingDiagnosticPayload(_DiagnosticDetails):
-    severity: Literal["blocking"]
-
-
-class _WarningDiagnosticPayload(_DiagnosticDetails):
-    severity: Literal["warning"]
-
-
-type _DiagnosticPayload = _BlockingDiagnosticPayload | _WarningDiagnosticPayload
-
-
-def _warning_diagnostic(**details: Unpack[_DiagnosticDetails]) -> _WarningDiagnosticPayload:
-    return {**details, "severity": "warning"}
+def _warning_diagnostic(
+    *,
+    code: str,
+    message: str,
+    suggested_repair: str,
+    evidence_locator: ProofEvidencePayload,
+) -> ProofDiagnosticPayload:
+    return {
+        "code": code,
+        "severity": "warning",
+        "message": message,
+        "suggested_repair": suggested_repair,
+        "evidence_locator": evidence_locator,
+    }
 
 
 def _blocking_diagnostic(
@@ -3060,8 +3084,8 @@ def _blocking_diagnostic(
     code: str,
     message: str,
     suggested_repair: str,
-    evidence_locator: Mapping[str, Any],
-) -> _BlockingDiagnosticPayload:
+    evidence_locator: ProofEvidencePayload,
+) -> ProofDiagnosticPayload:
     """Construct a blocking diagnostic dict and assert the code is registered.
 
     Offensive: a contributor who adds a new blocker without registering it in
@@ -3087,10 +3111,10 @@ def _blocking_diagnostic(
 
 def _csv_source_field_resolution_error_diagnostic(
     *,
-    blob_id: object,
+    blob_id: str,
     facts: SourceInspectionFacts,
     exc: ValueError,
-) -> _BlockingDiagnosticPayload:
+) -> ProofDiagnosticPayload:
     return _blocking_diagnostic(
         code="csv_source_field_resolution_error",
         message=(
@@ -3102,13 +3126,13 @@ def _csv_source_field_resolution_error_diagnostic(
             "look like headers, so those values are treated as potential row content."
         ),
         suggested_repair=(
-            "Rename colliding or invalid CSV headers, correct field_mapping keys and "
+            "Set `encoding` to the file's text encoding, rename colliding or invalid CSV headers, correct field_mapping keys and "
             "values to match normalized source headers, or declare explicit `columns` "
             "for headerless input, then re-run preview_pipeline."
         ),
         evidence_locator={
             "source": "blob",
-            "blob_id": str(blob_id),
+            "blob_id": blob_id,
             "error_class": type(exc).__name__,
             "observed_header_count": len(facts.observed_headers or ()),
             "observed_headers_redacted": True,
@@ -3118,10 +3142,10 @@ def _csv_source_field_resolution_error_diagnostic(
 
 def _csv_source_schema_config_error_diagnostic(
     *,
-    blob_id: object,
+    blob_id: str,
     facts: SourceInspectionFacts,
     exc: ValueError,
-) -> _BlockingDiagnosticPayload:
+) -> ProofDiagnosticPayload:
     """Distinct repair guidance for a ``schema.*``-block parse failure.
 
     Shares the registered ``csv_source_field_resolution_error`` code (the
@@ -3154,7 +3178,7 @@ def _csv_source_schema_config_error_diagnostic(
         ),
         evidence_locator={
             "source": "blob",
-            "blob_id": str(blob_id),
+            "blob_id": blob_id,
             "error_class": type(exc).__name__,
             "observed_header_count": len(facts.observed_headers or ()),
             "observed_headers_redacted": True,
@@ -3164,11 +3188,11 @@ def _csv_source_schema_config_error_diagnostic(
 
 @observation_boundary(
     tier=3,
-    source="The `schema` block inside a persisted SourceSpec options mapping — composer/operator-authored values re-read from session state",
+    source="The schema or schema_config block inside persisted source options",
     source_param="source",
     suppresses=("R5",),
     invariant=(
-        "Observes the declared schema mode: returns options['schema']['mode'] lowercased only when "
+        "Observes the declared schema mode: returns the selected schema's mode lowercased only when "
         "that block is a mapping carrying a str mode, and None for every other shape. Never raises on "
         "any options content."
     ),
@@ -3179,13 +3203,30 @@ def _source_schema_mode(source: SourceSpec) -> str | None:
     # values), so absence is recorded as ``None`` and shape is validated, never
     # coerced. Membership form (not ``.get``) makes the honest absence→None
     # explicit at the boundary.
-    schema = source.options["schema"] if "schema" in source.options else None
+    key = "schema" if "schema" in source.options else "schema_config"
+    schema = source.options[key] if key in source.options else None
     if not isinstance(schema, Mapping):
         return None
     mode = schema["mode"] if "mode" in schema else None
     if type(mode) is not str:
         return None
     return mode.strip().lower()
+
+
+@trust_boundary(
+    tier=3,
+    source="CSV-source 'encoding' option from external / LLM-authored composer source options",
+    source_param="source",
+    suppresses=("R5",),
+    invariant="raises ValueError when 'encoding' is present but not a string; never coerces",
+    test_ref="tests/unit/web/composer/test_generation_source_option_boundaries.py::test_csv_source_encoding_rejects_non_string",
+    test_fingerprint="ec6ee4fdc8d51d3f5183e1b93e0b6d2b2a8db37aec294b222b81e6f1e5f4cf82",
+)
+def _csv_source_encoding(source: SourceSpec) -> str:
+    encoding = source.options["encoding"] if "encoding" in source.options else "utf-8"
+    if not isinstance(encoding, str):
+        raise ValueError("CSV source encoding must be a string")
+    return encoding
 
 
 def _row_field_name(node: ast.AST) -> str | None:
@@ -3324,10 +3365,10 @@ def _gate_expression_type_diagnostics_for_observed_csv(
     *,
     blob_id: str,
     rows: tuple[PipelineRow, ...],
-    route_findings: list[_DiagnosticPayload],
-) -> list[Mapping[str, Any]]:
+    route_findings: list[ProofDiagnosticPayload],
+) -> list[ProofDiagnosticPayload]:
     """Block only conditions that cannot route any row at the gate."""
-    diagnostics: list[Mapping[str, Any]] = []
+    diagnostics: list[ProofDiagnosticPayload] = []
     for node in state.nodes:
         condition = node.condition
         if node.node_type != "gate" or condition is None or node.input not in walks.connections(source_name):
@@ -3467,21 +3508,21 @@ def _gate_expression_type_diagnostics_for_observed_csv(
                 every_sampled_row_fails=len(failures) == len(rows),
             )
             emit = _blocking_diagnostic if blocking else _warning_diagnostic
+            evidence: ProofEvidencePayload = {
+                "source": "blob",
+                "blob_id": blob_id,
+                "node_id": node.id,
+                "field": reported_fields[0] if reported_fields else None,
+                "fields": list(fields),
+                "source_schema_mode": "observed",
+            }
             route_findings.append(
                 emit(
                     code="gate_expression_type_mismatch_against_source_schema",
                     message=message,
                     suggested_repair=suggested_repair,
-                    evidence_locator={
-                        "source": "blob",
-                        "blob_id": blob_id,
-                        "node_id": node.id,
-                        "field": reported_fields[0] if reported_fields else None,
-                        "fields": list(fields),
-                        # Without a failed row in the sample there is no row to name.
-                        **({} if failed_index is None else {"sample_row_index": failed_index}),
-                        "source_schema_mode": "observed",
-                    },
+                    # Without a failed row in the sample there is no row to name.
+                    evidence_locator=evidence if failed_index is None else {**evidence, "sample_row_index": failed_index},
                 )
             )
     return diagnostics
@@ -3563,7 +3604,7 @@ def _gate_evaluation_failure_text(
                     f"{subject} reads {names}, which the sampled row does not carry. "
                     "row.get() of an absent field yields None, so a comparison can fail with incompatible types. "
                     f"{_GATE_EVALUATION_WITHHELD_NOTE}",
-                    f"Compare {names} with the source's field names (call inspect_source; runtime_headers are the names in the run, before the source's field_mapping) "
+                    f"Compare {names} with the source's field names (use inspect_source and for headered CSV check runtime_headers before field_mapping) "
                     "and correct a misspelt name in the gate condition. Only if every name is right and the field is "
                     "meant to be numeric, patch the source schema to declare it with an explicit numeric type, for "
                     "example schema.mode='fixed' or 'flexible' with schema.fields including <field>: int, then "
@@ -3600,7 +3641,7 @@ def _gate_evaluation_failure_text(
                 )
                 return (
                     f"{subject} looks up a key that is not there. It reads {names}, {description}. {_GATE_EVALUATION_WITHHELD_NOTE}",
-                    f"Compare {names} with the source's field names (call inspect_source and check runtime_headers, then apply the source's field_mapping). "
+                    f"Compare {names} with the source's field names (use inspect_source, runtime_headers for headered CSV, then field_mapping). "
                     "Correct the name in the gate condition or the source's field_mapping, then re-run preview_pipeline.",
                 )
             return (
@@ -3773,7 +3814,7 @@ class _ProofWalks:
         self.inspections: dict[tuple[str, str], SourceInspectionFacts] = {}
         self.samples: dict[tuple[str, str, str], CSVSourceSample] = {}
         self.gates: dict[str, _GateProbe | None] = {}
-        self.stopped_sources: dict[str, tuple[int, list[_DiagnosticPayload]]] = {}
+        self.stopped_sources: dict[str, tuple[int, list[ProofDiagnosticPayload]]] = {}
 
     def gate(self, node: NodeSpec) -> _GateProbe | None:
         condition = node.condition
@@ -3890,13 +3931,13 @@ def _numeric_aggregation_diagnostics_for_observed_csv(
     blob_id: str,
     inferred_types: Mapping[str, str] | None,
     rows: tuple[PipelineRow, ...],
-) -> list[_DiagnosticPayload]:
+) -> list[ProofDiagnosticPayload]:
     """Check numeric batch plugins, wherever they stand.
 
     Keyed on the plugin alone: the placement rules already keep these plugins
     out of row-by-row steps, and a filter on the node kind would lose collectors.
     """
-    diagnostics: list[_DiagnosticPayload] = []
+    diagnostics: list[ProofDiagnosticPayload] = []
     for node in state.nodes:
         if node.plugin not in _NUMERIC_VALUE_FIELD_AGGREGATION_PLUGINS or node.input not in walks.connections(source_name):
             continue
@@ -3950,7 +3991,7 @@ def _numeric_aggregation_diagnostics_for_observed_csv(
                     # The detector knows the node's kind; carrying it here is what
                     # lets the preflight label the blocker correctly instead of
                     # guessing the kind back out of the diagnostic code
-                    # (_proof_component_type, web/execution/service.py).
+                    # (_proof_target, web/execution/service.py).
                     "node_type": node_kind,
                     "plugin": node.plugin,
                     "field": value_field,
@@ -3969,8 +4010,8 @@ _INCOMPLETE_SAMPLE = "The CSV sample does not cover every row"
 
 
 def _check_source_delivery(
-    findings: list[_DiagnosticPayload], *, walks: _ProofWalks, source_name: str, sample: CSVSourceSample, position: int
-) -> list[_DiagnosticPayload]:
+    findings: list[ProofDiagnosticPayload], *, walks: _ProofWalks, source_name: str, sample: CSVSourceSample, position: int
+) -> list[ProofDiagnosticPayload]:
     """Defer certain failures until we know whether another source can deliver."""
     certain = [finding for finding in findings if finding["severity"] == "blocking"]
     if not certain:
@@ -3992,20 +4033,16 @@ def _check_source_delivery(
     return _with_run_verdict(findings, reason)
 
 
-def _with_run_verdict(findings: list[_DiagnosticPayload], reason: str | None, *, scope: str = "the source") -> list[_DiagnosticPayload]:
+def _with_run_verdict(
+    findings: list[ProofDiagnosticPayload], reason: str | None, *, scope: str = "the source"
+) -> list[ProofDiagnosticPayload]:
     verdict = (
         f" No row from {scope} reaches a success path, so the run cannot succeed."
         if reason is None
         else f" {reason}, so this finding does not stop the run."
     )
-    emit = _blocking_diagnostic if reason is None else _warning_diagnostic
     return [
-        emit(
-            code=finding["code"],
-            message=finding["message"] + verdict,
-            suggested_repair=finding["suggested_repair"],
-            evidence_locator=finding["evidence_locator"],
-        )
+        {**finding, "severity": "blocking" if reason is None else "warning", "message": finding["message"] + verdict}
         if finding["severity"] == "blocking"
         else finding
         for finding in findings
@@ -4122,9 +4159,9 @@ def _declared_input_type_diagnostics_for_observed_csv(
     blob_id: str,
     inferred_types: Mapping[str, str] | None,
     rows: tuple[PipelineRow, ...],
-) -> list[_DiagnosticPayload]:
+) -> list[ProofDiagnosticPayload]:
     """Check declared transform and output inputs against runtime CSV names."""
-    diagnostics: list[_DiagnosticPayload] = []
+    diagnostics: list[ProofDiagnosticPayload] = []
 
     def _declared_concrete_fields(options: Mapping[str, Any], *, owner: str) -> _DeclaredConcreteFields:
         # ``options`` is composer/user-authored config re-read from persisted
@@ -4150,14 +4187,26 @@ def _declared_input_type_diagnostics_for_observed_csv(
 
     def _mismatch_diagnostic(
         *,
-        component_kind: str,
+        component_kind: Literal["Transform", "Output"],
         component_id: str,
         plugin: str | None,
         field_def: FieldDefinition,
         severity: Literal["blocking", "warning"],
-        extra_evidence: Mapping[str, str],
-    ) -> _DiagnosticPayload:
-        inferred_type = _sample_type(rows[0], field_def.name, inferred_types)
+    ) -> ProofDiagnosticPayload:
+        observed: ProofEvidencePayload = {
+            "source": "blob",
+            "blob_id": blob_id,
+            "plugin": plugin,
+            "field": field_def.name,
+            "declared_type": field_def.field_type,
+            "observed_type": "str",
+            "inferred_sample_type": _sample_type(rows[0], field_def.name, inferred_types),
+            "source_runtime_type": "str",
+            "source_schema_mode": "observed",
+        }
+        evidence: ProofEvidencePayload = (
+            {**observed, "output_name": component_id} if component_kind == "Output" else {**observed, "node_id": component_id}
+        )
         emit = _blocking_diagnostic if severity == "blocking" else _warning_diagnostic
         return emit(
             code="declared_input_type_mismatch_against_source_schema",
@@ -4181,18 +4230,7 @@ def _declared_input_type_diagnostics_for_observed_csv(
                 "a type_coerce conversion determines its output type. A newly created value_transform target "
                 "can separately have an authored or provable output type."
             ),
-            evidence_locator={
-                "source": "blob",
-                "blob_id": str(blob_id),
-                "plugin": plugin,
-                "field": field_def.name,
-                "declared_type": field_def.field_type,
-                "observed_type": "str",
-                "inferred_sample_type": inferred_type,
-                "source_runtime_type": "str",
-                "source_schema_mode": "observed",
-                **extra_evidence,
-            },
+            evidence_locator=evidence,
         )
 
     reachable = walks.connections(source_name)
@@ -4215,15 +4253,21 @@ def _declared_input_type_diagnostics_for_observed_csv(
             if severity is not None:
                 diagnostics.append(
                     _mismatch_diagnostic(
-                        component_kind=kind,
+                        component_kind="Transform" if step else "Output",
                         component_id=name,
                         plugin=plugin,
                         field_def=field_def,
                         severity=severity,
-                        extra_evidence={"node_id": name} if step else {"output_name": name},
                     )
                 )
     return diagnostics
+
+
+MISSING_SOURCE_FILE_REPAIR: Final = "Upload the file, then connect it."
+
+
+def missing_source_file_message(source_name: str) -> str:
+    return f"Source '{source_name}' is missing its file. Upload it again, then ask Composer to connect it to '{source_name}'."
 
 
 def _compute_proof_diagnostics_for_source(
@@ -4235,16 +4279,24 @@ def _compute_proof_diagnostics_for_source(
     blob_id: str,
     blob_resolver: Callable[[str], ResolvedProofBlob | UnresolvedClaimedProofBlob | None],
     declared_input_type_budget: _DeclaredInputTypeProofBudget,
-) -> list[Mapping[str, Any]]:
+) -> list[ProofDiagnosticPayload]:
     """Check one verified prefix for header, schema, gate and consumer findings.
 
     A source's own header check is independent of the shared CSV work budget.
     Route mismatches and typed consumers share the verdict for the whole run.
     """
-
-    diagnostics: list[Mapping[str, Any]] = []
+    diagnostics: list[ProofDiagnosticPayload] = []
 
     resolved_blob = blob_resolver(blob_id)
+    if type(resolved_blob) is UnresolvedClaimedProofBlob and resolved_blob.missing:
+        return [
+            _blocking_diagnostic(
+                code="source_blob_unavailable",
+                message=missing_source_file_message(source_name),
+                suggested_repair=MISSING_SOURCE_FILE_REPAIR,
+                evidence_locator={"source": "blob", "blob_id": blob_id},
+            )
+        ]
     if resolved_blob is None or type(resolved_blob) is UnresolvedClaimedProofBlob:
         return [
             _blocking_diagnostic(
@@ -4306,12 +4358,12 @@ def _compute_proof_diagnostics_for_source(
                     content=content,
                     filename=blob["filename"],
                     mime_type=blob["mime_type"],
+                    columns=_csv_source_columns(source.options),
                     delimiter=_csv_source_delimiter(source.options),
                     skip_rows=_csv_source_skip_rows(source.options),
-                    columns=_csv_source_columns(source.options),
                     content_hash=blob["content_hash"],
                     total_size_bytes=total_size_bytes,
-                    encoding=source.options["encoding"] if "encoding" in source.options else "utf-8",
+                    encoding=_csv_source_encoding(source),
                 )
             facts = walks.inspections[csv_key]
         except ValueError as exc:
@@ -4367,7 +4419,7 @@ def _compute_proof_diagnostics_for_source(
     multiple = len(walks.sources) > 1
     destination = source.on_validation_failure
 
-    def report_rejection(finding: _BlockingDiagnosticPayload) -> None:
+    def report_rejection(finding: ProofDiagnosticPayload) -> None:
         if multiple and destination == "discard":
             walks.stopped_sources[source_name] = len(diagnostics), [finding]
         elif multiple and destination in walks.sinks:
@@ -4391,11 +4443,8 @@ def _compute_proof_diagnostics_for_source(
         # (quarantine-equivalent: record what we found, skip the dependent
         # schema-mismatch analysis for this blob) rather than being allowed to
         # escape and crash the preview_pipeline tool. This mirrors the
-        # ``_csv_source_field_mapping`` try/except above. The typed
-        # ``SchemaConfig`` it returns replaces the prior raw-dict probing of
-        # mode/fields; declared field specs are bridged back into the spec form
-        # ``derive_*_risk`` consumes via ``to_dict()`` so the typed field
-        # names/required flags flow through unchanged.
+        # ``_csv_source_field_mapping`` try/except above. The ``derive_*_risk``
+        # checks take the parsed fields of the ``SchemaConfig`` it returns.
         try:
             schema_config = get_raw_schema_config(source.options, owner=f"source:{source.plugin}")
         except ValueError as exc:
@@ -4412,7 +4461,7 @@ def _compute_proof_diagnostics_for_source(
             # ``field_resolution_failed`` short-circuits dependent work below.
             schema_config = None
         if schema_config is not None and schema_config.mode in {"fixed", "flexible"}:
-            declared: tuple[Mapping[str, Any], ...] = tuple(schema_config.to_dict()["fields"] or ())
+            declared = schema_config.fields or ()
             missing_declared: tuple[str, ...] = ()
             if not field_resolution_failed and source.plugin == "csv":
                 missing_declared = derive_required_header_mismatch_risk(facts, declared, field_mapping=field_mapping)
@@ -4535,7 +4584,7 @@ def _compute_proof_diagnostics_for_source(
         sample = walks.samples[sample_key]
         if rows := sample.rows:
             try:
-                findings: list[_DiagnosticPayload] = []
+                findings: list[ProofDiagnosticPayload] = []
                 diagnostics.extend(
                     _gate_expression_type_diagnostics_for_observed_csv(
                         state, source_name, walks, blob_id=blob_id, rows=rows, route_findings=findings
@@ -4574,14 +4623,15 @@ def _compute_proof_diagnostics_for_source(
         fetch_transform_names = http_fetch_transform_names()
         downstream_nodes = _runtime_nodes_downstream_of_connection(source.on_success, state.nodes)
         if not any(node.plugin in fetch_transform_names for node in downstream_nodes):
+            url_candidate_count = len(facts.url_candidates)
+            link_word = "link" if url_candidate_count == 1 else "links"
             diagnostics.append(
                 {
                     "code": "text_source_url_without_web_scrape",
                     "severity": "warning",
                     "message": (
-                        f"The source text contains URL candidates {list(facts.url_candidates)}. "
-                        "No compatible HTTP fetch transform is wired downstream from this source, "
-                        "so a link goes on as the text it is. This does not stop the run."
+                        f"The text source contains {url_candidate_count} possible {link_word} and no compatible HTTP fetch transform. "
+                        "If the request needs the page, add one; otherwise change nothing."
                     ),
                     "suggested_repair": (
                         "If the request needs the content of the page, discover an available compatible HTTP fetch transform, "
@@ -4591,7 +4641,7 @@ def _compute_proof_diagnostics_for_source(
                     "evidence_locator": {
                         "source": "blob",
                         "blob_id": str(blob_id),
-                        "url_candidates": list(facts.url_candidates),
+                        "url_candidate_count": url_candidate_count,
                     },
                 }
             )
@@ -4682,7 +4732,7 @@ def _compute_proof_diagnostics_for_source(
             {
                 "code": "source_inspection_warning",
                 "severity": "info",
-                "message": warning,
+                "message": _without_row_text(warning),
                 "suggested_repair": None,
                 "evidence_locator": {"source": "blob", "blob_id": str(blob_id)},
             }
@@ -4691,7 +4741,15 @@ def _compute_proof_diagnostics_for_source(
     return diagnostics
 
 
-def _with_listed_type_findings(diagnostics: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+def _without_row_text(warning: str) -> str:
+    """The two warnings that name a JSON field, without the name: it comes from the rows. inspect_source shows it."""
+    if warning.endswith(NESTED_FIELD_WARNING):
+        return f"A source field {NESTED_FIELD_WARNING}"
+    problem, duplicate, _key = warning.partition(DUPLICATE_JSON_KEY)
+    return f"{problem}an object names the same key twice; inspect_source shows which" if duplicate else warning
+
+
+def _with_listed_type_findings(diagnostics: list[ProofDiagnosticPayload]) -> list[ProofDiagnosticPayload]:
     """Shorten the list of type findings after the verdict, those that refuse the pipeline first, and say how many are left out."""
     found = [index for index, diagnostic in enumerate(diagnostics) if diagnostic["code"] in _TYPE_FINDING_CODES]
     if len(found) <= _MAX_LISTED_TYPE_FINDINGS:
@@ -4700,8 +4758,11 @@ def _with_listed_type_findings(diagnostics: list[Mapping[str, Any]]) -> list[Map
     def priority(index: int) -> tuple[bool, str, str, str, str]:
         item = diagnostics[index]
         place = item["evidence_locator"]
-        key = "node_id" if "node_id" in place else "output_name"
-        return item["severity"] != "blocking", key, place[key], place["field"], place["source_name"]
+        kind, name = ("node_id", place["node_id"]) if "node_id" in place else ("output_name", place["output_name"])
+        field = place["field"]
+        if field is None:
+            raise FrameworkBugError("A type finding must identify the consumer field")
+        return item["severity"] != "blocking", kind, name, field, place["source_name"]
 
     # Choose by identity, then report in the pipeline's order.
     found.sort(key=priority)
@@ -4729,18 +4790,14 @@ def _with_listed_type_findings(diagnostics: list[Mapping[str, Any]]) -> list[Map
 
 
 def _attribute_proof_diagnostic_to_source(
-    diagnostic: Mapping[str, Any],
+    diagnostic: ProofDiagnosticPayload,
     *,
     source_name: str,
-) -> Mapping[str, Any]:
+) -> ProofDiagnosticPayload:
     """Attach the authored source identity to one detector-owned diagnostic."""
-    # ``diagnostic`` is detector-owned Tier-1 data (every producer builds
-    # ``evidence_locator`` as a mapping literal); the ``{**evidence}`` splat
-    # crashes with TypeError on corruption, so no defensive shape re-check.
-    evidence = diagnostic["evidence_locator"]
     return {
         **diagnostic,
-        "evidence_locator": {**evidence, "source_name": source_name},
+        "evidence_locator": {**diagnostic["evidence_locator"], "source_name": source_name},
     }
 
 
@@ -4842,10 +4899,10 @@ def compute_proof_diagnostics(
             resolved_by_blob_id[resolved_blob_id] = uncached_resolver(resolved_blob_id)
         return resolved_by_blob_id[resolved_blob_id]
 
-    diagnostics: list[Mapping[str, Any]] = []
+    diagnostics: list[ProofDiagnosticPayload] = []
     walks = _ProofWalks(state)
     declared_input_type_budget = walks.budget
-    by_source = {}
+    by_source: dict[str, list[ProofDiagnosticPayload]] = {}
     for source_name, source, blob_id in blob_sources:
         by_source[source_name] = _compute_proof_diagnostics_for_source(
             state,
@@ -4912,27 +4969,7 @@ def _runtime_preflight_not_run_error() -> ValidationEntryDict:
     )
 
 
-class _StructuralPreviewCheckDict(TypedDict):
-    """One failing tolerant-preflight check projected into the preview block."""
-
-    name: str
-    detail: str
-    outcome_code: str | None
-    affected_nodes: list[str]
-
-
-class _StructuralPreviewBlockDict(TypedDict):
-    """The additive ``data["structural_preview"]`` payload (elspeth-229e9e8195)."""
-
-    is_valid: bool
-    confidence: Literal["equivalent", "provisional"]
-    masking_applied: bool
-    failing_checks: list[_StructuralPreviewCheckDict]
-    errors: list[dict[str, Any]]
-    note: str
-
-
-def _structural_preview_block(state: CompositionState, tolerant_result: ValidationResult) -> _StructuralPreviewBlockDict:
+def _structural_preview_block(state: CompositionState, tolerant_result: ValidationResult) -> StructuralPreviewPayload:
     """Project the interpretation-tolerant preflight into an advisory block.
 
     While an interpretation review is pending, the strict Stage-2 ledger
@@ -4959,7 +4996,7 @@ def _structural_preview_block(state: CompositionState, tolerant_result: Validati
     """
     masking_applied = materialize_state_for_authoring(state) is not state
     failing_checks = [
-        _StructuralPreviewCheckDict(
+        StructuralCheckPayload(
             name=check.name,
             detail=check.detail,
             outcome_code=check.outcome_code,
@@ -4968,7 +5005,16 @@ def _structural_preview_block(state: CompositionState, tolerant_result: Validati
         for check in tolerant_result.checks
         if not check.passed and check.outcome_code != CHECK_OUTCOME_SKIPPED_AFTER_FAILURE
     ]
-    errors = [error.model_dump() for error in tolerant_result.errors]
+    errors = [
+        StructuralErrorPayload(
+            component_id=error.component_id,
+            component_type=error.component_type,
+            message=error.message,
+            suggestion=error.suggestion,
+            error_code=error.error_code,
+        )
+        for error in tolerant_result.errors
+    ]
     confidence: Literal["equivalent", "provisional"]
     if masking_applied:
         confidence = "provisional"
@@ -4985,7 +5031,7 @@ def _structural_preview_block(state: CompositionState, tolerant_result: Validati
             "findings were computed against the exact authored pipeline and are as reliable as "
             "a strict preflight. Repair any finding below before completing."
         )
-    return _StructuralPreviewBlockDict(
+    return StructuralPreviewPayload(
         is_valid=tolerant_result.is_valid,
         confidence=confidence,
         masking_applied=masking_applied,
@@ -5134,7 +5180,7 @@ _PREVIEW_PIPELINE_DECLARATION = ToolDeclaration(
     response_contract=PREVIEW_PIPELINE_RESPONSE_CONTRACT,
     binding=bind_arguments(EmptyToolArgumentsModel, _execute_preview_pipeline, label="preview_pipeline arguments"),
     kind=ToolKind.DISCOVERY,
-    description="Preview the current pipeline without executing it. The "
+    description="Preview the current pipeline without executing it, checking observed CSV gates with schema or schema_config. The "
     "envelope's `validation` is the authoring check and `runtime_preflight` "
     "(top-level, when a runtime check ran) is the dry-run. `data` carries "
     "`preview_is_valid` (true only when the authoring check, the runtime "
@@ -5149,7 +5195,7 @@ _PREVIEW_PIPELINE_DECLARATION = ToolDeclaration(
     "list is not proof of a satisfied contract: `from`, `to` which is "
     "`output:<name>` for a sink, the `producer_guarantees` and "
     "`consumer_requires` field names, the `missing_fields` between them, "
-    "and `satisfied`), `proof_diagnostics`, "
+    "and `satisfied`), `proof_diagnostics` (never row data), "
     "`structural_preview` when present (an advisory re-check whose "
     "`is_valid` is not the verdict), and a read-only overview: `sources` "
     "(keyed by source name, each with `plugin`, `on_success` and "
@@ -5170,7 +5216,7 @@ def _execute_diff_pipeline(
 
     The baseline is passed explicitly by the MCP server or web composer
     via ``context.baseline``. If no baseline is available, returns a
-    notice instead.
+    validation refusal.
 
     Pre-computed current-state validation is threaded through
     ``context.current_validation`` so this handler avoids redundant
@@ -5199,6 +5245,7 @@ def _execute_diff_pipeline(
         validation = context.catalog.validate_composition_state(state).validation
         return replace(
             rejection,
+            data={"error": "No comparison baseline is available.", "error_code": "diff_baseline_unavailable"},
             validation=replace(validation, errors=(rejection.validation.errors[0], *validation.errors)),
             _validation_snapshot_hash=context.plugin_snapshot.snapshot_hash,
         )
@@ -5219,23 +5266,23 @@ _DIFF_PIPELINE_DECLARATION = ToolDeclaration(
     response_contract=DIFF_PIPELINE_RESPONSE_CONTRACT,
     binding=bind_arguments(EmptyToolArgumentsModel, _execute_diff_pipeline, label="diff_pipeline arguments"),
     kind=ToolKind.DISCOVERY,
-    description="Compare with the newest validated state other than the working state. `baseline_kind`: `last_validated` "
-    "or `request_start` if none is used. In-request edits can compare with request start; planner: `request_start`. "
+    description="Compare by identity. Web uses the newest available validated baseline (`baseline_kind` "
+    "`last_validated`), including a valid request start after edits, or falls back to `request_start`. "
+    "Planner uses `request_start`. MCP compares from session creation or load without `baseline_kind`. "
     "With no edits yet this turn, `last_validated` compares with the validated version before the current one. "
-    "When available, a broken pipeline compares with its last validated version; a valid one with the previous validated version. "
+    "With that history, a broken pipeline compares with its last validated version; a valid one with the previous validated version. "
     "Name `from_version` and envelope `version`: `version` is the working pipeline's number at this call. "
     "Give it as the compared version, not the user's final version. "
     "For `last_validated`, `from_version` is a validated milestone selectable in the version menu, which marks milestones; "
     "older history may be missing from the menu. "
-    "If `total_changes` is 0 and `baseline_kind` is `last_validated`, say nothing has changed since the compared validated "
-    "version `from_version`. If `total_changes` is 0 and `baseline_kind` is `request_start`, say nothing has changed in this turn. "
+    "If `total_changes` is 0, report no component or metadata differences from `from_version` "
+    "(the validated baseline or request start as indicated). `order_changed` names reordered collections. "
+    "Each counts toward `total_changes`. Reordering a merge's branches marks it `modified`. "
     "`data`: `from_version` (baseline), `sources_changed`, "
     "`metadata_changed`, `total_changes`, `warnings_introduced`, "
     "`warnings_resolved`, and per-collection `added` / `removed` / `modified` "
     "lists under `nodes`, `edges`, `outputs`, and — only when `sources_changed` — `sources`. "
-    "`order_changed` names collections in another order. Without a "
-    "baseline it fails with `error` and "
-    "`error_code` only.",
+    "Without a baseline, `validation.errors` starts with `diff_baseline_unavailable` and the failure gives `error` and `error_code` in `data`.",
     json_schema={"type": "object", "properties": {}, "required": [], "additionalProperties": False},
     cacheable=False,
 )

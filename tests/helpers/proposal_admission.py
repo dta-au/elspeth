@@ -15,13 +15,20 @@ from elspeth.contracts.composer_audit import ComposerToolInvocation
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
+from elspeth.web.composer.call_arguments import RedactedToolArguments
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
+from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.tools._dispatch import _DECLARATIONS_BY_NAME
 from elspeth.web.composer.tools.admitted_arguments import project_admitted_arguments
 from elspeth.web.sessions.converters import state_from_committed_record
 
 _FIRST_STATE = CompositionState(source=None, nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(), version=1)
+
+
+def staged_display(tool_name: str, arguments: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    """Use the same manifest projection as the proposal writer."""
+    return RedactedToolArguments.of_call(tool_name, arguments, telemetry=NoopRedactionTelemetry()).to_wire()
 
 
 def staged_admission(

@@ -824,11 +824,13 @@ class ExternalCallCompleted(TelemetryEvent):
     limiter_wait_ms: float | None = None
 
     def __post_init__(self) -> None:
-        """Validate XOR constraint.
+        """Validate the settled status and sole parent.
 
         No deep-copy needed: frozen DTOs are immutable, and RawCallPayload
         receives pre-copied data from PluginContext.record_call().
         """
+        if self.status is not CallStatus.SUCCESS and self.status is not CallStatus.ERROR:
+            raise ValueError("ExternalCallCompleted requires a settled call")
         has_state = self.state_id is not None
         has_operation = self.operation_id is not None
         if has_state == has_operation:  # Both True or both False

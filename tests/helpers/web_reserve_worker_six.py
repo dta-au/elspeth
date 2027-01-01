@@ -295,5 +295,5 @@ SUPPLIER_IMPORT_GRAMMARS = {
     "elspeth.web.coordination.lifecycle": "5820641a211116077c5209cc90f1e41372a46782e73a255aeec3ff93dcf91b7a",
     "elspeth.contracts.session_operation": "64ee5d516987d7b041060d4e50942522660437bafdb01f40054ad67431417306",
     "elspeth.web.required_sql_outcomes": "6ab23511eebf3383ddcdcfbcc511b8dae4b1c358df3e02781732ffb460b741c7",
-    "elspeth.web.sessions.composer_operations": "26e212e9286b0af48098c882c2464f12da0f43c1d296b9945e6047e5a003e780",
+    "elspeth.web.sessions.composer_operations": "fef2a394cc812c24ca237789f5e141a3a41a780060aee61785c59302463b4e06",
 }

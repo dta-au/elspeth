@@ -66,6 +66,11 @@ and is judged correctly, at no cost. It does not measure a model.
 
 ## Before you start
 
+With `--execute`, edits and cleanup send chat and pipeline context to the
+configured model provider at the provider account’s expense. Check the budget
+and use approved test data. Keep session records and local results private
+(`umask 077`). Planning and dry runs make no paid calls.
+
 - The server must offer the plugins the plan adds. For new components named
   in applicable edits' expectations, the battery checks `GET /api/catalog/policy`
   before any paid call. It refuses to start if one of those plugins is missing.
@@ -120,7 +125,7 @@ After every turn it records one JSON verdict (`edit_result`):
 | session files | An edit that asks for a session file by name may add, change or delete files of that name only; any other change is `other_file_changed:` with the file's id |
 | validation | No validation error appeared that was not there before |
 | tools | At least one of the edit's `tools_any` and every one of its `tools_all` was used. A forbidden tool (`set_pipeline`) called and not rejected fails the edit, whatever its stamp |
-| warnings | Tool calls the server rejected inside the turn. On a passing edit they were corrected; they do not fail it. Also `new_component_described:` (the model gave a step or output it created a description) and `new_output_path_placed:` (a new output's path ends with the asked file name but is not that bare name, as when the server writes it into the session's output folder) |
+| warnings | Tool calls the server rejected inside the turn. On a passing edit they were corrected; they do not fail it. Also `new_component_described:` (the model gave a step or output it created a description; a queue keeps its description in its options) and `new_output_path_placed:` (a new output's path ends with the asked file name but is not that bare name, as when the server writes it into the session's output folder) |
 | history shed | Whether any call in the turn left out history or stubbed tool results, and what was newly shed |
 | timing | Wall, span, provider and server time; provider-call and tool-call counts (below) |
 
@@ -439,14 +444,19 @@ python -m scripts.staging.composer_edit_battery setup --fixture "$FIXTURE" \
 ```
 
 `--out` must be an empty directory outside the repository. Create a new,
-empty session in the Composer first; `setup` refuses a session that already
-has a graph. With `--execute` it uploads the source data and prompt files,
-imports `pipeline.yaml` with their bindings (`POST /state/yaml`, as a person
-importing YAML does), resolves each prompt review card as accepted only after
-checking that it belongs to one of the fixture's LLM steps and shows exactly
-the text uploaded for that step, and requires the graph to be valid with no
-review pending. A review of any other kind is left for you and setup fails.
-Without `--execute` it prints what it would upload and contacts nothing.
+empty session in the Composer first. Without `--execute`, `setup` prints
+what it would upload and contacts nothing. With `--execute`, it does the following.
+
+1. It refuses a session that already has a graph.
+2. It uploads the source data and prompt files, then imports `pipeline.yaml` with
+   their bindings through `POST /state/yaml`.
+3. It accepts each prompt review only after checking that it belongs to one of
+   the fixture's LLM steps and shows exactly the text uploaded for that step.
+4. For LLM steps listed in the fixture manifest, setup accepts the decision
+   to proceed without a prompt shield. It logs each acceptance as
+   `fixture_risk_accepted` and lists the steps in `risk_cards_accepted`.
+5. It leaves every other non-prompt review for you. Setup fails if any review
+   remains pending or the graph is invalid.
 
 The fixture directory's `manifest.json` lists every file with its digest, the
 positions and the measured sizes; the battery refuses a fixture whose files

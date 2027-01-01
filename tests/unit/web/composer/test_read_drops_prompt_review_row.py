@@ -130,7 +130,7 @@ def test_exact_arguments_read_on_a_parts_step_carries_no_prompt_review_row() -> 
 
 
 @pytest.mark.parametrize("writer", ["upsert_node", "patch_node_options"])
-def test_applied_component_echo_on_a_parts_step_carries_no_prompt_review_row(writer: str) -> None:
+def test_applied_component_echo_on_a_parts_step_carries_only_prompt_review_identity(writer: str) -> None:
     state = _stale_state()
     node = _read_node(state)
     call = {**node, "on_error": "main"} if writer == "upsert_node" else {"node_id": _NODE_ID, "patch": {"temperature": 0.1}}
@@ -142,6 +142,8 @@ def test_applied_component_echo_on_a_parts_step_carries_no_prompt_review_row(wri
     [echoed] = [echoed for echoed in payload["applied_component"]["nodes"] if echoed["id"] == _NODE_ID]
     assert "prompt_template_parts" in echoed["options"]
     assert _PROMPT_KIND not in _kinds(echoed["options"])
+    review = _prompt_row(_stored_options(result.updated_state))
+    assert payload["applied_component"]["prompt_reviews"] == [{"node_id": _NODE_ID, "kind": _PROMPT_KIND, "user_term": review["user_term"]}]
     assert _STALE not in json.dumps(payload)
     # The stored row is untouched by the echo's shape.
     assert _prompt_row(_stored_options(result.updated_state))["draft"] == _STALE

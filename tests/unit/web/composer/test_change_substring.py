@@ -9,6 +9,7 @@ import pytest
 
 from elspeth.contracts.composer_effect_receipts import ProposalAcceptance
 from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.tools import get_tool_definitions
 from elspeth.web.composer.tools._registry import _MUTATION_TOOL_NAMES
 from elspeth.web.credential_guard import CredentialMaterialRefused
@@ -48,7 +49,7 @@ def test_noop_edit_keeps_the_inspected_revision_and_review() -> None:
     text = state.nodes[0].options["prompt_template"]
     args = _edit(text, "Classify", "Classify")
     result = execute_tool("change_substring", args, state, _mock_catalog(), current_state_id="state-1")
-    assert result.success
+    assert result.success, result.validation.errors
     assert result.updated_state is state
     assert result.data["changed"] is False
     assert "state_id" not in result.data
@@ -147,21 +148,47 @@ def test_exact_matching_bounds_overlap_scans() -> None:
     assert all_matches.find_calls <= 2
 
 
-def test_old_credential_removed_from_candidate_is_refused_before_handler() -> None:
+def test_old_credential_can_be_removed_without_retaining_it() -> None:
+    from elspeth.contracts.freeze import deep_thaw
+    from elspeth.web.interpretation_state import (
+        approved_prompt_artifact_hash_from_options,
+        prompt_review_anchor_hash_from_options,
+        prompt_review_draft_from_options,
+    )
+
     state = _approved_state()
-    candidate = "sk-" + "a" * 24
+    candidate = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     stored_text = f"Classify {candidate}"
-    state = state.with_node(replace(state.nodes[0], options={**state.nodes[0].options, "prompt_template": stored_text}))
+    options = deep_thaw(state.nodes[0].options)
+    options["prompt_template"] = stored_text
+    prompt_review = next(row for row in options["interpretation_requirements"] if row["kind"] == "llm_prompt_template")
+    prompt_review["draft"] = prompt_review_draft_from_options(options)
+    prompt_review["accepted_value"] = prompt_review["draft"]
+    prompt_review["resolved_prompt_template_hash"] = prompt_review_anchor_hash_from_options(options)
+    options["approved_prompt_artifact_hash"] = approved_prompt_artifact_hash_from_options(options)
+    state = state.with_node(replace(state.nodes[0], options=options))
     args = _edit(stored_text, candidate, "removed")
-    with pytest.raises(CredentialMaterialRefused):
-        execute_tool("change_substring", args, state, _mock_catalog(), current_state_id="state-1")
+
+    result = execute_tool("change_substring", args, state, _mock_catalog(), current_state_id="state-1")
+
+    assert result.success
+    assert candidate not in result.updated_state.nodes[0].options["prompt_template"]
+    assert result.updated_state.nodes[0].options["prompt_template"] == "Classify removed"
     assert candidate in state.nodes[0].options["prompt_template"]
+
+
+@pytest.mark.parametrize("missing", ["old", "replacement"])
+def test_an_incomplete_edit_is_an_argument_error(missing: str) -> None:
+    args = _edit("Classify {{ row.text }}", "Classify", "Assess", replace_all=True)
+    del args["edits"][0][missing]
+    with pytest.raises(ToolArgumentError):
+        execute_tool("change_substring", args, _approved_state(), _mock_catalog(), current_state_id="state-1")
 
 
 def test_intermediate_replacement_credential_is_refused_before_handler() -> None:
     state = _approved_state()
     text = state.nodes[0].options["prompt_template"]
-    candidate = "sk-" + "a" * 24
+    candidate = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     args = _edit(text, "Classify", candidate)
     args["edits"].append({"old": candidate, "replacement": "Assess", "replace_all": False})
     with pytest.raises(CredentialMaterialRefused):
@@ -182,6 +209,37 @@ def test_sequential_edits_and_utf8_limits() -> None:
     assert (
         _apply_exact_substring_edits("a" * 10000, [SubstringEditModel(old="a", replacement="x" * 64, replace_all=True)])[1][0]
         == "edited_text_too_large"
+    )
+
+
+def test_invalid_old_text_is_refused_before_matching() -> None:
+    from elspeth.web.composer.redaction import SubstringEditModel
+    from elspeth.web.composer.tools.transforms import _apply_exact_substring_edits
+
+    edit = SubstringEditModel(old="\ud800", replacement="x")
+    assert _apply_exact_substring_edits("one", [edit]) == (None, ("invalid_utf8", "Edit text must be valid UTF-8."))
+
+
+def test_replace_all_refuses_a_missing_substring() -> None:
+    from elspeth.web.composer.redaction import SubstringEditModel
+    from elspeth.web.composer.tools.transforms import _apply_exact_substring_edits
+
+    edit = SubstringEditModel(old="missing", replacement="x", replace_all=True)
+    assert _apply_exact_substring_edits("one", [edit]) == (None, ("substring_not_found", "Edit 1 matched no text."))
+
+
+def test_edit_fragment_limit_counts_both_sides_across_edits() -> None:
+    from elspeth.web.composer.redaction import SubstringEditModel
+    from elspeth.web.composer.tools.transforms import _apply_exact_substring_edits
+
+    middle = "é" * 16383
+    first = SubstringEditModel(old="a", replacement=middle)
+    at_limit = SubstringEditModel(old=middle, replacement="end")
+    over_limit = SubstringEditModel(old=middle, replacement="end!")
+    assert _apply_exact_substring_edits("a", [first, at_limit]) == ("end", 2)
+    assert _apply_exact_substring_edits("a", [first, over_limit]) == (
+        None,
+        ("edit_too_large", "Edit fragments exceed the allowed byte limit."),
     )
 
 
@@ -235,7 +293,7 @@ def test_blob_target_is_refused_at_direct_argument_admission() -> None:
     assert [violation.loc for violation in caught.value.schema_violations] == [("target",)]
     assert state.to_dict() == before
     with pytest.raises(ToolArgumentError) as unresolved:
-        resolve_tool_effects("change_substring", args)
+        resolve_tool_effects("change_substring", ReceivedToolArguments(args))
     assert unresolved.value.code == "model_validation"
 
 
@@ -270,27 +328,29 @@ def test_both_exact_edit_fragments_are_length_only_in_audit_arguments() -> None:
     from elspeth.web.composer.redaction import redact_tool_call_arguments
     from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 
-    args = _edit("Classify", "PRIVATE-OLD", "PRIVATE-NEW")
+    candidate = "sk-" + "q" * 20 + "T3Bl" + "bkFJ" + "Q" * 20
+    args = _edit("Classify", candidate, "PRIVATE-NEW")
     redacted = redact_tool_call_arguments("change_substring", args, telemetry=NoopRedactionTelemetry())
-    assert redacted["edits"][0]["old"] == "<inline-blob:11-bytes>"
+    assert redacted["edits"][0]["old"] == f"<inline-blob:{len(candidate)}-bytes>"
     assert redacted["edits"][0]["replacement"] == "<inline-blob:11-bytes>"
     assert "PRIVATE" not in repr(redacted)
+    assert candidate not in repr(redacted)
 
 
 def test_effects_and_proposal_summary_expose_only_target_and_count() -> None:
     assert "change_substring" in _MUTATION_TOOL_NAMES
+    from elspeth.web.composer.call_arguments import RedactedToolArguments
     from elspeth.web.composer.proposals import build_tool_proposal_summary
-    from elspeth.web.composer.redaction import redact_tool_call_arguments
     from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
     from elspeth.web.composer.tools._registry import resolve_tool_effects
     from elspeth.web.composer.tools.declarations import EffectDomain
 
     args = _edit("Classify", "PRIVATE-OLD", "PRIVATE-NEW")
-    redacted = redact_tool_call_arguments("change_substring", args, telemetry=NoopRedactionTelemetry())
-    summary = build_tool_proposal_summary(tool_name="change_substring", arguments=args, redacted_arguments=redacted)
+    redacted = RedactedToolArguments.of_call("change_substring", args, telemetry=NoopRedactionTelemetry())
+    summary = build_tool_proposal_summary(tool_name="change_substring", arguments=ReceivedToolArguments(args), redacted_arguments=redacted)
     assert "code_themes" in summary.summary and "1 exact edit" in summary.summary
-    assert "PRIVATE" not in repr(summary)
-    assert set(resolve_tool_effects("change_substring", args).domains) == {
+    assert "PRIVATE" not in repr((summary, summary.redacted_arguments.value))
+    assert set(resolve_tool_effects("change_substring", ReceivedToolArguments(args)).domains) == {
         EffectDomain.GRAPH,
         EffectDomain.VALIDATION,
         EffectDomain.YAML,
@@ -307,14 +367,14 @@ def test_prospective_effects_require_admitted_substring_arguments() -> None:
     valid = args | {"target": target}
     invalid = args | {"target": target | {"part_index": 0.0}}
 
-    assert resolve_tool_effects("change_substring", valid).domains == (
+    assert resolve_tool_effects("change_substring", ReceivedToolArguments(valid)).domains == (
         EffectDomain.GRAPH,
         EffectDomain.VALIDATION,
         EffectDomain.YAML,
         EffectDomain.INTERPRETATION,
     )
     with pytest.raises(ToolArgumentError) as caught:
-        resolve_tool_effects("change_substring", invalid)
+        resolve_tool_effects("change_substring", ReceivedToolArguments(invalid))
     assert caught.value.code == "model_validation"
 
 

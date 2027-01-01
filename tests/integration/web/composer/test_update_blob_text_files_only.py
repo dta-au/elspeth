@@ -54,6 +54,13 @@ def _upload(ws: SimpleNamespace, filename: str, mime_type: str, original: bytes)
     return row
 
 
+def _assistant_file(ws: SimpleNamespace, filename: str, mime_type: str, original: bytes) -> dict[str, Any]:
+    row = _upload(ws, filename, mime_type, original)
+    with ws.sessions._engine.begin() as conn:
+        conn.execute(update(blobs_table).where(blobs_table.c.id == row["id"]).values(created_by="assistant"))
+    return _row(ws, row["id"])
+
+
 def _preferences(ws: SimpleNamespace, mode: ComposerTrustMode) -> None:
     response = ws.client.patch(f"/api/sessions/{ws.session.id}/composer/preferences", json={"trust_mode": mode, "density_default": "high"})
     assert response.status_code == 200, response.text
@@ -155,7 +162,7 @@ async def test_unfinished_pdf_is_first_named_as_not_ready(tmp_path: Path, monkey
 @pytest.mark.asyncio
 async def test_acceptance_checks_current_file_type(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     async with _workspace(tmp_path, monkeypatch) as ws:
-        row = _upload(ws, *_TEXT)
+        row = _assistant_file(ws, *_TEXT)
         await _compose(ws, _update(row["id"]))
         (proposal,) = await ws.sessions.list_composition_proposals(ws.session.id)
         assert (proposal.tool_name, proposal.status) == ("update_blob", "pending")
@@ -210,7 +217,7 @@ async def test_text_update(
     replacement: str,
 ) -> None:
     async with _workspace(tmp_path, monkeypatch) as ws:
-        row = _upload(ws, filename, mime_type, original)
+        row = _assistant_file(ws, filename, mime_type, original)
         _preferences(ws, mode)
         result = await _compose(ws, _update(row["id"], replacement))
         (invocation,) = result.tool_invocations
@@ -232,7 +239,7 @@ async def test_text_update(
 @pytest.mark.parametrize("mode", ["auto_commit", "explicit_approve"])
 async def test_pdf_can_be_deleted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: ComposerTrustMode) -> None:
     async with _workspace(tmp_path, monkeypatch) as ws:
-        row = _upload(ws, *_PDF)
+        row = _assistant_file(ws, *_PDF)
         _preferences(ws, mode)
         result = await _compose(ws, _raw_tool_turn("delete", "delete_blob", {"blob_id": row["id"]}))
         (invocation,) = result.tool_invocations
@@ -245,6 +252,21 @@ async def test_pdf_can_be_deleted(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             assert response.status_code == 200, response.text
         assert not Path(row["storage_path"]).exists()
         assert ws.client.get(f"/api/sessions/{ws.session.id}/blobs/{row['id']}/content").status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["auto_commit", "explicit_approve"])
+@pytest.mark.parametrize("tool", ["update_blob", "delete_blob"])
+async def test_upload_stays_intact(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: ComposerTrustMode, tool: str) -> None:
+    async with _workspace(tmp_path, monkeypatch) as ws:
+        row = _upload(ws, *_TEXT)
+        _preferences(ws, mode)
+        turn = _update(row["id"]) if tool == "update_blob" else _raw_tool_turn("edit", tool, {"blob_id": row["id"]})
+        result = await _compose(ws, turn)
+        (invocation,) = result.tool_invocations
+        assert invocation.status is ComposerToolStatus.FAILED
+        assert await ws.sessions.list_composition_proposals(ws.session.id) == []
+        _assert_unchanged(ws, row, _TEXT[2])
 
 
 @pytest.mark.parametrize("mime_type", sorted(STORAGE_MIME_TYPES))

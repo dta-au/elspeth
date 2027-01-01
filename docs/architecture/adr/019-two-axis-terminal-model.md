@@ -436,6 +436,8 @@ in-place audit-store migration; no Alembic path for this ADR.
 > disagreeing, leaving `failure_indicator` unset for runs with discarded
 > rows. ADR-019 reconciles both layers.
 >
+> **2027-01-01 —** To drop rows successfully, route them to `discard` at a gate (`SUCCESS`, `GATE_DISCARDED`). Disregard the no-op sink advice below.
+>
 > **Operator action required:** if your pipeline uses discard as silent
 > housekeeping (rows you intend to drop without affecting run status),
 > reconfigure to route those rows to a no-op success sink. If you are
@@ -477,6 +479,7 @@ in-place audit-store migration; no Alembic path for this ADR.
   participate. The "delete the DB" policy contains the data side; the code
   side is a sequenced 5-stage rollout (see "Migration policy" section), not
   a single commit.
+  **Superseded (2027-01-01).** Keep the database, payload store and matching application unchanged. Start with a [new, empty database](../../reference/configuration.md#landscape-settings-audit-trail).
 - **Discard-sink behavior change (deliberate).** See "Behavior Change
   Notice" callout above Consequences for the operator-visible summary. The
   short form: discard-mode `DIVERTED` becomes `(FAILURE, SINK_DISCARDED)`
@@ -596,6 +599,7 @@ of the mapping table above; a future change requires an ADR amendment.
    mechanism the project already runs. Deriving (`outcome IS NOT NULL`)
    removes the integrity gate to save a column — wrong cost-benefit in a
    system where the audit trail is the legal record.
+   *Note (2027-01-01). “Legal record” here refers to the authoritative audit trail and makes no claim about its legal status.*
 
 4. **Counter rename: defer to ADR-020.** ADR-018 line 109-114 made an
    explicit wire-schema stability promise. Bundling counter renames into

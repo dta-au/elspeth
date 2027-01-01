@@ -15,6 +15,7 @@ from sqlalchemy import text
 from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
 from tests.helpers.declared_order import OTHER_SCRIPTS, lost_orders, reversed_names
 from tests.helpers.postgres_target import postgres_test_target
+from tests.helpers.secret_audit import recorded_secret_accesses
 from tests.integration.web.conftest import _save_composition_state_with_compose_authority
 from tests.testcontainer.web.test_cross_process_run_reconciliation_postgres import _service
 
@@ -53,15 +54,17 @@ def test_the_run_document_comes_back_with_its_order_and_its_digest(postgres_url:
     for source in declared["sources"].values():
         del source["options"]["path"]  # no input file is kept here; only the document is under test
     frozen = FrozenRunSettings(_SNAPSHOT, declared, declared, None)
-    envelope = capture_execution_envelope(
-        frozen,
-        user_id="alice",
-        auth_provider_type="local",
-        resolver=None,
-        implementation_fingerprint="d" * 64,
-        deployment_generation="image-1",
-        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
-    )
+    with recorded_secret_accesses("web_launch") as recorder:
+        envelope = capture_execution_envelope(
+            frozen,
+            user_id="alice",
+            auth_provider_type="local",
+            resolver=None,
+            implementation_fingerprint="d" * 64,
+            deployment_generation="image-1",
+            secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
+            secret_recorder=recorder,
+        )
     admitted = build_run_execution_input(envelope, frozen, "d" * 64, "image-1", ())
 
     engine = create_session_engine(postgres_url)

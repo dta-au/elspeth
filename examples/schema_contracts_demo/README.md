@@ -36,11 +36,16 @@ ELSPETH's schema contracts automatically:
 ## Running the Example
 
 ```bash
-# Execute the pipeline
-uv run elspeth run -s examples/schema_contracts_demo/settings.yaml --execute
+umask 077
+elspeth run -s examples/schema_contracts_demo/settings.yaml --execute
+```
 
-# Inspect the audit trail with MCP server
-uv run elspeth-mcp --database sqlite:///examples/schema_contracts_demo/runs/audit.db
+With the `mcp` extra from [Quick Start](../README.md#quick-start), configure an
+[MCP client](../../docs/guides/landscape-mcp-analysis.md) to launch this command.
+Ask the client to call the tools below.
+
+```bash
+elspeth-mcp --database sqlite:///examples/schema_contracts_demo/runs/audit.db
 ```
 
 ## MCP Analysis

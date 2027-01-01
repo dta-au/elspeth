@@ -16,6 +16,7 @@ from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
+    PROMPT_SHIELD_USER_TERM,
     PROMPT_SURFACE_REVIEW_MAX_CHARS,
     InterpretationReviewPending,
     materialize_state_for_execution,
@@ -250,7 +251,7 @@ async def test_a_wording_edit_accepted_as_a_proposal_carries_the_term_like_the_d
     app, sessions = _make_app(tmp_path)
     catalog = _mock_catalog()
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
-    PolicyCatalogView.for_trained_operator(catalog, snapshot)
+    policy_catalog = PolicyCatalogView.for_trained_operator(catalog, snapshot)
     composer = ComposerServiceImpl.for_trained_operator(
         catalog=catalog, settings=_make_settings(data_dir=tmp_path), sessions_service=sessions, session_engine=sessions._engine
     )
@@ -283,7 +284,15 @@ async def test_a_wording_edit_accepted_as_a_proposal_carries_the_term_like_the_d
         "edits": [{"old": "Classify", "replacement": "Assess", "replace_all": False}],
     }
 
-    direct = execute_tool("change_substring", arguments, state, catalog, current_state_id=str(saved.id))
+    direct = execute_tool(
+        "change_substring",
+        arguments,
+        state,
+        policy_catalog,
+        plugin_snapshot=snapshot,
+        session_id=str(session.id),
+        current_state_id=str(saved.id),
+    )
     assert direct.success, _errors(direct)
     direct_options = direct.updated_state.nodes[0].options
 
@@ -299,7 +308,12 @@ async def test_a_wording_edit_accepted_as_a_proposal_carries_the_term_like_the_d
     for options in (direct_options, accepted_options):
         rows = {row["id"]: deep_thaw(row) for row in options[INTERPRETATION_REQUIREMENTS_KEY]}
         assert rows["category"] == stored_term
-        assert next(row for row in rows.values() if row["kind"] == "llm_prompt_template")["status"] == "pending"
+        assert sorted(
+            (row["kind"], row["user_term"]) for row in options[INTERPRETATION_REQUIREMENTS_KEY] if row["status"] == "pending"
+        ) == [
+            ("llm_prompt_template", "llm_prompt_template:code_themes"),
+            ("pipeline_decision", PROMPT_SHIELD_USER_TERM),
+        ]
         assert options["prompt_template"] == "Assess support categories for {{ row.text }}."
         # Pre-existing: the artifact hash is re-derived for the new text while its review is pending.
         assert options[HASH_KEY] != state.nodes[0].options[HASH_KEY]

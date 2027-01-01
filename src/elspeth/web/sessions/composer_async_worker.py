@@ -15,7 +15,7 @@ from functools import partial
 from uuid import UUID
 
 import structlog
-from sqlalchemy.exc import DisconnectionError, InterfaceError, OperationalError, SQLAlchemyError
+from sqlalchemy.exc import DisconnectionError, InterfaceError, InternalError, OperationalError, SQLAlchemyError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from starlette.applications import Starlette
 
@@ -34,6 +34,7 @@ from elspeth.web.coordination.composer_operation_authority import ComposerAsyncO
 from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
 from elspeth.web.coordination.lifecycle import SessionOperationLease, store_gave_no_answer
 from elspeth.web.coordination.repository import SessionOperationConflictError, SessionOperationRecordDamagedError
+from elspeth.web.landscape_access import store_refuses_writes
 from elspeth.web.process_recovery import ProcessRecovery
 from elspeth.web.required_executor import RequiredGenerationUnavailable
 from elspeth.web.required_sql_outcomes import RequiredSQLRaised, RequiredSQLReturned
@@ -65,6 +66,7 @@ from elspeth.web.sessions.composer_operations import (
     COMPOSER_SHUTDOWN,
     ComposerOperationCancelledBeforeStart,
     ComposerOperationClaim,
+    ComposerOperationDamagedError,
     ComposerOperationError,
     ComposerOperationFenceLost,
     ComposerOperationPreconditionRefused,
@@ -106,7 +108,7 @@ _POLL_MAX_CONSECUTIVE_TRANSIENT_FAILURES = 5
 # Which of them got none is read from the driver's code, not from the class. A
 # custody-free one that got none is waited out and is not one of the five; inside
 # a reap's custody each of them ends the loop, as an OperationalError always did.
-_SCAN_STORE_ERRORS: tuple[type[Exception], ...] = (OperationalError, InterfaceError, PoolTimeoutError, DisconnectionError)
+_SCAN_STORE_ERRORS: tuple[type[Exception], ...] = (OperationalError, InterfaceError, InternalError, PoolTimeoutError, DisconnectionError)
 # What a settlement of one turn raises when that turn's stored state, or its
 # session's lease record, is damaged. The reaper leaves that turn and goes on. A
 # statement that got no answer is none of these.
@@ -433,7 +435,9 @@ class ComposerAsyncWorker:
                     # new token once their claim lease lapses. exc_info is
                     # deliberately omitted: SQLAlchemy cause chains carry the
                     # database URL.
-                    if store_gave_no_answer(exc, self._app.state.session_engine):
+                    engine = self._app.state.session_engine
+                    refused = store_refuses_writes(exc, engine)
+                    if refused or (not isinstance(exc, InternalError) and store_gave_no_answer(exc, engine)):
                         # The store is away, and nothing is held: the scan is made
                         # again after its interval for as long as that lasts. It
                         # neither counts towards the bound nor starts the count again.
@@ -442,7 +446,7 @@ class ComposerAsyncWorker:
                         if unanswered_reported_at is None or reported_now - unanswered_reported_at >= _POLL_UNANSWERED_REPORT_SECONDS:
                             unanswered_reported_at = reported_now
                             slog.error(
-                                "composer_operation.worker_poll_unanswered",
+                                "composer_operation.worker_poll_write_refused" if refused else "composer_operation.worker_poll_unanswered",
                                 exc_class=type(exc).__name__,
                                 unanswered_scans=unanswered_scans,
                             )
@@ -626,9 +630,21 @@ class ComposerAsyncWorker:
     async def _job(self, claim: ComposerOperationClaim) -> _AdoptionSettlementHandoff | None:
         services = composer_app_services(self._app)
         lock: asyncio.Lock = await services.compose_locks.get_lock(str(claim.session_id))
-        record = await _owned(
-            run_sync_in_worker(self._authority.get_for_turn, session_id=claim.session_id, operation_id=claim.operation_id)
-        )
+        sid, operation_id = claim.session_id, claim.operation_id
+        try:
+            record = await _owned(run_sync_in_worker(self._authority.get_for_turn, session_id=sid, operation_id=operation_id))
+        except ComposerOperationDamagedError as damage:
+            code = damage.request_error_type
+            detail = "This request could not be read and was not carried out. Please send it again."
+            failure = ComposerOperationError(
+                http_status=409, failure_code="http_error", error_type=code, body={"error_type": code, "detail": detail}, diagnostic_id=None
+            )
+            settled = await _owned(
+                run_sync_in_worker(self._authority.settle_unstarted, claim, session_id=sid, operation_id=operation_id, failure=failure)
+            )
+            if settled.attempt == claim.attempt and settled.failure_code == "http_error":
+                slog.error("composer_operation.request_unreadable", session_id=str(sid), operation_id=operation_id, reason=str(damage))
+            return None
         if record is None:
             raise AuditIntegrityError("Claimed composer operation disappeared")
         acquired = False
@@ -675,9 +691,10 @@ class ComposerAsyncWorker:
             )
             started_handoff = True
             await self._run_started(services, running, lease)
-        except SessionOperationRecordDamagedError as damage:
-            # Nobody holds the session: a turn left to be claimed again would be claimed at every scan. It ends with the damage.
-            # Once the turn has started, the damage is an error of that turn like any other.
+        except SessionOperationConflictError as conflict:
+            if conflict.run_detail is None and not isinstance(conflict, SessionOperationRecordDamagedError):
+                await _owned(run_sync_in_worker(self._authority.release_claim, claim))
+                return None
             if running is not None:
                 raise
             await _owned(
@@ -686,11 +703,10 @@ class ComposerAsyncWorker:
                     claim,
                     session_id=claim.session_id,
                     operation_id=claim.operation_id,
-                    failure=project_composer_operation_error(damage, request_id=record.request_id),
+                    failure=project_composer_operation_error(conflict, request_id=record.request_id),
+                    authoritative_failure=conflict.run_detail is not None,
                 )
             )
-        except SessionOperationConflictError:
-            await _owned(run_sync_in_worker(self._authority.release_claim, claim))
         except ComposerOperationPreconditionRefused as exc:
             await _owned(
                 run_sync_in_worker(

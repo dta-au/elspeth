@@ -24,7 +24,7 @@ from elspeth.web.auth.models import UserIdentity
 from elspeth.web.blobs.protocol import BlobRecord
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.composer.progress import ComposerProgressRegistry
-from elspeth.web.composer.tools.binding import ReceivedToolArguments
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.tools.blobs import admit_blob_mutation
 from elspeth.web.config import WebSettings
 from elspeth.web.dependencies import create_catalog_service
@@ -48,6 +48,7 @@ from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.identities import ensure_test_identity, wire_test_pipeline_user_authority
 from tests.fixtures.resource_identity import UUID_SPELLINGS, uuid_spelling
+from tests.helpers.proposal_admission import staged_display
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.blobs.test_mutation_admission import _context, _empty_state, _resources
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
@@ -147,7 +148,7 @@ async def _create_test_blob(
             filename=filename,
             content=content,
             mime_type="text/plain",
-            created_by="user",
+            created_by="assistant",
             session_operation_context=context,
             origin=UserRequest(),
         )
@@ -277,7 +278,7 @@ def test_accept_update_blob_proposal_commits_without_composition_state_delta(tmp
             rationale="Requested by the current composer turn.",
             affects=("blob",),
             arguments_json=arguments,
-            arguments_redacted_json={"blob_id": str(blob.id), "content": "<redacted>"},
+            arguments_redacted_json=staged_display("update_blob", arguments),
             base_state_id=state_record.id,
             actor="composer-web:user:alice",
             user_message_id=user_message.id,
@@ -356,7 +357,7 @@ def test_accept_blob_proposal_remains_blocked_by_second_pending_reference(tmp_pa
             rationale="Requested by the current composer turn.",
             affects=("blob",),
             arguments_json=arguments,
-            arguments_redacted_json={**arguments, **({"content": "<redacted>"} if tool_name == "update_blob" else {})},
+            arguments_redacted_json=staged_display(tool_name, arguments),
             base_state_id=state_record.id,
             actor="composer-web:user:alice",
             user_message_id=user_message.id,
@@ -427,7 +428,7 @@ def test_accept_delete_blob_proposal_commits_without_composition_state_delta(
             rationale="Requested by the current composer turn.",
             affects=("blob",),
             arguments_json=arguments,
-            arguments_redacted_json=arguments,
+            arguments_redacted_json=staged_display("delete_blob", arguments),
             base_state_id=None if staged_before_any_state else state_record.id,
             actor="composer-web:user:alice",
             tool_arguments_hash=stable_hash(arguments),
@@ -528,7 +529,7 @@ def test_retry_after_blob_effect_before_proposal_settlement_does_not_reexecute(
             rationale="Requested by the current composer turn.",
             affects=("blob",),
             arguments_json=arguments,
-            arguments_redacted_json=arguments,
+            arguments_redacted_json=staged_display(tool_name, arguments),
             base_state_id=state_record.id,
             actor="composer-web:user:alice",
             user_message_id=user_message_id,
@@ -599,7 +600,7 @@ def test_retry_after_blob_effect_before_proposal_settlement_does_not_reexecute(
             conn.execute(
                 update(composition_proposals_table)
                 .where(composition_proposals_table.c.id == str(proposal.id))
-                .values(arguments_json=changed)
+                .values(arguments_json=changed, arguments_redacted_json=staged_display(tool_name, changed))
             )
             # Keep the creation event's own binding consistent, so only the receipt's can refuse.
             created = and_(
@@ -721,7 +722,7 @@ async def test_accept_update_blob_proposal_serializes_against_reject(
         rationale="Requested by the current composer turn.",
         affects=("blob",),
         arguments_json=arguments,
-        arguments_redacted_json={"blob_id": str(blob.id), "content": "<redacted>"},
+        arguments_redacted_json=staged_display("update_blob", arguments),
         base_state_id=state_record.id,
         actor="composer-web:user:alice",
         user_message_id=user_message.id,
@@ -826,7 +827,7 @@ async def test_cancelled_accept_update_blob_proposal_still_terminalizes_before_r
         rationale="Requested by the current composer turn.",
         affects=("blob",),
         arguments_json=arguments,
-        arguments_redacted_json={"blob_id": str(blob.id), "content": "<redacted>"},
+        arguments_redacted_json=staged_display("update_blob", arguments),
         base_state_id=state_record.id,
         actor="composer-web:user:alice",
         user_message_id=user_message.id,

@@ -54,6 +54,7 @@ from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity, wire_test_pipeline_user_authority
 from tests.helpers.composer_lease import install_fenced_compose_adapter
+from tests.helpers.web_sources import upload_source
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
@@ -355,7 +356,7 @@ def _lifespan_test_client(app: FastAPI) -> Iterator[TestClient]:
             yield client
     finally:
         stop.set()
-        # Above the inner ``shutdown_timeout`` (60s), so its TimeoutError surfaces first.
+        # Above ``shutdown_timeout`` for the same reason.
         thread.join(timeout=70)
         if thread.is_alive():
             raise TimeoutError("FastAPI lifespan did not shut down within 70 seconds")
@@ -367,7 +368,15 @@ def _lifespan_test_client(app: FastAPI) -> Iterator[TestClient]:
             raise error
 
 
-def _passthrough_composition_state(data_dir: Path, session_id: UUID) -> CompositionState:
+async def _connected_passthrough(app: FastAPI, session_id: UUID) -> CompositionState:
+    data_dir = app.state.settings.data_dir
+    source = await upload_source(
+        app.state.session_engine, data_dir, session_id, b"id,name,value\n1,one,10\n", filename="audit_readiness_fixture.csv"
+    )
+    return _passthrough_composition_state(data_dir, session_id, source.storage_path, str(source.id))
+
+
+def _passthrough_composition_state(data_dir: Path, session_id: UUID, source_path: str, blob_id: str) -> CompositionState:
     """Build a source → passthrough → sink composition.
 
     The passthrough node MUST trigger ``identity_node_advisory`` in
@@ -381,7 +390,6 @@ def _passthrough_composition_state(data_dir: Path, session_id: UUID) -> Composit
     ``web/paths.py`` — otherwise validation reports a path-traversal
     error and the happy-path advisory never emits.
     """
-    source_path = str(data_dir / "blobs" / str(session_id) / "audit_readiness_fixture.csv")
     sink_path = str(data_dir / "outputs" / str(session_id) / "audit_readiness_fixture_out.csv")
     return CompositionState(
         source=SourceSpec(
@@ -392,7 +400,7 @@ def _passthrough_composition_state(data_dir: Path, session_id: UUID) -> Composit
             # combined with an absent schema block on the passthrough
             # and an observed sink, this is the canonical identity-shaped
             # repro that fires identity_node_advisory.
-            options={"path": source_path, "schema": {"mode": "observed"}},
+            options={"path": source_path, "blob_ref": blob_id, "schema": {"mode": "observed"}},
             # "discard" avoids needing a sink named "quarantine"; this
             # is purely a fixture pragmatism choice and does not affect
             # the path the advisory check exercises.
@@ -466,7 +474,7 @@ async def _seed_session_with_state_async(app: FastAPI, *, user_id: str) -> UUID:
     # web/paths.py's resolve_data_path() invariants.
     (settings.data_dir / "blobs" / str(record.id)).mkdir(parents=True, exist_ok=True)
     (settings.data_dir / "outputs" / str(record.id)).mkdir(parents=True, exist_ok=True)
-    state = _passthrough_composition_state(settings.data_dir, record.id)
+    state = await _connected_passthrough(app, record.id)
     state_d = state.to_dict()
     await _save_composition_state_with_compose_authority(
         session_service,
@@ -618,7 +626,7 @@ def _seed_session_with_mismatched_auth_provider(
         )
         (settings.data_dir / "blobs" / str(record.id)).mkdir(parents=True, exist_ok=True)
         (settings.data_dir / "outputs" / str(record.id)).mkdir(parents=True, exist_ok=True)
-        state = _passthrough_composition_state(settings.data_dir, record.id)
+        state = await _connected_passthrough(client.app, record.id)
         state_d = state.to_dict()
         await _save_composition_state_with_compose_authority(
             session_service,

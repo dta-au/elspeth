@@ -24,6 +24,12 @@ from elspeth.engine.orchestrator.types import (
 from elspeth.engine.orchestrator.value_source_validation import ValueSourceFinding, ValueSourceValidationError
 
 
+def test_orchestrator_type_exports() -> None:
+    from elspeth.engine.orchestrator import types
+
+    assert set(types.__all__) == {"AggregationFlushResult", "ExecutionCounters", "PipelineConfig", "RouteValidationError", "RunResult"}
+
+
 class TestAggregationFlushResult:
     """Tests for the AggregationFlushResult dataclass."""
 
@@ -221,21 +227,6 @@ def test_processor_ports_live_outside_types_module() -> None:
     assert ports.RowProcessingPort.__module__ == "elspeth.engine.orchestrator.ports"
     assert ports.SchedulerJournalPort.__module__ == "elspeth.engine.orchestrator.ports"
     assert ports.AggregationProcessorPort.__module__ == "elspeth.engine.orchestrator.ports"
-
-
-def test_types_keeps_compatibility_reexports_for_moved_owned_types() -> None:
-    from elspeth.engine.orchestrator import plugin_types, ports, run_state, types, value_source_validation
-
-    assert types.RowPlugin is plugin_types.RowPlugin
-    assert types.TelemetryManagerProtocol is ports.TelemetryManagerProtocol
-    assert types.GraphArtifacts is run_state.GraphArtifacts
-    assert types.AggNodeEntry is run_state.AggNodeEntry
-    assert types.RunContext is run_state.RunContext
-    assert types.LoopContext is run_state.LoopContext
-    assert types.LoopResult is run_state.LoopResult
-    assert types.ResumeState is run_state.ResumeState
-    assert types.ValueSourceFinding is value_source_validation.ValueSourceFinding
-    assert types.ValueSourceValidationError is value_source_validation.ValueSourceValidationError
 
 
 class TestGraphArtifacts:

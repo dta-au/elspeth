@@ -9,8 +9,9 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Protocol, TypeGuard, final
 from uuid import UUID
@@ -47,12 +48,14 @@ from elspeth.contracts.composer_progress import (
     CONTEXT_BUDGET_REFUSAL_DETAIL,
     ComposerProgressReason,
     ComposerProgressSink,
+    ProviderSizeReason,
     context_budget_provider_refusal_detail,
 )
 from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata, FrameworkBugError, carries_audit_integrity_failure
 from elspeth.web.composer.advisor_audit import AdvisorGraphReviewIdentity, AdvisorTerminalPublication
 from elspeth.web.composer.advisor_decision import AdvisorGateDecision
 from elspeth.web.composer.error_codes import ARGUMENT_CATEGORY_BY_CODE, TOOL_ARGUMENT_ERROR_CODES
+from elspeth.web.composer.reply_stage_refusal import ComposeLoopContextBudgetComponent, ContextBudgetCeiling
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.interpretation_state import REGISTERED_PIPELINE_DECISION_USER_TERMS
@@ -158,6 +161,7 @@ class RetainedOperationContext:
     availability: Literal["available", "unavailable", "unknown"]
     outcomes: tuple[ComposerOperationFailureOutcome, ...] = ()
     has_more: bool = False
+    previous_turn_unfinished: bool = False
 
     def __post_init__(self) -> None:
         if type(self.session_id) is not UUID or type(self.actor_user_id) is not str or not self.actor_user_id:
@@ -184,6 +188,12 @@ class RetainedOperationContext:
                         "Saved revision counts describe operation-local persistence, not requested edits or request satisfaction. "
                         "Unknown attribution is not zero progress. No retained failure does not establish prior success. "
                         "These outcomes do not describe the current session head or this request's effects."
+                        + (
+                            " The previous turn did not finish and left the pipeline unchanged, so continue from the current pipeline "
+                            "unless the user restores the unfinished version from history."
+                            if self.previous_turn_unfinished
+                            else ""
+                        )
                     ),
                 }
             },
@@ -226,7 +236,9 @@ def retained_operation_context_message(context: RetainedOperationContext | None)
 # ride the structural ``ComposerResult.runtime_preflight`` field instead. That
 # keeps them bare constants rather than wrapped diagnostics, so they need no
 # ``_wrapped_diagnostic_template`` shape or trusted-suffix registration.
-PIPELINE_STAGED_AUTO_COMMIT_MESSAGE: Final[str] = "I prepared and validated the requested pipeline. ELSPETH will commit it atomically."
+PIPELINE_STAGED_AUTO_COMMIT_MESSAGE: Final[str] = (
+    "I prepared and validated the requested pipeline. ELSPETH will apply all changes together."
+)
 PIPELINE_STAGED_REVIEW_MESSAGE: Final[str] = (
     "I prepared and validated the requested pipeline for your review. The proposal has not been applied. "
     "Review and accept it to apply the pipeline, or reject it if it is not what you want."
@@ -258,7 +270,7 @@ PIPELINE_STAGED_REVIEW_PREFLIGHT_NOT_RUN_MESSAGE: Final[str] = (
 # It still blocks auto-commit — an unresolved review must not become canonical
 # state unreviewed.
 PIPELINE_STAGED_REVIEW_PENDING_INTERPRETATION_MESSAGE: Final[str] = (
-    "The pipeline proposal needs your acceptance. Review and accept it to open its interpretation cards, "
+    "The pipeline proposal needs your acceptance. Accept it to open the review cards, "
     "then resolve those cards before running. Reject the proposal if it is not what you want."
 )
 
@@ -572,6 +584,62 @@ def _convergence_reason_for_budget(
     return "convergence_wall_clock_timeout"
 
 
+@final
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ToolCallCapEvidence:
+    """What a turn asked for and the per-turn cap it exceeded; ``cap_kind`` names the cap when it is not the one on tool calls."""
+
+    observed: int
+    cap: int
+    cap_kind: Literal["pending_proposals"] | None = None
+
+
+@final
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ContextBudgetEvidence:
+    """The size of a request that ELSPETH did not send, in wire bytes, the measure both ceilings are judged on.
+
+    ``request_bytes`` can include the room kept for the notice of left out
+    history, so it is an upper bound of what would have been sent.
+    """
+
+    ceiling: ContextBudgetCeiling
+    estimated_tokens: int
+    request_bytes: int
+    max_prompt_tokens: int
+    max_request_bytes: int
+    largest_component: ComposeLoopContextBudgetComponent
+
+
+@final
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ProviderSizeEvidence:
+    """The size of a sent request that the provider refused; the user's text is chosen by ``provider_reason``."""
+
+    provider_reason: ProviderSizeReason
+    estimated_tokens: int
+    request_bytes: int
+    max_prompt_tokens: int
+    max_request_bytes: int
+    largest_component: ComposeLoopContextBudgetComponent
+    ceiling: Literal["provider"] = field(default="provider", init=False)
+
+
+type ConvergenceEvidence = ToolCallCapEvidence | ContextBudgetEvidence | ProviderSizeEvidence
+
+
+def _require_evidence_of_reason(reason: ComposerProgressReason | None, evidence: ConvergenceEvidence | None) -> None:
+    """Two reasons carry evidence, each its own record; no other reason carries any."""
+    if reason == "tool_call_cap_exceeded":
+        if type(evidence) is not ToolCallCapEvidence:
+            raise TypeError("a tool-call cap refusal carries what the turn asked for and the cap")
+    elif reason == "context_budget_exceeded":
+        if type(evidence) is not ContextBudgetEvidence and type(evidence) is not ProviderSizeEvidence:
+            raise TypeError("a context budget refusal carries the measured size of its request")
+    elif evidence is not None:
+        raise TypeError("only a cap refusal or a context budget refusal carries evidence")
+
+
 class ComposerConvergenceError(ComposerServiceError):
     """Raised when the LLM tool-use loop exhausts its budget or times out.
 
@@ -610,7 +678,7 @@ class ComposerConvergenceError(ComposerServiceError):
         tool_invocations: tuple[ComposerToolInvocation, ...] = (),
         llm_calls: tuple[ComposerLLMCall, ...] = (),
         reason: ComposerProgressReason | None = None,
-        evidence: Mapping[str, Any] | None = None,
+        evidence: ConvergenceEvidence | None = None,
         failed_turn: FailedTurnMetadata | None = None,
     ) -> None:
         # This string is the HTTP ``detail`` the user reads. A turn budget is
@@ -619,14 +687,14 @@ class ComposerConvergenceError(ComposerServiceError):
         # reply, while the END gate re-validates, so the timeout wording claims
         # only what every timeout has in common. A context budget refusal is
         # neither: it is refused before the provider call and says so.
+        _require_evidence_of_reason(reason, evidence)
         if reason == "context_budget_exceeded":
             # The gateway's own rejection is reported as the gateway's, not as
             # ELSPETH's budget, and by its typed reason: over the model's context
             # limit, or refused as too large a request (HTTP 413).
-            provider_ceiling = evidence is not None and "ceiling" in evidence and evidence["ceiling"] == "provider"
             super().__init__(
-                context_budget_provider_refusal_detail(evidence["provider_reason"])
-                if evidence is not None and provider_ceiling
+                context_budget_provider_refusal_detail(evidence.provider_reason)
+                if type(evidence) is ProviderSizeEvidence
                 else CONTEXT_BUDGET_REFUSAL_DETAIL
             )
         else:
@@ -640,7 +708,7 @@ class ComposerConvergenceError(ComposerServiceError):
         self.budget_exhausted = budget_exhausted
         self.partial_state = partial_state
         self.reason = reason or _convergence_reason_for_budget(budget_exhausted)
-        self.evidence = MappingProxyType(dict(evidence or {}))
+        self.evidence = evidence
         # Per-tool-call audit trail accumulated up to the convergence
         # event. Includes the tool calls that did NOT cause a state
         # mutation (cache hits, ARG_ERROR, discovery-only). The route
@@ -674,7 +742,7 @@ class ComposerConvergenceError(ComposerServiceError):
         tool_invocations: tuple[ComposerToolInvocation, ...] = (),
         llm_calls: tuple[ComposerLLMCall, ...] = (),
         reason: ComposerProgressReason | None = None,
-        evidence: Mapping[str, Any] | None = None,
+        evidence: ConvergenceEvidence | None = None,
         failed_turn: FailedTurnMetadata | None = None,
     ) -> ComposerConvergenceError:
         """Build from compose-loop locals, applying the partial-state rule.
@@ -1058,7 +1126,7 @@ _SAFE_TOOL_ARGUMENT_EXPECTATIONS = (
             "only the optional 'source_name' key",
             "source artifact content without template metacharacters, credential patterns, or non-printable controls",
             "review content that passes the reported rule; correct that issue and request the review again",
-            "an inline review draft of at most 8192 characters; omit llm_draft to use the exact staged draft, or ask the user for a shorter review draft",
+            "an inline review draft of at most 8192 characters; omit llm_draft to use the exact staged draft (pass null if the schema requires the key), or ask the user for a shorter review draft",
             (
                 "a review draft: this site has no staged requirement draft to resolve, so llm_draft is required — "
                 "either stage a structured interpretation_requirements entry with a draft or provide llm_draft"
@@ -1084,7 +1152,7 @@ _SAFE_TOOL_ARGUMENT_EXPECTATIONS = (
             "id of an existing LLM transform",
             "one of: the allowed values",
             "one matching pending vague_term requirement with at least one matching interpretation_ref in prompt_template_parts; "
-            "legacy-only: exactly one placeholder with no matching pending vague_term",
+            "without a staged row: exactly one placeholder with no matching pending vague_term",
             "the current non-empty options.model",
             "the current non-empty options.prompt_template",
             LLM_PROMPT_REVIEW_DRAFT_EXPECTATION,
@@ -1125,7 +1193,7 @@ _SAFE_TOOL_ARGUMENT_ACTUAL_TYPES = frozenset(
         "invalid_session_id",
         "invented_source event draft does not match the source review requirement draft",
         "pipeline_decision event draft does not match the node review requirement draft",
-        "llm_prompt_template — surfaced automatically by the backend at turn finalization; do not request it",
+        "llm_prompt_template — leave review to the backend at turn finalization. Do not request it.",
         "missing",
         "missing current_state_id",
         "mutation_or_unknown",
@@ -1216,7 +1284,7 @@ def _canonical_tool_argument_expectation(value: object, argument: str) -> str:
     if "prompt_template_parts" in lowered or "interpretation_ref" in lowered:
         return (
             "one matching pending vague_term requirement with at least one matching interpretation_ref in prompt_template_parts; "
-            "legacy-only: exactly one placeholder with no matching pending vague_term"
+            "without a staged row: exactly one placeholder with no matching pending vague_term"
         )
     if "preserves raw html/fingerprint field" in lowered:
         return "a pipeline decision without preserved raw HTML/fingerprint fields"
@@ -1714,7 +1782,7 @@ class ComposerSettings(Protocol):
     def secret_wiring_allowlist(self) -> tuple[SecretWiringRuleSettings, ...]: ...
 
     @property
-    def data_dir(self) -> Any: ...
+    def data_dir(self) -> Path: ...
 
 
 class ComposerService(Protocol):

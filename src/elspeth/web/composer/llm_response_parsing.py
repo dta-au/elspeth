@@ -32,18 +32,18 @@ from __future__ import annotations
 
 import hashlib
 import math
-import re
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Final, Protocol, TypedDict, cast
 
 from pydantic import JsonValue
 
 from elspeth.contracts.composer_llm_audit import (
     PROVIDER_SERVED_UNRECOGNISED,
+    AdmittedThinkingArtifact,
     ComposerCallCostSource,
     ComposerContextBudgetRecord,
     ComposerLLMCall,
@@ -54,6 +54,7 @@ from elspeth.contracts.composer_llm_audit import (
 )
 from elspeth.contracts.composer_messages import ComposerMessage, SystemMessage, UserMessage
 from elspeth.contracts.composer_provider_context import PrivateProviderContext
+from elspeth.contracts.composer_provider_request import FunctionTool
 from elspeth.contracts.credential_material import find_credential_material
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.provider_rejection import ReasonSource
@@ -72,7 +73,7 @@ from elspeth.core.llm_pricing import (
 from elspeth.core.llm_pricing import (
     provider_cost_from_response as _provider_cost_from_response,
 )
-from elspeth.web.composer._compose_loop_carriers import _AdmittedLLMProviderMetadata, _AdmittedThinkingArtifact
+from elspeth.web.composer._compose_loop_carriers import _AdmittedLLMProviderMetadata
 from elspeth.web.composer._response_json import FrozenResponseJSON, parse_response_json
 from elspeth.web.composer.bounded_json import (
     PROVIDER_ARTIFACT_UNAVAILABLE,
@@ -106,83 +107,6 @@ _LLM_ERROR_MESSAGE_MAX_CHARS = 512
 _LLM_ERROR_HASH_CHARS = 16
 _LLM_ERROR_REDACTED_DETAIL = "provider error detail redacted"
 _LLM_ERROR_HASH_LABEL = "raw_error_hash"
-_LLM_ERROR_URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
-_LLM_ERROR_DOTTED_RE = re.compile(r"\b[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}\b")
-
-# Request and field words from the Composer provider payloads and the reviewed
-# diagnostic examples. Membership alone exempts a dotted segment; additions
-# require review because an admitted word can also occur in a credential.
-_LLM_ERROR_DOTTED_WORDS: frozenset[str] = frozenset(
-    {
-        "address",
-        "api",
-        "arguments",
-        "assistant",
-        "budget",
-        "cache",
-        "choice",
-        "code",
-        "completion",
-        "content",
-        "control",
-        "customer",
-        "delta",
-        "description",
-        "error",
-        "example",
-        "format",
-        "function",
-        "image",
-        "index",
-        "input",
-        "items",
-        "json",
-        "max",
-        "message",
-        "messages",
-        "metadata",
-        "model",
-        "module",
-        "name",
-        "output",
-        "package",
-        "param",
-        "parameters",
-        "preview",
-        "prompt",
-        "properties",
-        "required",
-        "response",
-        "role",
-        "schema",
-        "sequences",
-        "status",
-        "stop",
-        "stream",
-        "street",
-        "system",
-        "temperature",
-        "test",
-        "text",
-        "thinking",
-        "token",
-        "tokens",
-        "tool",
-        "tools",
-        "type",
-        "url",
-        "usage",
-        "user",
-    }
-)
-
-_LLM_ERROR_HIGH_RISK_FIELD_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(
-        r"\b(?:headers?|authorization|api[_-]?key|access[_-]?token|prompt(?:_template)?|messages|sample_rows?|rows?)"
-        r"['\"]?\s*[:=]",
-        re.IGNORECASE,
-    ),
-)
 
 
 type _NativeThinkingArtifact = list[dict[str, str]] | str | None
@@ -586,7 +510,7 @@ def _native_thinking_artifact(value: object) -> _NativeThinkingArtifact:
         return PROVIDER_ARTIFACT_UNAVAILABLE
 
 
-def _freeze_native_thinking_artifact(value: _NativeThinkingArtifact) -> _AdmittedThinkingArtifact:
+def _freeze_native_thinking_artifact(value: _NativeThinkingArtifact) -> AdmittedThinkingArtifact:
     match value:
         case list():
             return tuple(MappingProxyType(block.copy()) for block in value)
@@ -719,31 +643,6 @@ def _append_llm_error_hash(message: str, *, raw_message: str) -> str:
     return f"{message[:budget].rstrip()}{ellipsis}{suffix}"
 
 
-def _is_ordinary_dotted_name(candidate: str) -> bool:
-    """Keep request-structure paths readable only through reviewed word membership.
-
-    The fixed vocabulary is the sole word exemption; adding a word is a
-    reviewed change. Decimal path indices of at most four digits are allowed
-    beside known words, but an all-numeric dotted value is never exempt.
-    """
-    found_word = False
-    for segment in candidate.split("."):
-        if segment.startswith("eyJ"):
-            return False
-        if segment.isdecimal() and len(segment) <= 4:
-            continue
-        words = re.split(r"[_-]", re.sub(r"([a-z])([A-Z])", r"\1_\2", segment).lower())
-        if not words or any(word not in _LLM_ERROR_DOTTED_WORDS for word in words):
-            return False
-        found_word = True
-    return found_word
-
-
-def _redact_dotted_match(match: re.Match[str]) -> str:
-    candidate = match.group(0)
-    return candidate if _is_ordinary_dotted_name(candidate) else "<redacted-sensitive:jwt>"
-
-
 def _safe_llm_error_message(error_message: str | None) -> str | None:
     """Return the audit-safe provider error detail for ``ComposerLLMCall``.
 
@@ -761,20 +660,12 @@ def _safe_llm_error_message(error_message: str | None) -> str | None:
         return error_message
 
     raw_finding = find_credential_material(raw_message)
-    redacted_message = _LLM_ERROR_DOTTED_RE.sub(_redact_dotted_match, _redact_sensitive_content(raw_message))
-
-    if any(pattern.search(raw_message) for pattern in _LLM_ERROR_HIGH_RISK_FIELD_PATTERNS):
-        return _append_llm_error_hash(_LLM_ERROR_REDACTED_DETAIL, raw_message=raw_message)
+    redacted_message = _redact_sensitive_content(raw_message)
 
     # Non-token findings need whole-detail redaction before substitution can
     # erase the syntax that identified them (notably a database URL's @).
     # Token shapes retain surrounding diagnostic text after substitution.
-    # The HTTP fallback also preserves the old policy of redacting any URL.
-    if (
-        (raw_finding is not None and raw_finding.category != "token_shape")
-        or find_credential_material(redacted_message) is not None
-        or _LLM_ERROR_URL_RE.search(raw_message) is not None
-    ):
+    if (raw_finding is not None and raw_finding.category != "token_shape") or find_credential_material(redacted_message) is not None:
         return _append_llm_error_hash(_LLM_ERROR_REDACTED_DETAIL, raw_message=raw_message)
 
     if redacted_message != raw_message or len(redacted_message) > _LLM_ERROR_MESSAGE_MAX_CHARS:
@@ -783,7 +674,7 @@ def _safe_llm_error_message(error_message: str | None) -> str | None:
     return raw_message
 
 
-def _hash_and_measure_request(messages: list[Any], tools: list[Any] | None) -> tuple[str, str | None, ComposerLLMRequestByteSplit]:
+def _hash_and_measure_request(messages: list[Any], tools: list[FunctionTool] | None) -> tuple[str, str | None, ComposerLLMRequestByteSplit]:
     """Hash the sent messages and tools and measure their components in one pass.
 
     ``messages_hash`` / ``tools_spec_hash`` are ``stable_hash`` of the exact
@@ -823,7 +714,7 @@ def build_llm_call_record(
     model_requested: str,
     pricing_model: str | None = None,
     messages: list[dict[str, Any]],
-    tools: list[dict[str, Any]] | None,
+    tools: list[FunctionTool] | None,
     status: ComposerLLMCallStatus,
     started_at: datetime,
     started_ns: int,
@@ -847,7 +738,6 @@ def build_llm_call_record(
 
     reasoning_details: JsonValue | FrozenResponseJSON
     provider_cost_source: ComposerCallCostSource
-    thinking_blocks: _NativeThinkingArtifact | _AdmittedThinkingArtifact
     if response_metadata is None:
         usage = token_usage_from_response(response)
         provider_cost, provider_cost_source = _provider_cost_from_response(
@@ -864,7 +754,7 @@ def build_llm_call_record(
         reasoning_metadata = _reasoning_metadata_from_response(response)
         reasoning_content = reasoning_metadata["reasoning_content"]
         reasoning_details = reasoning_metadata["reasoning_details"]
-        thinking_blocks = reasoning_metadata["thinking_blocks"]
+        thinking_blocks = _freeze_native_thinking_artifact(reasoning_metadata["thinking_blocks"])
         model_returned = safe_response_model(response)
         finish_reason = _finish_reason_from_response(response)
         provider_request_id = _safe_provider_request_id(response)
@@ -956,6 +846,12 @@ def build_llm_call_record(
     return provider_custody.bind_call(call) if provider_custody is not None else bind_provider_attempt(call)
 
 
+class _CarriesLLMCalls(Protocol):
+    """An exception that is given the model calls made before it was raised."""
+
+    llm_calls: tuple[ComposerLLMCall, ...]
+
+
 def attach_llm_calls(
     exc: BaseException,
     recorder: BufferingRecorder | None,
@@ -967,7 +863,7 @@ def attach_llm_calls(
         return
     if type(start_index) is not int or start_index < 0:
         raise ValueError("start_index must be a non-negative exact integer")
-    exc_with_calls = cast(Any, exc)
+    exc_with_calls = cast(_CarriesLLMCalls, exc)
     exc_with_calls.llm_calls = recorder.llm_calls[start_index:]
 
 
@@ -1023,10 +919,10 @@ def supports_anthropic_prompt_cache_markers(model: str | None) -> bool:
 
 def apply_anthropic_cache_markers(
     messages: Sequence[ComposerMessage],
-    tools: list[dict[str, Any]] | None,
+    tools: list[FunctionTool] | None,
     *,
     mark_history_tail: bool = False,
-) -> tuple[list[ComposerMessage], list[dict[str, Any]] | None]:
+) -> tuple[list[ComposerMessage], list[FunctionTool] | None]:
     """Return new messages/tools lists with Anthropic ``cache_control`` markers.
 
     Behavior (at most four breakpoints total — Anthropic's limit):
@@ -1077,7 +973,7 @@ def apply_anthropic_cache_markers(
     if mark_history_tail and new_messages and not new_messages[-1].cache_control:
         new_messages[-1] = replace(new_messages[-1], cache_control=True)
 
-    new_tools: list[dict[str, Any]] | None = None
+    new_tools: list[FunctionTool] | None = None
     if tools:
         new_tools = list(tools)
         # Cache-key contract: the marker is placed on the trailing tool because

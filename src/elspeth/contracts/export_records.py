@@ -66,6 +66,8 @@ class AuthEventExportRecord(TypedDict):
 class RunExportRecord(TypedDict):
     record_type: Literal["run"]
     run_id: str
+    run_mode: str
+    replay_from_run_id: str | None
     status: str
     started_at: str | None
     completed_at: str | None
@@ -82,9 +84,15 @@ class SecretResolutionExportRecord(TypedDict):
     record_type: Literal["secret_resolution"]
     run_id: str
     resolution_id: str
+    occurrence_id: str
+    occurrence_kind: str
     timestamp: float  # Epoch seconds — not ISO-formatted, stored raw
+    settled_at: float | None
     env_var_name: str
-    source: str
+    principal_id: str | None
+    source: str | None
+    outcome: str
+    failure_class: str | None
     vault_url: str | None
     secret_name: str | None
     fingerprint: str | None
@@ -223,11 +231,14 @@ class CallExportRecord(TypedDict):
     record_type: Literal["call"]
     run_id: str
     call_id: str
+    source_call_id: str | None
     state_id: str | None
     operation_id: str | None
     call_index: int
     call_type: str
     status: str
+    effect_class: str
+    settled_at: str | None
     request_hash: str | None
     response_hash: str | None
     approved_prompt_artifact_hash: str | None

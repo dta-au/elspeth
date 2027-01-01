@@ -88,14 +88,17 @@ from elspeth.web.execution.schemas import ProgressData, RunEvent, ValidationRead
 from elspeth.web.execution.service import ExecutionServiceImpl, run_lease_owned_in_thread
 from elspeth.web.execution_lease_cleanup import ExecutionSettlement
 from elspeth.web.required_executor import RequiredExecutorGenerationCustodian, RequiredGenerationUnavailable
+from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import run_events_table
 from elspeth.web.sessions.protocol import (
     CompositionStateData,
+    CompositionStateRecord,
     RunRecord,
     RunStartPermitRecord,
     SessionOperationAuthority,
     SessionServiceProtocol,
 )
+from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity, wire_test_pipeline_user_authority
@@ -107,10 +110,39 @@ from tests.helpers.execution_custody import (
     ExecutionTestCustody,
     PhysicalPipelineCompletionControl,
 )
+from tests.helpers.secret_audit import scoped_secret_service_without_secrets
 from tests.helpers.web_reserve_proposal_child_transfers import copy_ast_fields
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
+
+@pytest.fixture
+def engine(request: pytest.FixtureRequest, tmp_path: Path) -> Engine:
+    """A database file, as the server has. Workers here run beside the test, and one shared connection holds one transaction."""
+    eng = create_session_engine(f"sqlite:///{tmp_path / 'sessions.db'}", connect_args={"check_same_thread": False})
+    request.addfinalizer(eng.dispose)
+    initialize_session_schema(eng)
+    return eng
+
+
 execution_fixture = execution_custody.execution_fixture
+
+
+def test_execute_forwards_launch_secret_occurrence_to_the_worker() -> None:
+    tree = ast.parse(textwrap.dedent(inspect.getsource(ExecutionServiceImpl.execute)))
+    calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "partial"
+        and node.args
+        and isinstance(node.args[0], ast.Attribute)
+        and node.args[0].attr == "_run_pipeline"
+    ]
+
+    assert len(calls) == 1
+    assert len(calls[0].args) > 7
+    assert ast.unparse(calls[0].args[7]) == "prepared.launch_secret_occurrence_id"
 
 
 _USER_ID = "execution-lease-user"
@@ -289,7 +321,7 @@ def _execution_service(
 ) -> tuple[ExecutionServiceImpl, Any, ActualPrivatePipelineExecutorControl]:
     session_service = create_autospec(SessionServiceProtocol, instance=True)
     session_id = uuid4()
-    state = SimpleNamespace(
+    state = CompositionStateRecord(
         id=uuid4(),
         session_id=session_id,
         version=1,
@@ -316,6 +348,7 @@ def _execution_service(
             broadcaster=ProgressBroadcaster(loop),
             settings=cast(Any, _ExecutionSettings()),
             session_service=session_service,
+            secret_service=scoped_secret_service_without_secrets(),
             yaml_generator=_YamlGenerator(),
             telemetry=build_sessions_telemetry(),
             execution_lease_release_registry=execution_fixture.registry(execution_fixture.loop),
@@ -2494,8 +2527,21 @@ def _is_scheduled_local_coroutine(
     return True
 
 
-def _is_exact_envelope_blob_verifier_edge(call: ast.Call, keyword: ast.keyword) -> bool:
-    """The trusted worker forwards this verifier to the trusted envelope restorer."""
+def _is_exact_envelope_blob_verifier_edge(
+    call: ast.Call, keyword: ast.keyword, function: _FunctionNode, enclosing: dict[int, _FunctionNode]
+) -> bool:
+    """A local worker body hands this verifier to the trusted envelope restorer.
+
+    The body itself is reached only through the exact worker delegation. The
+    restorer's name must be free in the body and in every scope around it.
+    """
+    scope = enclosing.get(id(function))
+    if scope is None:
+        return False
+    while scope is not None:
+        if _binding_nodes(scope, _walk_function_body_without_nested_functions(scope), name="restore_execution_envelope"):
+            return False
+        scope = enclosing.get(id(scope))
     expected_keywords = {
         "current_snapshot",
         "user_id",
@@ -2504,16 +2550,15 @@ def _is_exact_envelope_blob_verifier_edge(call: ast.Call, keyword: ast.keyword) 
         "implementation_fingerprint",
         "deployment_generation",
         "secret_wiring_hash",
+        "secret_recorder",
         "configured_profiles",
         "blob_verifier",
     }
     return (
         isinstance(call.func, ast.Name)
-        and call.func.id == "run_sync_in_worker"
-        and len(call.args) == 2
-        and isinstance(call.args[0], ast.Name)
-        and call.args[0].id == "restore_execution_envelope"
-        and not isinstance(call.args[1], ast.Starred)
+        and call.func.id == "restore_execution_envelope"
+        and len(call.args) == 1
+        and not isinstance(call.args[0], ast.Starred)
         and len(call.keywords) == len(expected_keywords)
         and {candidate.arg for candidate in call.keywords} == expected_keywords
         and keyword.arg == "blob_verifier"
@@ -2533,14 +2578,44 @@ def _is_exact_blob_metadata_callback_edge(call: ast.Call, keyword: ast.keyword, 
     )
 
 
-def _is_exact_proof_resolver_consumer_call(call: ast.Call) -> bool:
-    """The proof consumer receives the exact factory's owned context directly."""
+def _single_use_binding(function: _FunctionNode, name: str) -> ast.expr | None:
+    """The value of ``name``, when it only serves ``name.resolve(...)`` and the proof consumer.
+
+    One plain assignment binds the name, nested bodies included. Any other
+    reading of the name could hand the context on.
+    """
+    if len(_binding_nodes(function, tuple(ast.walk(function)), name=name)) != 1:
+        return None
+    if any(isinstance(node, ast.arg) and node.arg == name for node in ast.walk(function)):
+        return None
+    values = [
+        statement.value
+        for statement in function.body
+        if isinstance(statement, ast.Assign) and [ast.unparse(target) for target in statement.targets] == [name]
+    ]
+    allowed: set[int] = set()
+    for node in ast.walk(function):
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "resolve":
+                allowed.add(id(node.func.value))
+            elif isinstance(node.func, ast.Name) and node.func.id == "compute_proof_diagnostics":
+                allowed.update(id(keyword.value) for keyword in node.keywords if keyword.arg == "context")
+    readings = [
+        node for node in ast.walk(function) if isinstance(node, ast.Name) and node.id == name and not isinstance(node.ctx, ast.Store)
+    ]
+    return values[0] if len(values) == 1 and all(id(node) in allowed for node in readings) else None
+
+
+def _is_exact_proof_resolver_consumer_call(call: ast.Call, function: _FunctionNode) -> bool:
+    """The proof consumer receives the exact factory's owned context, directly or by a name that serves nothing else."""
     if not (isinstance(call.func, ast.Name) and call.func.id == "compute_proof_diagnostics"):
         return False
     resolver_keywords = [keyword for keyword in call.keywords if keyword.arg == "context"]
     if len(resolver_keywords) != 1:
         return False
-    resolver = resolver_keywords[0].value
+    resolver: ast.expr | None = resolver_keywords[0].value
+    if isinstance(resolver, ast.Name):
+        resolver = _single_use_binding(function, resolver.id)
     return (
         isinstance(resolver, ast.Call)
         and isinstance(resolver.func, ast.Attribute)
@@ -2818,7 +2893,7 @@ def _execution_reachability(owner: ast.ClassDef) -> _ExecutionReachability:
                 and call.func.attr in members
             ):
                 pending.append(members[call.func.attr])
-            if exact_diagnostics_bound and _is_exact_proof_resolver_consumer_call(call):
+            if exact_diagnostics_bound and _is_exact_proof_resolver_consumer_call(call, function):
                 exact_consumer_calls.append(call)
             callable_edges: list[ast.expr] = []
             if isinstance(call.func, ast.Name):
@@ -2864,7 +2939,7 @@ def _execution_reachability(owner: ast.ClassDef) -> _ExecutionReachability:
             delegated_edges.extend(
                 keyword.value
                 for keyword in call.keywords
-                if exact_worker_bound and exact_envelope_bound and _is_exact_envelope_blob_verifier_edge(call, keyword)
+                if exact_envelope_bound and _is_exact_envelope_blob_verifier_edge(call, keyword, function, enclosing)
             )
             admitted.update(id(edge) for edge in delegated_edges)
             callable_edges.extend(delegated_edges)
@@ -5031,6 +5106,7 @@ _DIRECT_CONSUMPTION = (
 )
 _ALIASED_CONSUMPTION = (
     "resolver = self.{member}(state, session_id=session_id, session_operation_context=session_operation_context)\n"
+    "        {use}\n"
     "        return {consumer}(state, {keyword}=resolver)"
 )
 
@@ -5078,7 +5154,17 @@ def _proof_resolver_case(
         ("other-member-escapes", _proof_resolver_case(member="_staging_blob_resolver", admitted=False)),
         ("other-callee-escapes", _proof_resolver_case(consumer="score_proof", admitted=False)),
         ("other-keyword-escapes", _proof_resolver_case(keyword="resolver", admitted=False)),
-        ("aliased-consumption-escapes", _proof_resolver_case(consumption=_ALIASED_CONSUMPTION, admitted=False)),
+        *(
+            (name, _proof_resolver_case(consumption=_ALIASED_CONSUMPTION.replace("{use}", use), admitted=admitted))
+            for name, use, admitted in (
+                ("named-context-admitted", "resolver.resolve(state.blob_id)", True),
+                ("named-context-handed-on-escapes", "self._keep(resolver)", False),
+                ("named-context-renamed-escapes", "other = resolver", False),
+                ("named-context-rebound-escapes", "resolver = state.resolver", False),
+                ("named-context-member-taken-escapes", "read = resolver.resolve", False),
+                ("named-context-shadowed-escapes", "read = lambda resolver: resolver.resolve(state.blob_id)", False),
+            )
+        ),
         ("other-module-binding-escapes", _proof_resolver_case(module="elspeth.web.composer.tools.staging", admitted=False)),
         ("other-context-constructor-escapes", _proof_resolver_case(constructor="OtherContext", admitted=False)),
         ("other-context-module-escapes", _proof_resolver_case(context_module="elspeth.web.composer.tools.staging", admitted=False)),
@@ -6225,6 +6311,7 @@ async def test_expired_execute_lease_takeover_stops_queued_real_worker_before_an
         frozen_run_settings=cast(Any, None),
         user_id=None,
         auth_provider_type=None,
+        launch_secret_occurrence_id=None,
     )
     canonical_output = tmp_path / "stale-output.jsonl"
 
@@ -6476,9 +6563,13 @@ _ENVELOPE_BLOB_VERIFIER_EDGE = """
         def verify_blob(blob_id):
             return self._call_async({receiver}.get_blob(blob_id, session_operation_context={context}))
 
-        return {worker}({consumer}, state{extra_argument}, current_snapshot=state, user_id=None,
-            auth_provider_type=None, resolver=None, implementation_fingerprint="implementation",
-            deployment_generation="generation", secret_wiring_hash="wiring", configured_profiles=(), {keyword}=verify_blob{extra_keyword})
+        def restore():
+            return {consumer}(state{extra_argument}, current_snapshot=state, user_id=None,
+                auth_provider_type=None, resolver=None, implementation_fingerprint="implementation",
+                deployment_generation="generation", secret_wiring_hash="wiring", secret_recorder=None,
+                configured_profiles=(), {keyword}=verify_blob{extra_keyword})
+
+        return {worker}(restore)
 """
 
 
@@ -6492,6 +6583,7 @@ def _envelope_blob_verifier_case(
     extra_keyword: str = "",
     receiver: str = "self._blob_service",
     context: str = "session_operation_context",
+    closure: str = "verify_blob",
     admitted: bool,
     context_offenders: tuple[str, ...] = (),
     unresolved_receiver_count: int = 0,
@@ -6507,7 +6599,7 @@ def _envelope_blob_verifier_case(
             receiver=receiver,
             context=context,
         ),
-        closure="verify_blob",
+        closure=closure,
         admitted=admitted,
         context_offenders=context_offenders,
         unresolved_receiver_count=unresolved_receiver_count,
@@ -6518,12 +6610,15 @@ def _envelope_blob_verifier_case(
     ("case_id", "case"),
     [
         ("exact-shape-admitted", _envelope_blob_verifier_case(admitted=True)),
-        ("other-worker-escapes", _envelope_blob_verifier_case(worker="other_worker", admitted=False)),
+        ("other-worker-escapes", _envelope_blob_verifier_case(worker="other_worker", closure="restore", admitted=False)),
         ("other-consumer-escapes", _envelope_blob_verifier_case(consumer="other_restore", admitted=False)),
         ("other-keyword-escapes", _envelope_blob_verifier_case(keyword="verify_blob", admitted=False)),
         ("extra-positional-escapes", _envelope_blob_verifier_case(extra_argument=", state", admitted=False)),
         ("expanded-keywords-escape", _envelope_blob_verifier_case(extra_keyword=", **state", admitted=False)),
-        ("rebound-worker-escapes", _envelope_blob_verifier_case(rebinding="run_sync_in_worker = self._runner", admitted=False)),
+        (
+            "rebound-worker-escapes",
+            _envelope_blob_verifier_case(rebinding="run_sync_in_worker = self._runner", closure="restore", admitted=False),
+        ),
         ("rebound-consumer-escapes", _envelope_blob_verifier_case(rebinding="restore_execution_envelope = self._restore", admitted=False)),
         (
             "other-module-consumer-escapes",

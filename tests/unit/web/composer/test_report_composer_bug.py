@@ -471,7 +471,10 @@ def test_report_over_the_session_quota_fails_without_a_file(tmp_path: Path) -> N
         rows = _blob_rows(engine)
 
     assert not result.success
-    assert "3 byte limit" in result.validation.errors[0].message
+    message = result.validation.errors[0].message
+    assert "Storage quota exceeded. 0 bytes used," in message
+    assert "bytes needed for new files, limit 3 bytes. No new files were saved." in message
+    assert "Shorten the files or delete unused files you created." in message
     assert rows == []
 
 
@@ -587,7 +590,7 @@ def test_report_prose_is_redacted_from_chat_tool_arguments() -> None:
 
 def test_report_refuses_credentials_before_persisting_any_artifact(tmp_path: Path) -> None:
     _impl()
-    credential = "sk-" + "x" * 64
+    credential = "sk-" + "x" * 20 + "T3Bl" + "bkFJ" + "X" * 20
     with _report_session(tmp_path) as (engine, kwargs):
         with pytest.raises(CredentialMaterialRefused):
             execute_tool(

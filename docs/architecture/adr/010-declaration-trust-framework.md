@@ -108,7 +108,7 @@ Registry freezes at bootstrap; orchestrator asserts equality between the registe
 - `negative_example()` requirement closes the dormant-`runtime_check` failure mode — a silently-returning `runtime_check` fails CI immediately.
 - Audit evidence is contract-orthogonal. A future non-plugin Tier-1 exception (e.g., checkpoint-integrity violation) can contribute structured context without subclassing `PluginContractViolation`.
 - TIER_1 registration is greppable at the class declaration site, requires a `reason`, and rejects plugin-module callers.
-- Secret-scrubbing on payload serialization closes the audit-legal-record-as-secret-leak vector (reviewer F-4) defensively. As of issue `elspeth-3956044fb7` / H5 the scrubber is the _second_ of a two-layer defence: violation `__init__` now rejects any undeclared payload key up-front (H5 Layer 1), so an unknown secret format cannot reach the scrubber at all. The expanded scrubber (Azure SAS, database URLs, basic-auth URLs, bearer/session key names) remains as defence-in-depth for cases where a schema declares a `str` field whose value happens to carry a secret (H5 Layer 2).
+- Contract-violation payload serialization has two defensive layers: violation constructors reject every undeclared payload key, and declared text fields are scrubbed for maker-marked Azure credentials, database URLs, basic-auth URLs, Authorization and Proxy-Authorization bearer values.
 
 ### Negative
 
@@ -118,6 +118,8 @@ Registry freezes at bootstrap; orchestrator asserts equality between the registe
 - The v0 empty-emission carve-out (ADR-009 §Clause 3) still stands; ADR-010 does not tighten it. The 90-day SLA trigger (2026-07-18) remains the safeguard for moving to `can_drop_rows` before the next `passes_through_input` transform with external calls registers.
 
 ### Neutral
+
+> 2027-01-01 — In SQLite, read `$.context.exception_type` from `node_states.error_json`. For aggregate triage use `WHERE json_extract(error_json, '$.context.is_aggregate') = 1` throughout this record.
 
 - `PassThroughContractViolation` continues to exist as a dedicated subclass with its 9-key payload; it co-exists with the generic `DeclarationContractViolation` to preserve triage SQL that filters on `exception_type = 'PassThroughContractViolation'`. New contracts may reuse the generic form or introduce their own subclass.
 - Reversibility: the framework is additive — removing it would require unpicking all decorator usages and re-introducing the hand-written `TIER_1_ERRORS` tuple. Non-trivial but not destructive. Review date 2026-10-19 is the formal reversibility checkpoint.
@@ -143,7 +145,8 @@ where the 27 µs N=1 baseline = 25 µs (ADR-008 direct `verify_pass_through` on 
 
 **Claim.** Every `DeclarationContractViolation` payload is validated against its subclass's `payload_schema` at construction time, BEFORE deep-freeze and BEFORE any serialization path. Undeclared keys and missing-required keys raise immediately.
 
-**Why the gate is at construction.** The Landscape audit record is the legal record. The `scrub_payload_for_audit` helper is a closed-set regex/key-name list — it can only redact secret formats it has been taught about. A new contract author who accidentally includes an undeclared field (`debug_connection_string`, `raw_response`, `parent_url`) could slip a secret format past the scrubber. The construction-time gate flips the posture: a violation whose payload carries undeclared keys cannot be instantiated, so unknown secret formats never reach the scrubber. The scrubber remains as defence-in-depth for keys that ARE declared but carry a value that matches a known pattern.
+**Why the gate is at construction.** The Landscape audit record is the legal record. The `scrub_payload_for_audit` helper is a closed-set regex list — it can only redact secret formats it has been taught about. A new contract author who accidentally includes an undeclared field (`debug_connection_string`, `raw_response`, `parent_url`) could slip a secret format past the scrubber. The construction-time gate flips the posture: a violation whose payload carries undeclared keys cannot be instantiated, so unknown secret formats never reach the scrubber. The scrubber remains as defence-in-depth for keys that ARE declared but carry a value that matches a known pattern.
+*Note (2027-01-01). “Legal record” here refers to the authoritative audit trail and makes no claim about its legal status.*
 
 **Mechanism.** `DeclarationContractViolation.payload_schema` is a `ClassVar[type]` defaulting to an empty `_EmptyPayload` TypedDict. Subclasses MUST override with a purpose-built TypedDict. `__init__` resolves `get_type_hints(schema, include_extras=True)` so `NotRequired[...]` / `Required[...]` wrappers are respected even when the defining module uses `from __future__ import annotations` (the metaclass-populated `__required_keys__` / `__optional_keys__` are unreliable under future annotations). Keys are classified via `typing.get_origin(annotation)`:
 
@@ -155,7 +158,9 @@ where the 27 µs N=1 baseline = 25 µs (ADR-008 direct `verify_pass_through` on 
 
 Validation asserts `payload.keys() ⊆ required ∪ optional` AND `required ⊆ payload.keys()`. Violations raise `ValueError` with the schema name and the offending key set in the message — no debugger round-trip needed for triage.
 
-**Layer 2 patterns.** The scrubber uses the patterns and field names of `src/elspeth/contracts/credential_material.py`. They cover known key formats, Azure SAS tokens (`sig=…`), database URLs with credentials (`postgres(ql)?://u:p@`, `mysql://`, `mariadb://`, `mongodb://`, `mssql://`, `amqp(s)://` and `redis(s)://`, in any case of letters, also with a driver such as `postgresql+psycopg://`), HTTP(S) basic-auth URLs (with a required `user:pass@` discriminator so credential-free endpoint URIs pass through), and bearer/session key names (`session_token`, `access_token`, `refresh_token`, `auth_cookie`, `sas_token`, `connection_string`, `conn_string`). Whole-string replacement is retained — partial redaction leaks structure.
+**Layer 2 patterns.** The scrubber uses the patterns of `src/elspeth/contracts/credential_material.py`. They cover maker-marked key formats, including Slack rotating and legacy bot tokens, URL-safe Azure Functions keys, Azure AI Search keys and Azure AD client secrets; private-key headers; Authorization and Proxy-Authorization bearer values; database URLs with credentials (`postgres(ql)?://u:p@`, `mysql://`, `mariadb://`, `mongodb://`, `mssql://`, `amqp(s)://` and `redis(s)://`, in any case of letters, also with a driver such as `postgresql+psycopg://`); HTTP(S) basic-auth URLs (with a required `user:pass@` discriminator so credential-free endpoint URIs pass through), and sensitive parsed URL parameters. A declaration payload carries field names, counts, identifiers and schema modes; no declaration contract reads a field that a config model marks as secret. Whole-string replacement is retained — partial redaction leaks structure.
+
+**Amended 2026-12-31.** The scrubber no longer replaces a value because of its field name. Such names are also ordinary column names, so the rule also hid ordinary values in error records. The patterns above still apply to every value.
 
 **Adopter obligation.** Each 2B / 2C declaration contract's ADR MUST name the concrete violation subclass and its `payload_schema` TypedDict in the "Violation" subsection. CI does not yet scan for missing schemas (subclass discoverability is weaker than contract discoverability); the review gate is the ADR itself.
 

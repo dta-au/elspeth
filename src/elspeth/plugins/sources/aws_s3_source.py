@@ -32,8 +32,10 @@ from elspeth.contracts.aws_s3 import (
 )
 from elspeth.contracts.contexts import SourceContext
 from elspeth.contracts.contract_builder import ContractBuilder, ContractFieldLimitExceeded, ContractRowRejected
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.identifiers import validate_field_names
+from elspeth.contracts.json_parser import load_source_json
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_capabilities import WebConfigAuthority
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
@@ -734,6 +736,20 @@ class _BoundedJSONTokenReader:
                 self._increment_token()
 
 
+def _checked_json_events(events: ABCIterator[tuple[str, Any]]) -> ABCIterator[tuple[str, Any]]:
+    names: list[set[str]] = []
+    for event, value in events:
+        if event == "start_map":
+            names.append(set())
+        elif event == "end_map":
+            names.pop()
+        elif event == "map_key":
+            if value in names[-1]:
+                raise _JSONBoundaryError("A JSON key appears twice in one object")
+            names[-1].add(value)
+        yield event, value
+
+
 def _next_json_event(events: ABCIterator[tuple[str, Any]]) -> tuple[str, Any]:
     try:
         return next(events)
@@ -907,8 +923,6 @@ def _iter_selected_json_items(
                 raise _JSONBoundaryError("JSON object structure is invalid")
             value_event = _next_json_event(events)
             if key == data_key:
-                if found:
-                    raise _JSONBoundaryError("JSON data_key appears more than once")
                 found = True
                 if value_event[0] != "start_array":
                     raise _JSONBoundaryError("JSON data_key must contain an array")
@@ -933,6 +947,7 @@ def _record_download_call(
 ) -> None:
     request_data = {"operation": "read_object", **audit_identity}
     call = ctx.record_call(
+        effect_class=CallEffect.READS,
         call_type=CallType.HTTP,
         status=status,
         request_data=request_data,
@@ -971,7 +986,7 @@ class AWSS3Source(BaseSource):
     name = "aws_s3"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:5963af1dd27eef8e"
+    source_file_hash: str | None = "sha256:b2edc8bbf1184470"
     config_model = AWSS3SourceConfig
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
 
@@ -1455,7 +1470,7 @@ class AWSS3Source(BaseSource):
                         return stop
                     continue
                 try:
-                    row = json.loads(line, parse_constant=reject_nonfinite_constant)
+                    row = load_source_json(line, parse_constant=reject_nonfinite_constant)
                 except (json.JSONDecodeError, ValueError):
                     evidence = {"__raw_line__": line, "__line_number__": str(line_number)}
                     message = f"JSON parse error at line {line_number}"
@@ -1480,7 +1495,7 @@ class AWSS3Source(BaseSource):
         handle.seek(0)
         stream = io.TextIOWrapper(handle, encoding=decoding_codec(self._json_options.encoding, head), errors="strict", newline="")
         bounded = _BoundedJSONTokenReader(stream, self._max_record_chars)
-        events = cast(ABCIterator[tuple[str, Any]], iter(ijson.basic_parse(bounded, use_float=False)))
+        events = _checked_json_events(ijson.basic_parse(bounded, use_float=False))
         items = _iter_selected_json_items(
             events,
             data_key=self._json_options.data_key,

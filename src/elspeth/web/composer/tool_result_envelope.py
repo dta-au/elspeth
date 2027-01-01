@@ -37,6 +37,7 @@ TOOL_RESULT_OPTIONAL_KEYS: Final[tuple[str, ...]] = (
     "plugin_schemas",
     "validation_guidance",
     "applied_component",
+    "draft_changes",
 )
 """Emitted only when set / non-empty, in emission order."""
 
@@ -70,6 +71,7 @@ APPLIED_COMPONENT_KEYS: Final[tuple[str, ...]] = (
     "nodes",
     "outputs",
     "edges",
+    "prompt_reviews",
 )
 """Keys of ``applied_component`` (``_applied_component_echo``), in emission order; each only when non-empty."""
 

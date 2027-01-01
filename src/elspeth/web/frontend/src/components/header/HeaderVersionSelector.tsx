@@ -29,7 +29,7 @@ import { relativeTime } from "@/utils/time";
 function RecoverDraft(): JSX.Element | null {
   const head = useSessionStore((s) => s.unavailableCompositionHead);
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
-  const available = useSessionStore((s) => s.compositionStateLoaded && !s.isComposing && s.earlierReleaseConversation === null);
+  const available = useSessionStore((s) => s.compositionStateLoaded && !s.isComposing && s.inconsistentConversation === null);
   const [confirmedHead, setConfirmedHead] = useState<typeof head>(null);
   useEffect(() => setConfirmedHead(null), [head, activeSessionId, available]);
   if (!available || !head || head.sessionId !== activeSessionId) return null;
@@ -62,6 +62,8 @@ function RecoverDraft(): JSX.Element | null {
 export function HeaderVersionSelector(): JSX.Element | null {
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
   const compositionState = useSessionStore((s) => s.compositionState);
+  const unavailable = useSessionStore((s) => s.unavailableCompositionHead);
+  const loaded = useSessionStore((s) => s.compositionStateLoaded);
   const messages = useSessionStore((s) => s.messages);
   const stateVersions = useSessionStore((s) => s.stateVersions);
   const isComposing = useSessionStore((s) => s.isComposing);
@@ -97,13 +99,17 @@ export function HeaderVersionSelector(): JSX.Element | null {
   const currentVersion = compositionState?.version ?? null;
   const currentRowIsMissing = currentVersion !== null && !stateVersions.some((version) => version.version === currentVersion);
   const requestKey = `${activeSessionId}:${currentVersion}`;
+  const wasComposing = useRef(isComposing);
 
   useEffect(() => {
-    if (isOpen && currentRowIsMissing && requestedVersionRef.current !== requestKey) {
+    // A failed turn can append history while leaving the current version alone.
+    const settled = wasComposing.current && !isComposing;
+    wasComposing.current = isComposing;
+    if (isOpen && (settled || (currentRowIsMissing && requestedVersionRef.current !== requestKey))) {
       requestedVersionRef.current = requestKey;
       void loadStateVersions();
     }
-  }, [isOpen, requestKey, currentRowIsMissing, loadStateVersions]);
+  }, [isOpen, isComposing, requestKey, currentRowIsMissing, loadStateVersions]);
 
   useEffect(() => {
     if (!isOpen || historyStatus !== "unsettled") return;
@@ -144,17 +150,14 @@ export function HeaderVersionSelector(): JSX.Element | null {
         node_count: compositionState?.nodes.length ?? 0,
       });
     }
-    stateVersions
-      .filter((version) => version.version !== currentVersion)
-      // Non-milestone snapshot-only rows are hidden on POSITIVE evidence:
-      // any row the projection cannot
-      // prove unchanged stays visible. Version numbers keep honest gaps —
-      // they must agree with the chat revert message and the audit trail.
-      // Milestones preserve saved validation verdicts; current anchors the trigger.
-      .filter((version) => "error_type" in version || version.is_milestone || !isSnapshotOnly(version, findPredecessor(version)))
-      .sort((left, right) => right.version - left.version)
-      .forEach((version) => sortedVersions.push(version));
   }
+  stateVersions
+    .filter((version) => version.version !== currentVersion)
+    // Keep unfinished work and milestones even if the visible graph did not change.
+    // Hide other snapshots only when the projection proves them unchanged.
+    .filter((version) => "error_type" in version || version.is_unfinished || version.is_milestone || !isSnapshotOnly(version, findPredecessor(version)))
+    .sort((left, right) => right.version - left.version)
+    .forEach((version) => sortedVersions.push(version));
 
   // Grouping keys on the STRUCTURAL kind, never on the visible copy: a
   // register rewrite of the word "Edited" must not be able to turn grouping
@@ -317,7 +320,7 @@ export function HeaderVersionSelector(): JSX.Element | null {
   }, [selectionIsStale, currentVersion]);
 
   if (!activeSessionId) return null;
-  if (currentVersion === null) return <RecoverDraft />;
+  if (currentVersion === null && (unavailable || !loaded)) return <RecoverDraft />;
 
   function handleTriggerKeyDown(e: KeyboardEvent<HTMLButtonElement>) {
     if (e.key === "ArrowDown" || e.key === "Enter" || e.key === " ") {
@@ -410,7 +413,11 @@ export function HeaderVersionSelector(): JSX.Element | null {
 
   function confirmRevert() {
     if (!targetIsCurrent) return;
-    void revertToVersion(revertTarget.id);
+    if (revertTarget.is_unfinished || !compositionState) {
+      void revertToVersion(revertTarget.id, compositionState?.id ?? null);
+    } else {
+      void revertToVersion(revertTarget.id);
+    }
     setRevertTarget(null);
     close();
   }
@@ -437,8 +444,7 @@ export function HeaderVersionSelector(): JSX.Element | null {
     const isCurrent = version.version === currentVersion;
     const isFocused = focusedIndex === index;
     if ("error_type" in version) {
-      const reason = version.error_type === "session_conversation_earlier_release"
-        ? "Saved in an earlier release" : "Saved graph unavailable";
+      const reason = "Saved graph unavailable";
       return (
         <li
           key={version.version}
@@ -471,6 +477,8 @@ export function HeaderVersionSelector(): JSX.Element | null {
         : historyStatus === "settled"
           ? `Not in the 50 most recent versions`
           : "Saved version unavailable"
+      : version.is_unfinished
+      ? "Unfinished"
       : version.is_milestone
       ? `Validated version — passed validation when saved${snapshotOnly ? "; no visible change since the previous version" : ""}`
       : snapshotOnly
@@ -539,7 +547,7 @@ export function HeaderVersionSelector(): JSX.Element | null {
         aria-haspopup="tree"
         aria-expanded={isOpen}
         aria-controls={treeId}
-        aria-label={`Composition history (currently v${currentVersion})`}
+        aria-label={currentVersion === null ? "Composition history" : `Composition history (currently v${currentVersion})`}
         onClick={toggle}
         onKeyDown={handleTriggerKeyDown}
         // Chrome-row rung, not the 44px canvas rung: this trigger lives in the
@@ -551,7 +559,7 @@ export function HeaderVersionSelector(): JSX.Element | null {
         // literal min-height on .version-selector-trigger.
         className="version-selector-trigger"
       >
-        v{currentVersion} <Icon name="chevron-down" width="1em" height="1em" />
+        {currentVersion === null ? "History" : `v${currentVersion}`} <Icon name="chevron-down" width="1em" height="1em" />
       </Button>
 
       {isOpen && (
@@ -631,7 +639,7 @@ export function HeaderVersionSelector(): JSX.Element | null {
               aria-label={
                 canRevertSelected
                   ? `Revert to version ${selectedVersion.version}`
-                  : "Select a previous version to revert"
+                  : "Select a version to revert"
               }
               onClick={() => {
                 if (canRevertSelected) {
@@ -641,7 +649,7 @@ export function HeaderVersionSelector(): JSX.Element | null {
             >
               {canRevertSelected
                 ? `Revert to v${selectedVersion.version}`
-                : "Current version selected"}
+                : currentVersion === null ? "Select a version" : "Current version selected"}
             </Button>
           </div>
         </div>
@@ -650,7 +658,9 @@ export function HeaderVersionSelector(): JSX.Element | null {
       {targetIsCurrent && (
         <ConfirmDialog
           title="Revert pipeline"
-          message={`Revert pipeline to version ${revertTarget.version}? This will replace the current composition.`}
+          message={currentVersion === null
+            ? `Make version ${revertTarget.version} the current pipeline?`
+            : `Revert pipeline to version ${revertTarget.version}? This will replace the current composition.`}
           confirmLabel="Revert"
           variant="danger"
           onConfirm={confirmRevert}

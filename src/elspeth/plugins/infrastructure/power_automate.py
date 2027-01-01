@@ -176,7 +176,8 @@ class _AuthModel(BaseModel):
 class PowerAutomateSASAuth(_AuthModel):
     method: Literal["sas_url"] = Field(description="Authenticate with the signed HTTP trigger callback URL stored as a secret.")
     trigger_url_secret: SecretStr = Field(
-        description="Complete signed HTTPS callback URL copied from the flow; supply it through an authorized secret reference."
+        description="Complete signed HTTPS callback URL copied from the flow; supply it through an authorized secret reference.",
+        json_schema_extra={"elspeth_secret_config": True},
     )
 
     @field_validator("trigger_url_secret")
@@ -191,7 +192,10 @@ class PowerAutomateServicePrincipalAuth(_AuthModel):
     method: Literal["service_principal"] = Field(description="Authenticate with an Entra service principal admitted by the HTTP trigger.")
     tenant_id: StrictStr = Field(min_length=1, description="Entra tenant ID used to acquire a Power Automate access token.")
     client_id: StrictStr = Field(min_length=1, description="Application client ID of the service principal allowed to invoke this flow.")
-    client_secret: SecretStr = Field(description="Service principal credential supplied through an authorized secret reference.")
+    client_secret: SecretStr = Field(
+        description="Service principal credential supplied through an authorized secret reference.",
+        json_schema_extra={"elspeth_secret_config": True},
+    )
 
     @field_validator("tenant_id", "client_id")
     @classmethod

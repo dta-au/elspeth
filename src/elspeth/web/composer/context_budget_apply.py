@@ -17,10 +17,9 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Final
 
-from pydantic import JsonValue
-
 from elspeth.contracts.composer_llm_audit import ComposerContextBudgetRecord, ComposerLLMCall, ComposerLLMRequestByteSplit
 from elspeth.contracts.composer_messages import AssistantMessage, ComposerMessage, ToolResultMessage, lower_for_provider
+from elspeth.contracts.composer_provider_request import FunctionTool
 from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.canonical import canonical_json
@@ -50,12 +49,12 @@ CONTEXT_BUDGET_OMISSION_ALLOWANCE_BYTES: Final[int] = 256
 CONTEXT_BUDGET_TRANSCRIPT_GAP_ALLOWANCE_BYTES: Final[int] = 64
 
 
-def message_bytes(messages: Sequence[ComposerMessage], tools: Sequence[Mapping[str, JsonValue]] | None) -> ComposerLLMRequestByteSplit:
+def message_bytes(messages: Sequence[ComposerMessage], tools: Sequence[FunctionTool] | None) -> ComposerLLMRequestByteSplit:
     """Measure a request the way its call record will."""
     return _hash_and_measure_request(lower_for_provider(messages).messages, list(tools) if tools is not None else None)[2]
 
 
-def request_wire_bytes(messages: Sequence[ComposerMessage], tools: Sequence[Mapping[str, JsonValue]] | None) -> int:
+def request_wire_bytes(messages: Sequence[ComposerMessage], tools: Sequence[FunctionTool] | None) -> int:
     """Canonical UTF-8 bytes of a request's ``{messages, tools}`` as the wire carries them.
 
     The one measure the context budget judges both ceilings on. It is the
@@ -69,12 +68,12 @@ def request_wire_bytes(messages: Sequence[ComposerMessage], tools: Sequence[Mapp
     return detached_request_wire_bytes(lower_for_provider(messages).messages, tools)
 
 
-def detached_request_wire_bytes(messages: Sequence[Mapping[str, object]], tools: Sequence[Mapping[str, JsonValue]] | None) -> int:
+def detached_request_wire_bytes(messages: Sequence[Mapping[str, object]], tools: Sequence[FunctionTool] | None) -> int:
     """Measure already-detached wire messages without re-admitting them."""
     return len(canonical_json({"messages": list(messages), "tools": list(tools) if tools is not None else []}).encode("utf-8"))
 
 
-def message_wire_split(messages: Sequence[ComposerMessage], tools: Sequence[Mapping[str, JsonValue]] | None) -> ComposerLLMRequestByteSplit:
+def message_wire_split(messages: Sequence[ComposerMessage], tools: Sequence[FunctionTool] | None) -> ComposerLLMRequestByteSplit:
     """Each message's and the tool block's own wire bytes, for naming a refusal's largest component.
 
     A message is sized by its whole canonical JSON, so tool-call arguments
@@ -119,16 +118,11 @@ def latest_round_trip_start(messages: Sequence[ComposerMessage]) -> int | None:
     return None
 
 
-def largest_component(named_bytes: Mapping[str, int]) -> str:
+def largest_component[NameT: str](named_bytes: Mapping[NameT, int]) -> NameT:
     """Return the name of the largest component; the first named wins a tie."""
     if not named_bytes:
         raise ValueError("largest_component needs at least one named component")
-    largest_name = ""
-    largest_size = -1
-    for name, size in named_bytes.items():
-        if size > largest_size:
-            largest_name, largest_size = name, size
-    return largest_name
+    return max(named_bytes, key=lambda name: named_bytes[name])
 
 
 def tool_result_segments(
@@ -172,15 +166,13 @@ def tool_result_segments(
     return segments, positions
 
 
-def previously_shed_keys(history: ContextBudgetHistory, calls: Iterable[ComposerLLMCall]) -> frozenset[str]:
-    """The session's previously shed history united with every key recorded on ``calls``."""
-    shed = set(history.previously_shed_history)
-    for call in calls:
-        if call.context_budget is not None:
-            shed.update(f"history:{index}" for index in call.context_budget.shed_history_indices)
-            shed.update(f"tool:{tool_call_id}" for tool_call_id in call.context_budget.stubbed_tool_call_ids)
-            shed.update(f"hatch:{index}" for index in call.context_budget.shed_hatch_event_indices)
-    return frozenset(shed)
+def previously_shed_keys(history: ContextBudgetHistory, calls: Sequence[ComposerLLMCall]) -> frozenset[str]:
+    """Use the latest history and hatch decisions, including releases, and all stubs this turn."""
+    shed = history.shed_history_after(calls) | held_tool_keys(calls)
+    for call in reversed(calls):
+        if (budget := call.context_budget) is not None and budget.surface == "hatch":
+            return shed.union(f"hatch:{index}" for index in budget.shed_hatch_event_indices)
+    return shed
 
 
 def held_tool_keys(calls: Iterable[ComposerLLMCall]) -> frozenset[str]:

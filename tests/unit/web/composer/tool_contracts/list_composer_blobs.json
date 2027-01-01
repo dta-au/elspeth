@@ -1,0 +1,167 @@
+{
+  "teaching": [
+    [
+      "List ready files.",
+      "test_paths",
+      "Ready listing includes PNG and excludes pending"
+    ],
+    [
+      "Only text files can be used inline.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "Returns a `blobs` list whose entries carry only `blob_id`, `mime_type`, `size_bytes`, `content_hash`, and `filename`; never content bytes.",
+      "test_paths",
+      "Five fields per ready file including the PNG"
+    ],
+    [
+      "At most 50 per page, newest first.",
+      "test_examples",
+      "Slice of ordered fixture IDs with timestamp ties"
+    ],
+    [
+      "Start at `offset` 0.",
+      "test_paths",
+      "Default first page"
+    ],
+    [
+      "In `post_call_hints`, `Incomplete list:` gives the next offset or End of list.",
+      "test_examples",
+      "Exact next offset and end notices"
+    ],
+    [
+      "Use eligible ready files on other pages by ID.",
+      "test_examples",
+      "Read metadata by ID outside the first page"
+    ],
+    [
+      "No tool finds a file by name.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "- **Blobs:** `list_blobs`, `list_composer_blobs`, `get_blob_metadata`, `get_blob_content`, `read_attachment`, `create_blob`, `update_blob`, `delete_blob`, `wire_blob_inline_ref`, `set_source_from_blob`, `set_source_from_blobs`, `inspect_source`, `report_composer_bug`",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "Call `list_blobs` or `list_composer_blobs` and choose a ready blob when there is exactly one obvious match.",
+      "open",
+      "recorded, not proved"
+    ]
+  ],
+  "recorded, not proved": [
+    "wording and authoring advice"
+  ],
+  "web": {
+    "variants": [
+      {
+        "start": "ordinary",
+        "steps": [
+          {
+            "tool": "list_composer_blobs",
+            "arguments": {
+              "extra": true
+            },
+            "answer": {
+              "success": false,
+              "error_code": "schema_validation",
+              "error": "Tool 'list_composer_blobs' arguments do not match the declared schema.",
+              "validation_errors": [
+                {
+                  "loc": [],
+                  "msg": "Unexpected value",
+                  "type": "unexpected"
+                }
+              ]
+            }
+          },
+          {
+            "tool": "list_composer_blobs",
+            "arguments": {},
+            "answer": {
+              "success": true,
+              "validation": {
+                "is_valid": true,
+                "errors": [],
+                "warnings": [
+                  {
+                    "component": "node:code_themes",
+                    "message": "LLM node 'code_themes' has no authorized prompt-injection shield in front of it — whoever wrote the text, even in an upload, could steer the model, but you can go on.",
+                    "severity": "medium"
+                  }
+                ],
+                "suggestions": [
+                  {
+                    "component": "pipeline",
+                    "message": "Consider adding error routing to a retention output — failed rows are currently discarded rather than kept for review.",
+                    "severity": "low"
+                  }
+                ],
+                "semantic_contracts": [],
+                "graph_repair_suggestions": []
+              },
+              "affected_nodes": [],
+              "version": 1,
+              "data": {
+                "blobs": [
+                  {
+                    "blob_id": "00000000-0000-4000-8000-000000000015",
+                    "mime_type": "text/plain",
+                    "size_bytes": 262145,
+                    "content_hash": "9408817bc040328d1c403ff97e94cea3dfd3a361b2fb7ecc7af75ff3a5157139",
+                    "filename": "large.txt"
+                  },
+                  {
+                    "blob_id": "00000000-0000-4000-8000-000000000014",
+                    "mime_type": "text/plain",
+                    "size_bytes": 140000,
+                    "content_hash": "188860cd381f79b6bea4d322ef69bf64d3bafc9cfc220c8a22f31b4cb5ff6a37",
+                    "filename": "quotes.txt"
+                  },
+                  {
+                    "blob_id": "00000000-0000-4000-8000-00000000000f",
+                    "mime_type": "image/png",
+                    "size_bytes": 68,
+                    "content_hash": "431ced6916a2a21a156e38701afe55bbd7f88969fbbfc56d7fe099d47f265460",
+                    "filename": "dot.png"
+                  },
+                  {
+                    "blob_id": "00000000-0000-4000-8000-00000000000c",
+                    "mime_type": "text/plain",
+                    "size_bytes": 2880,
+                    "content_hash": "ceae245638e302fe53fad02d3eebaddfe2d851ef10a094b25c54c277c11924bc",
+                    "filename": "note.txt"
+                  },
+                  {
+                    "blob_id": "00000000-0000-4000-8000-00000000000d",
+                    "mime_type": "text/csv",
+                    "size_bytes": 23,
+                    "content_hash": "372bbbca3dd8c30273dd8cac28c9263fdf12b585163175e4dcba64b061c68027",
+                    "filename": "case.csv"
+                  },
+                  {
+                    "blob_id": "00000000-0000-4000-8000-00000000000e",
+                    "mime_type": "application/jsonl",
+                    "size_bytes": 39,
+                    "content_hash": "bfd562e5bd923f22adf4108ee3efeea933fd5cd2f645ed918fb16ed34242a9e2",
+                    "filename": "log.jsonl"
+                  },
+                  {
+                    "blob_id": "00000000-0000-4000-8000-00000000000b",
+                    "mime_type": "text/csv",
+                    "size_bytes": 19,
+                    "content_hash": "867229bb3d87c3ca60c613b9b290e6e2b5dd751bec31ddf2c8090700cf46687c",
+                    "filename": "orders.csv"
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "blocks": {}
+  }
+}

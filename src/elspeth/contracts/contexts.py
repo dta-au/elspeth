@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 from elspeth.contracts.events import TelemetryEvent
 
 if TYPE_CHECKING:
-    from elspeth.contracts import Call, CallStatus, CallType
+    from elspeth.contracts import Call, CallEffect, CallStatus, CallType
     from elspeth.contracts.audit import ValidationErrorSchemaMode
     from elspeth.contracts.audit_protocols import PluginAuditWriter
     from elspeth.contracts.call_data import CallPayload
@@ -140,6 +140,7 @@ class SourceContext(Protocol):
         error: dict[str, Any] | None = None,
         latency_ms: float | None = None,
         *,
+        effect_class: CallEffect | None = None,
         limiter_wait_ms: float | None = None,
         provider: str = "unknown",
     ) -> Call | None: ...
@@ -222,6 +223,7 @@ class TransformContext(Protocol):
         error: dict[str, Any] | None = None,
         latency_ms: float | None = None,
         *,
+        effect_class: CallEffect | None = None,
         limiter_wait_ms: float | None = None,
         provider: str = "unknown",
     ) -> Call | None: ...
@@ -264,6 +266,7 @@ class SinkContext(Protocol):
         error: dict[str, Any] | None = None,
         latency_ms: float | None = None,
         *,
+        effect_class: CallEffect | None = None,
         limiter_wait_ms: float | None = None,
         provider: str = "unknown",
     ) -> Call | None: ...

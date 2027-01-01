@@ -1889,7 +1889,16 @@ _DURABLE_EXPORT_PARITY_SCHEMA: tuple[tuple[str, tuple[str, ...], tuple[str, ...]
     (
         "run",
         ("run_id",),
-        ("status", "canonical_version", "config_hash", "settings", "rate_limit_policy", "reproducibility_grade"),
+        (
+            "run_mode",
+            "replay_from_run_id",
+            "status",
+            "canonical_version",
+            "config_hash",
+            "settings",
+            "rate_limit_policy",
+            "reproducibility_grade",
+        ),
     ),
     (
         "node",
@@ -1927,6 +1936,7 @@ _DURABLE_EXPORT_PARITY_SCHEMA: tuple[tuple[str, tuple[str, ...], tuple[str, ...]
         "call",
         ("call_id",),
         (
+            "source_call_id",
             "state_id",
             "operation_id",
             "call_index",
@@ -2267,6 +2277,8 @@ def _public_durable_records(db: LandscapeDB, *, run_id: str, payload_store: File
     with db.connection() as connection:
         run_fields = (
             "run_id",
+            "run_mode",
+            "replay_from_run_id",
             "status",
             "canonical_version",
             "config_hash",
@@ -2282,6 +2294,8 @@ def _public_durable_records(db: LandscapeDB, *, run_id: str, payload_store: File
             {
                 "record_type": "run",
                 "run_id": run_row["run_id"],
+                "run_mode": run_row["run_mode"],
+                "replay_from_run_id": run_row["replay_from_run_id"],
                 "status": run_row["status"],
                 "canonical_version": run_row["canonical_version"],
                 "config_hash": run_row["config_hash"],
@@ -2364,6 +2378,7 @@ def _public_durable_records(db: LandscapeDB, *, run_id: str, payload_store: File
 
         call_fields = (
             "call_id",
+            "source_call_id",
             "state_id",
             "operation_id",
             "call_index",

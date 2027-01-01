@@ -33,6 +33,7 @@ from typing import Any
 import pytest
 
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.freeze import deep_thaw
 from elspeth.core.canonical import stable_hash
 from elspeth.web.composer.pipeline_proposal import (
     AbsentBase,
@@ -308,8 +309,8 @@ def test_current_state_keeps_proposal_bytes_and_distinct_review_projection() -> 
     authority = owned_composition_state_authority(state)
     proposal = PipelineProposal.create(pipeline=authority, base=AbsentBase(), repair_count=0, skill_hash=stable_hash("composer-skill"))
     assert proposal.draft_hash == "83b9c978c3dbbb473649b6274b0d929d3e88f075b30e1213e464761367b4a44b"
-    recovered_proposal = PipelineProposal.from_dict(proposal.to_dict())
-    recovered = restore_owned_composition_state_authority(recovered_proposal.pipeline, version=state.version)
+    stored = json.loads(json.dumps(deep_thaw(proposal.pipeline)))
+    recovered = restore_owned_composition_state_authority(stored, version=state.version)
     assert _writer_bytes(recovered) == _writer_bytes(state)
 
     execution = owned_composition_state_execution_arguments_from_restored(recovered)

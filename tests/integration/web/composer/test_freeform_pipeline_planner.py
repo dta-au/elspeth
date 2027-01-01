@@ -59,6 +59,7 @@ from tests.helpers.advisor_review import parse_advisor_publication_review
 from tests.helpers.composer_effect_receipts import admitted_provider_attempt, assert_effect_receipts, fault_chat_insert, read_tool_audit
 from tests.helpers.composer_operations import submit_and_settle
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.web_sources import csv_source, graph_source
 from tests.integration.web.composer.test_freeform_proposal_prevalidation import (
     _compose_effect_receipt_case,
     _effect_resources,
@@ -109,15 +110,7 @@ def _empty_state() -> CompositionState:
 
 def _pipeline(data_dir: Path, session_id: str) -> dict[str, Any]:
     return {
-        "source": {
-            "plugin": "csv",
-            "on_success": "rows",
-            "options": {
-                "path": str(data_dir / "blobs" / session_id / "input.csv"),
-                "schema": {"mode": "observed"},
-            },
-            "on_validation_failure": "discard",
-        },
+        "source": graph_source(),
         "nodes": [],
         "edges": [],
         "outputs": [
@@ -159,8 +152,10 @@ def _terminal_response(data_dir: Path, session_id: str) -> _Response:
     )
 
 
-def _routing_terminal_response(data_dir: Path, session_id: str, *, condition: str) -> _Response:
+def _routing_terminal_response(data_dir: Path, session_id: str, *, condition: str, blob_id: str | None = None) -> _Response:
     pipeline = _pipeline(data_dir, session_id)
+    if blob_id is not None:
+        pipeline["source"] = csv_source(blob_id)
     pipeline["nodes"] = [
         {
             "id": "route_amount",

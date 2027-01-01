@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { createElement } from "react";
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import { ProgressView } from "@/components/execution/ProgressView";
 import keyed from "@/test/fixtures/keyed-execution.json";
 import { useExecutionStore } from "./executionStore";
@@ -26,6 +26,7 @@ import type {
 import type { InterpretationEvent } from "@/types/interpretation";
 
 // Mock the API client
+vi.mock("@/api/interpretationHistory", () => import("@/test/interpretationHistoryDouble"));
 vi.mock("@/api/client", () => ({
   validatePipeline: vi.fn(),
   listInterpretationEvents: vi.fn().mockResolvedValue([]),
@@ -947,6 +948,7 @@ function makeDiagnostics(overrides: Partial<RunDiagnostics> = {}): RunDiagnostic
       {
         token_id: "token-1",
         row_id: "row-1",
+        source_node_id: "source_primary",
         row_index: 0,
         lineage: [],
         join_group_id: null,
@@ -1673,6 +1675,74 @@ describe("executionStore WebSocket lifecycle", () => {
     vi.clearAllMocks();
     useExecutionStore.getState().reset();
     resetInterpretationStore();
+  });
+
+  it("shows one model wait, clears it on recovery and stays silent after reconnecting to another process", () => {
+    vi.mocked(connectToRun).mockReturnValue({ close: vi.fn() });
+    useExecutionStore.getState().attachLiveRunIfUnattached("session-1", [makeRun()]);
+    const handlers = vi.mocked(connectToRun).mock.calls[0][2];
+    const { container } = render(createElement(ProgressView));
+    const start = new Date();
+    start.setHours(14, 3, 0, 0);
+    const end = new Date(start);
+    end.setHours(15);
+    const time = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
+    const since = start.toISOString();
+    const until = end.toISOString();
+    const away = `The model service is not answering or is busy since ${time.format(start)}.`;
+    const limit = `The retry limit for this row is ${time.format(end)}.`;
+    act(() => handlers.onModelWait?.({ kind: "service_away", since, until }));
+    expect(screen.getByText(`${away} The run goes on by itself. ${limit}`)).toBeInTheDocument();
+    act(() => handlers.onModelWait?.({ kind: "one_request", since, until }));
+    expect(screen.getByText(
+      `The model service has failed on one row since ${time.format(start)}. If it goes on failing, the row goes to the error output and the run goes on. ${limit}`,
+    )).toBeInTheDocument();
+    expect(screen.getAllByText(/model service/)).toHaveLength(1);
+    for (const [wait, message] of [
+      [{ kind: "key_refused", key_entry: "MODEL" }, "The model service has refused the key MODEL for step score since 14:03."],
+      [{ kind: "no_credit" }, "The model service reports no credit since 14:03. The run waits and goes on by itself once there is credit again."],
+      [{ kind: "key_refused", key_entry: null }, "The model service has refused the key for step score since 14:03."],
+    ] as const) {
+      const advice = wait.kind === "key_refused"
+        ? " The run resumes automatically only if the service accepts that same key again. To stop the run, select Cancel, then Cancel pipeline. Start it again with the new key."
+        : "";
+      act(() => handlers.onModelWait?.({ ...wait, since, until, step: "score" }));
+      expect(screen.getByText(`${message}${advice} ${limit} If the problem persists until then, the run gives up on this row and continues.`)).toBeInTheDocument();
+      act(() => handlers.onModelWait?.({ ...wait, since, until: null, step: "score" }));
+      expect(screen.getByText(message + advice)).toBeInTheDocument();
+      expect(container).not.toHaveTextContent(limit);
+      expect(container).not.toHaveTextContent("gives up");
+    }
+    expect(container).not.toHaveTextContent("MODEL");
+    act(() => handlers.onModelWait?.(null));
+    expect(screen.queryByText(/model service/)).not.toBeInTheDocument();
+    act(() => handlers.onModelWait?.({ kind: "startup", since, until: null }));
+    expect(screen.getByText(
+      `${away} The run repeats its start-up check automatically until the service answers. You can stop the run at any time.`,
+    )).toBeInTheDocument();
+    act(() => handlers.onDisconnected?.());
+    expect(useExecutionStore.getState().modelWait).toBeNull();
+    act(() => handlers.onConnected?.());
+    expect(container).toHaveTextContent(/running/i);
+    expect(container).not.toHaveTextContent(/model service|stalled|running normally/i);
+    act(() => useExecutionStore.getState().connectWebSocket("run-1"));
+    act(() => handlers.onModelWait?.({ kind: "service_away", since, until }));
+    expect(useExecutionStore.getState().modelWait).toBeNull();
+  });
+
+  it("drops the model wait when cancellation is requested, even with a late frame", async () => {
+    const { cancelRun } = await import("@/api/client");
+    vi.mocked(cancelRun).mockResolvedValueOnce({ status: "running", cancel_requested: true });
+    vi.mocked(connectToRun).mockReturnValue({ close: vi.fn() });
+    useExecutionStore.getState().attachLiveRunIfUnattached("session-1", [makeRun()]);
+    const handlers = vi.mocked(connectToRun).mock.calls[0][2];
+    const wait = { kind: "startup", since: new Date().toISOString(), until: null } as const;
+    handlers.onModelWait?.(wait);
+    expect(useExecutionStore.getState().modelWait).toEqual(wait);
+    await useExecutionStore.getState().cancel("run-1");
+    expect(useExecutionStore.getState().modelWait).toBeNull();
+    handlers.onModelWait?.(wait);
+    expect(useExecutionStore.getState().modelWait).toBeNull();
   });
 
   it("marks the active run disconnected during reconnect and clears it after the socket recovers", () => {

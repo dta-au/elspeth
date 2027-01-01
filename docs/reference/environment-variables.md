@@ -1,6 +1,6 @@
 # Environment Variables Reference
 
-Reference for ELSPETH environment variables and `.env` configuration.
+This page covers common settings. For [identity, sign-in and quotas](configuration.md#identity-and-single-sign-on), see the configuration reference. The [WebSettings fields](../../src/elspeth/web/config.py) give the complete Web list. Use `ELSPETH_WEB__` followed by the uppercase field name.
 
 ---
 
@@ -56,10 +56,11 @@ By default, ELSPETH will refuse to run without this key if your config contains 
 The same holds for a fixed web address with a credential in its query, such as `?api_key=...`, `?sig=...`, `?jwt=...` or the `?code=...` of an Azure function, in the `url` of `web_scrape` or `blob_fetch`.
 If a row supplies the address or a redirect leads to it, a missing key fails only that row. The reason names the variable and omits the address.
 
-```bash
-# Generate and set a secure key, then persist it in the deployment secret store
-export ELSPETH_FINGERPRINT_KEY="$(python -c 'import secrets; print(secrets.token_hex(32))')"
-```
+For a new installation, generate the key once with `openssl rand -hex 32`.
+Save it in your secret store before the first run. For local development,
+an untracked `.env` in the directory where you start the CLI can hold a
+separate development key. Load the same value as `ELSPETH_FINGERPRINT_KEY`
+for each run, resume and verification in that environment.
 
 With a fingerprint key, the id of a step and the configuration hashes of a run
 are made from the options of the step, with a fingerprint in the place of each
@@ -73,9 +74,11 @@ the same passwords and the same key too: with another one they end with exit
 code 4 and "Replay execution settings differ", and with the old values they run.
 A run does not depend on the key if its options hold no text under a
 credential-like name, such as `api_key` or `customer_key`, no database URL with a
-password, no configured `web_scrape` request headers and no web address
-with a credential in its query. Without a key, in
-developer mode, the id reads credential-named options as the audit record holds
+password, no configured `web_scrape` request headers, no web address
+with a credential in its query and no text values inside nested telemetry
+exporter options. The audit record stores those text values as fingerprints
+and by default requires `ELSPETH_FINGERPRINT_KEY` even when telemetry is disabled.
+Without a key, in developer mode, the id reads credential-named options as the audit record holds
 them. In developer mode without a fingerprint key, a changed password in a
 database URL is not noticed during resume.
 
@@ -133,15 +136,13 @@ query, or fragment.
 
 ### ELSPETH_WEB__WORKFLOW_GOVERNANCE
 
-Set to `on` to request workflow governance. This setting currently checks
-readiness prerequisites; the approval, review, and library authorities consume
-it when those workflow tasks land. Under local authentication, set
-`ELSPETH_WEB__REGISTRATION_MODE=closed` or `email_verified`; open local
-registration with governance on fails `/api/ready` because one person can
-create multiple identities and defeat author-is-not-approver checks. Also set
-`ELSPETH_WEB__COMPARTMENT_ID` to a non-blank container marking. Readiness
-names an absent marking or unsafe registration while the configured value
-stays `on`; a supplied blank marking is rejected during settings validation.
+Set `on` to enable review and the library. Every run then needs approval of
+that exact pipeline version by an approver other than its author. Otherwise
+start returns HTTP 409. With governance on, `/api/ready` reports not ready
+until you set `ELSPETH_WEB__COMPARTMENT_ID` and, for local sign-in, set
+`ELSPETH_WEB__REGISTRATION_MODE` to `closed` or `email_verified`.
+A failed readiness check leaves governance on. Settings validation rejects
+a blank compartment marking.
 
 ---
 
@@ -185,13 +186,13 @@ a target.
 | `ELSPETH_WEB__LANDSCAPE_URL` | Landscape database URL. Keep it distinct from the session database. |
 | `ELSPETH_WEB__DATA_DIR` | Persistent application data directory. |
 | `ELSPETH_WEB__PAYLOAD_STORE_PATH` | Persistent payload directory. Payload persistence is separate from database persistence. |
-| `ELSPETH_WEB__SECRET_KEY` | Required session-token signing secret. Generate at least 32 random bytes and keep the value stable across restarts. |
-| `ELSPETH_WEB__SHAREABLE_LINK_SIGNING_KEY` | Required base64-encoded shareable-link signing key. Generate with `openssl rand -base64 32` and keep the value stable across restarts. |
-| `ELSPETH_WEB__SECRET_WIRING_ALLOWLIST` | JSON array of exact secret-wiring rules. Azure Blob SAS and service-principal rules require `secret` and `origin`; managed-identity rules use `option_key: "use_managed_identity"`, omit `secret`, and require `origin`. |
+| `ELSPETH_WEB__SECRET_KEY` | Required session-token signing secret. Generate at least 32 random bytes once with `openssl rand -hex 32`. Save it in your secret store and reuse it across restarts. |
+| `ELSPETH_WEB__SHAREABLE_LINK_SIGNING_KEY` | Required base64-encoded shareable-link signing key. Generate once with `openssl rand -base64 32`. Save it in your secret store and reuse it across restarts. |
+| `ELSPETH_WEB__SECRET_WIRING_ALLOWLIST` | JSON array of allowed destinations. The default `[]` permits none. For example `[{"secret":"AZURE_CONTENT_SAFETY_KEY","component_type":"transform","plugin":"azure_content_safety","option_key":"api_key"}]`. Model steps in the Web take their key from their profile and refuse an `api_key` option. Azure Blob SAS and service-principal rules require `secret` and `origin`; managed-identity rules use `option_key: "use_managed_identity"`, omit `secret`, and require `origin`. |
 | `ELSPETH_WEB__COMPOSER_MAX_COMPOSITION_TURNS` | Required positive maximum for Composer build/revision turns. The standalone Docker example uses `15`. |
 | `ELSPETH_WEB__COMPOSER_CONTEXT_MAX_PROMPT_TOKENS` | Required positive prompt-token limit of the model gateway in front of the Composer. There is no default; the server will not start without it. To keep its conservative token estimate under this limit, the Composer leaves out history: earlier turns of the conversation only, never the turn in progress. This applies to compose-loop, planner and advisor requests. A request still over the estimate once no history is left to leave out is sent and recorded as over the estimate (`over_estimate`); the estimate never stops a request. For compose-loop and planner requests only `COMPOSER_PLANNER_MAX_REQUEST_BYTES` refuses one. The advisor leaves out earlier turns by age (see "Advisor input allowance" below for its other bounds) and does not use the shed marks or the byte maximum. When the provider or gateway rejects a compose-loop, planner, optional reply or advisor review request as over the model's context limit, or a provider or proxy refuses it with HTTP 413, the request is sent once more with every earlier turn left out; it is never resent unchanged. On the direct Anthropic route a 413 is not recognised and stays an ordinary rejected request. A context-limit rejection is recognised from a structured code in the provider's error, from the client library's context-window exception (which the library assigns on some routes by matching the provider's message), or from a fixed list of gateway wordings; one recognised by none of these fails as an ordinary provider error. If the resend is rejected too: a compose-loop or planner turn is refused as too large (as it is when there was no earlier turn to leave out), the optional reply is reported unavailable as before, and the advisor review is recorded as a rejected request. The standalone Docker example uses `200000` as a placeholder; set your gateway's actual limit. |
-| `ELSPETH_WEB__COMPOSER_CONTEXT_SHED_ABOVE` | Optional fraction of the token cap above which history (earlier turns) is shed from compose-loop and planner requests. Default `0.85`; must be above 0 and at most 1. |
-| `ELSPETH_WEB__COMPOSER_CONTEXT_SHED_TO` | Optional target fraction of the token cap; when protected content (everything but earlier turns) exceeds this target, shedding targets the high mark. History left out stays out until the whole request is back under this mark. Default `0.60`; must be above 0, below 1 and below `COMPOSER_CONTEXT_SHED_ABOVE`. |
+| `ELSPETH_WEB__COMPOSER_CONTEXT_SHED_ABOVE` | Optional fraction of the token cap above which the compose loop and planner omit earlier assistant prose and escape-hatch transcript events. The default is `0.85`. Must be above 0 and at most 1. |
+| `ELSPETH_WEB__COMPOSER_CONTEXT_SHED_TO` | Optional target fraction of the token cap. If protected content exceeds this target, shedding aims for the high mark. Omitted prose and events stay out until the full request fits this target and the byte limit. Each request reconsiders earlier user messages, omitting the oldest first only to meet the token estimate or byte limit. A size retry keeps earlier turns out for the rest of that turn, and the reply stage respects the latest omissions. The default is `0.60`. Must be above 0 and below `COMPOSER_CONTEXT_SHED_ABOVE`. |
 | `ELSPETH_WEB__COMPOSER_PLANNER_MAX_REQUEST_BYTES` | Optional positive maximum bytes per compose-loop or planner provider request, measured as sent (the JSON of its messages and tools). When unset, it is 8 bytes per token of `COMPOSER_CONTEXT_MAX_PROMPT_TOKENS` (1,600,000 for a 200,000-token limit), the largest request that could fit that limit at any plausible tokenization; before 0.8.18 the default was a fixed `983040` (960 KiB). An explicit value is used as set. When a gateway or proxy in front of the model limits request bodies, set this below that limit. It is the only limit that refuses one of these requests: a request still over it once every earlier turn is left out is refused, and the turn in progress is never cut to fit. Advisor and review calls are not bounded by it. |
 | `ELSPETH_WEB__COMPOSER_MAX_DISCOVERY_TURNS` | Required positive maximum for Composer discovery turns. The standalone Docker example uses `10`. |
 | `ELSPETH_WEB__COMPOSER_TIMEOUT_SECONDS` | Required positive Composer timeout in seconds. The standalone Docker example uses `300.0`. |
@@ -204,10 +205,15 @@ and `ELSPETH_WEB__LANDSCAPE_URL` must name [plain files](configuration.md#databa
 without query options. Use distinct files for sessions, Landscape and local
 authentication. Symlink targets and hard links to another store are refused.
 
-For `aws-ecs`, both PostgreSQL URLs must include `sslmode=verify-full` and one
-nonblank `sslrootcert` value naming the trusted CA bundle. Startup and
-`elspeth doctor aws-ecs` reject omitted, plaintext, and non-verifying TLS modes
-before opening a database connection.
+For `aws-ecs`, both PostgreSQL URLs require `sslmode=verify-full` and
+`sslrootcert=/etc/elspeth/rds/global-bundle.pem`. Startup and
+`elspeth doctor aws-ecs` refuse missing or different values for either
+setting before opening a database connection.
+
+Set `ELSPETH_WEB__OPERATOR_TELEMETRY=aws-otlp`
+and supply the six corresponding settings with prefix `ELSPETH_WEB__OPERATOR_TELEMETRY_`
+and suffixes `ENVIRONMENT`, `RELEASE`, `ECS_CLUSTER`, `ECS_SERVICE`,
+`TASK_DEFINITION_FAMILY` and `TASK_DEFINITION_REVISION`.
 
 For `azure-container-apps`, both PostgreSQL URLs need `sslmode=verify-full`
 and `sslrootcert=system` or an absolute CA file path. Specify these directly
@@ -391,7 +397,7 @@ provider, auth, or network failures do not block boot; they are logged as
 conformance unverified at boot), and the Composer is exercised again at
 first use.
 
-**Not yet met in 0.8.21:** startup builds these requests but sends none of
+**Not yet met in 0.8.22:** startup builds these requests but sends none of
 them, and logs `composer_boot_probe_not_qualified`. It does not verify
 provider access or tool contract acceptance. Check both yourself before you
 open the service to users.
@@ -581,7 +587,7 @@ establishes on-box egress, so only the numeric form is accepted.
 
 The startup boot probe covers whichever endpoint is configured for each role,
 so a misconfigured endpoint fails at startup rather than at a user's first
-turn. **Not yet met in 0.8.21:** the probe sends no requests to these endpoints.
+turn. **Not yet met in 0.8.22:** the probe sends no requests to these endpoints.
 
 Before configuring either role this way, read
 [Custom LLM Endpoints](#custom-llm-endpoints) — it sets out what ELSPETH can
@@ -915,10 +921,11 @@ one is preserved verbatim, so a truncation or filter signal from the endpoint
 cannot arrive at review looking like a clean completion. The Composer call
 record stores `finish_reason` when supplied.
 
-**Each finished call is recorded with request and response hashes.** A call is
-recorded when it ends. A call that is open when its run is stopped can be
-missing from the record, although the provider may have processed and charged
-it. Each audited call row carries a stable hash of the request payload and, on
+**Each finished call is recorded with request and response hashes.** An
+admitted HTTP or LLM request with status `sent` may have reached its provider.
+Its outcome and usage remain unknown until settlement. See the
+[call recording guarantee](../release/guarantees.md#41-call-recording) for scope.
+Each audited call row carries a stable hash of the request payload and, on
 success, of the response payload, so a specific answer can be correlated back
 to the exact request that produced it. Composer calls hash the message history and the
 tool specification on the same basis.
@@ -1099,6 +1106,9 @@ Two other things gate it:
 
 ## Azure Service Variables
 
+These are example names. Reference each as `${NAME}` in the CLI plugin option.
+Set service endpoints explicitly in `options.endpoint` where required.
+
 ### Azure Content Safety
 
 | Variable | Purpose |
@@ -1123,10 +1133,9 @@ Used by the `azure_prompt_shield` transform plugin.
 |----------|---------|
 | `AZURE_DOCUMENT_INTELLIGENCE_KEY` | API key for Azure AI Document Intelligence |
 
-Used by the `azure_document_intelligence` transform plugin when the plugin
-option references `${AZURE_DOCUMENT_INTELLIGENCE_KEY}`. Configure the Document
-Intelligence endpoint in the transform's `options.endpoint`; there is no
-implicit endpoint environment variable.
+For `azure_document_intelligence`, set `options.api_key` to
+`${AZURE_DOCUMENT_INTELLIGENCE_KEY}` and supply the resource URL explicitly
+in `options.endpoint`.
 
 ### Azure Content Understanding
 
@@ -1134,10 +1143,9 @@ implicit endpoint environment variable.
 |----------|---------|
 | `AZURE_CONTENT_UNDERSTANDING_KEY` | API key for the Azure AI Foundry / AI Services resource that hosts Content Understanding |
 
-Used by the `azure_content_understanding` transform plugin when the plugin
-option references `${AZURE_CONTENT_UNDERSTANDING_KEY}`. Configure the resource
-endpoint in the transform's `options.endpoint`; there is no implicit endpoint
-environment variable.
+For `azure_content_understanding`, set `options.api_key` to
+`${AZURE_CONTENT_UNDERSTANDING_KEY}` and supply the resource URL explicitly
+in `options.endpoint`.
 
 ### Azure Blob Storage
 
@@ -1211,7 +1219,7 @@ Create a `.env` file in the folder you start `elspeth` from:
 # Every value below is deliberately fake. Replace it from an approved secret
 # store and keep this file untracked.
 
-# Secret fingerprinting key (REQUIRED for production). Generate 32 random bytes
+# Use a fingerprint key in development and production. Generate 32 random bytes
 # and keep the resulting value stable for audit correlation.
 ELSPETH_FINGERPRINT_KEY=fake_fingerprint_key_for_docs_only
 
@@ -1278,13 +1286,6 @@ APPLICATIONINSIGHTS_CONNECTION_STRING=fake_application_insights_connection_strin
 
 # Datadog API key (optional if using local agent)
 DD_API_KEY=fake_datadog_api_key_for_docs_only
-
-# =====================================================================
-# Development Settings (DO NOT USE IN PRODUCTION)
-# =====================================================================
-
-# Skip secret fingerprinting (development only!)
-# ELSPETH_ALLOW_RAW_SECRETS=true
 ```
 
 ---
@@ -1303,13 +1304,7 @@ Add to `.gitignore`:
 
 ### 2. Use different keys per environment
 
-```bash
-# Production: generate once, store securely, and keep stable
-export ELSPETH_FINGERPRINT_KEY="$(openssl rand -hex 32)"
-
-# Development: generate a separate local-only value
-export ELSPETH_FINGERPRINT_KEY="$(openssl rand -hex 32)"
-```
+Follow the [fingerprint key setup](#elspeth_fingerprint_key) once for each environment.
 
 ### 3. Keep production keys stable
 

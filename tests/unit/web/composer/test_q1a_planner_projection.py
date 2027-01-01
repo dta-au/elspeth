@@ -20,7 +20,7 @@ from elspeth.web.composer import pipeline_planner
 from elspeth.web.composer.audit import BufferingRecorder, PrivateCandidateStatus, PrivateCandidateWithoutResult
 from elspeth.web.composer.diagnostic_evidence import build_private_tool_evidence
 from elspeth.web.composer.pipeline_planner import PipelinePlannerError
-from elspeth.web.composer.tool_dictionary.owners import ToolId
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.tools._common import ToolContext
 from tests.unit.web.composer.test_pipeline_planner import (
     _Choice,
@@ -42,6 +42,7 @@ from tests.unit.web.composer.test_pipeline_planner_protocol_rejections import _M
 from tests.unit.web.composer.test_planner_strict_dialect import _PLANNER_MODEL
 from tests.unit.web.composer.tool_dictionary.planner_cases import run_planner_case
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
+from tests.unit.web.composer.tool_dictionary.surfaces import Carrier, ToolId
 from tests.unit.web.composer.tool_dictionary.web_cases import _feedback, _instruction
 
 _GRAMMAR = "get_expression_grammar"
@@ -60,7 +61,13 @@ def _unexpected(name: str) -> dict[str, object]:
 @pytest.mark.asyncio
 async def test_grammar_refusal_and_executed_repair_match_reloaded_evidence(tmp_path: Path) -> None:
     runs = await run_planner_case(snapshot_live_registrars(), tmp_path, ToolId(_GRAMMAR), "root-repair")
-    assert tuple(run.surface.member.dialect for run in runs) == _DIALECTS
+    # The planner, and the senior model that takes over from it: the same feedback and the same records.
+    assert [(run.surface.carrier, run.surface.member.dialect) for run in runs] == [
+        (Carrier.PLANNER_TURN, ToolContractDialect.NONE),
+        (Carrier.PLANNER_TURN, ToolContractDialect.OPENAI_STRICT),
+        (Carrier.SENIOR_HATCH, ToolContractDialect.NONE),
+        (Carrier.SENIOR_HATCH, ToolContractDialect.OPENAI_STRICT),
+    ]
     for run in runs:
         strict = run.surface.member.dialect is ToolContractDialect.OPENAI_STRICT
         refused, repaired = run.steps
@@ -225,7 +232,7 @@ async def test_noncanonical_discovery_object_is_audited_then_repaired(
         )
     assert caught.value.planner_code is ComposerPlannerCode.DECLINED
     dispatch.assert_called_once()
-    assert dispatch.call_args.args[:2] == (name, semantic)
+    assert dispatch.call_args.args[:2] == (name, ReceivedToolArguments(semantic))
     initial, receiving, after_repair = completion.requests
     for request in (initial, receiving):
         assert name in {tool["function"]["name"] for tool in request["tools"]}

@@ -1,5 +1,5 @@
-import { decodeCompositionState } from "./compositionDecoder";
-import type { ChatMessage, MessageWithStateResponse } from "@/types/index";
+import { decodeCompositionState, decodeDeclaredOrder } from "./compositionDecoder";
+import type { ChatMessage, CompositionProposal, MessageWithStateResponse } from "@/types/index";
 import type { ComposerOperationAck, ComposerOperationError, ComposerOperationSnapshot, ComposerOperationFrame, ComposerOperationFailureOutcome, ComposerOperationFailurePage, ComposerOperationPublicFailureType, OperationKind, OperationStatus } from "@/types/composerOperations";
 
 export class ComposerOperationDecodeError extends Error {
@@ -163,27 +163,30 @@ export function decodeComposerResult(value: unknown, sessionId: string): Message
   const recoveryNotice = record.recovery_notice == null ? null : decodeTerminalMessage(record.recovery_notice, sessionId, "system");
   if (recoveryNotice !== null && (recoveryNotice.id === message.id || recoveryNotice.operation_id !== message.operation_id)) throw new ComposerOperationDecodeError("Recovery receipt binding mismatch");
   if (!Array.isArray(record.proposals)) throw new ComposerOperationDecodeError("Invalid final lists");
-  for (const value of record.proposals) {
-    const proposal = exactRecord(value, ["id", "session_id", "tool_call_id", "tool_name", "status", "summary", "rationale", "affects", "arguments_redacted_json", "base_state_id", "committed_state_id", "audit_event_id", "pipeline_metadata", "created_at", "updated_at"]);
-    canonicalUuid(proposal.id);
-    if (proposal.session_id !== sessionId || !["pending", "committed", "rejected"].includes(text(proposal.status))) throw new ComposerOperationDecodeError("Invalid proposal identity/status");
-    for (const field of ["tool_call_id", "tool_name", "summary", "rationale", "created_at", "updated_at"]) text(proposal[field]);
-    for (const field of ["created_at", "updated_at"]) timestamp(proposal[field]);
-    for (const field of ["base_state_id", "committed_state_id", "audit_event_id"]) if (proposal[field] !== null) canonicalUuid(proposal[field]);
-    if (!Array.isArray(proposal.affects) || proposal.affects.some((item) => typeof item !== "string")) throw new ComposerOperationDecodeError("Invalid proposal affects");
-    if (typeof proposal.arguments_redacted_json !== "object" || proposal.arguments_redacted_json === null || Array.isArray(proposal.arguments_redacted_json)) throw new ComposerOperationDecodeError("Invalid proposal arguments");
-    if (proposal.pipeline_metadata !== null) {
-      const metadata = exactRecord(proposal.pipeline_metadata, ["draft_hash", "base", "repair_count", "skill_hash", "audit_payload_hash", "custody_result"]);
-      for (const field of ["draft_hash", "skill_hash", "audit_payload_hash"]) if (!/^[0-9a-f]{64}$/.test(text(metadata[field]))) throw new ComposerOperationDecodeError("Invalid metadata hash");
-      integer(metadata.repair_count);
-      if (metadata.custody_result !== "not_required" && metadata.custody_result !== "ready") throw new ComposerOperationDecodeError("Invalid metadata custody");
-      if (typeof metadata.base !== "object" || metadata.base === null || Array.isArray(metadata.base)) throw new ComposerOperationDecodeError("Invalid metadata base");
-    }
-  }
+  const proposals = record.proposals.map((item) => decodeCompositionProposal(item, sessionId));
   const state = record.state === null ? null : decodeCompositionState(record.state);
   if (state !== null && state.session_id !== sessionId) throw new ComposerOperationDecodeError("Final state scope mismatch");
   if (recoveryNotice !== null && state !== null && recoveryNotice.composition_state_id !== state.id) throw new ComposerOperationDecodeError("Recovery receipt state mismatch");
-  return { message, state, proposals: record.proposals as MessageWithStateResponse["proposals"], ...(record.recovery_notice === undefined ? {} : { recovery_notice: recoveryNotice }) };
+  return { message, state, proposals, ...(record.recovery_notice === undefined ? {} : { recovery_notice: recoveryNotice }) };
+}
+export function decodeCompositionProposal(value: unknown, sessionId: string): CompositionProposal {
+  const proposal = exactRecord(value, ["id", "session_id", "tool_call_id", "tool_name", "status", "summary", "rationale", "affects", "arguments_redacted_json", "declared_order", "base_state_id", "committed_state_id", "audit_event_id", "pipeline_metadata", "created_at", "updated_at"]);
+  const order = decodeDeclaredOrder(proposal.declared_order, "proposal.declared_order");
+  canonicalUuid(proposal.id);
+  if (proposal.session_id !== sessionId || !["pending", "committed", "rejected"].includes(text(proposal.status))) throw new ComposerOperationDecodeError("Invalid proposal identity/status");
+  for (const field of ["tool_call_id", "tool_name", "summary", "rationale", "created_at", "updated_at"]) text(proposal[field]);
+  for (const field of ["created_at", "updated_at"]) timestamp(proposal[field]);
+  for (const field of ["base_state_id", "committed_state_id", "audit_event_id"]) if (proposal[field] !== null) canonicalUuid(proposal[field]);
+  if (!Array.isArray(proposal.affects) || proposal.affects.some((item) => typeof item !== "string")) throw new ComposerOperationDecodeError("Invalid proposal affects");
+  if (typeof proposal.arguments_redacted_json !== "object" || proposal.arguments_redacted_json === null || Array.isArray(proposal.arguments_redacted_json)) throw new ComposerOperationDecodeError("Invalid proposal arguments");
+  if (proposal.pipeline_metadata !== null) {
+    const metadata = exactRecord(proposal.pipeline_metadata, ["draft_hash", "base", "repair_count", "skill_hash", "audit_payload_hash", "custody_result"]);
+    for (const field of ["draft_hash", "skill_hash", "audit_payload_hash"]) if (!/^[0-9a-f]{64}$/.test(text(metadata[field]))) throw new ComposerOperationDecodeError("Invalid metadata hash");
+    integer(metadata.repair_count);
+    if (metadata.custody_result !== "not_required" && metadata.custody_result !== "ready") throw new ComposerOperationDecodeError("Invalid metadata custody");
+    if (typeof metadata.base !== "object" || metadata.base === null || Array.isArray(metadata.base)) throw new ComposerOperationDecodeError("Invalid metadata base");
+  }
+  return { ...proposal, declared_order: order } as unknown as CompositionProposal;
 }
 export function decodeComposerOperationSnapshot(value: unknown, sessionId: string, operationId: string): ComposerOperationSnapshot {
   const record = exactRecord(value, ["operation_id", "kind", "status", "poll_after_ms", "cancel_requested", "deadline_at", "deadline_remaining_ms", "result", "error"]);

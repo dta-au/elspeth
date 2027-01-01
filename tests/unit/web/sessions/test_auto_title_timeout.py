@@ -102,7 +102,7 @@ async def test_slow_title_sdk_times_out_before_original_operation_deadline(tmp_p
     # Leave real guard, SQL and END review headroom after the five-second SDK
     # timeout. The unbounded twenty-second title still cannot fit this deadline.
     app, service, guards = await _title_timeout_app(tmp_path, monkeypatch, quota_enabled=quota_enabled, operation_budget=12.0)
-    session = await service.create_session("alice", "New session", "local")
+    session = await service.create_session("alice", "Session — 2 Jul 2026", "local")
     title_stopped = asyncio.Event()
     title_kwargs = []
     title_times = []
@@ -167,7 +167,7 @@ async def test_title_sdk_timeout_does_not_bound_guard_or_required_settlement(tmp
     # without replacing the worker's clock or its admitted outer deadline.
     monkeypatch.setattr(_auto_title, "_AUTO_TITLE_PROVIDER_TIMEOUT_SECONDS", 0.02, raising=False)
     app, service, guards = await _title_timeout_app(tmp_path, monkeypatch, guard_delay=0.06)
-    session = await service.create_session("alice", "New session", "local")
+    session = await service.create_session("alice", "Session — 2 Jul 2026", "local")
     title_settled = asyncio.Event()
     real_finish = service.finish_provider_attempt
     title_kwargs = []
@@ -224,7 +224,7 @@ async def test_title_sdk_timeout_never_turns_guard_refusal_into_primary_dispatch
         raise AssertionError("A typed title guard refusal must precede all SDK dispatch")
 
     monkeypatch.setattr(litellm, "acompletion", must_not_dispatch)
-    session = await service.create_session("alice", "New session", "local")
+    session = await service.create_session("alice", "Session — 2 Jul 2026", "local")
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         settled = await submit_and_settle(client, app, path=f"/api/sessions/{session.id}/messages", body=message_body("Build it."))
     status, body = settled.error()

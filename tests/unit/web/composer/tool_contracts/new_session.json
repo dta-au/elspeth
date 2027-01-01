@@ -1,0 +1,166 @@
+{
+ "teaching": [
+  [
+   "Create a new empty composition session.",
+   "check_saves",
+   "Empty saved draft"
+  ],
+  [
+   "Returns session_id.",
+   "check_saves",
+   "Issued filename"
+  ],
+  [
+   "Pipeline name (default: 'Untitled Pipeline').",
+   "check_delete",
+   "Default and named drafts"
+  ]
+ ],
+ "mcp": {
+  "variants": [
+   {
+    "steps": [
+     {
+      "tool": "new_session",
+      "case": "default",
+      "arguments": {},
+      "status": "success",
+      "versions": [
+       1,
+       1
+      ],
+      "answer": {
+       "success": true,
+       "data": {
+        "session_id": "aaaaaaaaaaaa",
+        "name": "Untitled Pipeline"
+       },
+       "state": {
+        "version": 1,
+        "metadata": {
+         "name": "Untitled Pipeline",
+         "description": ""
+        },
+        "sources": {},
+        "nodes": [],
+        "edges": [],
+        "outputs": []
+       }
+      },
+      "receipt": {
+       "owner": "aaaaaaaaaaaa",
+       "args": {},
+       "variant": "completed"
+      }
+     },
+     {
+      "tool": "new_session",
+      "case": "extra",
+      "arguments": {
+       "extra": true
+      },
+      "status": "arg_error",
+      "versions": [
+       6,
+       null
+      ],
+      "answer": {
+       "success": false,
+       "error_code": "schema_validation",
+       "error": "Tool 'new_session' arguments do not match the declared schema.",
+       "validation_errors": [
+        {
+         "loc": [],
+         "msg": "Unexpected value",
+         "type": "unexpected"
+        }
+       ]
+      },
+      "receipt": {
+       "owner": "sessionless",
+       "args": {
+        "_redaction_status": "invalid_tool_arguments",
+        "error_class": "ToolArgumentError",
+        "field_count": 1
+       },
+       "variant": "argument_error"
+      }
+     },
+     {
+      "tool": "new_session",
+      "case": "type",
+      "arguments": {
+       "name": 123
+      },
+      "status": "arg_error",
+      "versions": [
+       6,
+       null
+      ],
+      "answer": {
+       "success": false,
+       "error_code": "schema_validation",
+       "error": "Tool 'new_session' arguments do not match the declared schema.",
+       "validation_errors": [
+        {
+         "loc": [
+          "name"
+         ],
+         "msg": "Value has invalid type",
+         "type": "invalid_type"
+        }
+       ]
+      },
+      "receipt": {
+       "owner": "sessionless",
+       "args": {
+        "_redaction_status": "invalid_tool_arguments",
+        "error_class": "ToolArgumentError",
+        "field_count": 1
+       },
+       "variant": "argument_error"
+      }
+     },
+     {
+      "tool": "new_session",
+      "case": "named",
+      "arguments": {
+       "name": "Fresh"
+      },
+      "status": "success",
+      "versions": [
+       7,
+       1
+      ],
+      "answer": {
+       "success": true,
+       "data": {
+        "session_id": "bbbbbbbbbbbb",
+        "name": "Fresh"
+       },
+       "state": {
+        "version": 1,
+        "metadata": {
+         "name": "Fresh",
+         "description": ""
+        },
+        "sources": {},
+        "nodes": [],
+        "edges": [],
+        "outputs": []
+       }
+      },
+      "receipt": {
+       "owner": "bbbbbbbbbbbb",
+       "args": {
+        "name": "Fresh"
+       },
+       "variant": "completed"
+      }
+     }
+    ]
+   }
+  ],
+  "blocks": {}
+ }
+}

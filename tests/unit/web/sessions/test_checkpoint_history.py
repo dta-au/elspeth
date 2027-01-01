@@ -46,7 +46,7 @@ async def test_history_after_revert_isolates_unavailable_version(tmp_path: Path,
         "created_at": later["created_at"],
         "error_type": "composition_state_unavailable",
     }
-    assert history.json() == [earlier, unavailable, {**restored.json(), "is_milestone": False}]
+    assert history.json() == [earlier, unavailable, {**restored.json(), "is_milestone": False, "is_unfinished": False}]
     assert client.get(f"{state}/versions?offset=1&limit=1").json() == [unavailable]
     assert client.get(f"{state}/versions?offset=2&limit=1").json() == history.json()[2:]
     assert _history(service) == after_revert
@@ -66,11 +66,11 @@ async def test_history_after_empty_reset_keeps_multiple_unavailable_versions(tmp
         {**{key: row[key] for key in ("id", "session_id", "version", "created_at")}, "error_type": "composition_state_unavailable"}
         for row in clean
     ]
-    assert history.json()[-1] == {**restored.json(), "is_milestone": False}
+    assert history.json()[-1] == {**restored.json(), "is_milestone": False, "is_unfinished": False}
 
 
 @pytest.mark.parametrize("damaged", [False, True])
-async def test_history_distinguishes_earlier_release_from_corruption(tmp_path: Path, damaged: bool) -> None:
+async def test_history_isolates_unrecognized_review_data(tmp_path: Path, damaged: bool) -> None:
     client, service, target, head = await _seed(tmp_path)
     data = earlier_release_state_dict()
     prior_release = await _save_test_composition_state(
@@ -93,5 +93,5 @@ async def test_history_distinguishes_earlier_release_from_corruption(tmp_path: P
     first, second, refused = history.json()
     assert (first["id"], second["id"]) == (str(target.id), str(head.id))
     assert refused["id"] == str(prior_release.id)
-    assert refused["error_type"] == ("composition_state_unavailable" if damaged else "session_conversation_earlier_release")
+    assert refused["error_type"] == "composition_state_unavailable"
     assert set(refused) == {"id", "session_id", "version", "created_at", "error_type"}

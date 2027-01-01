@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from typing import Any, Never, cast
 from unittest.mock import ANY, MagicMock, create_autospec
@@ -31,6 +31,7 @@ from elspeth.core.config import ElspethSettings, load_bounded_pipeline_yaml
 from elspeth.core.dag.graph import ExecutionGraph
 from elspeth.core.dag.models import EdgeContractError, GraphValidationError, GraphValidationWarning
 from elspeth.core.secrets import resolve_secret_refs
+from elspeth.core.security.secret_audit import SecretAccessRecorder
 from elspeth.engine.orchestrator.preflight import assemble_and_validate_pipeline_config
 from elspeth.engine.orchestrator.types import RouteValidationError
 from elspeth.engine.orchestrator.value_source_validation import ValueSourceFinding, ValueSourceValidationError
@@ -66,13 +67,27 @@ from elspeth.web.execution._validation_runtime import (
     validate_schema_compatibility,
     validate_value_source_compliance,
 )
-from elspeth.web.execution.preflight import build_runtime_graph, instantiate_runtime_plugins
+from elspeth.web.execution.preflight import build_runtime_graph, build_validated_runtime_graph, instantiate_runtime_plugins
 from elspeth.web.execution.schemas import (
     SemanticEdgeContractResponse,
     ValidationError,
     ValidationWarning,
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId
+from tests.helpers.secret_audit import recorded_secret_accesses
+
+
+@pytest.fixture(autouse=True)
+def _record_runtime_secret_accesses(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    implementation = load_runtime_settings
+    with recorded_secret_accesses() as recorder:
+
+        def audited(*args: Any, **kwargs: Any) -> Any:
+            kwargs.setdefault("secret_recorder", recorder)
+            return implementation(*args, **kwargs)
+
+        monkeypatch.setitem(globals(), "load_runtime_settings", audited)
+        yield
 
 
 def _state(*, version: int = 1) -> CompositionState:
@@ -247,6 +262,7 @@ def test_settings_phase_loads_exact_yaml_without_host_expansion_and_detaches_evi
         user_id=None,
         load_settings_dict=load_settings_dict,
         reframe_missing_parts=_reframe_missing,
+        secret_recorder=SecretAccessRecorder.without_landscape("web_validate"),
     )
     assert isinstance(result, PhaseReport)
     materialized.authored.semantic_contracts[0].outcome = "conflict"
@@ -277,6 +293,7 @@ def test_settings_phase_reframes_missing_parts_but_retains_raw_check_detail() ->
         user_id=None,
         load_settings_dict=_autospec_callable(load_settings_from_config_dict, side_effect=exc_info.value),
         reframe_missing_parts=_reframe_missing,
+        secret_recorder=SecretAccessRecorder.without_landscape("web_validate"),
     )
 
     assert isinstance(result, PhaseFailure)
@@ -296,6 +313,7 @@ def test_settings_phase_converts_only_expected_non_pydantic_errors(error: Except
         user_id=None,
         load_settings_dict=_autospec_callable(load_settings_from_config_dict, side_effect=error),
         reframe_missing_parts=_reframe_missing,
+        secret_recorder=SecretAccessRecorder.without_landscape("web_validate"),
     )
 
     assert isinstance(result, PhaseFailure)
@@ -313,6 +331,7 @@ def test_settings_phase_propagates_unexpected_exceptions() -> None:
             user_id=None,
             load_settings_dict=_autospec_callable(load_settings_from_config_dict, side_effect=RuntimeError("loader invariant")),
             reframe_missing_parts=_reframe_missing,
+            secret_recorder=SecretAccessRecorder.without_landscape("web_validate"),
         )
 
 
@@ -356,6 +375,7 @@ def test_private_validation_refuses_nonlive_before_secret_access(
         user_id="test",
         load_settings_dict=load_settings_dict,
         reframe_missing_parts=_reframe_missing,
+        secret_recorder=SecretAccessRecorder.without_landscape("web_validate"),
     )
     assert isinstance(result, PhaseFailure)
     assert result.failed_check.name == "settings_load"
@@ -384,6 +404,7 @@ def test_private_validation_live_invocation_reaches_ordinary_secret_resolution(i
         user_id="test",
         load_settings_dict=loader,
         reframe_missing_parts=_reframe_missing,
+        secret_recorder=SecretAccessRecorder.without_landscape("web_validate"),
     )
     assert isinstance(result, PhaseReport)
     assert result.artifact.settings is parsed_settings
@@ -562,6 +583,57 @@ def test_plugin_phase_reports_database_url_category(caplog: pytest.LogCaptureFix
         assert fragment not in caplog.text
 
 
+def test_csv_output_config_error_points_to_the_setting_to_change() -> None:
+    def settings(header: str) -> ElspethSettings:
+        return load_settings_from_config_dict(
+            {
+                "sources": {
+                    "rows": {
+                        "plugin": "csv",
+                        "on_success": "report",
+                        "options": {
+                            "path": "in.csv",
+                            "schema": {"mode": "observed"},
+                            "on_validation_failure": "discard",
+                        },
+                    }
+                },
+                "sinks": {
+                    "report": {
+                        "plugin": "csv",
+                        "on_write_failure": "discard",
+                        "options": {
+                            "path": "report.csv",
+                            "schema": {"mode": "observed"},
+                            "headers": {"id": header},
+                        },
+                    }
+                },
+            }
+        )
+
+    snapshot = _snapshot(PluginId("source", "csv"), PluginId("sink", "csv"))
+
+    def preview(header: str) -> PhaseFailure | PhaseReport[InstantiatedRuntime]:
+        return validate_runtime_plugins(
+            LoadedRuntime(materialized=_materialized(), settings=settings(header)),
+            plugin_snapshot=snapshot,
+            instantiate_plugins=instantiate_runtime_plugins,
+        )
+
+    result = preview("x__fallback")
+    assert isinstance(result, PhaseFailure)
+    (error,) = result.errors
+    assert error.error_code is None
+    assert (error.component_type, error.component_id) == ("sink", "report")
+    assert result.readiness.blockers[0].component_id == "report"
+    assert "report" in error.message and "Change headers['id']" in error.message and "x__fallback" in error.message
+    with pytest.raises(PluginConfigError, match="Output 'report'"):
+        build_validated_runtime_graph(settings("x__fallback"), plugin_snapshot=snapshot)
+    assert isinstance(preview("ID"), PhaseReport)
+    build_validated_runtime_graph(settings("ID"), plugin_snapshot=snapshot)
+
+
 def test_plugin_phase_placement_refusal_preserves_authored_fix_and_node_attribution() -> None:
     error = PluginPlacementError(
         "Aggregation 'summary' requires a batch-aware transform.",
@@ -624,6 +696,7 @@ def test_graph_phase_preserves_warning_order_and_first_node_attribution() -> Non
 
     result = validate_graph_structure(
         instantiated,
+        plugin_snapshot=_snapshot(),
         build_graph=build_graph,
         warning_to_validation_warning=_warning,
         edge_patch_target_for_node_id=_unexpected_edge_target,
@@ -645,6 +718,7 @@ def test_graph_phase_converts_graph_errors_and_propagates_unexpected_errors() ->
     graph_error = GraphValidationError("bad graph", component_id="gate_1", component_type="gate")
     failure = validate_graph_structure(
         _instantiated(),
+        plugin_snapshot=_snapshot(),
         build_graph=_autospec_callable(build_runtime_graph, side_effect=graph_error),
         warning_to_validation_warning=_warning,
         # The plain graph-error arm now routes its component id through the
@@ -661,6 +735,7 @@ def test_graph_phase_converts_graph_errors_and_propagates_unexpected_errors() ->
     with pytest.raises(RuntimeError, match="graph invariant"):
         validate_graph_structure(
             _instantiated(),
+            plugin_snapshot=_snapshot(),
             build_graph=_autospec_callable(build_runtime_graph, side_effect=RuntimeError("graph invariant")),
             warning_to_validation_warning=_warning,
             edge_patch_target_for_node_id=_unexpected_edge_target,
@@ -716,6 +791,7 @@ def test_graph_phase_routes_build_raised_edge_contract_error_to_rich_diagnostics
 
     failure = validate_graph_structure(
         _instantiated(_loaded(_materialized(policy_state=policy_state, materialized_state=_state(version=2)))),
+        plugin_snapshot=_snapshot(),
         build_graph=_autospec_callable(build_runtime_graph, side_effect=edge_error),
         warning_to_validation_warning=_warning,
         edge_patch_target_for_node_id=edge_target,
@@ -1041,7 +1117,14 @@ def test_settings_failure_never_echoes_a_value_resolved_at_an_admitted_site(verb
     # Both failures must contain the resolved input. The production model hides
     # it in str(exc). The verbose control detects a formatter using str(exc).
     loader = _load_verbose_settings if verbose else load_settings_from_config_dict
-    resolved, _ = resolve_secret_refs(load_bounded_pipeline_yaml(_ECHO_PIPELINE), resolver, "user", sites=sites)
+    with recorded_secret_accesses() as recorder:
+        resolved, _ = resolve_secret_refs(
+            load_bounded_pipeline_yaml(_ECHO_PIPELINE),
+            resolver,
+            "user",
+            sites=sites,
+            recorder=recorder,
+        )
     with pytest.raises(PydanticValidationError) as raw:
         loader(resolved, expand_env_vars=False)
     (sinks_error,) = (error for error in raw.value.errors() if error["loc"] == ("sinks",))
@@ -1055,6 +1138,7 @@ def test_settings_failure_never_echoes_a_value_resolved_at_an_admitted_site(verb
         user_id="user",
         load_settings_dict=loader,
         reframe_missing_parts=_reframe_settings_missing_parts,
+        secret_recorder=SecretAccessRecorder.without_landscape("web_validate"),
     )
 
     assert isinstance(result, PhaseFailure)
@@ -1071,6 +1155,9 @@ class _ProfileResolver(ScopedSecretResolverContract):
 
     def list_refs(self, user_id: str) -> list[SecretInventoryItem]:
         return [SecretInventoryItem("PROFILE_KEY", "server", True)]
+
+    def declares_ref(self, user_id: str, name: str, scope: SecretScope | None) -> bool:
+        return name == "PROFILE_KEY" and scope == "server"
 
     def has_ref(self, user_id: str, name: str) -> bool:
         return name == "PROFILE_KEY"
@@ -1117,6 +1204,7 @@ def test_a_profile_marker_alone_resolves_its_one_site_and_nothing_else() -> None
         user_id="user",
         load_settings_dict=loader,
         reframe_missing_parts=_reframe_missing,
+        secret_recorder=SecretAccessRecorder.without_landscape("web_validate"),
     )
 
     assert isinstance(result, PhaseReport)

@@ -2,8 +2,10 @@
 
 from elspeth.contracts import CallStatus
 from elspeth.contracts.audit import Call
+from elspeth.contracts.enums import CallEffect
 from elspeth.core.security.web import SSRFSafeRequest
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.factories import accept_http_response, make_streaming_response, mock_http_stream
 from tests.fixtures.mock_audit import mock_item_audit_authority
 
@@ -31,6 +33,8 @@ class _CallRecorder:
 
 
 class _ExecutionRecorderDouble:
+    begin_call = begin_recording
+
     def __init__(self, call: Call) -> None:
         self.record_call = _CallRecorder(call)
         self.allocate_call_index = _CallRecorder(0)
@@ -50,6 +54,8 @@ class TestGetSsrfSafeCallReturn:
         from elspeth.contracts import CallStatus, CallType
 
         return Call(
+            effect_class=CallEffect.READS,
+            settled_at=datetime.now(UTC),
             call_id="test-call-id",
             call_index=0,
             call_type=CallType.HTTP,
@@ -69,6 +75,7 @@ class TestGetSsrfSafeCallReturn:
         recorder = _ExecutionRecorderDouble(mock_call)
 
         client = AuditedHTTPClient(
+            post_effect=CallEffect.CHANGES,
             **mock_item_audit_authority("run-1"),
             execution=recorder,
             state_id="state-1",

@@ -560,6 +560,7 @@ async def test_schema_valid_semantic_arg_error_persists_only_closed_argument_pro
             latency_ms=12,
             actor="composer-web:user-test",
             error_category=ToolArgumentErrorCategory.SEMANTIC_RULE,
+            sent_field_count=len(arguments),
         )
     )
     service = _CapturingSessionService()

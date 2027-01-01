@@ -19,7 +19,7 @@ import pytest
 from elspeth.core.blobs_inline import BLOB_INLINE_AGGREGATE_BYTE_CAP, BLOB_INLINE_PER_REF_BYTE_CAP
 from tests.unit.web.sessions.test_import_source_binding_prompt_file import CSV, SINK_BINDING, _Env
 
-OLD_AGGREGATE_CAP = 1024 * 1024
+ONE_MIB = 1024 * 1024
 
 
 def _sizes_totalling(total: int) -> list[int]:
@@ -65,7 +65,7 @@ async def _import(env: _Env, session_id: uuid.UUID, sizes: list[int]) -> Any:
 @pytest.mark.parametrize(
     "total",
     [
-        pytest.param(OLD_AGGREGATE_CAP + 1, id="old-cap-plus-one"),
+        pytest.param(ONE_MIB + 1, id="one-mib-plus-one"),
         pytest.param(BLOB_INLINE_AGGREGATE_BYTE_CAP, id="exactly-cap"),
     ],
 )
@@ -142,6 +142,9 @@ async def test_import_of_one_file_over_the_per_file_cap_is_a_typed_413(tmp_path:
     assert response.status_code == 413, response.text[:2000]
     detail = response.json()["detail"]
     assert detail["error_code"] == "prompt_file_too_large"
-    assert f"the {BLOB_INLINE_PER_REF_BYTE_CAP}-byte (256 KiB) inline limit" in detail["message"]
-    assert detail["message"].endswith("Nothing was imported.")
+    assert detail["message"] == (
+        "Prompt file for node:step_0.options.system_prompt is 262145 bytes. "
+        "The limit for one prompt template is 65536 bytes and the per-file limit is 262144 bytes (256 KiB). "
+        "Shorten this file to 262144 bytes or less. Nothing was imported."
+    )
     assert await env.service.get_current_state(session_id) is None

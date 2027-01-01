@@ -9,10 +9,11 @@ schema; preserve unsupported stores and select an explicitly new store.
 from __future__ import annotations
 
 from threading import Lock
-from typing import Any, NoReturn, final
+from typing import NoReturn, final
 
-from sqlalchemy import CheckConstraint, Connection, Engine, UniqueConstraint, insert, inspect, text
+from sqlalchemy import CheckConstraint, Connection, Constraint, Engine, Index, UniqueConstraint, insert, inspect, text
 from sqlalchemy.engine.reflection import Inspector
+from sqlalchemy.sql.elements import ClauseElement
 
 from elspeth.core.schema_identity import (
     SCHEMA_IDENTITY_APPLICATION_ID,
@@ -34,27 +35,7 @@ _SQLITE_INTERNAL_TABLES: frozenset[str] = frozenset({"sqlite_sequence"})
 _SESSION_METADATA_CREATE_LOCK = Lock()
 _UPGRADE_NOTES_POINTER = " See the upgrade notes for this release."
 
-# Coupled cut: sparse proposal display, structured stored validation errors,
-# timestamp-leading quota scan indexes, and durable fork failure diagnostics.
-# Epoch 68 admits compose_checkpoint and ordinary_proposal_checkpoint reasons
-# in persisted proposal.rebased events. Earlier readers reject these closed
-# vocabulary additions, so this semantic JSON cut requires a new store.
-# Epoch 69 adds immutable freeform message ingress receipts and their same-session
-# bindings. Existing session stores cannot satisfy the new admission contract.
-# Epoch 70 replaces the persisted tutorial Build stage's old label with build.
-# Epoch 74 adds graph recovery parks and checkpoint operation ownership.
-# Epoch 75 adds durable auth families and derived-token revocation bindings.
-# Epoch 76 requires effective graph-review facts from committed terminal
-# cohorts. Epoch-75 readers ignore them and cannot preserve completion blocks.
-# Epoch 77 retains that semantic authority, separates container storage from
-# identity allowances, and fixes the active container policy singleton across
-# actors. Neither distinct epoch-76 predecessor is this combined contract.
-# Incompatible stores require a separately reviewed compatibility disposition.
-# Epoch 82 makes recipient import custody and publication receipts durable.
-# Epoch 83 changes the stored Composer tool result format.
-# Epoch 84 requires admission evidence in stored Composer tool records.
-# Epoch 85 changes the detector version and the advisor checkpoint record.
-_COORDINATION_HARD_CUT_EPOCH = 85
+_COORDINATION_HARD_CUT_EPOCH = 89
 _COORDINATION_HARD_CUT_EXPIRY_INDEXES: dict[str, str] = {
     "auth_session_families": "ix_auth_session_families_expires_at",
     "web_instances": "ix_web_instances_lease_expires_at",
@@ -149,7 +130,7 @@ def _create_session_tables(bind: Engine | Connection, *, checkfirst: bool = True
     schema.
     """
     with _SESSION_METADATA_CREATE_LOCK:
-        create_rules: list[tuple[Any, object]] = []
+        create_rules: list[tuple[Constraint, object]] = []
         for table in metadata.tables.values():
             for constraint in table.constraints:
                 create_rules.append((constraint, constraint._create_rule))
@@ -692,7 +673,7 @@ def _validate_partial_index_dialect_symmetry() -> None:
                 )
 
 
-def _dialect_where(index: Any, dialect_key: str) -> Any:
+def _dialect_where(index: Index, dialect_key: str) -> ClauseElement | None:
     """Return the ``where`` predicate for ``dialect_key`` on ``index``, or
     ``None`` when the index declared no kwargs for that dialect or the
     dialect declared no ``where`` predicate.
@@ -708,7 +689,8 @@ def _dialect_where(index: Any, dialect_key: str) -> Any:
     options = index.dialect_options[dialect_key]
     if "where" not in options:
         return None
-    return options["where"]
+    where: ClauseElement | None = options["where"]
+    return where
 
 
 def _schema_error(detail: str, *, expected: object | None = None, actual: object | None = None) -> NoReturn:

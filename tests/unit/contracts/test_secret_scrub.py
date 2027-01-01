@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 from collections import OrderedDict, UserDict
 from collections.abc import Iterator, Mapping
 from types import MappingProxyType
@@ -14,6 +13,10 @@ from elspeth.contracts.freeze import deep_freeze
 from elspeth.contracts.secret_scrub import scrub_payload_for_audit, scrub_text_for_audit
 
 REDACTED = "<redacted-secret>"
+
+
+def _openai_key(fill: str = "a") -> str:
+    return "sk-" + fill * 20 + "T3Bl" + "bkFJ" + fill.upper() * 20
 
 
 class _ExplodingIterationMapping(Mapping[str, Any]):
@@ -35,7 +38,7 @@ class _ExplodingAccessMapping(Mapping[str, Any]):
         return 1
 
     def __getitem__(self, key: str) -> Any:
-        raise RuntimeError("sk-" + "a" * 24)
+        raise RuntimeError(_openai_key())
 
 
 class _ExplodingLengthMapping(Mapping[str, Any]):
@@ -60,7 +63,7 @@ class _LateExplodingMapping(Mapping[str, Any]):
     def __getitem__(self, key: str) -> Any:
         if key == "safe":
             return "stable"
-        raise RuntimeError("sk-" + "a" * 24)
+        raise RuntimeError(_openai_key())
 
 
 class _LengthLyingMapping(Mapping[str, Any]):
@@ -119,7 +122,7 @@ def test_mapping_subclasses_preserve_ordinary_values_and_scrub_credentials(mappi
     payload = mapping_type(
         {
             "ordinary": "stable",
-            "password": "low-entropy-secret",
+            "password": "ordinary-value",
             "token_value": token,
         }
     )
@@ -128,13 +131,13 @@ def test_mapping_subclasses_preserve_ordinary_values_and_scrub_credentials(mappi
 
     assert scrubbed == {
         "ordinary": "stable",
-        "password": REDACTED,
+        "password": "ordinary-value",
         "token_value": REDACTED,
     }
-    assert payload["password"] == "low-entropy-secret"
+    assert payload["password"] == "ordinary-value"
 
 
-def test_nested_mapping_subclasses_scrub_secret_keys_values_and_credential_shaped_keys() -> None:
+def test_nested_mapping_subclasses_preserve_ordinary_values_and_scrub_credential_shaped_keys() -> None:
     token = "ghp_" + "a" * 36
     payload = {
         "ordered": OrderedDict([("api_key", "literal"), ("ordinary", token)]),
@@ -144,7 +147,7 @@ def test_nested_mapping_subclasses_scrub_secret_keys_values_and_credential_shape
     scrubbed = scrub_payload_for_audit(payload)
 
     assert scrubbed == {
-        "ordered": {"api_key": REDACTED, "ordinary": REDACTED},
+        "ordered": {"api_key": "literal", "ordinary": REDACTED},
         "user": {REDACTED: "ordinary", "stable": "value"},
     }
 
@@ -280,17 +283,17 @@ def test_plain_text_passes_through() -> None:
 
 
 def test_api_key_like_value_is_redacted() -> None:
-    p = {"api_key": "sk-1234567890abcdef1234567890abcdef"}  # secret-scan: allow-this-line
+    p = {"api_key": _openai_key()}
     out = scrub_payload_for_audit(p)
     assert out["api_key"] == REDACTED
 
 
 def test_secret_like_text_is_redacted() -> None:
-    assert scrub_text_for_audit("secret sk-1234567890abcdef1234567890abcdef leaked") == REDACTED
+    assert scrub_text_for_audit(f"secret {_openai_key()} leaked") == REDACTED
 
 
 def test_openrouter_key_like_text_is_redacted() -> None:
-    assert scrub_text_for_audit("secret sk-or-v1-abcdefghijklmnopqrstuvwxyz123456 leaked") == REDACTED
+    assert scrub_text_for_audit("secret sk-or-v1-" + "a" * 40 + " leaked") == REDACTED
 
 
 @pytest.mark.parametrize(
@@ -301,9 +304,9 @@ def test_openrouter_key_like_text_is_redacted() -> None:
         ("github_server_token", "ghs_" + ("A" * 36)),
         ("github_refresh_token", "ghr_" + ("A" * 36)),
         ("google_api_key", "AIza" + ("A" * 35)),
-        ("slack_app_token", "xapp-" + ("1-" * 8) + "abcde"),
-        ("slack_xoxe_token", "xoxe-" + ("1-" * 8) + "abcde"),
-        ("azure_storage_account_key", base64.b64encode(b"a" * 64).decode("ascii")),
+        ("slack_app_token", "xapp-" + "1-AbCd-2345-aabbcc"),
+        ("slack_xoxe_token", "xoxe-1-" + ("aB3x" * 24)),
+        ("azure_storage_account_key", "a" * 76 + "+ASt" + "b" * 5 + "A" + "=="),
     ),
 )
 def test_common_credential_shapes_in_freeform_text_are_redacted(credential_shape: str, secret_text: str) -> None:
@@ -319,55 +322,39 @@ def test_aws_access_key_redacted() -> None:
 
 
 def test_nested_mapping_scrubbed() -> None:
-    p = {"outer": {"inner_key": "sk-abcdef1234567890abcdef1234567890"}}
+    p = {"outer": {"inner_key": _openai_key()}}
     out = scrub_payload_for_audit(p)
     assert out["outer"]["inner_key"] == REDACTED
 
 
 def test_sequence_values_scrubbed() -> None:
-    p = {"secrets": ["sk-abcdef1234567890abcdef1234567890", "normal"]}
+    p = {"secrets": [_openai_key(), "normal"]}
     out = scrub_payload_for_audit(p)
     assert out["secrets"] == [REDACTED, "normal"]
 
 
 def test_set_values_scrubbed_after_freeze() -> None:
-    p = deep_freeze({"secrets": {"sk-abcdef1234567890abcdef1234567890", "normal"}})
+    p = deep_freeze({"secrets": {_openai_key(), "normal"}})
     out = scrub_payload_for_audit(p)
     assert out["secrets"] == [REDACTED, "normal"]
 
 
 def test_frozenset_values_scrubbed() -> None:
-    p = {"secrets": frozenset({"sk-abcdef1234567890abcdef1234567890", "normal"})}
+    p = {"secrets": frozenset({_openai_key(), "normal"})}
     out = scrub_payload_for_audit(p)
     assert out["secrets"] == [REDACTED, "normal"]
 
 
-def test_secret_named_tuple_value_redacted_after_freeze() -> None:
-    p = deep_freeze({"api_key": ["dev-token-123", "dev-token-456"]})
-    out = scrub_payload_for_audit(p)
-    assert out["api_key"] == REDACTED
-
-
-def test_secret_named_mapping_value_redacted_after_freeze() -> None:
-    p = deep_freeze({"authorization": {"scheme": "Bearer", "credentials": "opaque-dev-token"}})
-    out = scrub_payload_for_audit(p)
-    assert out["authorization"] == REDACTED
-
-
 # -----------------------------------------------------------------------------
-# H5 Layer 2 — pattern list expansion (issue elspeth-3956044fb7)
+# H5 Layer 2 — credential-shaped values and parsed credential URLs
 # -----------------------------------------------------------------------------
 #
-# The closed-set _PATTERNS and _SECRET_KEY_NAMES tables missed four live
-# secret formats that can appear in DeclarationContractViolation payloads:
+# Parsed credential values remain independently recognised:
 #
 # 1. Azure SAS tokens  — the `sig=` parameter in a SAS query string.
 # 2. Database URLs —
 #    postgres://user:pass@host / mysql://user:pass@host.  # secret-scan: allow-this-line
 # 3. Basic-auth URLs  — https://user:pass@host/path.
-# 4. Bearer/session tokens under keys other than `authorization`
-#    (session_token, access_token, refresh_token, auth_cookie, sas_token,
-#    connection_string, conn_string).
 #
 # Whole-string replacement is load-bearing: partial redaction leaks
 # structure. Every one of these tests asserts `== REDACTED`, not absence
@@ -381,12 +368,6 @@ def test_azure_sas_token_sig_param_redacted() -> None:
     p = {"uri": "https://acct.blob.core.windows.net/ctr/blob?sv=2021-06-08&sig=abcdef1234567890ABCDEF%2FxyZ%3D&se=2030-01-01T00%3A00%3A00Z"}
     out = scrub_payload_for_audit(p)
     assert out["uri"] == REDACTED
-
-
-def test_azure_sas_key_name_redacted() -> None:
-    p = {"sas_token": "sv=2021-06-08&sig=abcdef1234567890ABCDEF%2FxyZ%3D"}
-    out = scrub_payload_for_audit(p)
-    assert out["sas_token"] == REDACTED
 
 
 # ----- Database connection strings -----
@@ -408,18 +389,6 @@ def test_mysql_url_with_credentials_redacted() -> None:
     p = {"dsn": "mysql://root:toor@mysql-ci.internal:3306/metrics"}  # secret-scan: allow-this-line
     out = scrub_payload_for_audit(p)
     assert out["dsn"] == REDACTED
-
-
-def test_connection_string_key_name_redacted() -> None:
-    p = {"connection_string": "Server=x;Database=y;Uid=z;Encrypt=yes"}
-    out = scrub_payload_for_audit(p)
-    assert out["connection_string"] == REDACTED
-
-
-def test_conn_string_key_name_redacted() -> None:
-    p = {"conn_string": "Server=x;Database=y"}
-    out = scrub_payload_for_audit(p)
-    assert out["conn_string"] == REDACTED
 
 
 # ----- Basic-auth URLs -----
@@ -468,53 +437,3 @@ def test_https_access_token_fragment_is_redacted() -> None:
     p = {"endpoint": "https://api.example.com/callback#access_token=opaque-dev-token"}
     out = scrub_payload_for_audit(p)
     assert out["endpoint"] == REDACTED
-
-
-# ----- Bearer/session tokens in non-Authorization payload keys -----
-
-
-def test_session_token_key_name_redacted() -> None:
-    p = {"session_token": "abc123notarealtoken"}
-    out = scrub_payload_for_audit(p)
-    assert out["session_token"] == REDACTED
-
-
-def test_access_token_key_name_redacted() -> None:
-    p = {"access_token": "abc123notarealtoken"}
-    out = scrub_payload_for_audit(p)
-    assert out["access_token"] == REDACTED
-
-
-def test_refresh_token_key_name_redacted() -> None:
-    p = {"refresh_token": "abc123notarealtoken"}
-    out = scrub_payload_for_audit(p)
-    assert out["refresh_token"] == REDACTED
-
-
-def test_auth_cookie_key_name_redacted() -> None:
-    p = {"auth_cookie": "abc123notarealtoken"}
-    out = scrub_payload_for_audit(p)
-    assert out["auth_cookie"] == REDACTED
-
-
-def test_client_secret_and_private_key_names_redacted() -> None:
-    p = {
-        "client_secret": "opaque-client-secret",
-        "private_key": "opaque-private-key",
-    }
-    out = scrub_payload_for_audit(p)
-    assert out["client_secret"] == REDACTED
-    assert out["private_key"] == REDACTED
-
-
-# ----- Key-name match is case-insensitive -----
-
-
-def test_key_name_match_is_case_insensitive() -> None:
-    # Existing behaviour claim — the docstring says key matching is
-    # case-insensitive. Pin it so future refactors don't silently break it.
-    p = {"Session_Token": "x", "REFRESH_TOKEN": "y", "Auth_Cookie": "z"}
-    out = scrub_payload_for_audit(p)
-    assert out["Session_Token"] == REDACTED
-    assert out["REFRESH_TOKEN"] == REDACTED
-    assert out["Auth_Cookie"] == REDACTED

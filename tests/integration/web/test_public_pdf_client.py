@@ -179,13 +179,14 @@ def _run_example(workdir):
             result = subprocess.run(
                 [sys.executable, "-I", "replay.py", tls.base_url, "--login-file", str(credentials)],
                 cwd=client_dir,
-                input="y\ny\ny\n",
+                input="y\ny\ny\ny\n",  # Proposal, prompt shield decision, prompt and fanout.
                 text=True,
                 capture_output=True,
                 env={"PATH": os.environ["PATH"], "CURL_CA_BUNDLE": str(workdir / "https/localhost.crt")},
                 timeout=120,
             )
             assert result.returncode == 0, result.stdout + result.stderr
+            assert result.stdout.count("[y/N]") == 4
             assert SUMMARY in result.stdout
     assert calls["proposal"] == calls["summary"] == 1
     assert calls["advisor"] >= 1

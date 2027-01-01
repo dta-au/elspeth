@@ -199,7 +199,7 @@ def _ingest_through_the_repository_verb(h: _Harness, raw_row: object, *, leader:
     row = quarantine_pipeline_row(raw_row)
     state_id = "state-direct"
     divert_event = h.factory.execution.node_states.prepare_routing_event_for_new_state(
-        state_id,
+        "state-other" if fault == "other_state" else state_id,
         h.edge_id,
         RoutingMode.DIVERT,
         SourceQuarantineReason(quarantine_error=_ERROR),
@@ -233,7 +233,7 @@ def _ingest_through_the_repository_verb(h: _Harness, raw_row: object, *, leader:
         failure=ExecutionError(exception=_ERROR, exception_type="ValidationError"),
         divert_event=divert_event,
         pending_sink=BarrierEmission(
-            token_id="token-direct",
+            token_id="token-other" if fault == "other_handoff" else "token-direct",
             row_payload_json=h.factory.scheduler.serialize_row_payload(row),
             sink_name="bad",
             outcome=TerminalOutcome.FAILURE.value,
@@ -241,12 +241,46 @@ def _ingest_through_the_repository_verb(h: _Harness, raw_row: object, *, leader:
             error_hash=compute_error_hash(_ERROR),
             error_message=_ERROR,
             pending_decision=PendingDecisionRef(PendingDecisionKind.SOURCE_QUARANTINE, reference_id),
-            row_id="row-direct",
+            row_id="row-other" if fault == "other_handoff" else "row-direct",
             node_id=None,
             step_index=2,
-            ingest_sequence=0,
+            ingest_sequence=1 if fault == "other_handoff" else 0,
         ),
     )
+
+
+@pytest.mark.parametrize(
+    ("fault", "match"),
+    [("other_handoff", "pending-sink image"), ("other_state", "DIVERT event does not belong")],
+)
+def test_quarantine_ingest_cannot_bind_a_rejection_to_another_row(harness: _Harness, fault: str, match: str) -> None:
+    # Both the other scheduler cursor and the other source state resolve in this run.
+    data = {"id": 1}
+    harness.factory.data_flow.create_row_with_token(
+        "source",
+        1,
+        data,
+        row_id="row-other",
+        token_id="token-other",
+        source_row_index=1,
+        ingest_sequence=1,
+        coordination_token=harness.leader,
+    )
+    harness.factory.execution.record_completed_node_state(
+        "token-other", "source", 0, data, data, 0, state_id="state-other", coordination_token=harness.leader
+    )
+    before = _snapshot(harness)
+    with pytest.raises(AuditIntegrityError, match=match):
+        _ingest_through_the_repository_verb(harness, {"id": "abc"}, leader=harness.leader, fault=fault)
+    assert _snapshot(harness) == before
+
+    _ingest_through_the_repository_verb(harness, {"id": "abc"}, leader=harness.leader)
+    with harness.db.read_only_connection() as conn:
+        assert conn.execute(select(token_work_items_table.c.token_id, token_work_items_table.c.row_id)).one() == (
+            "token-direct",
+            "row-direct",
+        )
+        assert conn.execute(select(routing_events_table.c.state_id)).scalar_one() == "state-direct"
 
 
 @pytest.mark.parametrize("fault", ["other_event", "wrong_mode", "missing_hash", "invalid_hash"])
@@ -378,6 +412,19 @@ def test_reconciliation_accepts_a_held_rejected_row_beside_an_accepted_one(harne
     _hold_accepted_row(harness)
     before = _snapshot(harness)
     assert _reconcile(harness) == 0
+    assert _snapshot(harness) == before
+
+
+def test_reconciliation_refuses_a_completed_row_with_another_rows_ingest_sequence(harness: _Harness) -> None:
+    _hold_rejected_row(harness)
+    token_id = _hold_accepted_row(harness)
+    assert _reconcile(harness) == 0
+    with harness.db.engine.begin() as conn:
+        held = token_work_items_table.c.token_id == token_id
+        assert conn.execute(update(token_work_items_table).where(held).values(ingest_sequence=0)).rowcount == 1
+    before = _snapshot(harness)
+    with pytest.raises(AuditIntegrityError, match="scheduler/row ingest-sequence mismatch"):
+        _reconcile(harness)
     assert _snapshot(harness) == before
 
 

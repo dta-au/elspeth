@@ -17,7 +17,6 @@ from __future__ import annotations
 import contextlib
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from types import MappingProxyType
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -32,11 +31,13 @@ from elspeth.web.coordination import repository as coordination_repository
 from elspeth.web.coordination.contracts import SessionOperationFenceLost
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.execution.schemas import ValidationReadiness, ValidationResult
+from elspeth.web.sessions.current_state import publish_state
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import (
     composer_completion_events_table,
     composition_states_table,
 )
+from elspeth.web.sessions.protocol import CompositionStateRecord
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.telemetry import build_sessions_telemetry, observed_value
 from elspeth.web.shareable_reviews.service import ShareableReviewService
@@ -46,25 +47,11 @@ from tests.unit.web.shareable_reviews import test_service as review_fixtures
 from tests.unit.web.shareable_reviews.test_service import ReviewStore
 
 payload_store = review_fixtures.payload_store
+state_record = review_fixtures.state_record
 _VALID_SIGNING_KEY = b"k" * 32
 
 
 # ── Fixtures (mirror test_service.py) ────────────────────────────────────
-
-
-@dataclass(frozen=True, slots=True)
-class _StateRecord:
-    id: UUID
-    session_id: UUID
-    version: int
-    metadata_: Any
-    nodes: Any
-    edges: Any
-    outputs: Any
-    source: Any
-    sources: Any
-    composer_meta: Any
-    created_at: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,9 +63,9 @@ class _SessionRecord:
 @dataclass(frozen=True, slots=True)
 class _SessionServiceFake:
     session_record: _SessionRecord
-    state_record: _StateRecord
+    state_record: CompositionStateRecord
 
-    async def get_current_state(self, session_id: UUID) -> _StateRecord:
+    async def get_current_state(self, session_id: UUID) -> CompositionStateRecord:
         assert session_id == self.state_record.session_id
         return self.state_record
 
@@ -161,27 +148,10 @@ def session_record(session_id: UUID) -> _SessionRecord:
 
 
 @pytest.fixture
-def state_record(session_id: UUID, state_id: UUID) -> _StateRecord:
-    return _StateRecord(
-        id=state_id,
-        session_id=session_id,
-        version=3,
-        metadata_=MappingProxyType({"name": "Demo Pipeline", "description": ""}),
-        nodes=(),
-        edges=(),
-        outputs=(),
-        source=None,
-        sources=None,
-        composer_meta=None,
-        created_at=datetime(2026, 1, 1, tzinfo=UTC),
-    )
-
-
-@pytest.fixture
 def session_engine_with_row(  # type: ignore[no-untyped-def]
     engine,
     session_record: _SessionRecord,
-    state_record: _StateRecord,
+    state_record: CompositionStateRecord,
     monkeypatch: pytest.MonkeyPatch,
 ):
     """Insert the parent session + composition_state rows so the FK on
@@ -220,6 +190,7 @@ def session_engine_with_row(  # type: ignore[no-untyped-def]
                 provenance="tool_call",
             )
         )
+        publish_state(conn, str(session_record.id), str(state_record.id))
     return engine
 
 
@@ -285,7 +256,7 @@ def _build_service_with_fresh_telemetry(  # type: ignore[no-untyped-def]
     payload_store: ReviewStore,
     signer: ShareTokenSigner,
     session_record: _SessionRecord,
-    state_record: _StateRecord,
+    state_record: CompositionStateRecord,
     readiness: AuditReadinessSnapshot,
 ):
     """Build a service with a freshly-constructed telemetry container.
@@ -327,7 +298,7 @@ async def test_mark_ready_for_review_emits_completion_counter(
     payload_store: ReviewStore,
     signer: ShareTokenSigner,
     session_record: _SessionRecord,
-    state_record: _StateRecord,
+    state_record: CompositionStateRecord,
     session_operation_context: SessionOperationContext,
 ) -> None:
     """Happy path: a successful ``mark_ready_for_review`` increments
@@ -387,7 +358,7 @@ async def test_mark_ready_for_review_audit_failure_does_not_emit_counter(
     payload_store: ReviewStore,
     signer: ShareTokenSigner,
     session_record: _SessionRecord,
-    state_record: _StateRecord,
+    state_record: CompositionStateRecord,
     session_operation_context: SessionOperationContext,
 ) -> None:
     """Audit primacy regression: if the audit write raises (we force

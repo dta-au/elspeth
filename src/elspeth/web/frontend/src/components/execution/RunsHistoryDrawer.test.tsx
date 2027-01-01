@@ -43,6 +43,7 @@ function makeDiagnostics(overrides: Partial<RunDiagnostics> = {}): RunDiagnostic
       {
         token_id: "token-1",
         row_id: "row-1",
+        source_node_id: "source_primary",
         row_index: 0,
         lineage: [],
         join_group_id: null,
@@ -120,6 +121,17 @@ describe("RunsHistoryDrawer", () => {
       activeSessionId: null,
       sessions: [],
     } as never);
+  });
+
+  it("keeps the notice with the resumed run after reload", () => {
+    useExecutionStore.setState({
+      runs: [
+        { id: "r1", status: "completed", resume_notice: "Resume notice from Landscape" } as never,
+        { id: "r2", status: "failed" } as never,
+      ],
+    });
+    render(<RunsHistoryDrawer onClose={vi.fn()} />);
+    expect(screen.getByText("Resume notice from Landscape")).toBeVisible();
   });
 
   it("lists every run from the store", () => {
@@ -406,6 +418,7 @@ describe("RunsHistoryDrawer", () => {
       "max_output_tokens below minimum value",
     );
     expect(screen.getByText("token-1")).toBeInTheDocument();
+    expect(screen.getByText(/source_primary, source row index 0/)).toBeInTheDocument();
     expect(screen.getByTestId("run-outputs-panel")).toHaveAttribute("data-run-id", "r2");
   });
 

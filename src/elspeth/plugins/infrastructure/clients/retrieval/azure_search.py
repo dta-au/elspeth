@@ -13,9 +13,10 @@ from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_va
 
 from elspeth.contracts.audited_url import fingerprint_url
 from elspeth.contracts.call_data import HTTPCallRequest, RawCallPayload
+from elspeth.contracts.call_dispatch import InvalidCallRequest
 from elspeth.contracts.call_mode import CallModeSession, ReplaySSRFRequest, SourceRequestNotSentError
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
-from elspeth.contracts.enums import CallType, RunMode
+from elspeth.contracts.enums import CallEffect, CallType, RunMode
 from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, require_bearer_token, require_http_header_value
 from elspeth.contracts.malformed_response import MalformedResponseError, MalformedResponseReason, ResponseRefusedError
@@ -329,6 +330,7 @@ class AzureSearchProvider:
         if self._config.api_key:
             headers["api-key"] = self._config.api_key
         self._http_client = AuditedHTTPClient(
+            post_effect=CallEffect.PAID if config.search_mode == "semantic" else CallEffect.READS,
             execution=self._execution,
             state_id="__init__",  # Updated per-call in _execute_search
             run_id=self._run_id,
@@ -568,6 +570,8 @@ class AzureSearchProvider:
                 raise RetrievalError(f"Unexpected Azure AI Search status: HTTP {status_code}", retryable=False, status_code=status_code)
 
             return parse(response)
+        except InvalidCallRequest:
+            raise RetrievalError("Search request cannot be serialized", retryable=False) from None
         except HTTPResponseBodyRefused as exc:
             raise RetrievalError(str(exc), retryable=False, status_code=exc.response_payload.status_code) from exc
         except (MalformedResponseError, ResponseRefusedError, ResponseAdmissionError) as exc:
@@ -748,6 +752,7 @@ class AzureSearchProvider:
         safe_request = self._safe_request(count_url, operation_id=operation_id)
 
         client = AuditedHTTPClient(
+            post_effect=CallEffect.READS,
             execution=self._execution,
             state_id=None,
             run_id=self._run_id,

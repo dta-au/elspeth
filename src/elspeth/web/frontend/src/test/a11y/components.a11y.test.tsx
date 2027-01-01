@@ -178,7 +178,6 @@ vi.mock("@/api/client", async (importOriginal) => {
     listInterpretationEvents: vi.fn(),
     resolveInterpretation: vi.fn(),
     optOutOfInterpretations: vi.fn(),
-    getInterpretationOptOutSummary: vi.fn(),
     getPromptReviewSnapshot: vi.fn(),
   };
 });

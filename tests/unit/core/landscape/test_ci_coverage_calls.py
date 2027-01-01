@@ -11,7 +11,7 @@ from sqlalchemy.exc import OperationalError
 
 from elspeth.contracts import CallStatus, CallType
 from elspeth.contracts.call_data import RawCallPayload
-from elspeth.contracts.enums import FrameKind, RunMode, RunStatus
+from elspeth.contracts.enums import CallEffect, FrameKind, RunMode, RunStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.payload_store import IntegrityError as PayloadIntegrityError
 from elspeth.contracts.row_data import CallDataState
@@ -51,6 +51,7 @@ def _operation_call(setup: RecorderSetup, *, request_ref: str | None = None):
         operation.operation_id,
         CallType.HTTP,
         CallStatus.SUCCESS,
+        effect_class=CallEffect.READS,
         request_data=RawCallPayload({"url": "https://example.test/data"}),
         response_data=RawCallPayload({"status": 200}),
         request_ref=request_ref,
@@ -77,6 +78,7 @@ def test_operation_call_refuses_untyped_token_usage_before_persisting(setup: Rec
             operation.operation_id,
             CallType.HTTP,
             CallStatus.SUCCESS,
+            effect_class=CallEffect.READS,
             request_data=RawCallPayload({"url": "https://example.test/data"}),
             coordination_token=setup.coordination_token,
             token_usage=object(),
@@ -86,6 +88,7 @@ def test_operation_call_refuses_untyped_token_usage_before_persisting(setup: Rec
         operation.operation_id,
         CallType.HTTP,
         CallStatus.SUCCESS,
+        effect_class=CallEffect.READS,
         request_data=RawCallPayload({"url": "https://example.test/data"}),
         coordination_token=setup.coordination_token,
     )
@@ -216,6 +219,7 @@ def test_reference_update_failure_preserves_call_after_external_effect(setup: Re
                     node_id=node_id,
                 )
                 setup.execution.record_call(
+                    effect_class=CallEffect.READS,
                     state_id=state.state_id,
                     member_token=setup.coordination_token.membership,
                     work_item=claim,

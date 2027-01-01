@@ -591,6 +591,31 @@ def test_new_component_notes_report_a_description_and_a_placed_output_path() -> 
     assert edit_plan.new_component_notes(resolved([output]), edit_plan.graph_view(graph()), edit_plan.graph_view(bare)) == []
 
 
+@pytest.mark.parametrize(
+    ("node_type", "options", "accepted", "notes"),
+    [
+        ("queue", {}, True, []),
+        ("queue", {"description": "Collects both files."}, True, ["new_component_described:/nodes/battery_all/options/description"]),
+        ("queue", {"description": "Collects both files.", "limit": 5}, False, None),
+        ("queue", {"limit": 5}, False, None),
+        ("gate", {"description": "Collects both files."}, False, None),
+    ],
+)
+def test_a_new_queue_may_carry_its_description_in_its_options(
+    node_type: str, options: dict[str, Any], accepted: bool, notes: list[str] | None
+) -> None:
+    after = graph()
+    after["nodes"].append(
+        {"id": "battery_all", "node_type": node_type, "plugin": None, "input": "battery_all", "on_success": None, "options": options}
+    )
+    edit = resolved([{"new_node": "battery_all", "fields": {"node_type": node_type}, "option_keys": []}])
+    views = edit_plan.graph_view(graph()), edit_plan.graph_view(after)
+    failures, _ = edit_plan.check_expectations(edit, *views, edit_plan.graph_view(graph()), read_text)
+    assert (failures == []) is accepted
+    if notes is not None:
+        assert edit_plan.new_component_notes(edit, *views) == notes
+
+
 def test_a_description_written_on_a_component_the_edit_did_not_create_is_still_unrelated() -> None:
     after = with_insert(graph())
     after["nodes"][0]["description"] = "Written beside the insert."

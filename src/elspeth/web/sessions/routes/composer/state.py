@@ -10,6 +10,7 @@ from typing import Annotated, Literal, NotRequired, TypedDict
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 from sqlalchemy import Dialect
 
+from elspeth.contracts import errors as contract_errors
 from elspeth.contracts.blobs import ALLOWED_MIME_TYPES, BlobRecord
 from elspeth.contracts.blobs_inline import (
     INLINE_BLOB_NOT_TEXT_CODE,
@@ -17,9 +18,8 @@ from elspeth.contracts.blobs_inline import (
     BlobInlineRef,
     ContentEncoding,
     inline_blob_total_refusal,
-    is_widened_blob_ref,
 )
-from elspeth.contracts.composer_interpretation import InterpretationSurfaceOrigin
+from elspeth.contracts.composer_interpretation import InterpretationKind, InterpretationSurfaceOrigin
 from elspeth.contracts.enums import is_llm_authored_creation_modality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
@@ -31,9 +31,11 @@ from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.blobs.protocol import BlobNotFoundError, BlobServiceProtocol
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.schemas import PluginKind
-from elspeth.web.compartments import compartment_ingress_record, compartment_marking_header
+from elspeth.web.compartments import CompositionIngressRecord, compartment_ingress_record, compartment_marking_header
 from elspeth.web.composer.graph_recovery import checkpoint_identity_problems, qualify_editable_checkpoint
+from elspeth.web.composer.inline_prompt_limit import INLINE_PROMPT_MAX_CHARACTERS, INLINE_PROMPT_MAX_WORDS, new_long_inline_prompt
 from elspeth.web.composer.invariants import InvariantError
+from elspeth.web.composer.reviewed_source_authority import _canonical_blob_id
 from elspeth.web.composer.state import (
     CompositionRestoreError,
     CompositionState,
@@ -46,11 +48,15 @@ from elspeth.web.composer.state import (
 )
 from elspeth.web.composer.tools._common import _options_with_default_prompt_template_review
 from elspeth.web.composer.tools.blobs import (
+    InlineContentMarker,
     _apply_inline_blob_marker,
     _file_inject_blob_binding_error,
+    _inline_content_marker_blob_ids,
     _llm_authored_prompt_surface_error,
     _structured_prompt_template_refusal,
+    prompt_file_size_error,
 )
+from elspeth.web.composer.tools.sources import SourceBlobRowsEntry
 from elspeth.web.composer.yaml_generator import (
     PUBLIC_EXPORT_REDACTED_NODE_MARKER_PREFIX,
     PUBLIC_EXPORT_REDACTED_OUTPUT_MARKER_PREFIX,
@@ -62,6 +68,8 @@ from elspeth.web.composer.yaml_importer import (
     RuntimeYamlImportError,
     composition_state_from_runtime_yaml,
 )
+from elspeth.web.composer_metadata import LibraryForkFacts, SharedImportFacts
+from elspeth.web.composer_metadata import SharedImportFile as SharedImportFile
 from elspeth.web.coordination.composer_progress_authority import (
     ComposerProgressIdentityInactive,
     ComposerProgressSessionUnavailable,
@@ -76,15 +84,17 @@ from elspeth.web.execution._validation_materialization import (
 )
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
-    EarlierReleaseStoredDataError,
+    InconsistentSessionDataError,
     InterpretationReviewCapacityError,
     InterpretationReviewIntegrityError,
     InterpretationReviewSite,
     _is_inline_prompt_blob,
+    _source_authoring_metadata,
     composer_pipeline_decision_user_term_error,
     parse_interpretation_requirements,
     refuse_unregistered_stored_decision_reviews,
     stored_decision_review_refs,
+    with_prompt_shield_reviews,
 )
 from elspeth.web.paths import (
     MAX_SESSION_RELATIVE_PATH_CHARS,
@@ -102,7 +112,7 @@ from elspeth.web.paths import (
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.secrets.ref_policy import allowed_secret_ref_fields
 from elspeth.web.sessions.converters import preview_stored_graph
-from elspeth.web.sessions.graph_recovery import GraphRecoveryTargetUnavailable, require_editable_stored_graph
+from elspeth.web.sessions.graph_recovery import GraphRecoveryTargetUnavailable, UnreadableCheckpoint, require_editable_stored_graph
 from elspeth.web.sessions.http_group_reduction import (
     http_route_template,
     preserve_http_exception_context,
@@ -125,7 +135,6 @@ from elspeth.web.sessions.protocol import (
     PromptFileTooLargeError,
     SessionRecord,
     StateRevertReceiptResult,
-    StoredGraphIntegrityError,
     UnavailableCompositionStateVersion,
 )
 from elspeth.web.sessions.routes.operation_receipts import (
@@ -175,6 +184,7 @@ from .._helpers import (
     _state_data_from_composer_state,
     _state_from_record,
     _state_response,
+    _unavailable_graph,
     _validation_entry_responses,
     _verify_session_ownership,
     datetime,
@@ -189,30 +199,8 @@ from .._helpers import (
 router = APIRouter()
 
 
-class LibraryForkFacts(TypedDict):
-    entry_id: str
-    payload_digest: str
-    published_from_session_id: str | None
-    compartment_id: str
-    version: int
-
-
 class LibraryForkMetaUpdates(TypedDict):
     library_fork: LibraryForkFacts
-
-
-class SharedImportFile(TypedDict):
-    sha256: str
-    blob_id: str
-
-
-class SharedImportFacts(TypedDict):
-    payload_digest: str
-    shared_by_user_id: str
-    shared_by_username: str
-    shared_from_session_id: str
-    shared_from_state_id: str
-    files: list[SharedImportFile]
 
 
 class SharedImportMetaUpdates(TypedDict):
@@ -222,11 +210,19 @@ class SharedImportMetaUpdates(TypedDict):
 ComposerSeedMetaUpdates = LibraryForkMetaUpdates | SharedImportMetaUpdates
 
 
+class SeedIngressUpdate(TypedDict):
+    """The origin of an imported draft's text, after the facts of a fork or of a shared import; never both."""
+
+    library_fork: NotRequired[LibraryForkFacts]
+    shared_import: NotRequired[SharedImportFacts]
+    ingress: CompositionIngressRecord
+
+
 async def _surface_reverted_interpretation_reviews(
     service: SessionServiceProtocol,
     *,
     session_id: UUID,
-    state_record: Any,
+    state_record: CompositionStateRecord,
     method: str = "POST",
     route: str | None = None,
 ) -> None:
@@ -237,7 +233,7 @@ async def _surface_reverted_interpretation_reviews(
     )
 
     state = _state_from_record(state_record)
-    # Refuse an unregistered stored decision before computing review debt.
+    # Refuse unregistered decision terms before computing review debt or writing a card.
     refuse_unregistered_stored_decision_reviews(state)
     if not await has_pending_interpretation_review_surfacing_debt(
         state,
@@ -268,8 +264,8 @@ async def _surface_reverted_interpretation_reviews(
             sessions_service=service,
             session_id=str(session_id),
             current_state_id=str(state_record.id),
-            # The revert consults no LLM: the origin names the route and the
-            # LLM provenance stays empty rather than carrying a label.
+            # A revert or a copied session consults no LLM: the origin names the
+            # server's own pass and the LLM provenance stays empty.
             surface_origin=InterpretationSurfaceOrigin.STATE_REVERT,
             model_identifier=None,
             model_version=None,
@@ -278,6 +274,18 @@ async def _surface_reverted_interpretation_reviews(
             only_missing_evidence=True,
             session_operation_context=repair_lease.context,
         )
+
+
+async def open_cards_of_a_copied_session(service: SessionServiceProtocol, *, session_id: UUID, method: str, route: str | None) -> None:
+    """Open the cards that a fork's copied draft still needs. The fork is committed, so a failure here only logs."""
+    try:
+        head = await service.get_current_state(session_id)
+        if head is not None:
+            await _surface_reverted_interpretation_reviews(service, session_id=session_id, state_record=head, method=method, route=route)
+    except contract_errors.TIER_1_ERRORS:
+        raise
+    except Exception as failure:
+        slog.warning("session.fork_review_surfacing_failed", session_id=str(session_id), exc_class=type(failure).__name__)
 
 
 def _composition_plugin_policy_findings(
@@ -319,6 +327,29 @@ def _reject_imported_plugin_policy(
             "component_id": component_id,
             "plugin_id": plugin_id,
             "snapshot_fingerprint": snapshot.snapshot_hash,
+        },
+    )
+
+
+def _reject_imported_protection_route(state: CompositionState, catalog: PolicyCatalogView) -> None:
+    """Refuse a protection route before imported state can be stored."""
+
+    error = next(
+        (
+            entry
+            for entry in catalog.validate_composition_state(state).validation.errors
+            if entry.error_code == "content_protection_error_route_shares_output"
+        ),
+        None,
+    )
+    if error is None:
+        return
+    raise HTTPException(
+        status_code=422,
+        detail={
+            "error_code": "content_protection_error_route_shares_output",
+            "component_id": error.component,
+            "message": error.message,
         },
     )
 
@@ -798,8 +829,7 @@ def _reject_redacted_sources_without_rebind(state: CompositionState, *, yaml_tex
             detail=(
                 f"Source '{source_name}' was custody-redacted at export: its local path / blob linkage was "
                 "stripped, so this YAML is not runnable as-is. Upload the source data to this session and "
-                f'include source_blob_ids={{"{source_name}": "<blob id>"}} with the import, '
-                "or re-add an allowed path option to the source."
+                f'include source_blob_ids={{"{source_name}": "<blob id>"}} with the import.'
             ),
         )
 
@@ -868,7 +898,7 @@ def _reject_disallowed_source_paths(state: CompositionState, *, data_dir: str, s
 def _reject_fabricated_secret_literals(
     state: CompositionState,
     *,
-    secret_service: Any | None,
+    secret_service: WebSecretResolver | None,
     user_id: str,
 ) -> None:
     """Reject literal credential values in pasted YAML before persistence.
@@ -1003,16 +1033,6 @@ async def _state_with_imported_source_blobs(
     )
 
 
-class _SourceBlobRowsEntry(TypedDict):
-    """One ``blob_rows`` file entry, in ``_resolve_source_blobs``'s shape."""
-
-    blob_id: str
-    payload_ref: str
-    filename: str
-    mime_type: str
-    size_bytes: int
-
-
 def _parse_import_blob_id(raw: str, *, where: str) -> UUID:
     try:
         return UUID(raw)
@@ -1073,7 +1093,16 @@ def _ready_blob_content_hash(blob: BlobRecord) -> str:
     return blob.content_hash
 
 
-async def _reject_pasted_inline_prompt_blob_mime(
+def _require_imported_prompt_size(field_path: str, blob: BlobRecord) -> None:
+    size_error = prompt_file_size_error(field_path, blob.size_bytes)
+    if size_error is not None:
+        raise HTTPException(
+            status_code=413,
+            detail={"error_code": PromptFileTooLargeError.error_code, "message": f"{size_error} Nothing was imported."},
+        )
+
+
+async def _check_pasted_inline_prompt_files(
     state: CompositionState,
     *,
     request: Request,
@@ -1084,23 +1113,24 @@ async def _reject_pasted_inline_prompt_blob_mime(
     for node in state.nodes:
         if node.plugin != "llm":
             continue
-        marker = is_widened_blob_ref(deep_thaw(node.options.get("prompt_template")))
-        if marker is None or marker.mode != "inline_content":
-            continue
-        blob = await _ready_import_blob(
-            marker.blob_id,
-            request=request,
-            session_id=session_id,
-            session_operation_context=session_operation_context,
-        )
-        if blob.mime_type not in ALLOWED_MIME_TYPES:
-            raise HTTPException(
-                status_code=400,
-                detail={
-                    "error_code": INLINE_BLOB_NOT_TEXT_CODE,
-                    "message": f"Blob '{blob.id}' is not inline text. {INLINE_BLOB_NOT_TEXT_REPAIR}",
-                },
+        for field_path, blob_id in _inline_content_marker_blob_ids(deep_thaw(node.options), f"node:{node.id}.options"):
+            if llm_prompt_file_scalar_field(field_path) is None:
+                continue
+            blob = await _ready_import_blob(
+                blob_id,
+                request=request,
+                session_id=session_id,
+                session_operation_context=session_operation_context,
             )
+            if blob.mime_type not in ALLOWED_MIME_TYPES:
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "error_code": INLINE_BLOB_NOT_TEXT_CODE,
+                        "message": f"Blob '{blob.id}' is not inline text. {INLINE_BLOB_NOT_TEXT_REPAIR}",
+                    },
+                )
+            _require_imported_prompt_size(field_path, blob)
 
 
 async def _state_with_imported_inline_blobs(
@@ -1158,6 +1188,8 @@ async def _state_with_imported_inline_blobs(
             ) from None
         node_id = ref.field_path.partition(".options.")[0].removeprefix("node:")
         node = next((item for item in state.nodes if item.id == node_id), None)
+        if node is not None and node.plugin == "llm":
+            _require_imported_prompt_size(ref.field_path, blob)
         if node is not None and node.plugin == "llm" and llm_prompt_file_scalar_field(ref.field_path) is not None and encoding != "utf-8":
             raise HTTPException(
                 status_code=400,
@@ -1177,8 +1209,8 @@ async def _state_with_imported_inline_blobs(
                 },
             )
         if ref.field_path == f"node:{node_id}.options.prompt_template" and node is not None and node.plugin == "llm":
-            marker: dict[str, JsonValue] = {"blob_ref": str(blob.id), "mode": "inline_content", "sha256": content_hash}
-            structured_error = _structured_prompt_template_refusal(node_id, node.options, {"prompt_template": marker})
+            patch_marker: dict[str, JsonValue] = {"blob_ref": str(blob.id), "mode": "inline_content", "sha256": content_hash}
+            structured_error = _structured_prompt_template_refusal(node_id, node.options, {"prompt_template": patch_marker})
             if structured_error is not None:
                 raise HTTPException(
                     status_code=400,
@@ -1201,7 +1233,7 @@ async def _state_with_imported_inline_blobs(
         )
         if file_inject_blob_error is not None:
             raise HTTPException(status_code=400, detail=file_inject_blob_error)
-        marker = {"blob_ref": str(blob.id), "mode": "inline_content", "sha256": content_hash}
+        marker: InlineContentMarker = {"blob_ref": str(blob.id), "mode": "inline_content", "sha256": content_hash}
         if encoding != "utf-8":
             marker["encoding"] = encoding
         try:
@@ -1267,7 +1299,7 @@ async def _state_with_imported_source_blob_rows(
     batch = await run_sync_in_worker(_import_blob_batch, _import_blob_service(request), ids, session_operation_context)
     sources = dict(state.sources)
     for source_name, blob_ids in requested:
-        entries: list[_SourceBlobRowsEntry] = []
+        entries: list[SourceBlobRowsEntry] = []
         seen_hashes: set[str] = set()
         for blob_id in blob_ids:
             blob = await _ready_import_blob(
@@ -1462,31 +1494,13 @@ async def get_current_state(
     request: Request,
     user: Annotated[UserIdentity, Depends(require_pipeline_user)],
 ) -> CompositionStateResponse | None:
-    """Get the current (highest-version) composition state."""
+    """Get the published composition state."""
     session = await _verify_session_ownership(session_id, user, request)
     service = request.app.state.session_service
     catalog, _snapshot = _request_plugin_policy_context(request, user)
     graph_read = await service.read_current_composition_graph(session.id)
     if graph_read.hydration_error is not None:
-        head = graph_read.head
-        target = await service.latest_revert_target(session.id, before_version=head.version)
-        if target is not None and target.state_id is None:
-            raise AuditIntegrityError("Saved revert checkpoint is missing its id")
-        slog.error(
-            "composer.graph_hydration_unavailable",
-            session_id=str(session.id),
-            exc_class=graph_read.hydration_error,
-        )
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "error_type": "composition_state_unavailable",
-                "detail": StoredGraphIntegrityError.public_detail,
-                "state_id": str(head.state_id) if head.state_id is not None else None,
-                "version": head.version,
-                "revert_target": "empty" if target is None else {"state_id": str(target.state_id), "version": target.version},
-            },
-        )
+        raise await _unavailable_graph(service, session.id, graph_read.head, graph_read.hydration_error)
     state = graph_read.record
     composition = _state_from_record(state) if state is not None else None
     if state is None:
@@ -1528,7 +1542,9 @@ def _state_version_response(
             error_type=record.error_type,
         )
     response = _state_response(record, policy_catalog=policy_catalog, degrade_unbindable_custody=True)
-    return CompositionStateVersionResponse(**response.model_dump(), is_milestone=is_validation_milestone(record))
+    return CompositionStateVersionResponse(
+        **response.model_dump(), is_milestone=is_validation_milestone(record), is_unfinished=record.is_unfinished
+    )
 
 
 @router.get(
@@ -1541,12 +1557,13 @@ async def get_state_versions(
     user: Annotated[UserIdentity, Depends(require_pipeline_user)],
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
+    newest: bool = False,
 ) -> list[CompositionStateVersionResponse | UnavailableCompositionStateVersionResponse]:
     """Get composition state versions for a session."""
     session = await _verify_session_ownership(session_id, user, request)
     service: SessionServiceProtocol = request.app.state.session_service
     catalog, _snapshot = _request_plugin_policy_context(request, user)
-    versions = await service.get_state_history_page(session.id, limit=limit, offset=offset)
+    versions = await service.get_state_history_page(session.id, limit=limit, offset=offset, newest=newest)
     return [_state_version_response(v, policy_catalog=catalog) for v in versions]
 
 
@@ -1571,7 +1588,7 @@ async def revert_state(
     method = request.method
     route = http_route_template(request)
 
-    async def _replay(result: object) -> CompositionStateResponse:
+    async def _replay(result: OperationReceiptResult) -> CompositionStateResponse:
         """Project the stored response for an already-terminal revert.
 
         MUST stay side-effect-free. This runs BEFORE the response-hash
@@ -1646,7 +1663,7 @@ async def revert_state(
     async with compose_lock:
         # Fence the version being left behind without requiring it to decode.
         expected_current = await service.get_composition_head(session.id)
-        if body.expected_current_state_id is not None and body.expected_current_state_id != expected_current.state_id:
+        if "expected_current_state_id" in body.model_fields_set and body.expected_current_state_id != expected_current.state_id:
             replay_only_reason = "The saved graph changed. Reload this session before reverting."
         elif body.state_id == "empty":
             if expected_current.state_id is None:
@@ -1660,7 +1677,9 @@ async def revert_state(
             try:
                 revert_target = await service.get_state(body.state_id, visible_session_id=session.id)
                 require_editable_stored_graph(revert_target)
-            except EarlierReleaseStoredDataError:
+            except UnreadableCheckpoint as exc:
+                raise await _unavailable_graph(service, session.id, exc.head, type(exc).__name__) from exc
+            except InconsistentSessionDataError:
                 # Corrupt pending evidence must still stop the operation.
                 await service.refuse_unregistered_pending_decision_events(session.id)
                 raise
@@ -1670,8 +1689,6 @@ async def revert_state(
                 raise HTTPException(status_code=409, detail=str(exc)) from None
         if replay_only_reason is None:
             await service.refuse_unregistered_pending_decision_events(session.id)
-        if expected_current.state_id is None:
-            raise AuditIntegrityError("State revert session unexpectedly has no current checkpoint")
 
     reservation_error: BaseException | None = None
     try:
@@ -1716,7 +1733,7 @@ async def revert_state(
                     reserved.fence,
                     state_id=body.state_id,
                     expected_current_state_id=expected_current.state_id,
-                    expected_current_state_version=expected_current.version,
+                    expected_current_state_version=expected_current.version if expected_current.state_id is not None else None,
                     actor="composer_route",
                     response_hash_factory=lambda record: operation_receipt_response_hash(_state_response(record)),
                     session_operation_context=reserved.session_operation_context,
@@ -1750,6 +1767,9 @@ async def revert_state(
         method=method,
         route=route,
     )
+    # With reviews switched off the pass above settles its cards in a version of
+    # its own, and the next message must build on that one.
+    new_state = await service.get_current_state(session.id) or new_state
 
     return _state_response(new_state)
 
@@ -1838,6 +1858,8 @@ async def list_files_missing_from_import(
     except RuntimeYamlImportError as exc:
         raise _runtime_yaml_import_error(exc) from exc
     _reject_imported_plugin_policy(state, catalog, plugin_snapshot)
+    _check_pasted_yaml_reviews(state)
+    _reject_imported_protection_route(state, catalog)
     state = await run_sync_in_worker(require_draft_that_can_be_opened, state, dialect=request.app.state.session_engine.dialect)
     return await run_sync_in_worker(
         _files_missing_from_import,
@@ -1850,7 +1872,11 @@ async def list_files_missing_from_import(
 
 
 def require_draft_that_can_be_opened(
-    state: CompositionState, *, dialect: Dialect, remedy: str = "Correct the YAML file and import it again."
+    state: CompositionState,
+    *,
+    dialect: Dialect,
+    remedy: str = "Correct the YAML file and import it again.",
+    prompt_remedy: str | None = None,
 ) -> CompositionState:
     """Return the draft as it will open, or refuse it before anything is stored.
 
@@ -1863,6 +1889,20 @@ def require_draft_that_can_be_opened(
         problems = []
     else:
         if qualify_editable_checkpoint(stored).eligible:
+            excess = new_long_inline_prompt(None, stored)
+            if excess is not None:
+                node_id, field, words, characters = excess
+                advice = prompt_remedy or (
+                    f"Shorten the inline prompt to at most {INLINE_PROMPT_MAX_WORDS} words and "
+                    f"{INLINE_PROMPT_MAX_CHARACTERS} prose characters. Alternatively, save the complete text "
+                    f"in a UTF-8 text file, remove {field} from the step's YAML options and upload the file "
+                    f'to the session. In the import request set inline_blob_bindings["node:{node_id}.options.{field}"] '
+                    f'to {{"blob_id": "the uploaded file ID"}}. {remedy}'
+                )
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Step {node_id}, {field} has {words} words and {characters} prose characters. {advice}",
+                )
             return stored
         problems = [f"{sentence.removesuffix('.')}." for _, sentence in checkpoint_identity_problems(stored)]
         queues = [node.id for node in stored.nodes if node.node_type == "queue"]
@@ -1923,8 +1963,10 @@ async def seed_state_from_runtime_yaml(
                 env_ref_names=env_ref_names,
             )
             _reject_imported_plugin_policy(imported_state, catalog, plugin_snapshot)
+            _check_pasted_yaml_reviews(imported_state)
+            _reject_imported_protection_route(imported_state, catalog)
             marked, damaged = await run_sync_in_worker(_checked_marker_options, imported_state, body.yaml)
-            await _reject_pasted_inline_prompt_blob_mime(
+            await _check_pasted_inline_prompt_files(
                 imported_state,
                 request=request,
                 session_id=session.id,
@@ -1991,9 +2033,7 @@ async def seed_state_from_runtime_yaml(
                 user_id=str(user.user_id),
             )
             _reject_file_inject_content_not_uploaded(imported_state)
-            _reject_malformed_interpretation_requirements(imported_state)
-            _reject_unusable_interpretation_requirements(imported_state)
-            _reject_resolved_interpretation_requirements(imported_state)
+            imported_state = await run_sync_in_worker(with_prompt_shield_reviews, imported_state, plugin_snapshot)
             # Import must be atomic with respect to review recoverability. Reuse
             # the generic Composer surfacer's own pure site-to-writer mapping so a
             # pending site that cannot become a consumable event is rejected before
@@ -2029,11 +2069,18 @@ async def seed_state_from_runtime_yaml(
                 ) from exc
             if unsurfaceable_sites:
                 site_labels = ", ".join(f"{site.component_id}:{site.kind.value}" for site in unsurfaceable_sites)
+                if any(site.kind is InterpretationKind.VAGUE_TERM for site in unsurfaceable_sites):
+                    advice = "Replace {{interpretation:<term>}} with the words you mean, then import again."
+                    if any(site.kind is not InterpretationKind.VAGUE_TERM for site in unsurfaceable_sites):
+                        advice += (
+                            " Each other listed review marks a step that cannot be imported as written; repair or remove that step first."
+                        )
+                    raise HTTPException(status_code=400, detail=f"Reviews cannot be surfaced for {site_labels}. {advice}")
                 raise HTTPException(
                     status_code=400,
                     detail=(
                         "Imported YAML contains pending interpretation review site(s) that cannot be surfaced: "
-                        f"{site_labels}. Every prompt of such a step must be text, and a hand-written "
+                        f"{site_labels}. Each listed step cannot be imported as written. Every prompt of such a step must be text, and a hand-written "
                         "interpretation_requirements entry must fit its step. Repair the step and import again."
                     ),
                 )
@@ -2069,7 +2116,9 @@ async def seed_state_from_runtime_yaml(
                 composer_skill_hash=None,
             )
             ingress = compartment_ingress_record(body.yaml, own_compartment_id=request.app.state.settings.compartment_id)
-            seed_meta_updates = {"ingress": ingress} if composer_meta_updates is None else {**composer_meta_updates, "ingress": ingress}
+            seed_meta_updates: SeedIngressUpdate = (
+                {"ingress": ingress} if composer_meta_updates is None else {**composer_meta_updates, "ingress": ingress}
+            )
             state_data = replace(
                 state_data,
                 composer_meta=merge_composer_meta_updates(state_data.composer_meta, seed_meta_updates),
@@ -2284,6 +2333,12 @@ def _reject_file_inject_content_not_uploaded(state: CompositionState) -> None:
     )
 
 
+def _check_pasted_yaml_reviews(state: CompositionState) -> None:
+    _reject_malformed_interpretation_requirements(state)
+    _reject_unusable_interpretation_requirements(state)
+    _reject_resolved_interpretation_requirements(state)
+
+
 def _reject_malformed_interpretation_requirements(state: CompositionState) -> None:
     """Reject hand-written ``interpretation_requirements`` rows that this
     module's own schema would refuse, BEFORE persistence (elspeth-ae5160c3cb).
@@ -2299,13 +2354,21 @@ def _reject_malformed_interpretation_requirements(state: CompositionState) -> No
     surfacing pass below can parse every row without a post-persist failure
     path. Audit hygiene: name the component, never echo row content.
     """
-    components = [
-        *((f"Source '{source_name}'", source.options) for source_name, source in state.sources.items()),
-        *((f"Node '{node.id}'", node.options) for node in state.nodes),
+    components: list[tuple[str, SourceSpec | NodeSpec]] = [
+        *((f"Source '{source_name}'", source) for source_name, source in state.sources.items()),
+        *((f"Node '{node.id}'", node) for node in state.nodes),
     ]
-    for component, options in components:
+    for component, spec in components:
+        if isinstance(spec, SourceSpec):
+            try:
+                _source_authoring_metadata(spec.options)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"{component} carries malformed source_authoring metadata. Remove the source_authoring block and re-import.",
+                ) from exc
         try:
-            parse_interpretation_requirements(options)
+            parse_interpretation_requirements(spec.options)
         except (KeyError, TypeError, ValueError) as exc:
             raise HTTPException(
                 status_code=400,
@@ -2333,12 +2396,12 @@ def _reject_unusable_interpretation_requirements(state: CompositionState) -> Non
                 detail=f"Sink '{output.name}' carries interpretation_requirements, which only sources and nodes hold. "
                 "Remove the block and re-import.",
             )
-    components = [
-        *((f"Source '{source_name}'", source.options) for source_name, source in state.sources.items()),
-        *((f"Node '{node.id}'", node.options) for node in state.nodes),
+    components: list[tuple[str, SourceSpec | NodeSpec]] = [
+        *((f"Source '{source_name}'", source) for source_name, source in state.sources.items()),
+        *((f"Node '{node.id}'", node) for node in state.nodes),
     ]
-    for component, options in components:
-        for ref in stored_decision_review_refs(options, component_id=component):
+    for component, spec in components:
+        for ref in stored_decision_review_refs(spec, component_id=component):
             error = composer_pipeline_decision_user_term_error(user_term=ref.user_term, context=component)
             if error is not None:
                 raise HTTPException(status_code=400, detail=error)
@@ -2422,6 +2485,8 @@ async def seed_state_for_e2e(
             except CompositionRestoreError as exc:
                 raise HTTPException(status_code=400, detail="Invalid composition state JSON") from exc
             _reject_imported_plugin_policy(seeded_state, catalog, plugin_snapshot)
+            _reject_malformed_interpretation_requirements(seeded_state)
+            _reject_imported_protection_route(seeded_state, catalog)
 
             _reject_unbound_blob_storage_sources(
                 seeded_state,
@@ -2438,8 +2503,8 @@ async def seed_state_for_e2e(
                 user_id=str(user.user_id),
             )
             _reject_file_inject_content_not_uploaded(seeded_state)
-            _reject_malformed_interpretation_requirements(seeded_state)
             _reject_unusable_interpretation_requirements(seeded_state)
+            seeded_state = await run_sync_in_worker(with_prompt_shield_reviews, seeded_state, plugin_snapshot)
             from elspeth.web.composer.interpretation_surfacing import prepare_pending_interpretation_event_drafts_for_state
 
             try:
@@ -2594,30 +2659,23 @@ async def _verified_yaml_export_blob_ids(
 ) -> dict[str, str]:
     """Verify every public-export blob sidecar entry against live custody."""
     source_blob_ids: dict[str, str] = {}
-    parsed_blob_ids: list[tuple[SourceSpec, UUID]] = []
+    parsed_blob_ids: list[tuple[str, SourceSpec, UUID]] = []
     for source_name, source in state.sources.items():
         if "blob_ref" not in source.options:
             continue
-        blob_ref = source.options["blob_ref"]
-        if type(blob_ref) is not str:
-            raise AuditIntegrityError("YAML export source blob_ref must be a canonical UUID")
-        try:
-            blob_id = UUID(blob_ref)
-        except ValueError as exc:
-            raise AuditIntegrityError("YAML export source blob_ref must be a canonical UUID") from exc
-        if str(blob_id) != blob_ref:
-            raise AuditIntegrityError("YAML export source blob_ref must be a canonical UUID")
+        blob_ref = _canonical_blob_id(source.options["blob_ref"], field_name="YAML export source blob_ref")
         source_blob_ids[source_name] = blob_ref
-        parsed_blob_ids.append((source, blob_id))
+        parsed_blob_ids.append((source_name, source, UUID(blob_ref)))
 
     if not parsed_blob_ids:
         return source_blob_ids
     blob_service: BlobServiceProtocol = request.app.state.blob_service
-    for source, blob_id in parsed_blob_ids:
+    for name, source, blob_id in parsed_blob_ids:
         try:
             blob = await blob_service.get_blob(blob_id, session_operation_context=session_operation_context)
         except BlobNotFoundError:
-            raise AuditIntegrityError("YAML export blob custody verification failed") from None
+            detail = f"Source '{name}' is missing its file. Upload a replacement and ask Composer to use it for '{name}' before exporting."
+            raise HTTPException(status_code=409, detail=detail) from None
         # ``BlobServiceProtocol`` is structural, so an implementation could
         # hand back anything; ``BlobRecord`` is an owned, unsubclassed frozen
         # dataclass, so exact-type is the closed check (ADR-032) and it fails
@@ -2669,11 +2727,15 @@ async def get_state_yaml(
         lease_seconds=service.session_operation_lease_seconds,
     )
     try:
-        state_record = await service.get_current_state(session.id)
+        graph_read = await service.read_current_composition_graph(session.id)
+        if graph_read.hydration_error is not None:
+            raise await _unavailable_graph(service, session.id, graph_read.head, graph_read.hydration_error)
+        state_record = graph_read.record
         if state_record is None:
             raise HTTPException(status_code=404, detail="No composition state exists")
         state = _state_from_record(state_record)
-        # Public YAML drops review rows. Check them before building the export.
+        # Public YAML drops review rows. Check their terms before either
+        # export branch builds the document or writes the event.
         refuse_unregistered_stored_decision_reviews(state)
         policy_catalog, plugin_snapshot = _request_plugin_policy_context(request, user)
         # Historical states must remain exportable in their authored, public form

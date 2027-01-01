@@ -13,17 +13,13 @@ This example demonstrates ELSPETH's **Azure Key Vault integration** for secure s
 
 ## Prerequisites
 
+Run `uv sync --frozen --extra azure --extra mcp` at the repository root.
+Set `umask 077` before running the example.
+
 ### 1. Azure Key Vault
 
-You need an Azure Key Vault resource. Create one if you don't have it:
-
-```bash
-# Create a new Key Vault (if needed)
-az keyvault create \
-  --name YOUR-VAULT-NAME \
-  --resource-group YOUR-RESOURCE-GROUP \
-  --location eastus
-```
+Follow [Steps 1 and 2 of the Key Vault runbook](../../docs/runbooks/configure-keyvault-secrets.md#step-1-create-azure-key-vault).
+Use role-based access and grant **Key Vault Secrets User** to the pipeline identity.
 
 ### 2. Azure Authentication
 
@@ -40,40 +36,15 @@ ELSPETH uses Azure's **DefaultAzureCredential**, which supports these authentica
 az login
 ```
 
-**For production**, use service principal environment variables:
-
-```bash
-export AZURE_TENANT_ID="your-tenant-id"
-export AZURE_CLIENT_ID="your-client-id"
-export AZURE_CLIENT_SECRET="your-client-secret"
-```
+For a service principal, load `AZURE_TENANT_ID`, `AZURE_CLIENT_ID` and
+`AZURE_CLIENT_SECRET` from your approved secret store.
 
 Or for Azure-hosted workloads, enable Managed Identity.
 
 ### 3. Create Secrets in Key Vault
 
-Add the required secrets to your Key Vault:
-
-```bash
-# Generate a random fingerprint key (used for audit integrity)
-FINGERPRINT_KEY=$(openssl rand -base64 32)
-
-# Create the secrets
-az keyvault secret set \
-  --vault-name YOUR-VAULT-NAME \
-  --name azure-openai-api-key \
-  --value "your-azure-openai-key"
-
-az keyvault secret set \
-  --vault-name YOUR-VAULT-NAME \
-  --name azure-openai-endpoint \
-  --value "https://your-resource.openai.azure.com"
-
-az keyvault secret set \
-  --vault-name YOUR-VAULT-NAME \
-  --name elspeth-fingerprint-key \
-  --value "$FINGERPRINT_KEY"
-```
+Follow [Step 3.1 of the Key Vault runbook](../../docs/runbooks/configure-keyvault-secrets.md#31-common-secrets).
+Use the names from `settings.yaml` here and when checking access in Step 3.2. They are `azure-openai-api-key`, `azure-openai-endpoint` and `elspeth-fingerprint-key`.
 
 **Note:** The fingerprint key is used to compute HMAC hashes of actual secrets for the audit trail. Only fingerprints are recorded, never plaintext secrets.
 
@@ -101,13 +72,8 @@ Test that you can access your vault:
 # If using Azure CLI login (dev)
 az login
 
-# If using service principal (prod)
-export AZURE_TENANT_ID="..."
-export AZURE_CLIENT_ID="..."
-export AZURE_CLIENT_SECRET="..."
-
-# Try to fetch a secret directly
-az keyvault secret show --vault-name YOUR-VAULT-NAME --name elspeth-fingerprint-key
+# Check access without printing the secret
+az keyvault secret show --vault-name YOUR-VAULT-NAME --name elspeth-fingerprint-key --output none
 ```
 
 ### Step 3: Run the Pipeline
@@ -116,7 +82,7 @@ Run it from the repository root: the paths in `settings.yaml` start there.
 
 ```bash
 # Execute with secret loading from Key Vault
-uv run elspeth run -s examples/azure_keyvault_secrets/settings.yaml --execute
+uv run --frozen --extra azure --extra mcp elspeth run -s examples/azure_keyvault_secrets/settings.yaml --execute
 ```
 
 ## How It Works
@@ -253,11 +219,10 @@ else:
 
 ## Troubleshooting
 
-### "ClientAuthenticationError: Server failed to authenticate the request"
+### "Failed to authenticate to Key Vault"
 
-**Cause**: DefaultAzureCredential cannot find valid credentials
+Check the identity selected by `DefaultAzureCredential`.
 
-**Solution**:
 ```bash
 # Check Azure CLI login
 az account show
@@ -266,58 +231,30 @@ az account show
 az login
 
 # If using service principal, verify environment variables:
-echo $AZURE_TENANT_ID
-echo $AZURE_CLIENT_ID
-echo $AZURE_CLIENT_SECRET
+set +x
+for name in AZURE_TENANT_ID AZURE_CLIENT_ID AZURE_CLIENT_SECRET; do
+  if [[ -n ${!name:-} ]]; then
+    printf '%s is set\n' "$name"
+  else
+    printf '%s is missing\n' "$name"
+  fi
+done
 ```
 
-### "ResourceNotFoundError: The specified vault does not exist"
+### "Failed to load secret ... from Key Vault"
 
-**Cause**: vault_url is incorrect or resource is in different region
+For connection errors, compare `secrets.vault_url` with the vault URI.
+List vaults in the selected subscription with `az keyvault list --output table`.
+For a forbidden request, check the pipeline identity's
+[role assignment](../../docs/runbooks/configure-keyvault-secrets.md#22-grant-access-to-a-service-principal-for-production).
 
-**Solution**:
-```bash
-# List your vaults
-az keyvault list --output table
+### "Secret ... not found in Key Vault"
 
-# Update secrets.vault_url in settings.yaml with the correct URL.
-```
+Check the vault URL and each name in `secrets.mapping` against the selected vault.
+To list names only, run
+`az keyvault secret list --vault-name "$VAULT_NAME" --query '[].name' --output table`.
 
-### "ResourceNotFoundError: The specified secret does not exist"
-
-**Cause**: Secret name in mapping doesn't exist in vault
-
-**Solution**:
-```bash
-# List secrets in vault
-az keyvault secret list --vault-name YOUR-VAULT-NAME --output table
-
-# Create the missing secret
-az keyvault secret set \
-  --vault-name YOUR-VAULT-NAME \
-  --name my-secret \
-  --value "secret-value"
-```
-
-### "Forbidden: Access denied" or "not authorized"
-
-**Cause**: Current identity doesn't have permission to read secrets
-
-**Solution**:
-```bash
-# Grant current user permission
-# For service principal:
-az keyvault set-policy \
-  --name YOUR-VAULT-NAME \
-  --spn $AZURE_CLIENT_ID \
-  --secret-permissions get
-
-# For Azure CLI user:
-az keyvault set-policy \
-  --name YOUR-VAULT-NAME \
-  --upn $(az account show --query user.name -o tsv) \
-  --secret-permissions get
-```
+Create the missing secret using the [file upload procedure](../../docs/runbooks/configure-keyvault-secrets.md#31-common-secrets).
 
 ## Audit Trail
 
@@ -325,12 +262,14 @@ The pipeline records all secret resolution events in the audit trail. Query them
 
 ```bash
 # Run the MCP server
-uv run elspeth-mcp --database sqlite:///examples/azure_keyvault_secrets/runs/audit.db
+uv run --frozen --extra azure --extra mcp elspeth-mcp --database sqlite:///examples/azure_keyvault_secrets/runs/audit.db
+```
 
-# In an MCP client connected to this server:
+In an MCP client connected to this server, use the run ID from the example.
+
+```text
 > list_operations(run_id="<run-id>", operation_type="source_load")
 
-# Or query directly for secret resolution events
 > query(sql="SELECT env_var_name, source, vault_url, resolution_latency_ms FROM secret_resolutions WHERE run_id = '<run-id>'")
 ```
 

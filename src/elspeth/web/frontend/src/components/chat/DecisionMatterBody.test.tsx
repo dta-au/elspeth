@@ -6,7 +6,10 @@ import { DecisionMatterBody } from "./DecisionMatterBody";
 
 describe("DecisionMatterBody", () => {
   it.each<[DecisionFact, string, string]>([
-    [{ name: "llm_step", value: "model", label: null }, "Runs without a prompt shield", '"model"'],
+    [{ name: "llm_step", value: "model", label: null }, "Model step", '"model"'],
+    [{ name: "whole_row", value: "All columns", label: null }, "Whole row", "All columns"],
+    [{ name: "model_input", value: "Whole row", label: "Text" }, "Text field", '"Whole row"'],
+    [{ name: "model_input", value: "photo", label: "Image" }, "Image field", '"photo"'],
     [
       { name: "step_before", value: "fetch", label: "web_scrape", feeds: ["join"] },
       "Step before it",
@@ -37,7 +40,7 @@ describe("DecisionMatterBody", () => {
       '"join\\nother" (feeds "a", "b")',
     ],
     [{ name: "route", value: "main", label: "true" }, "When true, rows go to", "main"],
-    [{ name: "on_error", value: "discard", label: null }, "Rows it cannot route go to", "no output (discard)"],
+    [{ name: "on_error", value: "discard", label: null }, "Rows it cannot route go to", "no output (discard). These rows are dropped and only recorded in the audit trail."],
   ])("shows %o by its name and value", (fact, name, value) => {
     render(<DecisionMatterBody matter={{ shown_by_value: true, facts: [fact], llm_gave_text: false }} llmText="" />);
 
@@ -49,7 +52,19 @@ describe("DecisionMatterBody", () => {
     const fact: DecisionFact = { name: "llm_step", value: "model", label: null };
     render(<DecisionMatterBody matter={{ shown_by_value: true, facts: [fact], llm_gave_text: false }} llmText="" />);
 
-    expect(screen.getByText("This decision covers these steps and links, not their options.")).toBeInTheDocument();
+    expect(screen.getByText("This decision covers these steps, links and the text, query, image and document fields the step reads. Other settings of these steps are not covered.")).toBeInTheDocument();
+  });
+
+  it("keeps the server risk separate from the LLM's account", () => {
+    const risk = "Whoever writes the text could steer the model toward a decision that benefits them.";
+    const draft = "None. All text is checked for hidden instructions before this step.";
+    const facts: DecisionFact[] = [
+      { name: "llm_step", value: "model", label: null },
+      { name: "shield_risk", value: risk, label: null },
+    ];
+    render(<DecisionMatterBody matter={{ shown_by_value: true, facts, llm_gave_text: true }} llmText={draft} byLlm />);
+    expect(screen.getByText("Risk").nextElementSibling).toHaveTextContent(risk);
+    expect(screen.getByText(`The LLM wrote: ${draft}`)).toBeInTheDocument();
   });
 
   it("quotes authored names and fields without adding lines", () => {

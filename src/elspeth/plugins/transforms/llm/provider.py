@@ -29,13 +29,15 @@ import httpx
 
 from elspeth.contracts import Call, CallStatus, CallType, RunMode
 from elspeth.contracts.audit_protocols import CallRecorder
-from elspeth.contracts.call_data import CallPayload, LLMCallError, LLMCallRequest, LLMCallResponse
+from elspeth.contracts.call_data import CallPayload, LLMCallError, LLMCallRequest, LLMCallResponse, RawCallPayload
+from elspeth.contracts.call_dispatch import InvalidCallRequest, PendingCall
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.call_mode import CallModeSession
 from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.completion_verdict import CompletionCheck, accepts_finish_reason, completion_error
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
-from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, LimiterWaitInterrupted
+from elspeth.contracts.enums import CallEffect
+from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, LimiterWaitInterrupted, TransformErrorCategory
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.generation import LLMClientError, MalformedGenerationError
 from elspeth.contracts.malformed_response import (
@@ -51,7 +53,13 @@ from elspeth.core.canonical import canonical_json
 from elspeth.core.llm_pricing import provider_cost_from_response
 from elspeth.plugins.infrastructure.clients.base import CallTiming
 from elspeth.plugins.infrastructure.clients.http import ResponseParse
-from elspeth.plugins.infrastructure.clients.llm import EmptyCompletionError, public_llm_error_category, wire_failure
+from elspeth.plugins.infrastructure.clients.llm import (
+    COMPLETION_ERROR_MESSAGE,
+    EmptyCompletionError,
+    completion_declares_error,
+    public_llm_error_category,
+    wire_failure,
+)
 from elspeth.plugins.infrastructure.clients.response_text import ResponseAdmissionError, decode_response_text, parse_response_json
 
 
@@ -122,6 +130,8 @@ class CompletionParser:
         choices = data["choices"] if "choices" in data else None
         if not choices:
             raise MalformedResponseError("Empty or missing choices in response", reason=reason)
+        if completion_declares_error(data):
+            raise MalformedResponseError(COMPLETION_ERROR_MESSAGE, reason=reason)
         first_choice = choices[0] if isinstance(choices, list) else None
         if not isinstance(first_choice, dict):
             raise MalformedResponseError("Malformed response structure: choices[0]", reason=reason)
@@ -305,6 +315,7 @@ class LLMAuditParent:
         call_mode_session: CallModeSession | None = None,
         call_id: str | None = None,
         created_at: datetime | None = None,
+        pending: PendingCall | None = None,
     ) -> Call:
         """Record a semantic call under this validated parent."""
         source_call_id: str | None = None
@@ -335,7 +346,17 @@ class LLMAuditParent:
                 current_operation_id=self.operation_id,
                 current_call_index=call_index,
             )
-        if self.operation_id is not None:
+        if pending is not None:
+            call = pending.settle(
+                status=status,
+                response_data=response_data,
+                error=error,
+                latency_ms=latency_ms,
+                limiter_wait_ms=limiter_wait_ms,
+                token_usage=token_usage,
+                settled_at=created_at,
+            )
+        elif self.operation_id is not None:
             call = recorder.record_operation_call(
                 coordination_token=self._require_coordination_token(),
                 operation_id=self.operation_id,
@@ -423,7 +444,7 @@ ParsedFinishReason = FinishReason | UnrecognizedFinishReason | None
 class FinishReasonFailure:
     """Provider-neutral failure verdict for a non-success finish reason."""
 
-    reason: str
+    reason: TransformErrorCategory
     finish_reason: str
     error_message: str
 
@@ -575,7 +596,7 @@ class LLMQueryResult:
             )
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class HTTPCompletionAudit:
     """One logical attempt paired with one HTTP dispatch or local refusal."""
 
@@ -588,6 +609,37 @@ class HTTPCompletionAudit:
     call_mode_session: CallModeSession | None
     governance: LLMCallGovernance | None
     attempt_id: str | None
+    call_index: int | None = None
+    pending: PendingCall | None = None
+
+    def begin(self) -> None:
+        """Publish the semantic request at the transport's dispatch boundary."""
+        self.call_index = self.parent.allocate_call_index(self.recorder)
+        self.pending = self.recorder.begin_call(
+            state_id=self.parent.state_id,
+            operation_id=self.parent.operation_id,
+            member_token=self.parent.member_token,
+            work_item=self.parent.work_item,
+            coordination_token=self.parent.coordination_token,
+            call_index=self.call_index,
+            call_type=CallType.LLM,
+            effect_class=CallEffect.PAID,
+            request_data=self.request,
+            approved_prompt_artifact_hash=self.approved_prompt_artifact_hash,
+            call_id=self.attempt_id,
+        )
+
+    def record_invalid_request(self, exc: InvalidCallRequest) -> LLMClientError:
+        """A local refusal can occur in either request projection."""
+        refusal = LLMClientError("LLM request cannot be serialized")
+        if self.call_index is None:
+            error = RawCallPayload({"type": type(exc).__name__, "request_sent": False})
+            refusal.call_id = self._record(UNKNOWN_TOKEN_USAGE, error=error)
+        else:
+            refusal.call_id = exc.call_id
+            if self.governance is not None and self.attempt_id is not None:
+                self.governance.after_call(self.attempt_id, exc.call_id)
+        return refusal
 
     def record_completion(
         self, result: LLMQueryResult, raw_response: Mapping[str, object], completion_check: CompletionCheck | None
@@ -632,10 +684,11 @@ class HTTPCompletionAudit:
         )
         exc.call_id = self._record(parser.usage, error=error)
 
-    def _record(self, usage: TokenUsage, *, error: LLMCallError | None, response: LLMCallResponse | None = None) -> str:
+    def _record(self, usage: TokenUsage, *, error: CallPayload | None, response: LLMCallResponse | None = None) -> str:
         call = self.parent.record_call(
             self.recorder,
-            call_index=self.parent.allocate_call_index(self.recorder),
+            call_index=self.parent.allocate_call_index(self.recorder) if self.call_index is None else self.call_index,
+            pending=self.pending,
             call_type=CallType.LLM,
             status=CallStatus.SUCCESS if error is None else CallStatus.ERROR,
             request_data=self.request,

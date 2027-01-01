@@ -31,6 +31,7 @@ from tests.unit.web.sessions.routes.composer.test_automatic_decisions_in_a_turn 
 )
 from tests.unit.web.sessions.routes.composer.test_decision_cards_follow_the_draft import _decide, _open_cards
 from tests.unit.web.sessions.routes.composer.test_explicit_approve_accept_review_cards import NODE, _Harness
+from tests.unit.web.sessions.routes.composer.test_term_cards_and_proposal_lines import _accept_shield_review
 
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.state import CompositionState
@@ -65,6 +66,8 @@ async def test_a_prompt_in_the_step_is_decided_again_on_what_the_step_holds(
 
     assert answer.status_code == 200, answer.text
     assert REPLY in answer.json()["message"]["content"]
+    if calls:
+        await _accept_shield_review(harness)
     assert await _owed(harness) == []
     [(step, kind, draft)] = await _decided(harness)
     assert (step, kind) == (NODE, "llm_prompt_template")

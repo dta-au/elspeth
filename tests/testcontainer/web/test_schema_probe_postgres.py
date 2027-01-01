@@ -1601,9 +1601,9 @@ def test_private_transcript_sql_on_postgres_preserves_custody_without_hydration(
             conn.execute(message)
     convert = service._row_to_chat_message_record
 
-    def reject_private_hydration(row, *, operation_id=None):
+    def reject_private_hydration(row, *, operation_id=None, for_listing=False):
         assert row.id != private_id
-        return convert(row, operation_id=operation_id)
+        return convert(row, operation_id=operation_id, for_listing=for_listing)
 
     monkeypatch.setattr(service, "_row_to_chat_message_record", reject_private_hydration)
     if violation is None:

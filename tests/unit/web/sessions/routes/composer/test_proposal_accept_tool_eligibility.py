@@ -9,6 +9,7 @@ from uuid import UUID
 
 import pytest
 from sqlalchemy import func, select
+from tests.helpers.proposal_admission import staged_display
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.sessions.test_routes import _create_test_composition_proposal, _make_app
 
@@ -28,7 +29,11 @@ from elspeth.web.sessions.routes.composer import proposals as routes
             {"filename": "report.csv", "mime_type": "text/csv", "content": "value\n1\n"},
             id="immediate-blob",
         ),
-        pytest.param("request_interpretation_review", {}, id="interpretation-review"),
+        pytest.param(
+            "request_interpretation_review",
+            {"affected_node_id": "n", "kind": "vague_term", "user_term": "units", "llm_draft": "count"},
+            id="interpretation-review",
+        ),
         pytest.param("request_advisor_hint", {}, id="advisor-hint"),
     ],
 )
@@ -51,7 +56,7 @@ def test_accept_rejects_ineligible_stored_tool_without_dispatch(
             rationale="Operator requested review",
             affects=("graph",),
             arguments_json=arguments,
-            arguments_redacted_json={},
+            arguments_redacted_json=staged_display(tool_name, arguments),
             base_state_id=None,
             actor="composer-web:user:alice",
             user_message_id=message.id,

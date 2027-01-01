@@ -15,6 +15,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select
 from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
 from tests.helpers.composer_effect_origins import effect_binder
+from tests.helpers.proposal_admission import staged_display
 from tests.helpers.tool_calls import execute_tool
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.composer.test_planner_authoring_aids import _empty_state, _guardrail_profile_view
@@ -74,7 +75,7 @@ def _proposal(
             rationale="Operator requested change",
             affects=("graph",),
             arguments_json=arguments,
-            arguments_redacted_json={},
+            arguments_redacted_json=staged_display(tool_name, arguments),
             base_state_id=base_state_id,
             actor="composer-web:user:alice",
             user_message_id=user_message_id,
@@ -84,6 +85,42 @@ def _proposal(
             composer_skill_hash=stable_hash("test-skill"),
             tool_arguments_hash=stable_hash(arguments),
         )
+    )
+
+
+def test_proposal_accept_rechecks_content_protection_routes(tmp_path: Path) -> None:
+    app, service = _make_app(tmp_path)
+    client = TestClient(app)
+    session_id = UUID(client.post("/api/sessions", json={"title": "Protection route"}).json()["id"])
+    arguments = _set_pipeline_arguments(app, session_id)
+    arguments["nodes"] = [
+        {
+            "id": "protect",
+            "node_type": "transform",
+            "plugin": "azure_content_safety",
+            "input": "rows",
+            "on_success": "main",
+            "on_error": "main",
+            "options": {
+                "endpoint": "https://example.cognitiveservices.azure.com",
+                "api_key": {"secret_ref": "CONTENT_SAFETY_KEY"},
+                "fields": "all",
+                "thresholds": {"hate": 2, "violence": 2, "sexual": 2, "self_harm": 2},
+                "schema": {"mode": "observed"},
+            },
+        }
+    ]
+    arguments["outputs"][0]["sink_name"] = "main"
+    proposal = _proposal(service, session_id, "set_pipeline", arguments)
+
+    response = client.post(f"/api/sessions/{session_id}/proposals/{proposal.id}/accept")
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"]["error_type"] == "proposal_validation_failed"
+    assert "content_protection_error_route_shares_output" in response.text
+    assert asyncio.run(service.get_current_state(session_id)) is None
+    assert (
+        asyncio.run(service.get_authoritative_composition_proposal(session_id=session_id, proposal_id=proposal.id)).row.status == "rejected"
     )
 
 
@@ -172,10 +209,7 @@ def test_content_identity_controls_legacy_accept(
     app, service = _make_app(tmp_path)
     client = TestClient(app)
     session_id = UUID(client.post("/api/sessions", json={"title": "Terminal no-op"}).json()["id"])
-    input_path = tmp_path / "blobs" / str(session_id) / "input.csv"
-    input_path.parent.mkdir(parents=True)
-    input_path.write_text("value\n1\n", encoding="utf-8")
-    seed = _proposal(service, session_id, "set_pipeline", _set_pipeline_arguments(input_path))
+    seed = _proposal(service, session_id, "set_pipeline", _set_pipeline_arguments(app, session_id))
     seeded = client.post(f"/api/sessions/{session_id}/proposals/{seed.id}/accept")
     assert seeded.status_code == 200, seeded.text
     before = asyncio.run(service.get_current_state(session_id))
@@ -234,10 +268,7 @@ def test_replay_that_changes_content_without_advancing_version_is_an_integrity_f
     app, service = _make_app(tmp_path)
     client = TestClient(app)
     session_id = UUID(client.post("/api/sessions", json={"title": "Version invariant"}).json()["id"])
-    input_path = tmp_path / "blobs" / str(session_id) / "input.csv"
-    input_path.parent.mkdir(parents=True)
-    input_path.write_text("value\n1\n", encoding="utf-8")
-    seed = _proposal(service, session_id, "set_pipeline", _set_pipeline_arguments(input_path))
+    seed = _proposal(service, session_id, "set_pipeline", _set_pipeline_arguments(app, session_id))
     assert client.post(f"/api/sessions/{session_id}/proposals/{seed.id}/accept").status_code == 200
     before = asyncio.run(service.get_current_state(session_id))
     assert before is not None
@@ -470,7 +501,9 @@ def test_per_tool_proposal_accept_checks_new_required_control_gaps(tmp_path: Pat
 
     # The new step reads the first answer, which no prompt shield scans; the upsert
     # reroutes the step's errors past its output control.
-    expected = [CONTENT_SAFETY_ENTRY, PROMPT_SHIELD_ENTRY] if case == "added-llm-step" else [CONTENT_SAFETY_ENTRY]
+    expected = (
+        [{**CONTENT_SAFETY_ENTRY, "uncovered_llm_steps": 2}, PROMPT_SHIELD_ENTRY] if case == "added-llm-step" else [CONTENT_SAFETY_ENTRY]
+    )
     assert detail["missing_controls"] == expected
     assert after.id == before.id
     with service._engine.connect() as conn:
@@ -624,7 +657,7 @@ async def _refusal_route(tmp_path: Path, refusal: str) -> tuple[Any, Any, UUID, 
         rationale="Requested by the operator",
         affects=("graph",),
         arguments_json=arguments,
-        arguments_redacted_json={},
+        arguments_redacted_json=staged_display(tool_name, arguments),
         base_state_id=base_state_id,
         actor="composer-web:user:alice",
         user_message_id=message.id,
@@ -858,7 +891,7 @@ async def test_per_tool_proposal_accept_maps_only_the_conflicts_it_owns(tmp_path
         rationale="Operator requested change",
         affects=("graph",),
         arguments_json=arguments,
-        arguments_redacted_json={},
+        arguments_redacted_json=staged_display("set_metadata", arguments),
         base_state_id=saved.id,
         actor="composer-web:user:alice",
         composer_model_identifier="test-model",
@@ -924,7 +957,7 @@ async def test_per_tool_proposal_reject_maps_only_the_conflicts_it_owns(tmp_path
         rationale="Operator requested change",
         affects=("graph",),
         arguments_json=arguments,
-        arguments_redacted_json={},
+        arguments_redacted_json=staged_display("set_metadata", arguments),
         base_state_id=None,
         actor="composer-web:user:alice",
         composer_model_identifier="test-model",

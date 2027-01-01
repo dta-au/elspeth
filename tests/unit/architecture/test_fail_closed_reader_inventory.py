@@ -177,6 +177,10 @@ _REVIEWED_CALLBACKS: dict[tuple[str, str], str] = {
         "elspeth.core.checkpoint.serialization._parse_string_envelope",
     ): "InvalidOperation or ValueError parsing a checkpoint value becomes a chained AuditIntegrityError.",
     (
+        "src/elspeth/engine/dependency_resolver.py",
+        "elspeth.engine.dependency_resolver.resolve_dependencies",
+    ): "Engine crash errors pass through. Any other failed dependency run becomes a chained DependencyFailedError.",
+    (
         "src/elspeth/core/landscape/execution/audit_export_snapshots.py",
         "elspeth.core.landscape.execution.audit_export_snapshots._verify_snapshot_graph",
     ): "Record or manifest verification failures reject the export snapshot with a chained AuditIntegrityError.",
@@ -224,6 +228,13 @@ _REVIEWED_CALLBACKS: dict[tuple[str, str], str] = {
         "src/elspeth/engine/orchestrator/resume.py",
         "elspeth.engine.orchestrator.resume.ResumeCoordinator.process_resumed_rows",
     ): "A coordination latch failure is chained to a failed run carrying the partial counters for cleanup.",
+    (
+        "src/elspeth/engine/orchestrator/run_lifecycle.py",
+        "elspeth.engine.orchestrator.run_lifecycle.RunLifecycleCoordinator.run",
+    ): (
+        "Every failure of a run is raised again after its ending is recorded or left to a successor. "
+        "A stopped wait for a lock becomes the interrupted run, chained from its cause."
+    ),
     (
         "src/elspeth/plugins/infrastructure/batching/mixin.py",
         "elspeth.plugins.infrastructure.batching.mixin.BatchTransformMixin._process_and_complete",
@@ -337,6 +348,10 @@ _REVIEWED_CALLBACKS: dict[tuple[str, str], str] = {
         "elspeth.web.doctor._initialize_via_engine",
     ): "Schema initializer or verification errors yield a failed initialization check with sanitized detail.",
     (
+        "src/elspeth/web/execution/_validation_runtime.py",
+        "elspeth.web.execution._validation_runtime.load_runtime_settings",
+    ): "Settings loader value or type failures yield a failed settings check and no runtime settings.",
+    (
         "src/elspeth/web/execution/service.py",
         "elspeth.web.execution.service._lease_holds",
     ): "Reads only what the lease renewal already met in this process; a loss ends the wait for a worker, and the run meets the loss itself.",
@@ -379,15 +394,15 @@ _REVIEWED_REPLACEMENTS: dict[tuple[str, str], str] = {
 _REVIEWED_TEST_VALUE_ERRORS: dict[tuple[str, str], str] = {
     (
         "tests/unit/web/sessions/test_service.py",
-        "tests.unit.web.sessions.test_service.TestAdr019LegacyCounterReadCompatibility.test_completed_requires_landscape_run_id",
+        "tests.unit.web.sessions.test_service.TestStoredRunCounters.test_completed_requires_landscape_run_id",
     ): "An existing run cannot complete without its Landscape id.",
     (
         "tests/unit/web/sessions/test_service.py",
-        "tests.unit.web.sessions.test_service.TestAdr019LegacyCounterReadCompatibility.test_operator_completion_status_requires_landscape_run_id",
+        "tests.unit.web.sessions.test_service.TestStoredRunCounters.test_operator_completion_status_requires_landscape_run_id",
     ): "The completion status requires a Landscape id on the existing run.",
     (
         "tests/unit/web/sessions/test_service.py",
-        "tests.unit.web.sessions.test_service.TestAdr019LegacyCounterReadCompatibility.test_failed_requires_error",
+        "tests.unit.web.sessions.test_service.TestStoredRunCounters.test_failed_requires_error",
     ): "The failed status requires an error message on the existing run.",
     (
         "tests/unit/web/sessions/test_service.py",
@@ -842,13 +857,17 @@ class _Readers:
         return cls(set(index) | set(raising), raising, frozenset(name.rsplit(".", 1)[-1] for name in raising))
 
 
-def _callback_parameters(function: _Function) -> set[str]:
-    """A nominal receiver type is known, but a Callable signature does not identify the implementation."""
+def _callback_parameters(function: _Function, known: set[str]) -> set[str]:
+    """A nominal receiver type is known, but a Callable signature does not identify the implementation.
+
+    A class that is called through its own ``__call__`` is a signature too, in
+    particular a callback protocol, so naming one does not end the review.
+    """
     args = function.node.args
     return {
         arg.arg
         for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs)
-        if arg.arg not in function.local_types and arg.arg not in {"self", "cls"}
+        if arg.arg not in {"self", "cls"} and (arg.arg not in function.local_types or f"{function.local_types[arg.arg]}.__call__" in known)
     }
 
 
@@ -875,7 +894,7 @@ def _sites(
                 exits = [(arm, _arm_exit(arm)) for arm in broad]
                 changes_error = any(exit_kind != "reraise" for _, exit_kind in exits)
                 if changes_error or any("ValueError" in _caught(arm.type) for arm in broad):
-                    callbacks = _callback_parameters(function) if production and changes_error else set()
+                    callbacks = _callback_parameters(function, known) if production and changes_error else set()
                     for call in (child for child in _effects(node.body) if isinstance(child, ast.Call)):
                         if isinstance(call.func, ast.Name) and call.func.id in callbacks:
                             sites.append(_Site(str(path), function.name, call.lineno, "parameter_callback", frozenset()))
@@ -1177,6 +1196,9 @@ def test_gate_checks_parameter_callback_handlers_and_scope(tmp_path: Path) -> No
         "def reader(): pass\n"
         "def shadowed(reader, /):\n    try: reader()\n    except: pass\n"
         "def signature(callback: Callable[[], int]):\n    try: callback()\n    except ValueError: pass\n"
+        "class CallbackProtocol:\n    def __call__(self): ...\n"
+        "def protocol(callback: CallbackProtocol):\n    try: callback()\n    except Exception: pass\n"
+        "class KnownReader:\n    def read(self): ...\n"
         "def nominal(callback: KnownReader):\n    try: callback()\n    except Exception: pass\n"
         "async def translated(*, reader):\n    try: await reader()\n    except (KeyError, BaseException): raise RuntimeError()\n"
         "def grouped(reader):\n    try: reader()\n    except* Exception: pass\n"
@@ -1193,6 +1215,7 @@ def test_gate_checks_parameter_callback_handlers_and_scope(tmp_path: Path) -> No
     assert {name for _, name, _, _ in findings.unsafe} == {
         "elspeth.probe.shadowed",
         "elspeth.probe.signature",
+        "elspeth.probe.protocol",
         "elspeth.probe.translated",
         "elspeth.probe.grouped",
         "elspeth.probe.partial",

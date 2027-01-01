@@ -43,7 +43,7 @@ from elspeth.web.catalog.schemas import PluginSchemaInfo, PluginSummary
 from elspeth.web.composer import yaml_generator as composer_yaml_generator
 from elspeth.web.composer._compose_loop_carriers import _AdmittedLLMCompletion
 from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
-from elspeth.web.composer.protocol import ComposerConvergenceError, ComposerPluginCrashError
+from elspeth.web.composer.protocol import ComposerConvergenceError, ComposerPluginCrashError, ToolCallCapEvidence
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.redaction import (
     REDACTED_UNKNOWN_RESPONSE_FIELD,
@@ -76,6 +76,7 @@ from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry, observed_value
 from tests.fixtures.factories import make_context
 from tests.fixtures.identities import grant_test_pipeline_user
+from tests.helpers.secret_audit import recorded_scoped_secret_accesses
 from tests.helpers.session_fences import acquire_compose_context, seed_session_operation_fence
 from tests.helpers.tool_calls import admit_stand_in, execute_tool
 from tests.integration.web.conftest import _make_session
@@ -943,7 +944,7 @@ async def test_cl_pp_12_tool_call_cap_exceeded_writes_no_rows_and_counts(
         await _run_one_turn_for_characterization(service, llm=llm, session_id=session_id)
 
     assert exc_info.value.reason == "tool_call_cap_exceeded"
-    assert exc_info.value.evidence == {"observed": 17, "cap": 16}
+    assert exc_info.value.evidence == ToolCallCapEvidence(observed=17, cap=16)
     assert execute_calls == 0
     assert observed_value(telemetry.tool_call_cap_exceeded_total) == 1
     assert _chat_rows(sessions_service, session_id=session_id) == []
@@ -1199,7 +1200,11 @@ def test_known_secret_env_marker_cannot_bypass_unavailable_web_secret_contract(
         user_store=_NoUserSecretStore(),  # type: ignore[arg-type]
         server_store=ServerSecretStore(allowlist=(secret_name,)),
     )
-    resolver = ScopedSecretResolver(web_secret_service, auth_provider_type=settings.auth_provider)
+    resolver = ScopedSecretResolver(
+        web_secret_service,
+        auth_provider_type=settings.auth_provider,
+        secret_recorder_factory=recorded_scoped_secret_accesses,
+    )
     catalog = _trained_operator_catalog()
 
     result = execute_tool(
@@ -1222,12 +1227,16 @@ def test_known_secret_env_marker_cannot_bypass_unavailable_web_secret_contract(
     }
 
     with pytest.raises(SecretResolutionError) as exc_info:
-        resolve_secret_refs(
-            {"api_key": f"${{{secret_name}}}"},
-            resolver,
-            EVAL_USER_ID,
-            sites=AdmittedSecretSites((AdmittedSecretSite(("api_key",), secret_name, None, "env", "authored"),)),
-        )
+        from tests.helpers.secret_audit import recorded_secret_accesses
+
+        with recorded_secret_accesses() as recorder:
+            resolve_secret_refs(
+                {"api_key": f"${{{secret_name}}}"},
+                resolver,
+                EVAL_USER_ID,
+                sites=AdmittedSecretSites((AdmittedSecretSite(("api_key",), secret_name, None, "env", "authored"),)),
+                recorder=recorder,
+            )
 
     assert exc_info.value.missing == [secret_name]
 

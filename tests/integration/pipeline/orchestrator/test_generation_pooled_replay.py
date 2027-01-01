@@ -76,7 +76,10 @@ def test_concurrent_queries_refused_before_nonlive_preflight(tmp_path: Path, mon
             .scalars()
             .all()
         )
-    assert source[:2] == [CallType.HTTP, CallType.HTTP]
+    pairs = 3 if retry else 2
+    assert Counter(source) == {CallType.HTTP: pairs, CallType.LLM: pairs}
+    for end in range(1, len(source) + 1):
+        assert source[:end].count(CallType.HTTP) >= source[:end].count(CallType.LLM)
     assert len(source) == (6 if retry else 4)
     calls.clear()
     for mode in (RunMode.VERIFY, RunMode.REPLAY):

@@ -33,9 +33,11 @@ _SENDERS = {
 _REVIEWED = {
     "plugins/infrastructure/clients/llm.py:AuditedLLMClient.chat_completion": (
         "_header_audited_request",
-        "_provider_header_check",
+        "_provider_headers_admissible",
+        "_provider_headers_admissible",
         "chat.completions.create",
     ),
+    "plugins/infrastructure/clients/llm.py:AuditedLLMClient._provider_headers_admissible": ("_provider_header_check",),
     "plugins/infrastructure/clients/llm.py:AuditedLLMClient._header_audited_request": ("_header_options_admissible",),
     "plugins/infrastructure/clients/llm.py:AuditedLLMClient._header_options_admissible": ("require_provider_headers",),
     "plugins/transforms/llm/providers/azure.py:AzureLLMProvider.__init__": ("require_http_header_value",),
@@ -92,6 +94,28 @@ def _sites(path: str, tree: ast.Module) -> Counter[Site]:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             owner = f"{owner}.{node.name}" if owner else node.name
             aliases = aliases.copy()
+            if owner == "AuditedLLMClient.chat_completion":
+                # Each invocation checks after waiting and again when the host admits a paid attempt.
+                steps = [ast.unparse(s.body[0] if isinstance(s, ast.Try) else s) for s in node.body]
+                markers = ("_acquire_rate_limit(", "_provider_headers_admissible(", "_before_llm_call(", "chat.completions.create(")
+                assert [step for step in steps if any(marker in step for marker in markers)] == [
+                    "self._acquire_rate_limit(timing=timing)",
+                    "if not self._provider_headers_admissible():\n    raise record_header_refusal() from None",
+                    "llm_call_attempt = self._before_llm_call()",
+                    "if llm_call_attempt is not None and (not self._provider_headers_admissible()):\n    raise record_header_refusal() from None",
+                    "with timing.provider_call():\n    response = self._client.chat.completions.create(**sdk_kwargs)",
+                ]
+            if owner == "AuditedLLMClient._provider_headers_admissible":
+                assert ast.unparse(ast.Module(body=node.body, type_ignores=[])) == ast.unparse(
+                    ast.parse("""
+if self._provider_header_check is not None:
+    try:
+        self._provider_header_check()
+    except InvalidHTTPHeaderValue:
+        return False
+return True
+""")
+                )
         elif isinstance(node, ast.Import):
             for item in node.names:
                 if item.asname:
@@ -131,6 +155,18 @@ def test_sdk_header_senders() -> None:
     for parsed in iter_gate_sources(_ROOT):
         actual.update(_sites(parsed.path.relative_to(_ROOT).as_posix(), parsed.tree))
     _check(actual, _REVIEWED)
+
+
+def test_litellm_completion_senders_are_exactly_the_two_dispatch_boundaries() -> None:
+    actual: Counter[Site] = Counter()
+    for parsed in iter_gate_sources(_ROOT):
+        actual.update(_sites(parsed.path.relative_to(_ROOT).as_posix(), parsed.tree))
+    assert Counter({site: count for site, count in actual.items() if site[1].startswith("litellm.")}) == Counter(
+        {
+            ("plugins/transforms/llm/providers/bedrock.py:_LiteLLMSDKAdapter.create", "litellm.completion"): 1,
+            ("web/composer/provider_gateway.py:_litellm_acompletion", "litellm.acompletion"): 1,
+        }
+    )
 
 
 @pytest.mark.parametrize("sender", sorted(_SENDERS))

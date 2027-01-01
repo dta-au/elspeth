@@ -193,7 +193,7 @@ _DATA_HELPER_PAYLOADS: dict[str, type | _ListPayload | _Literal | None] = {
     "_report_payload": reports.ComposerBugReportPayload,
     "_serialize_full_pipeline_state": common._FullPipelineStatePayload,
     "_serialize_set_pipeline_arguments": _Literal(COMMON, "_serialize_set_pipeline_arguments"),
-    "_inventory_item_payload": secrets._SecretInventoryItemPayload,
+    "_inventory_item_payload": secrets.SecretInventoryItemPayload,
     "get_schema": PluginSchemaInfo,  # context.catalog.get_schema returns the pydantic model instance
     "get_expression_grammar": None,  # a str
     "_blob_inventory_entries": _Literal(TOOLS_DIR / "blobs.py", "_blob_inventory_entries"),
@@ -2551,7 +2551,7 @@ def can_ship(tool: str) -> frozenset[str]:
     """Top-level keys ``tool``'s results can carry, derived from the dispatcher's own registries."""
     keys = set(env.TOOL_RESULT_REQUIRED_KEYS) | {"data"}
     if tool in _dispatch._ALL_MUTATION_TOOL_NAMES:
-        keys |= {"validation_delta", "validation_guidance", "applied_component"}
+        keys |= {"validation_delta", "validation_guidance", "applied_component", "draft_changes"}
     if tool in _tools_calling("_attach_post_call_hints"):
         keys |= {"post_call_hints"}
     if _registry.should_augment_with_plugin_schemas(tool):
@@ -2634,9 +2634,11 @@ def is_taught(shipped: ShippedKey, blocks: list[TeachingBlock] | None = None) ->
         return True
     # The echo and the state read restate the authoring payload the model itself wrote via
     # set_pipeline, so its property names are taught by the argument schema. No other surface
-    # gets this: ``id`` on a blob list is not the node ``id`` the model authored.
+    # gets this: ``id`` on a blob list is not the node ``id`` the model authored. ``data.source``
+    # is the one record of a state read outside a list or map that only the exact set_pipeline
+    # arguments carry; the ``source`` row of the canonical field table names the same keys.
     restates_authoring = shipped.surface == "echo" or (shipped.surface == "tool-data" and shipped.tool == "get_pipeline_state")
-    if restates_authoring and "[]" in shipped.key:
+    if restates_authoring and ("[]" in shipped.key or shipped.key.startswith("data.source.")):
         return leaf_of(shipped.key) in _authoring_vocabulary()
     return False
 
@@ -2725,6 +2727,12 @@ def test_full_state_census_rejects_an_unhandled_mapped_source_child(monkeypatch:
     # enters the live census via the full-state TypedDict's map value.
     monkeypatch.setitem(common._DiagnosticSourceStatePayload.__annotations__, "unhandled_nested_probe", object)
     with pytest.raises(AssertionError, match=r"tool-data get_pipeline_state data\.sources\[\]\.unhandled_nested_probe"):
+        test_every_shipped_envelope_key_is_taught_or_fenced()
+
+
+def test_state_read_census_rejects_an_unhandled_child_of_the_single_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(common._SetPipelineSourcePayload.__annotations__, "unhandled_nested_probe", object)
+    with pytest.raises(AssertionError, match=r"tool-data get_pipeline_state data\.source\.unhandled_nested_probe"):
         test_every_shipped_envelope_key_is_taught_or_fenced()
 
 
@@ -4227,6 +4235,7 @@ def test_prevalidation_rejected_result_states_the_unapplied_envelope_on_every_fi
         "prior_validation",
         "affected_nodes",
         "applied_component",
+        "draft_changes",
         "post_call_hints",
     }, "unapplied admission must restate every change field and preserve standing observations"
     updated = restated["updated_state"]
@@ -4239,9 +4248,12 @@ def test_prevalidation_rejected_result_states_the_unapplied_envelope_on_every_fi
     assert isinstance(affected, ast.Tuple) and not affected.elts, "nothing was applied, so no component was touched"
     echo = restated["applied_component"]
     assert isinstance(echo, ast.Constant) and echo.value is None, "nothing was applied, so no applied component may be echoed"
+    assert ast.unparse(restated["draft_changes"]) == "() if disposition == 'no_change' else None", (
+        "a successful no-op reports an empty change list and a refusal carries no change list"
+    )
 
 
-@pytest.mark.parametrize("field", ("updated_state", "prior_validation", "affected_nodes", "applied_component"))
+@pytest.mark.parametrize("field", ("updated_state", "prior_validation", "affected_nodes", "applied_component", "draft_changes"))
 def test_unapplied_admission_gate_rejects_a_missing_change_field(monkeypatch: pytest.MonkeyPatch, field: str) -> None:
     test_prevalidation_rejected_result_states_the_unapplied_envelope_on_every_field()
     original = _parse

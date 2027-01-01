@@ -69,6 +69,19 @@ def test_to_dict_roundtrip_through_canonical_json_is_deterministic() -> None:
     canonical_json(d1)
 
 
+def test_to_dict_records_every_public_field_in_field_order() -> None:
+    private = {"private_authoring", "sent_field_count", "private_failure", "admission"}
+    names = [field.name for field in dataclasses.fields(ComposerToolInvocation)]
+    call = _make_invocation(
+        authority_arguments_canonical="{}",
+        authority_arguments_hash=stable_hash({}),
+        staged_proposal_id="00000000-0000-0000-0000-000000000007",
+    )
+
+    assert private < set(names)
+    assert list(call.to_dict()) == [name for name in names if name not in private]
+
+
 def test_cache_hit_defaults_false() -> None:
     inv = _make_invocation()
     assert inv.cache_hit is False
@@ -103,6 +116,18 @@ def test_internal_authoring_receipt_must_name_its_invocation(call_id: str, tool_
 def test_internal_authoring_receipt_requires_owned_nominal_type() -> None:
     with pytest.raises(TypeError, match="owned receipt"):
         _make_invocation(private_authoring=object())
+
+
+def test_sent_field_count_is_private_to_a_refused_call() -> None:
+    refused = {"status": ComposerToolStatus.ARG_ERROR, "error_category": ToolArgumentErrorCategory.SCHEMA_BOUND}
+    counted = _make_invocation(**refused, sent_field_count=2)
+    assert counted.to_dict() == _make_invocation(**refused).to_dict()
+    assert "sent_field_count" not in counted.to_dict() and "sent_field_count" not in repr(counted)
+    for value in (True, -1, "2"):
+        with pytest.raises(TypeError, match="must be a count"):
+            _make_invocation(**refused, sent_field_count=value)
+    with pytest.raises(ValueError, match="must not carry a sent_field_count"):
+        _make_invocation(sent_field_count=2)
 
 
 def test_cache_hit_set_true_serializes_correctly() -> None:

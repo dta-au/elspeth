@@ -4,6 +4,8 @@ from collections.abc import Awaitable
 from typing import Annotated
 from uuid import uuid4
 
+from fastapi import Response
+
 from elspeth.contracts import errors as contract_errors
 from elspeth.contracts.composer_admission import AdmittedOperation
 from elspeth.contracts.composer_effect_receipts import ProposalAcceptance
@@ -15,6 +17,7 @@ from elspeth.web.compartments import compartment_ingress_record
 from elspeth.web.composer.graph_recovery import qualify_editable_checkpoint
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.composer.protocol import ComposerRuntimePreflightError, ToolArgumentError
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.required_controls import RequiredControlRefusal, required_control_refusal
 from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.tools import is_approval_required_blob_store_only_mutation_tool, is_blob_store_only_mutation_tool
@@ -40,6 +43,8 @@ from elspeth.web.sessions.pipeline_rejection_custody import (
     reject_pipeline_with_required_custody,
 )
 from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale
+from elspeth.web.sessions.proposal_decoder import checked_proposal_display
+from elspeth.web.sessions.proposal_projection import project_composition_proposal
 from elspeth.web.sessions.protocol import (
     InterpretationResolveError,
     ProposalAcceptanceRefusal,
@@ -294,6 +299,12 @@ async def _await_accept_state_data[T](
         raise _accept_runtime_preflight_failure(proposal) from preflight_error
 
 
+def _report_omissions(response: Response, session_id: UUID, row_ids: list[str]) -> None:
+    if row_ids:
+        response.headers["X-Elspeth-Proposals-Unavailable"] = str(len(row_ids))
+        slog.error("session_proposal_rows_unavailable", session_id=str(session_id), row_ids=row_ids)
+
+
 @router.get(
     "/{session_id}/proposals",
     response_model=list[CompositionProposalResponse],
@@ -301,12 +312,14 @@ async def _await_accept_state_data[T](
 async def list_composition_proposals(
     session_id: UUID,
     request: Request,
+    response: Response,
     user: Annotated[UserIdentity, Depends(require_pipeline_user)],
     status: ProposalLifecycleStatus | None = Query(None),  # noqa: B008
 ) -> list[CompositionProposalResponse]:
     session = await _verify_session_ownership(session_id, user, request)
     service: SessionServiceProtocol = request.app.state.session_service
-    proposals = await service.list_composition_proposals(session.id, status=status)
+    proposals = await service.list_composition_proposals(session.id, status=status, for_display=True)
+    _report_omissions(response, session.id, proposals.omitted_ids)
     return [_composition_proposal_response(proposal) for proposal in proposals]
 
 
@@ -317,11 +330,13 @@ async def list_composition_proposals(
 async def list_proposal_events(
     session_id: UUID,
     request: Request,
+    response: Response,
     user: Annotated[UserIdentity, Depends(require_pipeline_user)],
 ) -> list[ProposalEventResponse]:
     session = await _verify_session_ownership(session_id, user, request)
     service: SessionServiceProtocol = request.app.state.session_service
-    events = await service.list_proposal_events(session.id)
+    events = await service.list_proposal_events(session.id, for_display=True)
+    _report_omissions(response, session.id, events.omitted_ids)
     return [_proposal_event_response(event) for event in events]
 
 
@@ -354,6 +369,7 @@ async def accept_composition_proposal(
                 session_id=session.id,
                 proposal_id=proposal_id,
             )
+            checked_proposal_display(proposal_authority.row)
         except KeyError:
             primary = HTTPException(status_code=404, detail="Proposal not found")
             await _close_proposal_lease_before_commit(lease, primary=primary)
@@ -593,7 +609,7 @@ async def accept_composition_proposal(
                     run_sync_in_worker(
                         execute_tool,
                         proposal.tool_name,
-                        arguments,
+                        ReceivedToolArguments(arguments),
                         current_state,
                         policy_catalog,
                         plugin_snapshot=plugin_snapshot,
@@ -1015,7 +1031,7 @@ async def reject_composition_proposal(
                 await _close_proposal_lease_before_commit(lease, primary=legacy_error)
                 raise
             _ = body
-            response = _composition_proposal_response(proposal)
+            response = project_composition_proposal(proposal, rejecting=True)
             cleanup_cancelled = await _close_proposal_lease_after_commit(
                 lease,
                 session_id=session.id,

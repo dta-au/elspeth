@@ -126,7 +126,7 @@ class LLMSource(BaseSource):
     name = "llm"
     determinism = Determinism.NON_DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:fd66cefaefccc2fc"
+    source_file_hash: str | None = "sha256:d4ca9126753ef632"
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     capability_tags: tuple[str, ...] = ("llm", "generation", "single-row")
@@ -436,7 +436,7 @@ class LLMSource(BaseSource):
         # attempt waits on the rate limiter and records its own calls.
         result, timing = RetryManager(ctx.retry_config).execute_with_retry(
             execute_attempt,
-            is_retryable=is_transient_error,
+            is_retryable=lambda e: is_transient_error(e) or (isinstance(e, LLMClientError) and e.refusal == "no_credit"),
             shutdown_event=ctx.shutdown_event,
             # A stop here only ends this advance of the source. The run asks
             # its caller before the stop decides anything about the run.
@@ -788,6 +788,10 @@ class LLMSource(BaseSource):
                 ),
                 ComposerHint(
                     "The response field and its usage/model diagnostic fields are emitted automatically.", requires_tools=frozenset()
+                ),
+                ComposerHint(
+                    "When content safety is required, put it directly after this source and scan the raw response plus every structured text field.",
+                    requires_tools=frozenset(),
                 ),
                 ComposerHint(
                     "Choose quarantine when an invalid generated row must remain inspectable; choose discard only for intentional dropping.",

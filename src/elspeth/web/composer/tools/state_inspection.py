@@ -95,7 +95,7 @@ def _select(data: Any, pointer: str) -> Any:
     if pointer == "":
         return data
     if not pointer.startswith("/") or re.search(r"~(?![01])", pointer):
-        raise ValueError("Invalid field_path JSON pointer.")
+        raise ValueError("field_path must start with '/', for example /options, or be empty for the whole component.")
     value = data
     segments = pointer[1:].split("/")
     # A selected component accepts both its documented response wrapper and
@@ -119,7 +119,8 @@ def _select(data: Any, pointer: str) -> Any:
         else:
             raise ValueError(
                 "field_path does not identify a value. Use /node/<field> for a node or /sources/<name>/<field> for a source; "
-                "a selected node, output, or single source also accepts /<field>."
+                "a selected node, output, or single source also accepts /<field>. "
+                "An option that is not set has no path; read /options instead."
             )
     return value
 

@@ -38,34 +38,11 @@ This guide covers common errors and their solutions when running ELSPETH pipelin
 
 **Solution:**
 
-Option 1 - Set the fingerprint key (recommended for production):
-```bash
-export ELSPETH_FINGERPRINT_KEY="$(openssl rand -hex 32)"
-```
-
-Persist the generated value in your approved secret store. For local
-development, an untracked `.env` in the folder you start from can hold the
-locally generated value:
-```bash
-ELSPETH_FINGERPRINT_KEY=fake_replace_with_generated_value_for_docs_only
-```
-
-Option 2 - Allow raw secrets (development only):
-```bash
-export ELSPETH_ALLOW_RAW_SECRETS=true
-```
-
-**Docker:**
-```bash
-docker run --rm \
-  -v "$(pwd)/config:/app/config:ro" \
-  -v "$(pwd)/input:/app/input:ro" \
-  -v "$(pwd)/output:/app/output" \
-  -v "$(pwd)/data:/app/data" \
-  -e ELSPETH_FINGERPRINT_KEY="${ELSPETH_FINGERPRINT_KEY:?generate and export the fingerprint key}" \
-  ghcr.io/dta-au/elspeth:${IMAGE_TAG:?set IMAGE_TAG to an exact published tag} \
-  run --settings /app/config/pipeline.yaml --execute
-```
+Load the saved [fingerprint key](../reference/environment-variables.md#elspeth_fingerprint_key).
+For a new installation, generate it once with `openssl rand -hex 32` and
+save it before the first run. For local development, keep the value in an
+untracked `.env` in the directory where you start the CLI. For containers,
+follow the [Docker instructions](docker.md#secrets-not-fingerprinted).
 
 ---
 
@@ -98,6 +75,14 @@ docker run --rm \
 ### API Authentication Errors
 
 #### Error: HTTP 401 Unauthorized or 403 Forbidden
+
+For a model step, a 401 at the start of a new run stops it immediately.
+A continued run repeats its start-up checks until the key is accepted or
+you stop the run. During processing, each row waits up to
+`max_capacity_retry_seconds` (one hour by default). If the service still
+refuses the key at that limit, the row goes to `on_error`.
+The run keeps its original key. A 403 does not start this wait.
+See [model service waits and the limits for sources and gateways](../reference/configuration.md#llm-transform-llm).
 
 **Cause:** Invalid or missing API credentials for external services (LLM providers, Azure services, etc.).
 
@@ -202,7 +187,8 @@ uv sync --frozen --extra llm --extra tracing-langfuse
 1. Check the run's rate limit policy and compare `limiter_wait_ms` with
    `latency_ms` in Landscape. A long wait for capacity can exceed a
    provider timeout. To bound each wait in a CLI pipeline, set a cap in
-   the top-level `rate_limit` section.
+   the top-level `rate_limit` section. The default is 200 requests per minute
+   per service with no wait cap. This example sets 60 and a 30-second cap.
    ```yaml
    rate_limit:
      default_requests_per_minute: 60
@@ -368,28 +354,29 @@ uv sync --frozen --extra llm --extra tracing-langfuse
 
 **Error:** Pod keeps restarting due to failed liveness probe.
 
-**Cause:** Health check requires database connection that's not ready at startup.
-
-**Solution:**
-
-For the web server, use separate readiness and liveness probes with appropriate delays:
+The server can take 150 seconds to answer its first health check. Allow that
+long before starting the readiness and liveness probes.
 
 ```yaml
+startupProbe:
+  httpGet:
+    path: /api/health
+    port: 8451
+  periodSeconds: 15
+  failureThreshold: 11
 readinessProbe:
   httpGet:
     path: /api/ready
     port: 8451
-  initialDelaySeconds: 10
   periodSeconds: 5
 livenessProbe:
   httpGet:
     path: /api/health
     port: 8451
-  initialDelaySeconds: 30
   periodSeconds: 30
 ```
 
-The readiness probe prevents traffic before the app is ready. The liveness probe restarts stuck containers but gives more time for initial startup.
+Readiness controls traffic. Liveness restarts a stuck container after startup.
 
 ---
 

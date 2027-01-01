@@ -96,6 +96,12 @@ MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
         "if attempted_response is not None and (not _can_retry(current_job, now)):",
         "if False:",
     ),
+    (
+        terminal.SERVICE,
+        "SessionServiceImpl.complete_composer_async_operation",
+        "if omitted_count and settled.status == 'completed':",
+        "if omitted_count:",
+    ),
     # route recovery handlers
     *(
         mutation

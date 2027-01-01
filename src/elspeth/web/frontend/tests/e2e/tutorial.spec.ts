@@ -18,6 +18,7 @@ const state = {
   outputs: [{ name: "result", plugin: "json", options: { path: "project_brief_summaries.json" }, on_write_failure: "discard" }],
   metadata: { name: null, description: null }, is_valid: true, validation_errors: [],
   validation_warnings: [], validation_suggestions: [], derived_from_state_id: null,
+  declared_order: { sources: ["source"], branches: {} },
   created_at: stamp, composer_meta: null, plugin_policy_findings: [],
 };
 
@@ -164,7 +165,7 @@ async function installRoutes(page: Page, fixture: Fixture): Promise<void> {
       return;
     }
     if (path === `/api/sessions/${sid}/interpretations` && method === "GET") {
-      await fulfill({ events: [] });
+      await fulfill({ events: [], omitted_ids: [] });
       return;
     }
     if (path === `/api/sessions/${sid}/composer/preferences` && method === "GET") {

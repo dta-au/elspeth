@@ -1,0 +1,613 @@
+{
+  "current": {
+    "id": "00000000-0000-0000-0000-000000000005",
+    "session_id": "11111111-1111-4111-8111-111111111111",
+    "version": 5,
+    "sources": {
+      "orders": {
+        "plugin": "csv",
+        "options": {},
+        "on_success": "rows",
+        "on_validation_failure": "discard"
+      },
+      "refunds": {
+        "plugin": "csv",
+        "options": {},
+        "on_success": "rows",
+        "on_validation_failure": "discard"
+      }
+    },
+    "declared_order": {
+      "sources": [
+        "orders",
+        "refunds"
+      ],
+      "branches": {
+        "join": [
+          "10",
+          "2"
+        ],
+        "stack": [
+          "a",
+          "b",
+          "c"
+        ],
+        "same": [
+          "z",
+          "a"
+        ]
+      }
+    },
+    "nodes": [
+      {
+        "plugin": null,
+        "input": "rows",
+        "on_success": "out",
+        "on_error": null,
+        "options": {},
+        "id": "join",
+        "node_type": "coalesce",
+        "branches": {
+          "10": "in_10",
+          "2": "in_2"
+        }
+      },
+      {
+        "plugin": null,
+        "input": "rows",
+        "on_success": "out",
+        "on_error": null,
+        "options": {},
+        "id": "stack",
+        "node_type": "row_union",
+        "branches": {
+          "a": "in_a",
+          "b": "in_b",
+          "c": "in_c"
+        }
+      },
+      {
+        "plugin": "passthrough",
+        "input": "rows",
+        "on_success": "out",
+        "on_error": null,
+        "options": {},
+        "id": "clean",
+        "node_type": "transform",
+        "branches": {
+          "10": "in_10",
+          "2": "in_2"
+        }
+      },
+      {
+        "plugin": null,
+        "input": "rows",
+        "on_success": "out",
+        "on_error": null,
+        "options": {},
+        "id": "same",
+        "node_type": "coalesce",
+        "branches": {
+          "z": "last",
+          "a": "first"
+        }
+      }
+    ],
+    "edges": [],
+    "outputs": [],
+    "metadata": {
+      "name": null,
+      "description": null
+    },
+    "is_valid": false,
+    "validation_errors": null,
+    "validation_warnings": null,
+    "validation_suggestions": null,
+    "derived_from_state_id": null,
+    "created_at": "2026-12-17T00:00:00Z",
+    "composer_meta": null,
+    "plugin_policy_findings": []
+  },
+  "fresh": {
+    "id": "00000000-0000-0000-0000-000000000007",
+    "session_id": "11111111-1111-4111-8111-111111111111",
+    "tool_call_id": "set_pipeline",
+    "tool_name": "set_pipeline",
+    "status": "pending",
+    "summary": "Change the merge",
+    "rationale": "Process refunds first",
+    "affects": [],
+    "arguments_redacted_json": {
+      "sources": {
+        "refunds": {
+          "plugin": "csv",
+          "on_success": "rows",
+          "options": "{\"_option_shape\":\"mapping\",\"entry_count\":0,\"value_shape_counts\":{\"mapping\":0,\"scalar\":0,\"sequence\":0,\"set\":0}}",
+          "on_validation_failure": "discard"
+        },
+        "orders": {
+          "plugin": "csv",
+          "on_success": "rows",
+          "options": "{\"_option_shape\":\"mapping\",\"entry_count\":0,\"value_shape_counts\":{\"mapping\":0,\"scalar\":0,\"sequence\":0,\"set\":0}}",
+          "on_validation_failure": "discard"
+        }
+      },
+      "nodes": [
+        {
+          "id": "join",
+          "options": "{\"_option_shape\":\"mapping\",\"entry_count\":0,\"value_shape_counts\":{\"mapping\":0,\"scalar\":0,\"sequence\":0,\"set\":0}}",
+          "on_error": null,
+          "node_type": "coalesce",
+          "input": "rows",
+          "plugin": null,
+          "on_success": "out",
+          "branches": {
+            "2": "in_2",
+            "10": "in_10"
+          }
+        },
+        {
+          "id": "stack",
+          "options": "{\"_option_shape\":\"mapping\",\"entry_count\":0,\"value_shape_counts\":{\"mapping\":0,\"scalar\":0,\"sequence\":0,\"set\":0}}",
+          "on_error": null,
+          "node_type": "row_union",
+          "input": "rows",
+          "plugin": null,
+          "on_success": "out",
+          "branches": {
+            "a": "in_a",
+            "c": "in_c",
+            "b": "in_b"
+          }
+        },
+        {
+          "id": "clean",
+          "options": "{\"_option_shape\":\"mapping\",\"entry_count\":0,\"value_shape_counts\":{\"mapping\":0,\"scalar\":0,\"sequence\":0,\"set\":0}}",
+          "on_error": null,
+          "node_type": "transform",
+          "input": "rows",
+          "plugin": "passthrough",
+          "on_success": "out",
+          "branches": {
+            "2": "in_2",
+            "10": "in_10"
+          }
+        },
+        {
+          "id": "same",
+          "options": "{\"_option_shape\":\"mapping\",\"entry_count\":0,\"value_shape_counts\":{\"mapping\":0,\"scalar\":0,\"sequence\":0,\"set\":0}}",
+          "on_error": null,
+          "node_type": "coalesce",
+          "input": "rows",
+          "plugin": null,
+          "on_success": "alternate",
+          "branches": {
+            "z": "last",
+            "a": "first"
+          }
+        }
+      ],
+      "edges": [],
+      "outputs": []
+    },
+    "declared_order": {
+      "sources": [
+        "refunds",
+        "orders"
+      ],
+      "branches": {
+        "join": [
+          "2",
+          "10"
+        ],
+        "stack": [
+          "a",
+          "c",
+          "b"
+        ],
+        "same": [
+          "z",
+          "a"
+        ]
+      }
+    },
+    "base_state_id": "00000000-0000-0000-0000-000000000005",
+    "committed_state_id": null,
+    "audit_event_id": null,
+    "pipeline_metadata": null,
+    "created_at": "2026-12-17T00:00:00Z",
+    "updated_at": "2026-12-17T00:00:00Z"
+  },
+  "edit": {
+    "affects": [],
+    "arguments_redacted_json": {
+      "branches": {
+        "10": "in_10",
+        "2": "in_2"
+      },
+      "id": "join",
+      "input": "rows",
+      "node_type": "coalesce",
+      "on_error": null,
+      "on_success": "out",
+      "options": "{\"_option_shape\":\"mapping\",\"entry_count\":0,\"value_shape_counts\":{\"mapping\":0,\"scalar\":0,\"sequence\":0,\"set\":0}}",
+      "plugin": null
+    },
+    "audit_event_id": null,
+    "base_state_id": "00000000-0000-0000-0000-000000000005",
+    "committed_state_id": null,
+    "created_at": "2026-12-17T00:00:00Z",
+    "declared_order": {
+      "branches": {
+        "join": [
+          "2",
+          "10"
+        ]
+      },
+      "sources": []
+    },
+    "id": "00000000-0000-0000-0000-000000000009",
+    "pipeline_metadata": null,
+    "rationale": "Process refunds first",
+    "session_id": "11111111-1111-4111-8111-111111111111",
+    "status": "pending",
+    "summary": "Change the merge",
+    "tool_call_id": "upsert_node",
+    "tool_name": "upsert_node",
+    "updated_at": "2026-12-17T00:00:00Z"
+  },
+  "result": {
+    "message": {
+      "composition_state_id": null,
+      "content": "Review",
+      "created_at": "2026-12-17T00:00:00Z",
+      "id": "00000000-0000-0000-0000-000000000008",
+      "operation_id": null,
+      "parent_assistant_id": null,
+      "raw_content": null,
+      "rejection": null,
+      "role": "assistant",
+      "segments": [
+        {
+          "content": "Review",
+          "kind": "text"
+        }
+      ],
+      "sequence_no": null,
+      "session_id": "11111111-1111-4111-8111-111111111111",
+      "tool_call_id": null,
+      "tool_calls": null
+    },
+    "proposals": [
+      {
+        "affects": [],
+        "arguments_redacted_json": {
+          "edges": [],
+          "nodes": [
+            {
+              "branches": {
+                "10": "in_10",
+                "2": "in_2"
+              },
+              "id": "join",
+              "input": "rows",
+              "node_type": "coalesce",
+              "on_error": null,
+              "on_success": "out",
+              "options": "{\"_option_shape\":\"mapping\",\"entry_count\":0,\"value_shape_counts\":{\"mapping\":0,\"scalar\":0,\"sequence\":0,\"set\":0}}",
+              "plugin": null
+            },
+            {
+              "branches": {
+                "a": "in_a",
+                "b": "in_b",
+                "c": "in_c"
+              },
+              "id": "stack",
+              "input": "rows",
+              "node_type": "row_union",
+              "on_error": null,
+              "on_success": "out",
+              "options": "{\"_option_shape\":\"mapping\",\"entry_count\":0,\"value_shape_counts\":{\"mapping\":0,\"scalar\":0,\"sequence\":0,\"set\":0}}",
+              "plugin": null
+            },
+            {
+              "branches": {
+                "10": "in_10",
+                "2": "in_2"
+              },
+              "id": "clean",
+              "input": "rows",
+              "node_type": "transform",
+              "on_error": null,
+              "on_success": "out",
+              "options": "{\"_option_shape\":\"mapping\",\"entry_count\":0,\"value_shape_counts\":{\"mapping\":0,\"scalar\":0,\"sequence\":0,\"set\":0}}",
+              "plugin": "passthrough"
+            },
+            {
+              "branches": {
+                "a": "first",
+                "z": "last"
+              },
+              "id": "same",
+              "input": "rows",
+              "node_type": "coalesce",
+              "on_error": null,
+              "on_success": "alternate",
+              "options": "{\"_option_shape\":\"mapping\",\"entry_count\":0,\"value_shape_counts\":{\"mapping\":0,\"scalar\":0,\"sequence\":0,\"set\":0}}",
+              "plugin": null
+            }
+          ],
+          "outputs": [],
+          "sources": {
+            "orders": {
+              "on_success": "rows",
+              "on_validation_failure": "discard",
+              "options": "{\"_option_shape\":\"mapping\",\"entry_count\":0,\"value_shape_counts\":{\"mapping\":0,\"scalar\":0,\"sequence\":0,\"set\":0}}",
+              "plugin": "csv"
+            },
+            "refunds": {
+              "on_success": "rows",
+              "on_validation_failure": "discard",
+              "options": "{\"_option_shape\":\"mapping\",\"entry_count\":0,\"value_shape_counts\":{\"mapping\":0,\"scalar\":0,\"sequence\":0,\"set\":0}}",
+              "plugin": "csv"
+            }
+          }
+        },
+        "audit_event_id": null,
+        "base_state_id": "00000000-0000-0000-0000-000000000005",
+        "committed_state_id": null,
+        "created_at": "2026-12-17T00:00:00Z",
+        "declared_order": {
+          "branches": {
+            "join": [
+              "2",
+              "10"
+            ],
+            "same": [
+              "z",
+              "a"
+            ],
+            "stack": [
+              "a",
+              "c",
+              "b"
+            ]
+          },
+          "sources": [
+            "refunds",
+            "orders"
+          ]
+        },
+        "id": "00000000-0000-0000-0000-000000000007",
+        "pipeline_metadata": null,
+        "rationale": "Process refunds first",
+        "session_id": "11111111-1111-4111-8111-111111111111",
+        "status": "pending",
+        "summary": "Change the merge",
+        "tool_call_id": "set_pipeline",
+        "tool_name": "set_pipeline",
+        "updated_at": "2026-12-17T00:00:00Z"
+      }
+    ],
+    "recovery_notice": null,
+    "state": {
+      "composer_meta": null,
+      "created_at": "2026-12-17T00:00:00Z",
+      "declared_order": {
+        "branches": {
+          "join": [
+            "10",
+            "2"
+          ],
+          "same": [
+            "z",
+            "a"
+          ],
+          "stack": [
+            "a",
+            "b",
+            "c"
+          ]
+        },
+        "sources": [
+          "orders",
+          "refunds"
+        ]
+      },
+      "derived_from_state_id": null,
+      "edges": [],
+      "id": "00000000-0000-0000-0000-000000000005",
+      "is_valid": false,
+      "metadata": {
+        "description": null,
+        "name": null
+      },
+      "nodes": [
+        {
+          "branches": {
+            "10": "in_10",
+            "2": "in_2"
+          },
+          "id": "join",
+          "input": "rows",
+          "node_type": "coalesce",
+          "on_error": null,
+          "on_success": "out",
+          "options": {},
+          "plugin": null
+        },
+        {
+          "branches": {
+            "a": "in_a",
+            "b": "in_b",
+            "c": "in_c"
+          },
+          "id": "stack",
+          "input": "rows",
+          "node_type": "row_union",
+          "on_error": null,
+          "on_success": "out",
+          "options": {},
+          "plugin": null
+        },
+        {
+          "branches": {
+            "10": "in_10",
+            "2": "in_2"
+          },
+          "id": "clean",
+          "input": "rows",
+          "node_type": "transform",
+          "on_error": null,
+          "on_success": "out",
+          "options": {},
+          "plugin": "passthrough"
+        },
+        {
+          "branches": {
+            "a": "first",
+            "z": "last"
+          },
+          "id": "same",
+          "input": "rows",
+          "node_type": "coalesce",
+          "on_error": null,
+          "on_success": "out",
+          "options": {},
+          "plugin": null
+        }
+      ],
+      "outputs": [],
+      "plugin_policy_findings": [],
+      "session_id": "11111111-1111-4111-8111-111111111111",
+      "sources": {
+        "orders": {
+          "on_success": "rows",
+          "on_validation_failure": "discard",
+          "options": {},
+          "plugin": "csv"
+        },
+        "refunds": {
+          "on_success": "rows",
+          "on_validation_failure": "discard",
+          "options": {},
+          "plugin": "csv"
+        }
+      },
+      "validation_errors": null,
+      "validation_suggestions": null,
+      "validation_warnings": null,
+      "version": 5
+    }
+  },
+  "partial_state": {
+    "composer_meta": null,
+    "created_at": "2026-12-17T00:00:00Z",
+    "declared_order": {
+      "branches": {
+        "join": [
+          "2",
+          "10"
+        ],
+        "same": [
+          "z",
+          "a"
+        ],
+        "stack": [
+          "a",
+          "c",
+          "b"
+        ]
+      },
+      "sources": [
+        "refunds",
+        "orders"
+      ]
+    },
+    "derived_from_state_id": null,
+    "edges": [],
+    "id": "00000000-0000-0000-0000-000000000006",
+    "is_valid": false,
+    "metadata": {
+      "description": null,
+      "name": null
+    },
+    "nodes": [
+      {
+        "branches": {
+          "10": "in_10",
+          "2": "in_2"
+        },
+        "id": "join",
+        "input": "rows",
+        "node_type": "coalesce",
+        "on_error": null,
+        "on_success": "out",
+        "options": {},
+        "plugin": null
+      },
+      {
+        "branches": {
+          "a": "in_a",
+          "b": "in_b",
+          "c": "in_c"
+        },
+        "id": "stack",
+        "input": "rows",
+        "node_type": "row_union",
+        "on_error": null,
+        "on_success": "out",
+        "options": {},
+        "plugin": null
+      },
+      {
+        "branches": {
+          "10": "in_10",
+          "2": "in_2"
+        },
+        "id": "clean",
+        "input": "rows",
+        "node_type": "transform",
+        "on_error": null,
+        "on_success": "out",
+        "options": {},
+        "plugin": "passthrough"
+      },
+      {
+        "branches": {
+          "a": "first",
+          "z": "last"
+        },
+        "id": "same",
+        "input": "rows",
+        "node_type": "coalesce",
+        "on_error": null,
+        "on_success": "alternate",
+        "options": {},
+        "plugin": null
+      }
+    ],
+    "outputs": [],
+    "plugin_policy_findings": [],
+    "session_id": "11111111-1111-4111-8111-111111111111",
+    "sources": {
+      "orders": {
+        "on_success": "rows",
+        "on_validation_failure": "discard",
+        "options": {},
+        "plugin": "csv"
+      },
+      "refunds": {
+        "on_success": "rows",
+        "on_validation_failure": "discard",
+        "options": {},
+        "plugin": "csv"
+      }
+    },
+    "validation_errors": null,
+    "validation_suggestions": null,
+    "validation_warnings": null,
+    "version": 6
+  }
+}

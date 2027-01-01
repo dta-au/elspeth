@@ -12,13 +12,17 @@ from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Final
+from uuid import UUID
 
 import pytest
 
+from elspeth.contracts.composer_effect_receipts import ProposalAcceptance
+from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.plugins.infrastructure.manager import PluginManager
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.service import CatalogServiceImpl
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.source_demand import build_source_data_contract_draft, source_data_contract_artifact_hash
 from elspeth.web.composer.state import (
     CompositionState,
@@ -44,13 +48,51 @@ from elspeth.web.interpretation_state import (
     project_planner_context_interpretation_requirement,
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.helpers.call_arguments import stand_in_reviewed
 from tests.helpers.session_fences import fenced_operation_context
 from tests.helpers.tool_calls import execute_tool as _execute_tool
 from tests.unit.web.composer import test_set_source_from_blobs as plural_blob_tests
-from tests.unit.web.composer.test_authoring_reconciliation import _resolved_source_contract_state
+from tests.unit.web.composer.test_authoring_reconciliation import _resolved_source_contract_state, _reviewed_remote_source
 from tests.unit.web.composer.test_set_source_from_blobs import _create_ready_blob
 
 harness = plural_blob_tests.harness
+
+
+@pytest.mark.parametrize("kind", tuple(InterpretationKind))
+def test_source_review_owner_matrix_and_repair_advice(kind: InterpretationKind) -> None:
+    user_term = "prompt_injection_shield_recommendation" if kind is InterpretationKind.PIPELINE_DECISION else "review_term"
+    options = {INTERPRETATION_REQUIREMENTS_KEY: [{"kind": kind.value, "user_term": user_term, "draft": "Review this."}]}
+
+    error = _resolver_owned_interpretation_requirement_error(options, tool_name="set_source", component_id="source", source=True)
+
+    if kind in (InterpretationKind.INVENTED_SOURCE, InterpretationKind.SOURCE_DATA_CONTRACT, InterpretationKind.PIPELINE_DECISION):
+        assert error is None
+        return
+    assert error is not None
+    assert f"{kind.value} is owned by a node" in error
+    assert "Source review rows may only be invented_source or source_data_contract" in error
+    if kind in (InterpretationKind.LLM_PROMPT_TEMPLATE, InterpretationKind.LLM_MODEL_CHOICE):
+        assert "Remove this row. The server adds it when applicable." in error
+        assert "Move this row" not in error
+    else:
+        assert "Move this row to its owning node" in error
+    assert _resolver_owned_interpretation_requirement_error(options, tool_name="upsert_node", component_id="step") is None
+
+
+@pytest.mark.parametrize("kind", tuple(InterpretationKind))
+def test_canonical_source_review_owner_matrix(kind: InterpretationKind) -> None:
+    options = {INTERPRETATION_REQUIREMENTS_KEY: [_canonical_pending_requirement(kind=kind.value)]}
+
+    error = common_tools._canonical_interpretation_requirement_error(options, tool_name="import_pipeline", source=True)
+
+    if kind in (InterpretationKind.INVENTED_SOURCE, InterpretationKind.SOURCE_DATA_CONTRACT, InterpretationKind.PIPELINE_DECISION):
+        assert error is None
+    else:
+        assert error is not None and f"{kind.value} is owned by a node" in error
+        if kind in (InterpretationKind.LLM_PROMPT_TEMPLATE, InterpretationKind.LLM_MODEL_CHOICE):
+            assert "Remove this row. The server adds it when applicable." in error
+        else:
+            assert "Move this row to its owning node" in error
 
 
 @pytest.mark.parametrize(
@@ -59,6 +101,10 @@ harness = plural_blob_tests.harness
 @pytest.mark.parametrize("status", ["pending", "resolved"])
 def test_review_projection_separates_historical_draft_without_exposing_authority(kind: str, status: str) -> None:
     row = _canonical_pending_requirement(kind=kind) | {"status": status, "display_title": "Review title"}
+    if status == "resolved":
+        row.update(accepted_value="Reviewed meaning", event_id="event-1")
+        if kind == "source_data_contract":
+            row["settled_by_opt_out"] = False
     before = deepcopy(row)
     projected = project_planner_context_interpretation_requirement(row)
     assert projected == {
@@ -103,19 +149,14 @@ def test_source_writers_admit_only_exact_current_or_full_review_echoes(
     catalog = _catalog()
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
     policy = PolicyCatalogView.for_trained_operator(catalog, snapshot)
-    state = _resolved_source_contract_state(required_fields=["colour"])
+    state = _reviewed_remote_source()
     record = _sync_get_blob(engine, blob_id, session_id)
     assert record is not None and record["status"] == "ready"
     assert Path(record["storage_path"]).is_file()
-    source = state.sources["source"]
     state = replace(
         state,
-        sources={"source": replace(source, options={**source.options, "path": record["storage_path"]})},
         outputs=tuple(replace(output, options={**output.options, "path": f"outputs/{session_id}/out.jsonl"}) for output in state.outputs),
     )
-    # This borrowed contract fixture originally had an unscoped display path.
-    # Use the actual ready artifact and prove both real session path guards.
-    assert common_tools._validate_source_path(state.sources["source"].options, str(tmp_path), session_id=session_id) is None
     assert all(
         common_tools._validate_sink_path(dict(output.options), str(tmp_path), session_id=session_id) is None for output in state.outputs
     )
@@ -154,6 +195,7 @@ def test_source_writers_admit_only_exact_current_or_full_review_echoes(
                 "event_id": "source-contract-event",
                 "accepted_value": card,
                 "accepted_artifact_hash": source_data_contract_artifact_hash(fields),
+                "settled_by_opt_out": False,
             }
             source_options = deep_thaw(source.options)
             source_options[INTERPRETATION_REQUIREMENTS_KEY] = [requirement]
@@ -164,6 +206,7 @@ def test_source_writers_admit_only_exact_current_or_full_review_echoes(
             state = replace(state, sources={"orders": state.sources["source"]})
         source_name = next(iter(state.sources))
         source = state.sources[source_name]
+        assert common_tools._validate_source_path(source.options, str(tmp_path), session_id=session_id) is None
         rows = deep_thaw(source.options[INTERPRETATION_REQUIREMENTS_KEY])
         supplied = rows if echo == "full" else [project_planner_context_interpretation_requirement(row) for row in rows]
         assert supplied[0]["status"] == "resolved"
@@ -188,9 +231,7 @@ def test_source_writers_admit_only_exact_current_or_full_review_echoes(
             args = {"plugin": source.plugin, "on_success": source.on_success, "on_validation_failure": "discard", "options": options}
             tool = writer
         else:
-            # The convenience exporter cannot reconstruct named blob paths.
-            # Keep its exact node/output payload and exercise the public source
-            # shape with the actual saved path/options, as the writer accepts.
+            # Supply each public source shape alongside the exported nodes and outputs.
             args, error = _serialize_set_pipeline_arguments(replace(state, sources={}))
             assert error is None and args is not None
             del args["sources"]
@@ -236,6 +277,103 @@ def test_source_writers_admit_only_exact_current_or_full_review_echoes(
         assert _SENSITIVE_SENTINEL not in repr(result.to_dict())
 
 
+@pytest.mark.parametrize(
+    "writer",
+    (
+        "set_source",
+        "patch_source_options",
+        "set_source_from_blob",
+        "set_source_from_blobs",
+        "set_pipeline_source",
+        "set_pipeline_sources",
+        "set_pipeline_blob_id",
+        "set_pipeline_inline_blob",
+    ),
+)
+def test_every_source_writer_refuses_an_equal_stamp_from_an_explicit_contract(writer: str, harness, tmp_path: Path) -> None:
+    engine, _, session_id = harness
+    blob_id = _create_ready_blob(harness, content=b"colour\nred\n", filename="colours.csv", mime_type="text/csv")
+    record = _sync_get_blob(engine, blob_id, session_id)
+    assert record is not None
+    state = _resolved_source_contract_state(required_fields=["colour"])
+    source = state.sources["source"]
+    source = replace(
+        source,
+        options={
+            "path": record["storage_path"],
+            "schema": {"mode": "flexible", "fields": ["colour: str"], "guaranteed_fields": ["colour"]},
+        },
+    )
+    state = replace(
+        state,
+        sources={"orders" if writer == "set_pipeline_sources" else "source": source},
+        outputs=tuple(replace(output, options={**output.options, "path": f"outputs/{session_id}/out.jsonl"}) for output in state.outputs),
+    )
+    catalog = _catalog()
+    snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
+    policy = PolicyCatalogView.for_trained_operator(catalog, snapshot)
+    with fenced_operation_context(engine, session_id) as operation:
+        context = {
+            "plugin_snapshot": snapshot,
+            "data_dir": str(tmp_path),
+            "session_engine": engine,
+            "session_id": session_id,
+            "session_operation_context": operation,
+            "session_operation_authority": SQLiteLocalSessionOperationAuthority(engine),
+            "effect_origin": ProposalAcceptance(UUID("00000000-0000-0000-0000-000000000002")),
+            "user_message_id": "00000000-0000-0000-0000-000000000001",
+            "user_message_content": "Use exactly this file:\ncolour\nred\n",
+        }
+        observed = {"mode": "observed", "guaranteed_fields": ["colour"]}
+        if writer == "set_source":
+            arguments = {
+                "plugin": "csv",
+                "on_success": "in",
+                "on_validation_failure": "discard",
+                "options": {"path": record["storage_path"], "schema": observed},
+            }
+            tool = writer
+        elif writer == "patch_source_options":
+            arguments = {"patch": {"schema": {**observed, "fields": None}}}
+            tool = writer
+        elif writer in ("set_source_from_blob", "set_source_from_blobs"):
+            arguments = {"on_success": "in", "on_validation_failure": "discard", "options": {"schema": observed}}
+            arguments["blob_id" if writer == "set_source_from_blob" else "blob_ids"] = (
+                blob_id if writer == "set_source_from_blob" else [blob_id]
+            )
+            tool = writer
+        else:
+            arguments, error = _serialize_set_pipeline_arguments(replace(state, sources={}))
+            assert error is None and arguments is not None
+            arguments.pop("sources", None)
+            source_arguments = {
+                "plugin": "csv",
+                "on_success": "in",
+                "on_validation_failure": "discard",
+                "options": {"schema": observed},
+            }
+            if writer == "set_pipeline_blob_id":
+                source_arguments["blob_id"] = blob_id
+            elif writer == "set_pipeline_inline_blob":
+                source_arguments["inline_blob"] = {
+                    "filename": "colours.csv",
+                    "mime_type": "text/csv",
+                    "content": "colour\nred\n",
+                }
+            else:
+                source_arguments["options"]["path"] = record["storage_path"]
+            if writer == "set_pipeline_sources":
+                arguments["sources"] = {"orders": source_arguments}
+            else:
+                arguments["source"] = source_arguments
+            tool = "set_pipeline"
+        result = _execute_tool(tool, arguments, state, policy, **context)
+
+    assert result.success is False
+    assert result.updated_state is state
+    assert result.validation.errors[0].error_code == "source_data_contract_required"
+
+
 _SENSITIVE_SENTINEL: Final[str] = "sensitive-requirement-value"
 _PLUGIN_NAMES: Final[tuple[str | None, ...]] = (
     "llm",
@@ -251,6 +389,7 @@ _RESOLVER_OWNED_FIELDS: Final[tuple[str, ...]] = (
     "accepted_value",
     "accepted_artifact_hash",
     "resolved_prompt_template_hash",
+    "settled_by_opt_out",
 )
 _IDENTITY_COLLISION_ERROR: Final[str] = "duplicate or colliding interpretation requirement identities"
 
@@ -326,37 +465,20 @@ def _canonical_pending_requirement(
     }
 
 
-def test_authoring_serializer_fails_loudly_on_owned_requirement_contract_violation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The owned serializer's impossible item shape must not be passed through."""
-
-    def _malformed_owned_serialization(_options: Any) -> dict[str, Any]:
-        return {INTERPRETATION_REQUIREMENTS_KEY: [None]}
-
-    monkeypatch.setattr(
-        common_tools,
-        "serialize_authoring_review_options",
-        _malformed_owned_serialization,
-    )
-
-    with pytest.raises(TypeError):
-        common_tools._serialize_authoring_options({})
-
-
-@pytest.mark.parametrize("malformed", [None, 7, {"unexpected": "row"}, "not an array"])
-def test_authoring_serializer_refuses_non_array_owned_requirements(
-    monkeypatch: pytest.MonkeyPatch,
-    malformed: object,
-) -> None:
-    monkeypatch.setattr(
-        common_tools,
-        "serialize_authoring_review_options",
-        lambda _options: {INTERPRETATION_REQUIREMENTS_KEY: malformed},
-    )
-
-    with pytest.raises(TypeError, match="Authoring interpretation requirements must be an array"):
-        common_tools._serialize_authoring_options({})
+@pytest.mark.parametrize(
+    ("malformed", "refusal"),
+    [
+        (None, "interpretation_requirements must be a list"),
+        (7, "interpretation_requirements must be a list"),
+        ({"unexpected": "row"}, "interpretation_requirements must be a list"),
+        ("not an array", "interpretation_requirements must be a list"),
+        ([None], "interpretation requirement entries must be mappings"),
+    ],
+)
+def test_authoring_serializer_refuses_malformed_stored_requirements(malformed: object, refusal: str) -> None:
+    """A stored value that is not a list of rows is refused, never passed on to the author."""
+    with pytest.raises(TypeError, match=refusal):
+        common_tools._serialize_authoring_options({INTERPRETATION_REQUIREMENTS_KEY: malformed})
 
 
 _MALFORMED_PRESENT_VALUES: Final[tuple[Any, ...]] = (
@@ -571,6 +693,16 @@ def test_canonical_invariant_requires_kind_appropriate_resolved_evidence(
         "resolved_prompt_template_hash": None,
     }
 
+    if kind == "source_data_contract":
+        assert (
+            invariant(
+                {INTERPRETATION_REQUIREMENTS_KEY: [resolved | {required_hash_field: "kind-appropriate-hash"}]},
+                tool_name="test_tool",
+            )
+            is not None
+        )
+        resolved["settled_by_opt_out"] = False
+
     missing_error = invariant(
         {INTERPRETATION_REQUIREMENTS_KEY: [resolved]},
         tool_name="test_tool",
@@ -629,11 +761,10 @@ def _execute(
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
     return _execute_tool(
         tool_name,
-        arguments,
+        stand_in_reviewed(arguments) if interpretation_requirements_are_internal else arguments,
         state,
         PolicyCatalogView.for_trained_operator(catalog, snapshot),
         plugin_snapshot=snapshot,
-        _interpretation_requirements_are_internal=interpretation_requirements_are_internal,
     )
 
 
@@ -646,6 +777,48 @@ def _empty_state() -> CompositionState:
         metadata=PipelineMetadata(),
         version=1,
     )
+
+
+def test_current_version_source_review_export_import_is_admitted() -> None:
+    catalog = _catalog()
+    base = _splice_state()
+    source = base.sources["source"]
+    state = replace(
+        base,
+        sources={
+            "source": replace(
+                source,
+                options={
+                    **source.options,
+                    INTERPRETATION_REQUIREMENTS_KEY: [_canonical_pending_requirement(kind="source_data_contract")],
+                },
+            )
+        },
+        outputs=(
+            OutputSpec(
+                name="out",
+                plugin="json",
+                options={"path": "/tmp/out.jsonl", "schema": {"mode": "observed"}},
+                on_write_failure="discard",
+            ),
+        ),
+    )
+    serialized, error = _serialize_set_pipeline_arguments(state)
+    assert error is None and serialized is not None
+    exported = dict(deep_thaw(serialized))
+    exported["source"]["options"][INTERPRETATION_REQUIREMENTS_KEY] = deep_thaw(
+        state.sources["source"].options[INTERPRETATION_REQUIREMENTS_KEY]
+    )
+
+    imported = _execute(
+        "set_pipeline",
+        exported,
+        _empty_state(),
+        catalog=catalog,
+        interpretation_requirements_are_internal=True,
+    )
+
+    assert imported.success, imported.validation.errors
 
 
 def _state_with_source() -> CompositionState:
@@ -1424,7 +1597,7 @@ def test_composition_gate_registry_covers_every_public_state_mutation() -> None:
     covered = frozenset(
         decl.name
         for decl in _REGISTERED_TOOLS
-        if EffectDomain.GRAPH in resolve_tool_effects(decl.name, arguments_by_name[decl.name]).domains
+        if EffectDomain.GRAPH in resolve_tool_effects(decl.name, ReceivedToolArguments(arguments_by_name[decl.name])).domains
     )
 
     assert covered == (
@@ -1656,16 +1829,19 @@ def test_internal_revalidation_skips_raw_admission_but_never_canonical_invariant
     assert _SENSITIVE_SENTINEL not in result.validation.errors[0].message
 
 
-def test_internal_revalidation_normalizes_trusted_legacy_pending_row_once() -> None:
+@pytest.mark.parametrize("complete", [False, True])
+def test_internal_revalidation_requires_complete_pending_row(complete: bool) -> None:
     catalog = _catalog()
     state = _empty_state()
-    legacy_pending = {
-        "id": "trusted-legacy-id",
+    pending: dict[str, str | None] = {
+        "id": "review-id",
         "kind": "pipeline_decision",
         "user_term": "drop_raw_html_fields",
         "status": "pending",
         "draft": "Drop the scraped raw HTML and fingerprint fields before saving the output.",
     }
+    if complete:
+        pending.update(event_id=None, accepted_value=None, accepted_artifact_hash=None, resolved_prompt_template_hash=None)
 
     result = _execute(
         "set_pipeline",
@@ -1686,7 +1862,7 @@ def test_internal_revalidation_normalizes_trusted_legacy_pending_row_once() -> N
                     "on_error": "discard",
                     "options": {
                         "schema": {"mode": "observed"},
-                        INTERPRETATION_REQUIREMENTS_KEY: [legacy_pending],
+                        INTERPRETATION_REQUIREMENTS_KEY: [pending],
                     },
                 }
             ],
@@ -1698,21 +1874,13 @@ def test_internal_revalidation_normalizes_trusted_legacy_pending_row_once() -> N
         interpretation_requirements_are_internal=True,
     )
 
+    if not complete:
+        assert result.success is False
+        assert result.updated_state is state
+        assert "interpretation_requirements_invalid" in result.validation.errors[0].message
+        return
     assert result.success is True, result.to_dict()
-    requirement = result.updated_state.nodes[0].options[INTERPRETATION_REQUIREMENTS_KEY][0]
-    assert set(requirement) == {
-        "id",
-        "kind",
-        "user_term",
-        "draft",
-        "status",
-        "event_id",
-        "accepted_value",
-        "accepted_artifact_hash",
-        "resolved_prompt_template_hash",
-    }
-    assert requirement["id"] == "trusted-legacy-id"
-    assert requirement["event_id"] is None
+    assert result.updated_state.nodes[0].options[INTERPRETATION_REQUIREMENTS_KEY][0] == pending
 
 
 def test_canonical_id_projection_normalizes_user_term_once() -> None:

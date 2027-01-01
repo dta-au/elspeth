@@ -168,9 +168,10 @@ def test_provider_anchor_prices_growth_without_average_ratio_credit():
     assert result.estimated_tokens_before == 800
 
 
-def test_anchor_arrival_and_loss_never_release_sticky_history():
+@pytest.mark.parametrize(("kind", "expected"), [(SheddableKind.ASSISTANT_PROSE, ("history:0",)), (SheddableKind.USER_REQUEST, ())])
+def test_anchor_arrival_and_loss_never_release_sticky_history(kind, expected):
     assert "anchor_tokens" in inspect.signature(decide_context_budget).parameters
-    segments = [SheddableSegment(SheddableKind.USER_REQUEST, "history:0", 300)]
+    segments = [SheddableSegment(kind, "history:0", 300)]
     previous = frozenset({"history:0"})
     for anchor_tokens, shared in [(None, 0), (100, 600), (None, 0)]:
         result = decide_context_budget(
@@ -181,7 +182,7 @@ def test_anchor_arrival_and_loss_never_release_sticky_history():
             anchor_tokens=anchor_tokens,
             anchor_shared_bytes=shared,
         )
-        assert result.shed_keys == ("history:0",)
+        assert result.shed_keys == expected
         previous = frozenset(result.shed_keys)
 
 
@@ -276,11 +277,12 @@ def test_three_turn_ratio_step_keeps_the_same_yardstick():
     assert len(third.shed_keys) == 20
 
 
-def test_unreachable_low_mark_preserves_recent_history():
-    segments = [SheddableSegment(SheddableKind.USER_REQUEST, f"history:{i}", 1400) for i in range(40)]
+@pytest.mark.parametrize(("kind", "count"), [(SheddableKind.ASSISTANT_PROSE, 3), (SheddableKind.USER_REQUEST, 0)])
+def test_unreachable_low_mark_preserves_recent_history(kind, count):
+    segments = [SheddableSegment(kind, f"history:{i}", 1400) for i in range(40)]
     result = decide(330506, segments, budget=policy(384000))
-    assert result.shed_keys == tuple(f"history:{i}" for i in range(3))
-    assert result.estimated_tokens_after <= 326400
+    assert result.shed_keys == tuple(f"history:{i}" for i in range(count))
+    assert result.estimated_tokens_after == 330506 - count * 1400
 
 
 @pytest.mark.parametrize(
@@ -415,7 +417,8 @@ def test_reply_does_not_reshed_history_released_by_the_loop(with_history):
 
 
 @pytest.mark.parametrize("with_history", [True, False])
-def test_reply_holds_history_even_when_its_smaller_request_fits_low_mark(with_history):
+@pytest.mark.parametrize("index", [0, 1], ids=["user", "prose"])
+def test_reply_holds_history_even_when_its_smaller_request_fits_low_mark(with_history, index):
     service, _ = _service(10000000)
     snapshot, catalog = service._policy_context.build("test-user")
     state = _empty_state()
@@ -428,7 +431,7 @@ def test_reply_holds_history_even_when_its_smaller_request_fits_low_mark(with_hi
         session_id=None,
         plugin_snapshot=snapshot,
         policy_catalog=catalog,
-        history=ContextBudgetHistory(frozenset({"history:1"})),
+        history=ContextBudgetHistory(frozenset({f"history:{index}"})),
     )
     recorder = BufferingRecorder()
     applied, record, _ = service._shed_to_context_budget(
@@ -439,9 +442,10 @@ def test_reply_holds_history_even_when_its_smaller_request_fits_low_mark(with_hi
         refusal_scope=_ContextBudgetRefusalScope(state, state.version, 0, 0, None, recorder),
         reply_stage=True,
     )
-    assert record.shed_history_indices == (1,)
+    assert record.shed_history_indices == (index,)
     assert any(m.content == "Current request" for m in applied)
-    assert not any(m.content == "Earlier reply" for m in applied)
+    assert any(m.content == "Keep CSV" for m in applied) == (with_history and index != 0)
+    assert any(m.content == "Earlier reply" for m in applied) == (with_history and index != 1)
 
 
 def test_newest_usable_anchor_survives_interleaved_model_and_failure():
@@ -793,7 +797,13 @@ def test_planner_and_hatch_anchor_exclude_request_history(hatch):
     assert record.pricing_mode == "anchored"
 
 
-@pytest.mark.parametrize("content,reason", [("data:image/png;base64,abc", "unsupported"), ("sk-" + "z" * 48, "recognized_credential")])
+@pytest.mark.parametrize(
+    ("content", "reason"),
+    [
+        ("data:image/png;base64,abc", "unsupported"),
+        ("sk-" + "z" * 20 + "T3Bl" + "bkFJ" + "Z" * 20, "recognized_credential"),
+    ],
+)
 def test_unavailable_private_capture_reason_is_recorded(content, reason):
     messages = [UserMessage(content)]
     call = replace(
@@ -808,11 +818,12 @@ def test_unavailable_private_capture_reason_is_recorded(content, reason):
     assert anchor.reason == reason
 
 
-def test_unreachable_low_mark_bounds_growth_churn_without_restoring_history():
+@pytest.mark.parametrize("kind", [SheddableKind.ASSISTANT_PROSE, SheddableKind.USER_REQUEST])
+def test_unreachable_low_mark_bounds_growth_churn_without_restoring_history(kind):
     # Reproduce 28 further crossings at a 400k cap. The protected floor is
     # 250k estimated tokens, above the 240k low mark. Mutable content cannot
     # receive shared-byte credit even after a provider reports a small count.
-    segments = [SheddableSegment(SheddableKind.USER_REQUEST, f"history:{i}", 1000) for i in range(100)]
+    segments = [SheddableSegment(kind, f"history:{i}", 1000) for i in range(100)]
     previous = frozenset()
     changes = 0
     for turn in range(29):
@@ -828,14 +839,18 @@ def test_unreachable_low_mark_bounds_growth_churn_without_restoring_history():
         )
         current = frozenset(result.shed_keys)
         assert previous <= current
-        assert result.estimated_tokens_after == 340000
-        assert len(current) == 10 + turn
+        if kind is SheddableKind.ASSISTANT_PROSE:
+            assert result.estimated_tokens_after == 340000
+            assert len(current) == 10 + turn
+        else:
+            assert result.estimated_tokens_after == 350000 + turn * 1000
+            assert not current
         if turn and current != previous:
             changes += 1
         previous = current
     # This is the documented limit: continued growth can change the prefix on
     # every crossing; the guarantee is no restore/shed oscillation, not silence.
-    assert changes == 28
+    assert changes == (28 if kind is SheddableKind.ASSISTANT_PROSE else 0)
 
 
 def test_non_manifest_tool_disables_anchor_with_capture_reason():

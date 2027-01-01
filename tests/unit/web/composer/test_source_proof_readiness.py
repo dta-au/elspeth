@@ -16,6 +16,7 @@ from elspeth.web.blobs import service as blob_service_module
 from elspeth.web.blobs.protocol import BlobIntegrityError
 from elspeth.web.composer.discovery_response import admit_discovery_result
 from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.tools import ToolResult
 from elspeth.web.composer.tools.generation import (
     ComposerProofContext,
     MalformedSourceProofClaim,
@@ -100,17 +101,9 @@ def test_ready_proof_uses_actual_fenced_reader_once_and_outcomes_are_frozen(
         unavailable.diagnostics[0]["evidence_locator"]["blob_id"] = "changed"
 
 
-@pytest.mark.parametrize(
-    ("content", "code", "severity"),
-    [
-        ('[{"amount": 10, "private_extra": 1}]', "csv_fixed_schema_omits_observed_columns", "blocking"),
-        ('[{"amount": 10, "private_extra": 1}, {"amount": 20}]', "json_fixed_schema_sample_omits_fields", "warning"),
-        ('[{"amount": 10}]', "source_inspection_failed", "blocking"),
-    ],
-)
-def test_json_source_preview_returns_normal_diagnostic_envelope(
-    proof_store: tuple[Engine, str, str, CompositionState, Path], tmp_path: Path, content: str, code: str, severity: str
-) -> None:
+def _preview_json(
+    proof_store: tuple[Engine, str, str, CompositionState, Path], tmp_path: Path, content: str, **options: Any
+) -> tuple[str, ToolResult]:
     engine, session_id, _csv_blob_id, state, _path = proof_store
     blob_id = _create_session_blob_for_test(
         engine=engine, session_id=session_id, data_dir=tmp_path, filename="records.json", content=content
@@ -127,7 +120,7 @@ def test_json_source_preview_returns_normal_diagnostic_envelope(
                     "path": path,
                     "blob_ref": blob_id,
                     "schema": {"mode": "fixed", "fields": ["amount: int"]},
-                    **({"format": "invalid-format"} if code == "source_inspection_failed" else {}),
+                    **options,
                 },
             )
         },
@@ -146,6 +139,22 @@ def test_json_source_preview_returns_normal_diagnostic_envelope(
             runtime_preflight=_passing_preflight,
         )
     assert result.success, result
+    return blob_id, result
+
+
+@pytest.mark.parametrize(
+    ("content", "code", "severity"),
+    [
+        ('[{"amount": 10, "private_extra": 1}]', "csv_fixed_schema_omits_observed_columns", "blocking"),
+        ('[{"amount": 10, "private_extra": 1}, {"amount": 20}]', "json_fixed_schema_sample_omits_fields", "warning"),
+        ('[{"amount": 10}]', "source_inspection_failed", "blocking"),
+    ],
+)
+def test_json_source_preview_returns_normal_diagnostic_envelope(
+    proof_store: tuple[Engine, str, str, CompositionState, Path], tmp_path: Path, content: str, code: str, severity: str
+) -> None:
+    options = {"format": "invalid-format"} if code == "source_inspection_failed" else {}
+    blob_id, result = _preview_json(proof_store, tmp_path, content, **options)
     admitted = admit_discovery_result("preview_pipeline", result)
     (diagnostic,) = [item for item in result.data["proof_diagnostics"] if item["code"] == code]
     assert diagnostic["severity"] == severity
@@ -159,6 +168,86 @@ def test_json_source_preview_returns_normal_diagnostic_envelope(
     wire_diagnostic = next(item for item in admitted.to_dict()["data"]["proof_diagnostics"] if item["code"] == code)
     assert wire_diagnostic == diagnostic
     assert result.data["preview_is_valid"] is (severity != "blocking")
+
+
+@pytest.mark.parametrize("layout", ["json", "jsonl", "wrapped"])
+def test_preview_of_undeclared_fields_in_a_prefix_warns_without_blocking(
+    proof_store: tuple[Engine, str, str, CompositionState, Path], tmp_path: Path, layout: str
+) -> None:
+    rows = [{"amount": 10, "extra": 1}] * 500
+    options = {"format": layout}
+    if layout == "wrapped":
+        content = json.dumps({"other": [{"amount": 0}], "orders": rows})
+        options = {"format": "json", "data_key": "orders"}
+    else:
+        content = "\n".join(map(json.dumps, rows)) if layout == "jsonl" else json.dumps(rows)
+    assert len(content.encode()) > 8192
+    _, result = _preview_json(proof_store, tmp_path, content, **options)
+    data = admit_discovery_result("preview_pipeline", result).to_dict()["data"]
+    assert data["preview_is_valid"] and not data["preview_errors"]
+    findings = data["proof_diagnostics"]
+    assert [(item["code"], item["severity"]) for item in findings] == [
+        ("json_fixed_schema_sample_omits_fields", "warning"),
+        ("source_inspection_warning", "info"),
+    ]
+    evidence = findings[0]["evidence_locator"]
+    assert evidence["all_rows_inspected"] is False and evidence["sample_extra_record_count"] == 100
+    assert "rejected a sampled record" in findings[1]["message"]
+
+
+@pytest.mark.parametrize(
+    ("head", "options", "message"),
+    [
+        ('[{"amount":1}]\n[{"amount":2}]', {}, "The text after record 1 could not be read. The JSON is malformed."),
+        ('[{"amount":1},oops]', {}, "The text after record 1 could not be read. The JSON is malformed."),
+        ('{"rows":[{"amount":1}] !}', {"data_key": "rows"}, "The text after record 1 could not be read. The JSON is malformed."),
+        ("[!", {}, "The JSON is malformed before the first record."),
+    ],
+)
+def test_cut_json_preview_relays_reader_findings_without_blocking(
+    proof_store: tuple[Engine, str, str, CompositionState, Path], tmp_path: Path, head: str, options: dict[str, str], message: str
+) -> None:
+    _, result = _preview_json(proof_store, tmp_path, head + " " * 9000, **options)
+    data = admit_discovery_result("preview_pipeline", result).to_dict()["data"]
+    assert data["preview_is_valid"] and not data["preview_errors"]
+    assert all(item["severity"] == "info" for item in data["proof_diagnostics"])
+    assert message in [item["message"] for item in data["proof_diagnostics"]]
+
+
+@pytest.mark.parametrize("case", ["wrong-key", "long-first-record", "sound"])
+def test_long_json_preview_reports_only_an_unavailable_selection(
+    proof_store: tuple[Engine, str, str, CompositionState, Path], tmp_path: Path, case: str
+) -> None:
+    rows = [{"amount": 10}] * 600
+    content = json.dumps({"orders": rows} if case == "wrong-key" else rows)
+    if case == "long-first-record":
+        content = '[{"amount":' + " " * 9000 + "10}]"
+    assert len(content.encode()) > 8192
+    options = {"data_key": "other"} if case == "wrong-key" else {}
+    _, result = _preview_json(proof_store, tmp_path, content, **options)
+    data = admit_discovery_result("preview_pipeline", result).to_dict()["data"]
+    assert data["preview_is_valid"] and not data["preview_errors"]
+    if case == "sound":
+        assert not data["proof_diagnostics"]
+    else:
+        (finding,) = data["proof_diagnostics"]
+        assert (finding["code"], finding["severity"]) == ("source_inspection_warning", "info")
+        assert finding["message"] == "configured_json_document_parse_failed: bounded sample cannot establish the selected array"
+
+
+@pytest.mark.parametrize("layout", ["json", "jsonl"])
+def test_mapping_collision_blocks_the_same_sample_in_both_json_layouts(
+    proof_store: tuple[Engine, str, str, CompositionState, Path], tmp_path: Path, layout: str
+) -> None:
+    rows = [{"price": 1}, {"amount": 2}] * 400
+    content = "\n".join(map(json.dumps, rows)) if layout == "jsonl" else json.dumps(rows)
+    assert len(content.encode()) > 8192
+    _, result = _preview_json(proof_store, tmp_path, content, format=layout, field_mapping={"price": "amount"})
+    data = admit_discovery_result("preview_pipeline", result).to_dict()["data"]
+    assert not data["preview_is_valid"]
+    (finding,) = data["proof_diagnostics"]
+    assert (finding["code"], finding["severity"]) == ("source_inspection_failed", "blocking")
+    assert finding["evidence_locator"]["error_class"] == "FieldMappingCollisionError"
 
 
 @pytest.mark.parametrize("status", ["pending", "error"])
@@ -616,7 +705,7 @@ async def test_unavailable_preview_stops_issued_suffix_after_saving_completed_pr
 
     def observed_dispatch(tool_name: str, arguments: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
         calls.append(tool_name)
-        if tool_name == "set_metadata" and arguments["patch"]["name"] == "Forbidden suffix":
+        if tool_name == "set_metadata" and arguments.value["patch"]["name"] == "Forbidden suffix":
             raise AssertionError("Unavailable preview must stop the issued authoring suffix")
         return original_dispatch(tool_name, arguments, *args, **kwargs)
 
@@ -1133,6 +1222,10 @@ async def test_evaluated_proof_exhaustion_still_surfaces_required_backend_cards(
                     "user_term": "llm_prompt_template:summarize",
                     "status": "pending",
                     "draft": prompt,
+                    "event_id": None,
+                    "accepted_value": None,
+                    "accepted_artifact_hash": None,
+                    "resolved_prompt_template_hash": None,
                 }
             ],
             "schema": {"mode": "observed"},

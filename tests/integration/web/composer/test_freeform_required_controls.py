@@ -66,7 +66,7 @@ class _ProfileInventory:
         return None
 
 
-def _required_textract_policy(tmp_path: Path) -> tuple[PolicyCatalogView, PluginAvailabilitySnapshot]:
+def _required_textract_policy(tmp_path: Path, *, remote_manifests: bool = False) -> tuple[PolicyCatalogView, PluginAvailabilitySnapshot]:
     settings = WebSettings(
         data_dir=tmp_path,
         composer_model="test/planner",
@@ -77,6 +77,7 @@ def _required_textract_policy(tmp_path: Path) -> tuple[PolicyCatalogView, Plugin
         composer_rate_limit_per_minute=10,
         shareable_link_signing_key=SecretBytes(b"0" * 32),
         deployment_aws_region="ap-southeast-2",
+        aws_s3_source_profiles=({"alias": "manifests", "bucket": "example-inputs", "prefix": "incoming"},) if remote_manifests else (),
         aws_textract_profiles=({"alias": "acceptance-docs", "bucket": "operator-owned-docs", "key_prefix": "org/acme"},),
         llm_profiles={
             "sonnet": {
@@ -88,6 +89,7 @@ def _required_textract_policy(tmp_path: Path) -> tuple[PolicyCatalogView, Plugin
         },
         default_llm_profile="sonnet",
         plugin_allowlist=(
+            *(("source:aws_s3",) if remote_manifests else ()),
             "transform:aws_textract_document_analysis",
             "transform:aws_bedrock_prompt_shield",
             "transform:aws_bedrock_content_safety",
@@ -546,11 +548,12 @@ async def test_set_pipeline_refuses_an_uncovered_copy_before_start(tmp_path: Pat
 
     result, llm = await _compose_seen_by_model(harness, view, before, "set_pipeline", drafted)
 
-    # The stored copy shortens the text. The model has to receive the field name.
+    # The check reads the text as the model wrote it; the copy moves behind it.
     (tool_message,) = [m for m in llm.message_snapshots[1] if m["role"] == "tool" and m["tool_call_id"] == "call_control_admission"]
     message = json.loads(tool_message["content"])["validation"]["errors"][0]["message"]
-    assert "full_summary" in message
-    assert "Use fields: 'all' there" in message
+    assert "fields [summary]" in message
+    assert "move 'shorten_summary' behind it" in message
+    assert "full_summary" not in message
     assert "Add each control" not in message
 
     await _assert_outcome(

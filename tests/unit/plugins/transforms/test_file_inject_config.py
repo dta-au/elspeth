@@ -128,8 +128,10 @@ def test_malformed_json_refused() -> None:
     assert "line 2" in message
 
 
-def test_deeply_nested_json_refused() -> None:
-    message = _refused(_all({"deep": {"content": "[" * 200_000, "format": "json", "output_field": "out"}}))
+@pytest.mark.parametrize("levels", [101, 100_000])
+def test_deeply_nested_json_refused(levels: int) -> None:
+    # The document is closed. The stack size decides whether the parser or our limit stops 100,000 levels.
+    message = _refused(_all({"deep": {"content": "[" * levels + "]" * levels, "format": "json", "output_field": "out"}}))
     assert "files entry 'deep'" in message
     assert "nested more than 100 levels deep" in message
 

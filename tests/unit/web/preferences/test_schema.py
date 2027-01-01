@@ -1,5 +1,6 @@
 """Schema-level tests: the user_preferences table exists with the expected columns."""
 
+from elspeth.web.preferences.service import _PreferencesColumns
 from elspeth.web.sessions.models import metadata
 
 
@@ -23,6 +24,7 @@ def test_user_preferences_table_columns() -> None:
         "show_advanced",
         "updated_at",
     }
+    assert column_names == set(_PreferencesColumns.__annotations__)
 
 
 def test_freeform_intro_dismissed_at_is_nullable_timestamp() -> None:

@@ -32,8 +32,26 @@ from elspeth.web.shareable_reviews.file_manifest import (
     sink_path_entry_from_json,
     sink_path_entry_to_json,
 )
+from tests.fixtures.credential_samples import SYNTHETIC_OPENAI_KEY
 
 SHA = "a" * 64
+
+
+def test_uploaded_basename_round_trips_through_the_share_manifest() -> None:
+    from elspeth.web.blobs.service import sanitize_filename
+    from elspeth.web.shareable_reviews.service import _parse_file_manifest
+
+    with pytest.raises(ValueError, match="blank"):
+        sanitize_filename("folder/  ")
+    binding = FileBinding("source_blob_ref", "source", None, None, None)
+    entry = {
+        "sha256": SHA,
+        "size_bytes": 3,
+        "filename": sanitize_filename("my data.csv"),
+        "mime_type": "text/csv",
+        "bindings": [file_binding_to_json(binding)],
+    }
+    assert _parse_file_manifest([entry])[0]["filename"] == "my data.csv"
 
 
 def _marker(blob_id: UUID, *, encoding: str | None = None, mode: str = "inline_content") -> dict[str, Any]:
@@ -197,6 +215,37 @@ def test_binding_json_round_trips(binding: FileBinding) -> None:
     assert file_binding_from_json(file_binding_to_json(binding)) == binding
 
 
+@pytest.mark.parametrize(
+    ("binding", "stored"),
+    [
+        (
+            FileBinding("source_blob_ref", "source", None, None, None),
+            {"kind": "source_blob_ref", "source_name": "source", "row_index": None, "field_path": None, "encoding": None},
+        ),
+        (
+            FileBinding("source_blob_rows", "source", 0, None, None),
+            {"kind": "source_blob_rows", "source_name": "source", "row_index": 0, "field_path": None, "encoding": None},
+        ),
+        (
+            FileBinding("source_blob_rows", "source", 2, None, None),
+            {"kind": "source_blob_rows", "source_name": "source", "row_index": 2, "field_path": None, "encoding": None},
+        ),
+        (
+            FileBinding("inline_content", None, None, "node:n.options.a.b", "utf-16"),
+            {
+                "kind": "inline_content",
+                "source_name": None,
+                "row_index": None,
+                "field_path": "node:n.options.a.b",
+                "encoding": "utf-16",
+            },
+        ),
+    ],
+)
+def test_binding_json_has_exactly_these_keys(binding: FileBinding, stored: dict[str, object]) -> None:
+    assert file_binding_to_json(binding) == stored
+
+
 def test_binding_from_json_rejects_extra_and_missing_keys() -> None:
     good = file_binding_to_json(FileBinding("source_blob_ref", "source", None, None, None))
 
@@ -271,7 +320,7 @@ def test_collects_every_path_key_of_one_output_sorted_by_option(tmp_path: Path) 
         pytest.param({"path": "outputs/bad\x00name.csv"}, id="nul-byte"),
         pytest.param({"path": "outputs/a\nINFO fake log line.csv"}, id="control-character"),
         pytest.param({"path": "outputs/" + "/".join(["d" * 100] * 11) + "/x.csv"}, id="longer-than-1024"),
-        pytest.param({"path": "outputs/sk-" + "a" * 24 + ".json"}, id="credential-shaped"),
+        pytest.param({"path": f"outputs/{SYNTHETIC_OPENAI_KEY}.json"}, id="credential-shaped"),
         pytest.param({"url": "outputs/report.csv", "dataset": {"path": "outputs/nested.csv"}}, id="not-a-top-level-path-key"),
     ],
 )

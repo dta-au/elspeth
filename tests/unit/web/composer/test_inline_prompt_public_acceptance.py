@@ -40,7 +40,6 @@ def test_long_inline_prompt_is_refused(tmp_path: Path) -> None:
 def test_planner_file_member_is_admitted(tmp_path: Path) -> None:
     engine, session_id, message_id = _session_with_user_message()
     args = _structured_llm_args(tmp_path)
-    args["source"]["options"]["path"] = str(tmp_path / "blobs" / session_id / "input.csv")
     args["nodes"][0]["options"]["prompt_template"] = {
         "inline_blob": {"filename": "prompt.txt", "mime_type": "text/plain", "content": "word " * 101}
     }
@@ -59,7 +58,7 @@ def test_planner_file_member_is_admitted(tmp_path: Path) -> None:
 def test_mixed_prompt_resend_reuses_prompt_row_on_public_base(tmp_path: Path) -> None:
     engine, session_id, message_id = _session_with_user_message()
     args = _structured_llm_args(tmp_path)
-    args["source"]["options"] = {"schema": {"mode": "observed"}}
+    args["source"].update(plugin="csv", options={"schema": {"mode": "observed"}})
     args["source"]["inline_blob"] = {"filename": "data.csv", "mime_type": "text/csv", "content": "text\nblue\n"}
     args["nodes"][0]["options"]["prompt_template"] = {
         "inline_blob": {"filename": "prompt.txt", "mime_type": "text/plain", "content": "p" * 600}
@@ -201,7 +200,7 @@ def test_query_path_shapes_refuse_long_text(tmp_path: Path, query_form: str) -> 
 
 
 @pytest.mark.parametrize("change", ("node-name", "query-name", "move-field", "swap-fields", "delete-readd"))
-def test_long_prompt_identity_changes_are_refused(tmp_path: Path, change: str) -> None:
+def test_long_prompt_identity_follows_list_text_but_not_a_different_step_or_field(tmp_path: Path, change: str) -> None:
     args = _structured_llm_args(tmp_path)
     first = build_set_pipeline_candidate(args, _empty_state(), _trained_context(data_dir=tmp_path))
     assert first.acceptable
@@ -218,6 +217,10 @@ def test_long_prompt_identity_changes_are_refused(tmp_path: Path, change: str) -
         changed_node["id"] = "renamed"
     elif change == "query-name":
         changed_node["options"]["queries"] = [{**old_options["queries"][0], "name": "renamed"}]
+        renamed = build_set_pipeline_candidate(args, prior, _trained_context(data_dir=tmp_path))
+        assert renamed.result.success, renamed.result.validation.errors
+        assert not any(error.error_code == "inline_prompt_too_long" for error in renamed.result.validation.errors)
+        changed_node["options"]["queries"][0]["template"] = long_a + "changed"
     elif change == "move-field":
         old_options["system_prompt"] = "short"
         prior = replace(prior, nodes=(replace(prior_node, options=old_options),))
@@ -236,7 +239,6 @@ def test_long_prompt_identity_changes_are_refused(tmp_path: Path, change: str) -
 def test_invalid_prompt_file_member_destination_is_refused(tmp_path: Path) -> None:
     engine, session_id, message_id = _session_with_user_message()
     args = _structured_llm_args(tmp_path)
-    args["source"]["options"]["path"] = str(tmp_path / "blobs" / session_id / "input.csv")
     args["nodes"][0]["options"]["queries"] = {
         "bad.name": {"template": {"inline_blob": {"filename": "prompt.txt", "mime_type": "text/plain", "content": "prompt"}}}
     }

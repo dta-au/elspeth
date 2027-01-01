@@ -200,6 +200,9 @@ from tests.unit.web.coordination.test_graph_recovery_persistence import (
 from tests.unit.web.coordination.test_graph_recovery_persistence import (
     test_unsaveable_candidate_never_blocks_reset as test_unsaveable_candidate_never_blocks_reset,
 )
+from tests.unit.web.sessions.routes.composer.test_damaged_operation import (
+    test_worker_settles_unreadable_bodies_and_serves_the_next_user as test_worker_settles_unreadable_bodies_and_serves_the_next_user,
+)
 from tests.unit.web.sessions.test_atomic_pipeline_review_evidence import (
     test_atomic_candidate_supersedes_older_identical_pending_review as test_atomic_candidate_supersedes_older_identical_pending_review,
 )

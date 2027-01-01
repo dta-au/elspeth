@@ -34,7 +34,7 @@ import hashlib
 import json
 from collections.abc import Iterator, Mapping, Sequence
 from types import MappingProxyType
-from typing import Any, Final, Literal, Protocol, TypedDict
+from typing import Any, Final, Literal, NotRequired, Protocol, TypedDict
 
 from pydantic import JsonValue
 
@@ -56,9 +56,16 @@ from elspeth.web.composer.state import (
     NodeSpec,
     OutputSpec,
     SourceSpec,
+    on_error_guidance,
     queue_node_contract_error,
 )
-from elspeth.web.interpretation_state import AUTHORING_METADATA_OPTION_KEYS
+from elspeth.web.interpretation_state import (
+    AUTHORING_METADATA_OPTION_KEYS,
+    _prompt_parts,
+    _render_prompt_parts,
+    _requirements_by_id,
+    open_decisions,
+)
 from elspeth.web.paths import (
     NESTED_LOCAL_PATH_OPTION_KEYS,
     SINK_LOCAL_PATH_OPTION_KEYS,
@@ -81,7 +88,7 @@ _PUBLIC_CUSTODY_SUBTREE_KEYS = frozenset({"custody", "provider_config"})
     suppresses=("R1",),
     invariant="returns True only when blob_ref is present and non-null; absent keys yield False, never raise",
 )
-def _has_blob_binding(options: dict[str, Any]) -> bool:
+def _has_blob_binding(options: CompositionJsonObject) -> bool:
     return options.get("blob_ref") is not None
 
 
@@ -92,7 +99,7 @@ def _has_blob_binding(options: dict[str, Any]) -> bool:
     suppresses=("R1",),
     invariant="returns True only for the exact 'bind_source' mode string; absent or mistyped mode yields False, never raises",
 )
-def _has_bind_source_mode(options: dict[str, Any]) -> bool:
+def _has_bind_source_mode(options: CompositionJsonObject) -> bool:
     return options.get("mode") == "bind_source"
 
 
@@ -127,7 +134,7 @@ def _component_binds_source_mode(component: SourceSpec | NodeSpec | OutputSpec) 
     return _has_blob_binding(options) and _has_bind_source_mode(options)
 
 
-def _strip_web_metadata(options: dict[str, Any], *, omit_source_paths: bool = False) -> dict[str, Any]:
+def _strip_web_metadata(options: CompositionJsonObject, *, omit_source_paths: bool = False) -> CompositionJsonObject:
     """Remove web-specific metadata keys from options dict.
 
     Returns a shallow copy with web-only keys removed, and ``mode`` removed
@@ -146,7 +153,7 @@ def _is_profile_lowering_provenance_key(plugin: str | None, key: str, *, selects
     return plugin == "llm" and selects_profile and key == "approved_prompt_artifact_hash"
 
 
-def _strip_profile_lowering_provenance(plugin: str | None, options: dict[str, Any]) -> dict[str, Any]:
+def _strip_profile_lowering_provenance(plugin: str | None, options: CompositionJsonObject) -> CompositionJsonObject:
     """Drop server-authored prompt provenance from profile-selecting llm nodes.
 
     ``approved_prompt_artifact_hash`` is in ``LLM_PROFILE_PRIVATE_FIELDS``, so
@@ -194,21 +201,115 @@ def _source_entry(source: CompositionSourcePayload, *, omit_source_paths: bool) 
     }
 
 
+# The entry records below are the writer's side of the engine's settings classes
+# (core/config.py). A field is ``str | None`` where an unfinished draft can still
+# hold None; where the engine needs text there, its loader refuses the document.
+
+
+class LoweredQueueEntry(TypedDict):
+    """One named queue."""
+
+    description: NotRequired[str]
+
+
+class LoweredTransformEntry(TypedDict):
+    """One transform."""
+
+    name: str
+    plugin: str | None
+    input: str
+    on_success: str | None
+    on_error: str
+    options: NotRequired[CompositionJsonObject]
+
+
+class LoweredGateEntry(TypedDict):
+    """One gate. ``fork_to`` is present only on a fork gate."""
+
+    name: str
+    input: str
+    condition: str
+    routes: dict[str, str]
+    on_error: str
+    fork_to: NotRequired[list[str]]
+
+
+class LoweredRowUnionEntry(TypedDict):
+    """One row union barrier."""
+
+    name: str
+    branches: list[str] | dict[str, str]
+    on_success: str | None
+    timeout_seconds: NotRequired[int | float]
+
+
+class LoweredAggregationEntry(TypedDict):
+    """One aggregation."""
+
+    name: str
+    plugin: str | None
+    input: str
+    on_success: str | None
+    on_error: str
+    trigger: NotRequired[CompositionJsonObject]
+    output_mode: NotRequired[str]
+    expected_output_count: NotRequired[int]
+    options: NotRequired[CompositionJsonObject]
+
+
+class LoweredCoalesceEntry(TypedDict):
+    """One coalesce point. It has no options."""
+
+    name: str
+    branches: list[str] | dict[str, str]
+    policy: str
+    merge: str
+    on_success: NotRequired[str]
+    timeout_seconds: NotRequired[int | float]
+
+
+class LoweredCollectorEntry(TypedDict):
+    """One collector. Its scope binding is a :class:`LoweredScopeEntry`."""
+
+    name: str
+    plugin: str
+    input: str
+    on_success: str
+    options: NotRequired[CompositionJsonObject]
+
+
+class LoweredScopeEntry(TypedDict):
+    """The scope one collector closes."""
+
+    name: str
+    opener: str
+    closer: str
+    policy: str
+
+
+class LoweredSinkEntry(TypedDict):
+    """One named sink."""
+
+    plugin: str
+    on_write_failure: str
+    options: NotRequired[CompositionJsonObject]
+
+
 class LoweredPipelineDocument(TypedDict, total=False):
-    """The runtime settings document the composer lowers to — the closed set
-    of top-level sections, in the order the generator emits them. Each entry
-    is a plugin-shaped mapping whose keys the per-kind lowering owns."""
+    """The runtime settings document the composer lowers to: the closed set
+    of top-level sections, in the order the generator emits them. Every entry
+    is a closed record; only plugin options and triggers are open JSON."""
 
     sources: dict[str, LoweredSourceEntry]
-    queues: dict[str, dict[str, Any]]
-    transforms: list[dict[str, Any]]
-    gates: list[dict[str, Any]]
-    row_unions: list[dict[str, Any]]
-    aggregations: list[dict[str, Any]]
-    coalesce: list[dict[str, Any]]
-    collectors: list[dict[str, Any]]
-    scopes: list[dict[str, Any]]
-    sinks: dict[str, dict[str, Any]]
+    queues: dict[str, LoweredQueueEntry]
+    transforms: list[LoweredTransformEntry]
+    gates: list[LoweredGateEntry]
+    row_unions: list[LoweredRowUnionEntry]
+    aggregations: list[LoweredAggregationEntry]
+    coalesce: list[LoweredCoalesceEntry]
+    collectors: list[LoweredCollectorEntry]
+    scopes: list[LoweredScopeEntry]
+    sinks: dict[str, LoweredSinkEntry]
 
 
 class _NodeKindLowering(Protocol):
@@ -225,12 +326,12 @@ def _lower_queue_nodes(doc: LoweredPipelineDocument, *, state: CompositionState,
     # internal state blindly.
     queues = [node for node in state.nodes if node.node_type == "queue"]
     if queues:
-        queues_doc: dict[str, Any] = {}
+        queues_doc: dict[str, LoweredQueueEntry] = {}
         for queue in queues:
             contract_error = queue_node_contract_error(queue)
             if contract_error is not None:
                 raise PipelineLoweringError(contract_error)
-            queue_entry: dict[str, Any] = {}
+            queue_entry: LoweredQueueEntry = {}
             description = queue.options["description"] if "description" in queue.options else None
             if type(description) is str:
                 queue_entry["description"] = description
@@ -250,7 +351,7 @@ def _lower_transform_nodes(doc: LoweredPipelineDocument, *, state: CompositionSt
                     f"upsert_node must default this at the mutation boundary, "
                     f"not leave it for the YAML generator to fabricate"
                 )
-            entry: dict[str, Any] = {
+            entry: LoweredTransformEntry = {
                 "name": t["id"],
                 "plugin": t["plugin"],
                 "input": t["input"],
@@ -272,19 +373,17 @@ def _lower_gate_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, 
         for g in gates:
             _require_node_key(g, "condition", "Gate")
             _require_node_key(g, "routes", "Gate")
-            entry: dict[str, str | dict[str, str] | list[str]] = {
+            if g["on_error"] is None or not g["on_error"].strip():
+                raise PipelineLoweringError(
+                    f"Gate '{g['id']}' has no on_error. " + on_error_guidance(g["input"], state.sources, state.nodes)
+                )
+            entry: LoweredGateEntry = {
                 "name": g["id"],
                 "input": g["input"],
                 "condition": g["condition"],
                 "routes": g["routes"],
+                "on_error": g["on_error"],
             }
-            if g["on_error"] is None or not g["on_error"].strip():
-                raise PipelineLoweringError(
-                    f"Gate '{g['id']}' has no on_error; validation refuses it before lowering. "
-                    "Set on_error to a sink name that receives the rows the gate cannot route, "
-                    "or to 'discard' to send them to no output."
-                )
-            entry["on_error"] = g["on_error"]
             # fork_to is conditionally present — only on fork gates
             if "fork_to" in g:
                 entry["fork_to"] = g["fork_to"]
@@ -300,7 +399,7 @@ def _lower_row_union_nodes(doc: LoweredPipelineDocument, *, state: CompositionSt
         doc["row_unions"] = []
         for row_union in row_unions:
             _require_node_key(row_union, "branches", "row_union")
-            entry: dict[str, str | list[str] | dict[str, str] | int | float | None] = {
+            entry: LoweredRowUnionEntry = {
                 "name": row_union["id"],
                 "branches": row_union["branches"],
                 "on_success": row_union["on_success"],
@@ -328,7 +427,7 @@ def _lower_aggregation_nodes(doc: LoweredPipelineDocument, *, state: Composition
                     f"upsert_node must default this at the mutation boundary, "
                     f"not leave it for the YAML generator to fabricate"
                 )
-            entry: dict[str, str | CompositionJsonObject | int | None] = {
+            entry: LoweredAggregationEntry = {
                 "name": a["id"],
                 "plugin": a["plugin"],
                 "input": a["input"],
@@ -365,7 +464,7 @@ def _lower_coalesce_nodes(doc: LoweredPipelineDocument, *, state: CompositionSta
             _require_node_key(c, "branches", "Coalesce")
             _require_node_key(c, "policy", "Coalesce")
             _require_node_key(c, "merge", "Coalesce")
-            entry: dict[str, str | list[str] | dict[str, str] | int | float] = {
+            entry: LoweredCoalesceEntry = {
                 "name": c["id"],
                 "branches": c["branches"],
                 "policy": c["policy"],
@@ -404,7 +503,7 @@ def _lower_collector_nodes(doc: LoweredPipelineDocument, *, state: CompositionSt
                     f"Collector '{c['id']}' does not accept on_error — collector failures are "
                     "whole-group verdicts settled through scope policy and nesting"
                 )
-            entry: dict[str, str | CompositionJsonObject] = {
+            entry: LoweredCollectorEntry = {
                 "name": c["id"],
                 "plugin": c["plugin"],
                 "input": c["input"],
@@ -510,7 +609,7 @@ def _generate_pipeline_dict(
     if state_dict["outputs"]:
         doc["sinks"] = {}
         for output in state_dict["outputs"]:
-            sink_entry: dict[str, Any] = {
+            sink_entry: LoweredSinkEntry = {
                 "plugin": output["plugin"],
                 "on_write_failure": output["on_write_failure"],
             }
@@ -612,7 +711,7 @@ def _recursive_public_option_projection(
     Dropping just the key would leave the rest of a file marker behind.
     """
     if isinstance(value, Mapping):
-        projected: dict[str, Any] = {}
+        projected: CompositionJsonObject = {}
         for key, nested in value.items():
             if key in _PUBLIC_RECURSIVE_FORBIDDEN_OPTION_KEYS or (custody_subtree and key.endswith("_blob_id")):
                 continue
@@ -669,7 +768,13 @@ def generate_public_composition_dict(state: CompositionState) -> CompositionStat
             strip_storage_here=True,
             strip_bind_source_mode=True,
         )
-    for node in projected["nodes"]:
+    for step, node in zip(state.nodes, projected["nodes"], strict=True):
+        if step.plugin == "llm" and (parts := _prompt_parts(step.options)):
+            rows = _requirements_by_id(step.options)
+            if any(p["kind"] == "interpretation_ref" and rows[p["requirement_id"]]["status"] == "pending" for p in parts):
+                node["options"]["prompt_template"] = _render_prompt_parts(
+                    parts, rows, unresolved_text=lambda r: "{{interpretation:" + r["user_term"].replace("{", "(").replace("}", ")") + "}}"
+                )
         node["options"] = _recursive_public_option_projection(node["options"])
     for output in projected["outputs"]:
         output["options"] = _recursive_public_option_projection(
@@ -876,8 +981,9 @@ def public_export_notice(state: CompositionState) -> tuple[PublicExportRedaction
     redaction = _storage_redaction(state)
     files = uploaded_file_options(state)
     omitted = omitted_options(state)
+    decisions = "".join(f"# {line}\n" for line in open_decisions(state))
     if not redaction["sources"] and not redaction["outputs"] and not files and not omitted:
-        return redaction, "", ""
+        return redaction, decisions, ""
     guidance = PUBLIC_EXPORT_REBIND_GUIDANCE
     if files:
         guidance = PUBLIC_EXPORT_FILE_REBIND_GUIDANCE
@@ -903,7 +1009,7 @@ def public_export_notice(state: CompositionState) -> tuple[PublicExportRedaction
         group[name] = sorted(set(group.get(name, ())).union(paths))
         lines.append(f"{prefix}{name} stripped=blob-linkage options={json.dumps(paths)}")
     lines.append(f"# {guidance}")
-    return redaction, "\n".join(lines) + "\n", guidance
+    return redaction, "\n".join(lines) + "\n" + decisions, guidance
 
 
 def public_export_redaction(state: CompositionState) -> PublicExportRedaction:

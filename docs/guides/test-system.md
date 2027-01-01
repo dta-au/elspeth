@@ -19,6 +19,7 @@ Pytest is configured in `pyproject.toml` under `[tool.pytest.ini_options]`.
 
 Default behavior:
 
+- Pytest uses 12 workers by default. Use `-n 0` for a single test, debugging, `-s` or benchmarks.
 - Test discovery starts at `tests/`.
 - `src` and `elspeth-lints/src` are on `pythonpath`.
 - Strict marker and strict config checks are enabled.
@@ -54,8 +55,8 @@ python -m pytest
 python -m pytest tests/unit
 python -m pytest tests/integration
 python -m pytest tests/property
-python -m pytest tests/e2e -m e2e
-python -m pytest -m "performance or stress"
+python -m pytest tests/e2e
+python -m pytest tests/performance -m "not slow and not live_provider and not testcontainer and not timing_sensitive" -n 0
 python -m pytest tests/ -m testcontainer -n 0
 python -m pytest tests/ -m timing_sensitive -n 0
 python -m pytest --collect-only -q
@@ -100,10 +101,9 @@ Registered markers include:
 - `chaosllm`
 - `testcontainer`
 - `timing_sensitive`
-- `fingerprint_baseline`
 
 `tests/conftest.py` also auto-applies `e2e`, `performance`, and `stress`
-markers from directory location. Integration-specific behavior lives in
+markers from directory location after marker selection. Select by directory to include tests marked only by location. Integration-specific behavior lives in
 `tests/integration/conftest.py`.
 
 ## Hypothesis Profiles

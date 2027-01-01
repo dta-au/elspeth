@@ -16,6 +16,7 @@ from elspeth.contracts import CallStatus, CallType, RunMode
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.call_mode import CallModeSession, ReplayCallEvidence
 from elspeth.contracts.coordination import WorkerMembershipToken
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.events import ExternalCallCompleted
 from elspeth.contracts.scheduler import TokenWorkItem
@@ -67,12 +68,20 @@ class BucketRegionUnverifiedError(RuntimeError):
     """Sanitized HeadBucket outcome that did not prove one supported region."""
 
     def __init__(
-        self, *, code: str, retryable: bool, http_status: int | None = None, inherited: bool = False, flight_id: str | None = None
+        self,
+        *,
+        code: str,
+        retryable: bool,
+        http_status: int | None = None,
+        inherited: bool = False,
+        flight_id: str | None = None,
+        attempts: int = 1,
     ) -> None:
         super().__init__("Amazon S3 bucket region is unverified")
         self.code = code
         self.retryable = retryable
         self.http_status = http_status
+        self.attempts = attempts
         # True when a single-flight follower re-raises the leader's outcome:
         # the HeadBucket call that produced it was recorded on another row's
         # state, not this one.
@@ -142,8 +151,8 @@ def _strict_region(value: object) -> str | None:
     source_param="value",
     suppresses=("R1", "R5"),
     invariant=(
-        "returns (http_status, headers, attempts); a member or HTTPHeaders that is not a str-keyed mapping yields "
-        "(None, {}, 1) and an out-of-range status or retry count yields None / a single attempt; never raises"
+        "returns (http_status, headers, attempts). Invalid metadata yields (None, {}, 1). Invalid headers yield "
+        "(None, {}, attempts). An out-of-range status or retry count yields None or a single attempt. Never raises."
     ),
     non_raising=True,
 )
@@ -156,13 +165,13 @@ def _metadata(value: object) -> tuple[int | None, Mapping[str, Any], int]:
     """
     if not isinstance(value, Mapping) or not all(type(key) is str for key in value):
         return None, {}, 1
-    raw_headers = value.get("HTTPHeaders", {})
-    if not isinstance(raw_headers, Mapping) or not all(type(key) is str for key in raw_headers):
-        return None, {}, 1
-    raw_status = value.get("HTTPStatusCode")
-    status = raw_status if type(raw_status) is int and 100 <= raw_status <= 599 else None
     raw_retries = value.get("RetryAttempts", 0)
     attempts = raw_retries + 1 if type(raw_retries) is int and 0 <= raw_retries <= 10 else 1
+    raw_headers = value.get("HTTPHeaders", {})
+    if not isinstance(raw_headers, Mapping) or not all(type(key) is str for key in raw_headers):
+        return None, {}, attempts
+    raw_status = value.get("HTTPStatusCode")
+    status = raw_status if type(raw_status) is int and 100 <= raw_status <= 599 else None
     return status, raw_headers, attempts
 
 
@@ -179,22 +188,22 @@ def _success_proof(raw_response: object) -> tuple[BucketRegionProof, int]:
     response = _strict_mapping(raw_response)
     status, headers, attempts = _metadata(response.get("ResponseMetadata", {}))
     if status != 200:
-        raise BucketRegionUnverifiedError(code="malformed_response", retryable=False, http_status=status)
+        raise BucketRegionUnverifiedError(code="malformed_response", retryable=False, http_status=status, attempts=attempts)
     field_present = "BucketRegion" in response
     header_present = "x-amz-bucket-region" in headers
     field_region = _strict_region(response.get("BucketRegion")) if field_present else None
     header_region = _strict_region(headers.get("x-amz-bucket-region")) if header_present else None
     if field_present and field_region is None:
-        raise BucketRegionUnverifiedError(code="malformed_region", retryable=False, http_status=status)
+        raise BucketRegionUnverifiedError(code="malformed_region", retryable=False, http_status=status, attempts=attempts)
     if header_present and header_region is None:
-        raise BucketRegionUnverifiedError(code="malformed_region", retryable=False, http_status=status)
+        raise BucketRegionUnverifiedError(code="malformed_region", retryable=False, http_status=status, attempts=attempts)
     if field_region is not None and header_region is not None and field_region != header_region:
-        raise BucketRegionUnverifiedError(code="region_disagreement", retryable=False, http_status=status)
+        raise BucketRegionUnverifiedError(code="region_disagreement", retryable=False, http_status=status, attempts=attempts)
     if field_region is not None:
         return BucketRegionProof(field_region, "response_field", status), attempts
     if header_region is not None:
         return BucketRegionProof(header_region, "response_header", status), attempts
-    raise BucketRegionUnverifiedError(code="missing_region", retryable=False, http_status=status)
+    raise BucketRegionUnverifiedError(code="missing_region", retryable=False, http_status=status, attempts=attempts)
 
 
 def _safe_provider_code(value: object) -> str:
@@ -451,11 +460,17 @@ class HeadBucketClient(AuditedClientBase):
         terminal_error: BucketRegionUnverifiedError | None = None
         attempts = 1
         _reset_send_attempts()
+        pending = None
         try:
+            send = self._sdk_client.head_bucket
+            pending = self._begin_call(
+                call_index=call_index, call_type=CallType.HTTP, request_data=request_payload, effect_class=CallEffect.READS
+            )
             with timing.provider_call():
-                raw_response = self._sdk_client.head_bucket(Bucket=bucket)
+                raw_response = send(Bucket=bucket)
             proof, attempts = _success_proof(raw_response)
         except BucketRegionUnverifiedError as error:
+            attempts = error.attempts
             terminal_error = error
         except _provider_exception_types() as error:
             proof, terminal_error, attempts = _provider_outcome(error, observed_attempts=_observed_send_attempts())
@@ -500,6 +515,8 @@ class HeadBucketClient(AuditedClientBase):
             provider_code = terminal_error.code
             observed_region = None
         call = self._record_call(
+            pending=pending,
+            effect_class=CallEffect.READS,
             call_index=call_index,
             call_type=CallType.HTTP,
             status=status,
@@ -551,6 +568,7 @@ class HeadBucketClient(AuditedClientBase):
         error_payload = None if evidence.error_data is None else RawCallPayload(evidence.error_data)
         timing = CallTiming(latency_ms=evidence.latency_ms, limiter_wait_ms=evidence.limiter_wait_ms)
         self._record_call(
+            effect_class=CallEffect.READS,
             call_index=call_index,
             call_type=CallType.HTTP,
             status=evidence.status,

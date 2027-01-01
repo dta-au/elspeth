@@ -15,15 +15,17 @@ ELSPETH's telemetry system provides operational visibility into pipeline executi
 
 | Aspect | Landscape | Telemetry |
 |--------|-----------|-----------|
-| **Purpose** | Legal record, complete lineage | Operational visibility |
+| **Purpose** | Audit record, complete lineage | Operational visibility |
 | **Persistence** | Forever (audit requirement) | Ephemeral (observability retention) |
-| **Completeness** | 100% - every operation recorded | Configurable granularity |
+| **Completeness** | 100% - every operation recorded | Not guaranteed. Events can be lost |
 | **Source of truth** | Yes - for investigations | No - for monitoring |
 | **Query interface** | SQL / MCP / `explain` CLI | External platform (Datadog, Grafana, etc.) |
 
-**Key principle:** Landscape is the legal record. Telemetry complements it with operational visibility but never replaces it. When investigating issues, always verify findings against Landscape.
+**Key principle:** Landscape is the authoritative audit record. Telemetry shows how a run is going and carries no guarantee of delivery. Anything that must be kept or proven belongs in Landscape and never only in telemetry. Use telemetry to investigate issues and verify the findings against Landscape.
 
 ### When to Use Which
+
+Facts about the meaning, status or content of a pipeline belong in the audit trail. Facts about the state of ELSPETH as a system, such as memory pressure, belong in telemetry.
 
 | Scenario | Use Landscape | Use Telemetry |
 |----------|---------------|---------------|
@@ -58,7 +60,9 @@ Granularity controls which events are emitted:
 |-------|----------------|----------------|----------|
 | `lifecycle` | `RunStarted`, `RunFinished`, `PhaseChanged`, `ResourceCleanupFailed`, `DataverseLoadStatistics`, `RAGRetrievalStatistics`, `EngineSpanCompleted` (`run` and `source` spans) | ~10-20 per run | Production (minimal overhead) |
 | `rows` | Above + `RowCreated`, `TransformCompleted`, `GateEvaluated`, `TokenCompleted`, `FieldResolutionApplied`, `EngineSpanCompleted` (`row`, `transform`, `gate`, `aggregation`, `sink` spans) | N x M (rows x transforms) | Production (standard) |
-| `full` | Above + `ExternalCallCompleted` with available call details | High | Debugging, development |
+| `full` | Above + `ExternalCallCompleted`, which can include LLM prompts, replies and HTTP bodies | High | Debugging, development |
+
+**Before enabling `full`**, get approval for each destination to receive the data in those calls, including personal information. Console JSON, Azure Monitor and Datadog can include the content. The OTLP exporter omits request and response payloads.
 
 **Performance guidance:**
 - `lifecycle`: < 1% overhead
@@ -74,14 +78,12 @@ When exporters can't keep up with event volume:
 | `block` | Wait up to 30 seconds for queue space | May slow the pipeline and drop an event on timeout |
 | `drop` | Drop oldest events when buffer full | Fast pipeline, may lose events |
 
-The 30-second limit of `block` is the state of 0.8.21. It falls short of the complete telemetry that [`block` promises](../reference/configuration.md#backpressure-modes).
-
 ```yaml
 telemetry:
-  backpressure_mode: block  # Default - completeness over speed
+  backpressure_mode: drop  # The default is block
 ```
 
-**Recommendation:** Use `block` (default) unless you have strict latency requirements and can tolerate missing events.
+**Recommendation:** Use `drop` in production, so that a run does not wait for monitoring. Use `block` while debugging, to lose fewer events. Neither mode guarantees delivery.
 
 ### Failure Handling
 
@@ -117,13 +119,13 @@ telemetry:
 
 **Example output (pretty format):**
 ```
-[2026-01-30T10:15:30.123456] RunStarted: run-abc123 (config_hash=def456, rate_limit_policy=RateLimitSummary(enabled=True, default_requests_per_minute=60, default_limiter_wait_seconds=None, service_count=0, services=(), truncated=False), source_plugin=csv)
+[2026-01-30T10:15:30.123456] RunStarted: run-abc123 (config_hash=def456, rate_limit_policy=RateLimitSummary(enabled=True, default_requests_per_minute=200, default_limiter_wait_seconds=None, service_count=0, services=(), truncated=False), source_plugin=csv)
 [2026-01-30T10:15:30.234567] RowCreated: run-abc123 (row_id=row-001, token_id=tok-001)
 ```
 
 **Example output (json format):**
 ```json
-{"event_type": "RunStarted", "timestamp": "2026-01-30T10:15:30.123456", "run_id": "run-abc123", "config_hash": "def456", "source_plugin": "csv", "rate_limit_policy": {"enabled": true, "default_requests_per_minute": 60, "default_limiter_wait_seconds": null, "service_count": 0, "services": [], "truncated": false}}
+{"event_type": "RunStarted", "timestamp": "2026-01-30T10:15:30.123456", "run_id": "run-abc123", "config_hash": "def456", "source_plugin": "csv", "rate_limit_policy": {"enabled": true, "default_requests_per_minute": 200, "default_limiter_wait_seconds": null, "service_count": 0, "services": [], "truncated": false}}
 ```
 
 ### OTLP Exporter
@@ -141,7 +143,7 @@ telemetry:
           authorization: "Bearer ${OTEL_TOKEN}"
         batch_size: 100  # Events per batch (default: 100)
         service_name: elspeth
-        service_version: "0.8.21"  # optional
+        service_version: "0.8.22"  # optional
         deployment_environment: production  # optional
         cloud_provider: aws  # optional, explicit; the generic exporter is vendor-neutral
 ```
@@ -153,12 +155,7 @@ Use printable ASCII strings for values, with spaces only inside the string.
 If `headers` is omitted, null or empty, the OpenTelemetry SDK checks
 `OTEL_EXPORTER_OTLP_TRACES_HEADERS` first, then `OTEL_EXPORTER_OTLP_HEADERS`.
 
-**Required dependency:**
-```bash
-uv sync --frozen
-```
-
-The OTLP exporter is a locked base dependency; no ad-hoc package install is
+The OTLP exporter is a locked base dependency. No extra package is
 required.
 
 **Span mapping:**
@@ -243,7 +240,7 @@ telemetry:
 
 **Required dependency:**
 ```bash
-uv sync --frozen --extra azure
+uv sync --frozen --inexact --extra azure
 ```
 
 **Azure-specific features:**
@@ -445,7 +442,7 @@ telemetry:
 **Solutions:**
 1. Reduce granularity: `full` -> `rows` -> `lifecycle`
 2. Check exporter endpoint latency
-3. Switch to `block` backpressure mode (if data completeness is critical)
+3. Switch to `block` backpressure mode to lose fewer events. For a complete record use Landscape
 
 The async export queue is a fixed internal buffer and has no settings surface;
 granularity and `backpressure_mode` are the only tunable levers.
@@ -470,7 +467,7 @@ its meaning.
 
 **Symptoms:**
 - Log message: "ALL telemetry exporters failing - events dropped"
-- With `fail_on_total_exporter_failure: true` (default), the next flush raises an error after `max_consecutive_failures` consecutive total failures. This is the state of 0.8.21 and falls short of the promise that the run then fails
+- With `fail_on_total_exporter_failure: true` (default), the next flush raises an error after `max_consecutive_failures` consecutive total failures. **Not yet met in 0.8.22:** The run should then fail.
 - With `fail_on_total_exporter_failure: false`, telemetry disables itself after repeated total failures
 
 **Solutions:**
@@ -519,7 +516,7 @@ They are values inside the process. The log names `events_dropped` when events a
 | Production (low volume) | `granularity: rows`, OTLP with batching |
 | Production (high volume) | `granularity: lifecycle`, tune `backpressure_mode` |
 | CI/CD pipelines | `enabled: false` or `granularity: lifecycle` |
-| Debugging production issue | Temporarily enable `granularity: full` |
+| Debugging production issue | Start with `rows`. Use `full` only where permitted and approved for the call content. |
 
 ## Event Reference
 

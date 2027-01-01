@@ -651,9 +651,10 @@ async def test_commit_refuses_candidate_with_unsettled_prompt_file(proposal: _Pr
 
 
 @pytest.mark.asyncio
-async def test_real_candidate_malformed_arguments_are_safe_argument_failure(proposal: _Proposal) -> None:
+@pytest.mark.parametrize("field", ["source", "outputs"])
+async def test_real_candidate_malformed_arguments_are_safe_argument_failure(proposal: _Proposal, field: str) -> None:
     arguments = deep_thaw(proposal.authority.proposal.pipeline)
-    arguments["source"] = "PRIVATE-INVALID-SOURCE"
+    arguments[field] = f"PRIVATE-INVALID-{field.upper()}"
     authority = replace(
         proposal.authority,
         row=replace(proposal.authority.row, tool_arguments_hash=composer_authority_hash(arguments)),
@@ -668,6 +669,16 @@ async def test_real_candidate_malformed_arguments_are_safe_argument_failure(prop
     )
     try:
         recorder = BufferingRecorder()
+        if field == "source":
+            # Source review metadata is admitted before building the candidate.
+            with pytest.raises(AuditIntegrityError, match="Malformed stored proposal reviews") as damaged:
+                await _prepare(replace(proposal, authority=authority), context, recorder=recorder)
+            assert damaged.value.damaged_session_state
+            assert type(damaged.value.__cause__) is ValueError
+            assert str(damaged.value.__cause__) == "Invalid stored source"
+            assert "PRIVATE" not in str(damaged.value)
+            assert recorder.invocations == ()
+            return
         with pytest.raises(PipelineCommitError) as caught:
             await _prepare(replace(proposal, authority=authority), context, recorder=recorder)
         assert caught.value.code == "ARGUMENT_ERROR"

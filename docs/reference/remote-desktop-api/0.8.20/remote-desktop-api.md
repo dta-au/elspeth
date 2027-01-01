@@ -1,5 +1,8 @@
 # ELSPETH 0.8.20 remote desktop API
 
+This reference covers 0.8.20. For the current interface, also read the changes
+for [0.8.21](../0.8.21.md) and [0.8.22](../0.8.22.md).
+
 Use the public API to upload a PDF, review a Composer proposal, run the approved workflow and download its results. The [PDF workflow example](#pdf-workflow-example) follows that sequence. The [endpoint index](#additional-http-calls) covers additional desktop features. Look up individual requests and responses in the [call reference](#call-reference).
 
 Send requests to the deployment’s HTTPS origin. Read the request and response models at `GET /openapi.json`. For authenticated HTTP calls, send the access token in the `Authorization` header using the `Bearer` scheme. Keep the client-generated Composer operation ID to follow the authoring turn. Use the run ID returned by execution to follow the workflow. These IDs identify different processes and use different progress streams. [Identity provider guide](../../../guides/identity-providers.md)
@@ -61,11 +64,8 @@ This example uses local sign-in, a PDF text extraction workflow and a model that
 
 ### Run the example
 
-The [runnable example](pdf-workflow/README.md) includes a one-page PDF, the starting workflow and a Python client that sends requests with curl. From the guide directory, run the command below with the deployment’s HTTPS origin. Enter local credentials at the prompts.
-
-```sh
-python3 pdf-workflow/replay.py "$ELSPETH_ORIGIN"
-```
+The [runnable PDF example](pdf-workflow/README.md) requires [0.8.22](../0.8.22.md).
+Follow its setup and cost guidance before running it.
 
 The starting YAML defines the source named `documents` and the sinks named `results` and `failures`. Construct the body for `POST S/state/yaml` by substituting the YAML file contents and the ID from the upload response.
 

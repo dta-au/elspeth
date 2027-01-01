@@ -61,6 +61,7 @@ from elspeth.contracts.sink_effects import (
     _verify_content_bytes,
     _verify_signed_manifest_bytes,
 )
+from elspeth.core.landscape.execution.sink_effect_identity import compute_pipeline_membership_hash
 
 EXACT_DESCRIPTOR = ArtifactDescriptor(
     artifact_type="file",
@@ -386,6 +387,7 @@ def test_sink_effect_protocol_has_independent_kind_capability_and_exact_methods(
                 "member_effect_id",
                 "primary_effect_id",
                 "routing_context",
+                "terminal_path",
             ),
         ),
         (SinkEffectMemberCandidate, ("token_id", "row", "pending_identity", "primary_effect_id", "routing_context")),
@@ -446,7 +448,7 @@ def test_sink_effect_protocol_has_independent_kind_capability_and_exact_methods(
                 "reader",
             ),
         ),
-        (SinkEffectPrepareRequest, ("effect_id", "effect_input", "inspection")),
+        (SinkEffectPrepareRequest, ("effect_id", "effect_input", "inspection", "first_publication")),
         (
             SinkEffectPlan,
             (
@@ -469,6 +471,17 @@ def test_sink_effect_protocol_has_independent_kind_capability_and_exact_methods(
 )
 def test_public_value_objects_have_exact_field_shapes(record_type: type[object], expected_fields: tuple[str, ...]) -> None:
     assert tuple(field.name for field in fields(record_type)) == expected_fields
+
+
+def test_publication_path_leaves_reserved_membership_unchanged() -> None:
+    reserved = _member()
+    assert reserved.terminal_path is None
+    for path in (TerminalPath.DEFAULT_FLOW, TerminalPath.ON_ERROR_ROUTED, TerminalPath.QUARANTINED_AT_SOURCE):
+        published = replace(reserved, terminal_path=path)
+        assert published.terminal_path is path
+        assert compute_pipeline_membership_hash([published]) == compute_pipeline_membership_hash([reserved])
+    with pytest.raises(TypeError, match="terminal_path"):
+        replace(reserved, terminal_path=TerminalPath.ON_ERROR_ROUTED.value)
 
 
 def test_reconcile_result_is_closed_and_exact_descriptor_is_required() -> None:
@@ -701,7 +714,7 @@ def test_effect_level_attempt_encodes_the_full_envelope_at_construction() -> Non
 
 
 def test_freeze_bounded_evidence_detects_a_credential_after_legacy_scrub_width() -> None:
-    candidate = "sk-" + "a" * 24
+    candidate = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     evidence = {"items": ["ordinary"] * 999 + [candidate]}
 
     with pytest.raises(ValueError, match="must be credential-free"):
@@ -818,7 +831,7 @@ def test_all_evidence_fields_enforce_the_64_kib_canonical_json_bound() -> None:
         "https://user:password@example.test/object",
         "https://example.test/object?token=secret",
         "https://example.test/object#sig=ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
-        "sk-abcdefghijklmnopqrstuvwxyz123456",
+        "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20,
     ],
 )
 def test_credential_bearing_target_and_reference_forms_fail_closed(unsafe: str) -> None:

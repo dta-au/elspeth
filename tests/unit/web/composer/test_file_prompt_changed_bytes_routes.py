@@ -34,6 +34,7 @@ import pytest
 from fastapi import FastAPI
 from sqlalchemy import select
 
+from elspeth.contracts.blobs import BlobRecord
 from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.auth.middleware import get_current_user
@@ -47,6 +48,7 @@ from elspeth.web.sessions.models import blobs_table
 from elspeth.web.sessions.protocol import CompositionStateData
 from tests.fixtures.identities import wire_test_pipeline_user_authority
 from tests.helpers.prompt_review import accept_body
+from tests.helpers.web_sources import upload_source
 from tests.integration.web.conftest import (
     _TEST_AUTHED_USER_ID,
     _lifespan_test_client,
@@ -103,7 +105,7 @@ def clients(tmp_path: Path) -> Iterator[tuple[SyncASGITestClient, SyncASGITestCl
         yield browser, raising
 
 
-def _state(data_dir: Path, session_id: UUID, marker: dict[str, str]) -> CompositionState:
+def _state(data_dir: Path, session_id: UUID, marker: dict[str, str], rows: BlobRecord) -> CompositionState:
     options: dict[str, Any] = {
         "profile": "task-role",
         "prompt_template": marker,
@@ -117,7 +119,8 @@ def _state(data_dir: Path, session_id: UUID, marker: dict[str, str]) -> Composit
             plugin="csv",
             on_success="rows",
             options={
-                "path": str(data_dir / "blobs" / str(session_id) / "input.csv"),
+                "path": rows.storage_path,
+                "blob_ref": str(rows.id),
                 "schema": {"mode": "flexible", "fields": ["text: str"], "guaranteed_fields": ["text"]},
             },
             on_validation_failure="discard",
@@ -171,7 +174,7 @@ def _seed(client: SyncASGITestClient) -> tuple[UUID, dict[str, Any]]:
     session_id = record.id
     (settings.data_dir / "blobs" / str(session_id)).mkdir(parents=True, exist_ok=True)
     (settings.data_dir / "outputs" / str(session_id)).mkdir(parents=True, exist_ok=True)
-    (settings.data_dir / "blobs" / str(session_id) / "input.csv").write_text("text\nhello\n")
+    rows = asyncio.run(upload_source(client.app.state.session_engine, settings.data_dir, session_id, b"text\nhello\n"))
     uploaded = client.post(
         f"/api/sessions/{session_id}/blobs",
         files={"file": ("prompt.txt", io.BytesIO(PROMPT_TEXT.encode()), "text/plain")},
@@ -179,7 +182,7 @@ def _seed(client: SyncASGITestClient) -> tuple[UUID, dict[str, Any]]:
     assert uploaded.status_code == 201, uploaded.text
     blob = uploaded.json()
     marker = {"blob_ref": blob["id"], "mode": "inline_content", "sha256": blob["content_hash"]}
-    document = _state(settings.data_dir, session_id, marker).to_dict()
+    document = _state(settings.data_dir, session_id, marker, rows).to_dict()
     asyncio.run(
         _save_composition_state_with_compose_authority(
             session_service,
@@ -462,7 +465,7 @@ def test_composer_turn_runtime_preflight_reports_the_damaged_file_as_a_violation
 def test_recovery_after_damage_bind_a_fresh_upload_approve_it_and_validate(
     clients: tuple[SyncASGITestClient, SyncASGITestClient],
 ) -> None:
-    """What the user can do afterwards: upload the same text as a NEW file, rebind, approve the new card, run is admitted."""
+    """Upload the same text as a new file, rebind it and approve both reviews to admit the run."""
     client, _raising = clients
     session_id, blob = _approved_intact(client)
     _tamper(client, blob)
@@ -527,14 +530,14 @@ def test_recovery_after_damage_bind_a_fresh_upload_approve_it_and_validate(
         )
     )
 
-    # 3. /validate opens the new file's card; it is refused until approved.
+    # 3. /validate opens the prompt and risk cards.
     pending = _observe(client.post(f"/api/sessions/{session_id}/validate"))
     print(f"recovery 3 validate before approval: status={pending['status']} errors={[e['error_code'] for e in pending['body']['errors']]}")
     assert pending["status"] == 200 and pending["body"]["is_valid"] is False
-    assert [error["error_code"] for error in pending["body"]["errors"]] == ["interpretation_review_pending"]
+    assert [error["error_code"] for error in pending["body"]["errors"]] == ["interpretation_review_pending"] * 2
 
-    # 4. The new card is approved through the resolve route.
-    _approve(client, session_id, {InterpretationKind.LLM_PROMPT_TEMPLATE})
+    # 4. Resolve both through the same route the cards use.
+    _approve(client, session_id, {InterpretationKind.LLM_PROMPT_TEMPLATE, InterpretationKind.PIPELINE_DECISION})
 
     # 5. Valid and ready to run.
     recovered = _observe(client.post(f"/api/sessions/{session_id}/validate"))

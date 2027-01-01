@@ -115,11 +115,19 @@ def _invoke(surface: Surface, tool: str, args: dict[str, Any], state: Compositio
     )
 
 
-def _assert_refusal(result: ToolResult, state: CompositionState, code: str, subject: str | None, standing: ValidationSummary) -> None:
+def _assert_refusal(
+    result: ToolResult,
+    state: CompositionState,
+    code: str,
+    subject: str | None,
+    standing: ValidationSummary,
+    *,
+    data: dict[str, str] | None = None,
+) -> None:
     assert not result.success and result.updated_state is state
     assert result.updated_state.version == state.version and result.affected_nodes == ()
     assert result.prior_validation is None and "validation_delta" not in result.to_dict()
-    assert result.data is None
+    assert result.data is None if data is None else result.data == data
     entry = result.validation.errors[0]
     assert (entry.component, entry.error_code, entry.rejected_component) == ("rejected_mutation", code, subject)
     assert result.validation.errors[1:] == standing.errors
@@ -454,6 +462,7 @@ def test_transform_literal_credential_refusal_retains_complete_repair_payload(fi
     if finalized:
         result = finalize_tool_result(
             result,
+            prior_state=state,
             tool_name=tool,
             catalog=context.catalog,
             context=context,

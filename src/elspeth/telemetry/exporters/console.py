@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Literal, TextIO, TypeGuard
 import structlog
 
 from elspeth.telemetry.errors import TELEMETRY_TRANSPORT_ERRORS, TelemetryExporterError
+from elspeth.telemetry.exporter_secrets import ExporterSecretDeclaration
 
 if TYPE_CHECKING:
     from elspeth.contracts.events import TelemetryEvent
@@ -34,7 +35,7 @@ def _is_valid_output(v: str) -> TypeGuard[Literal["stdout", "stderr"]]:
     return v in {"stdout", "stderr"}
 
 
-class ConsoleExporter:
+class ConsoleExporter(ExporterSecretDeclaration):
     """Export telemetry events to stdout/stderr for testing and debugging.
 
     Supports two output formats:

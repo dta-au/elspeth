@@ -14,12 +14,14 @@ from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 from sqlalchemy import create_engine
 
 from elspeth.contracts.composer_audit import SchemaViolation, SchemaViolationCode, ToolArgumentErrorCategory
+from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.protocol import (
     _SAFE_TOOL_ARGUMENT_NAMES,
     _TOOL_ARGUMENT_SCHEMA_EXPECTATIONS,
     ToolArgumentError,
 )
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.redaction import MANIFEST
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools import _dispatch
@@ -108,7 +110,7 @@ def test_default_validation_error_matches_shared_helper() -> None:
     with pytest.raises(ToolArgumentError) as baseline:
         _validate_mutation_arguments(_PositiveVersion, _invalid(), binding.label)
     with pytest.raises(ToolArgumentError) as actual:
-        binding.admit("list_sources", binding_api.ReceivedToolArguments(_invalid()), state, context, default_effects=ToolEffects())
+        binding.admit("list_sources", ReceivedToolArguments(_invalid()), state, context, default_effects=ToolEffects())
     assert actual.value.args == baseline.value.args
     assert actual.value.category is ToolArgumentErrorCategory.MODEL_VALIDATION
     assert isinstance(actual.value.__cause__, ValidationError)
@@ -117,10 +119,10 @@ def test_default_validation_error_matches_shared_helper() -> None:
 
 def test_custom_translation_receives_raw_validation_evidence() -> None:
     raw = _invalid()
-    received = binding_api.ReceivedToolArguments(raw)
+    received = ReceivedToolArguments(raw)
     errors = []
 
-    def translate(arguments: binding_api.ReceivedToolArguments, error: ValidationError) -> ToolArgumentError:
+    def translate(arguments: ReceivedToolArguments, error: ValidationError) -> ToolArgumentError:
         assert arguments is received
         assert isinstance(arguments.value, MappingProxyType)
         assert arguments.value == raw
@@ -140,6 +142,22 @@ def _refuse(state: CompositionState) -> ToolResult:
     return _failure_result(state, "Invalid specimen.", error_code="invalid_arguments")
 
 
+@pytest.mark.parametrize("name", ["list_sources", "set_metadata"])
+def test_execute_tool_rejects_draft_change_on_read_or_refusal(monkeypatch, name) -> None:
+    state, context = _empty_state(), _context()
+
+    def handle(model: _PositiveVersion, prior: CompositionState, ctx: ToolContext) -> ToolResult:
+        changed = replace(prior, metadata=replace(prior.metadata, name="Unexpected edit"))
+        return _read(model, changed, ctx) if name == "list_sources" else _refuse(changed)
+
+    declaration = _declared(binding_api.bind_arguments(_PositiveVersion, handle, label=f"{name} arguments"), name=name)
+    monkeypatch.setattr(_dispatch, "_lookup_tool_declaration", lambda name, **kwargs: declaration)
+    with pytest.raises(FrameworkBugError, match=f"{name} changed the graph"):
+        tool_calls.execute_tool(
+            name, {} if name == "list_sources" else {"patch": {}}, state, context.catalog, plugin_snapshot=context.plugin_snapshot
+        )
+
+
 def test_model_failure_propagates_before_binding_and_effect_resolution() -> None:
     state, context = _empty_state(), _context()
 
@@ -147,7 +165,7 @@ def test_model_failure_propagates_before_binding_and_effect_resolution() -> None
         pytest.fail("rejected model reached effect resolution")
 
     binding = binding_api.bind_arguments(_PositiveVersion, _write, label="set_metadata arguments", effects=unexpected_effects)
-    received = binding_api.ReceivedToolArguments(_invalid())
+    received = ReceivedToolArguments(_invalid())
     with pytest.raises(ToolArgumentError) as admission:
         binding.admit("set_metadata", received, state, context, default_effects=GRAPH_EFFECTS)
     with pytest.raises(ToolArgumentError) as effects:
@@ -174,7 +192,7 @@ def test_precondition_short_circuits_validation(monkeypatch: pytest.MonkeyPatch)
         label="list_sources arguments",
         precondition=lambda prior, ctx: refused,
     )
-    received = binding_api.ReceivedToolArguments(_invalid())
+    received = ReceivedToolArguments(_invalid())
     bound = binding.admit("list_sources", received, state, context, default_effects=GRAPH_EFFECTS)
     assert bound.tool_name == "list_sources"
     assert bound.arguments is None
@@ -185,12 +203,10 @@ def test_precondition_short_circuits_validation(monkeypatch: pytest.MonkeyPatch)
 
 def test_received_evidence_is_frozen_detached_json_not_model_dump() -> None:
     raw = {"patch": {"name": "original"}}
-    evidence = binding_api.ReceivedToolArguments(raw)
+    evidence = ReceivedToolArguments(raw)
     raw["patch"]["name"] = "changed after receipt"
 
-    def handler(
-        arguments: _PositiveVersion, received: binding_api.ReceivedToolArguments, state: CompositionState, context: ToolContext
-    ) -> ToolResult:
+    def handler(arguments: _PositiveVersion, received: ReceivedToolArguments, state: CompositionState, context: ToolContext) -> ToolResult:
         assert isinstance(arguments, _PositiveVersion)
         assert arguments.version == 1
         assert received is evidence
@@ -231,7 +247,7 @@ def test_kind_default_resolves_without_admission(kind, blob_only, expected, monk
     )
     assert declaration.binding is binding
     assert declaration.default_effects() == expected
-    received = binding_api.ReceivedToolArguments({})
+    received = ReceivedToolArguments({})
     assert (
         binding.admit("synthetic", received, _empty_state(), _context(), default_effects=declaration.default_effects()).effects == expected
     )
@@ -240,7 +256,7 @@ def test_kind_default_resolves_without_admission(kind, blob_only, expected, monk
         pytest.fail("default effects attempted model admission")
 
     monkeypatch.setattr(_PositiveVersion, "model_validate", unexpected)
-    assert declaration.resolve_effects(_invalid()) == expected
+    assert declaration.resolve_effects(ReceivedToolArguments(_invalid())) == expected
 
 
 def test_explicit_effects_use_the_admitted_model_and_reject_invalid() -> None:
@@ -252,12 +268,12 @@ def test_explicit_effects_use_the_admitted_model_and_reject_invalid() -> None:
 
     binding = binding_api.bind_arguments(_PositiveVersion, _write, label="set_pipeline arguments", effects=effects)
     state, context = _empty_state(), _context()
-    received = binding_api.ReceivedToolArguments({})
+    received = ReceivedToolArguments({})
     declaration = _declared(binding, name="set_pipeline")
-    assert declaration.resolve_effects(MappingProxyType({})) == GRAPH_EFFECTS
+    assert declaration.resolve_effects(ReceivedToolArguments({})) == GRAPH_EFFECTS
     assert len(calls) == 1
     with pytest.raises(ToolArgumentError):
-        declaration.resolve_effects(MappingProxyType(_invalid()))
+        declaration.resolve_effects(ReceivedToolArguments(_invalid()))
     assert len(calls) == 1
     bound = binding.admit("set_pipeline", received, state, context, default_effects=ToolEffects())
     assert bound.effects == GRAPH_EFFECTS
@@ -391,15 +407,15 @@ class _ReceivedDict(dict):
     pass
 
 
-def test_discovery_rejects_non_dict_before_admission(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_discovery_rejects_a_non_object_before_admission(monkeypatch: pytest.MonkeyPatch) -> None:
     state, context = _empty_state(), _context()
 
     def no_admission(*args, **kwargs):
-        pytest.fail("non-dict discovery arguments reached binding admission")
+        pytest.fail("non-object discovery arguments reached binding admission")
 
     monkeypatch.setattr(binding_api.ToolArgumentBinding, "admit", no_admission)
     with pytest.raises(ToolArgumentError) as actual:
-        tool_calls.execute_discovery_tool_with_context("list_sources", MappingProxyType({}), state, context)
+        tool_calls.execute_discovery_tool_with_context("list_sources", ReceivedToolArguments([]), state, context)
     assert actual.value.category is ToolArgumentErrorCategory.SCHEMA_SHAPE
 
 
@@ -423,9 +439,7 @@ def test_bound_dispatch_admits_once_with_frozen_evidence_and_a_fresh_thaw(monkey
         models.append(model)
         return model
 
-    def handle(
-        model: _PositiveVersion, arguments: binding_api.ReceivedToolArguments, prior: CompositionState, ctx: ToolContext
-    ) -> ToolResult:
+    def handle(model: _PositiveVersion, arguments: ReceivedToolArguments, prior: CompositionState, ctx: ToolContext) -> ToolResult:
         assert isinstance(model, _PositiveVersion)
         assert len(models) == 1
         assert model is models[0]
@@ -556,7 +570,7 @@ def test_create_blob_binding_translates_mime_diagnostics(mime_type: str | int, b
         )
         assert error.expected == baseline.expected
     declaration = _DECLARATIONS_BY_NAME["create_blob"]
-    received = binding_api.ReceivedToolArguments({"filename": "a.txt", "content": "x", "mime_type": mime_type})
+    received = ReceivedToolArguments({"filename": "a.txt", "content": "x", "mime_type": mime_type})
     engine = create_engine("sqlite://")
     try:
         context = _context(session_engine=engine, session_id="test-session", data_dir="test-data")
@@ -621,7 +635,7 @@ def test_registered_binding_propagates_missing_model_fields(name: str, missing: 
     declaration = _DECLARATIONS_BY_NAME[name]
     with pytest.raises(ToolArgumentError) as caught:
         declaration.binding.admit(
-            name, binding_api.ReceivedToolArguments({}), _empty_state(), _context(), default_effects=declaration.default_effects()
+            name, ReceivedToolArguments({}), _empty_state(), _context(), default_effects=declaration.default_effects()
         )
     assert caught.value.code == "model_validation"
     assert caught.value.category is ToolArgumentErrorCategory.MODEL_VALIDATION
@@ -713,7 +727,7 @@ def test_registered_model_rejects_invalid_specimen_independently_of_schema(
     with pytest.raises(ToolArgumentError) as caught:
         declaration.binding.admit(
             fixture.tool_name,
-            binding_api.ReceivedToolArguments(fixture.model_invalid_arguments),
+            ReceivedToolArguments(fixture.model_invalid_arguments),
             state,
             context,
             default_effects=declaration.default_effects(),
@@ -830,22 +844,38 @@ def test_schema_refusal_precedes_bound_admission(monkeypatch: pytest.MonkeyPatch
     assert context.catalog.mutation_epoch.value == 1
 
 
-def test_bound_effects_reach_interpretation_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("writes_graph", [False, True])
+def test_bound_effects_reach_interpretation_gate(monkeypatch: pytest.MonkeyPatch, writes_graph: bool) -> None:
     state, context = _empty_state(), _context()
     expected = ToolEffects((EffectDomain.BLOB_STORE,))
+
+    def handle(model: _PositiveVersion, prior: CompositionState, ctx: ToolContext) -> ToolResult:
+        if writes_graph:
+            return _write(model, prior, ctx)
+        return _mutation_result(prior, (), data={"changed_fields": [], "message": METADATA_UNCHANGED_MESSAGE})
+
     declaration = _declared(
-        binding_api.bind_arguments(_PositiveVersion, _write, label="set_metadata arguments", effects=lambda _: expected),
+        binding_api.bind_arguments(_PositiveVersion, handle, label="set_metadata arguments", effects=lambda _: expected),
         name="set_metadata",
     )
     monkeypatch.setattr(_dispatch, "_lookup_tool_declaration", lambda name, **kwargs: declaration)
     gate = _dispatch._enforce_composition_interpretation_gate
     observed = []
 
-    def observe(result, *, tool_name, effects, prior_state):
+    def observe(result, *, tool_name, effects, prior_state, catalog):
+        assert tool_name == "set_metadata"
+        assert prior_state is state
+        assert catalog is context.catalog
         observed.append(effects)
-        return gate(result, tool_name=tool_name, effects=effects, prior_state=prior_state)
+        return gate(result, tool_name=tool_name, effects=effects, prior_state=prior_state, catalog=catalog)
 
     monkeypatch.setattr(_dispatch, "_enforce_composition_interpretation_gate", observe)
+    if writes_graph:
+        with pytest.raises(FrameworkBugError, match="set_metadata changed the graph"):
+            tool_calls.execute_tool("set_metadata", {"patch": {}}, state, context.catalog, plugin_snapshot=context.plugin_snapshot)
+        assert not observed
+        return
     result = tool_calls.execute_tool("set_metadata", {"patch": {}}, state, context.catalog, plugin_snapshot=context.plugin_snapshot)
     assert result.success
+    assert result.updated_state is state
     assert observed == [expected]

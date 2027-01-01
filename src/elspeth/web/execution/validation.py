@@ -25,7 +25,7 @@ only to be rejected pre-token at /execute.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -84,7 +84,6 @@ from elspeth.web.execution._validation_materialization import (
     validate_aws_s3_endpoint_url_policy,
     validate_aws_s3_source_policy,
     validate_llm_base_url_policy,
-    validate_llm_retry_budget_policy,
     validate_llm_tracing_policy,
 )
 from elspeth.web.execution._validation_model import (
@@ -677,13 +676,9 @@ def _validate_pipeline_impl(
             load_yaml=dependencies.load_yaml,
         ),
     )
-    retry_budget_validated = _apply_phase(
-        ledger,
-        validate_llm_retry_budget_policy(materialized),
-    )
     base_url_validated = _apply_phase(
         ledger,
-        validate_llm_base_url_policy(retry_budget_validated),
+        validate_llm_base_url_policy(materialized),
     )
     tracing_validated = _apply_phase(
         ledger,
@@ -703,17 +698,30 @@ def _validate_pipeline_impl(
             plugin_snapshot=plugin_snapshot,
         ),
     )
-    loaded = _apply_phase(
-        ledger,
-        load_runtime_settings(
-            provider_validated,
-            operator_settings=settings if isinstance(settings, WebSettings) else None,
-            secret_service=secret_service,
-            user_id=user_id,
-            load_settings_dict=dependencies.load_settings_dict,
-            reframe_missing_parts=_reframe_settings_missing_parts,
-        ),
-    )
+    secret_recording_scope: AbstractContextManager[SecretAccessRecorder]
+    from elspeth.web.secrets.service import ScopedSecretResolver
+
+    if isinstance(secret_service, ScopedSecretResolver):
+        secret_recording_scope = secret_service.access_recorder("web_validate")
+    elif secret_service is None:
+        from elspeth.core.security.secret_audit import SecretAccessRecorder
+
+        secret_recording_scope = nullcontext(SecretAccessRecorder.without_landscape("web_validate"))
+    else:
+        raise TypeError("Web validation requires the recorded scoped secret resolver")
+    with secret_recording_scope as secret_recorder:
+        loaded = _apply_phase(
+            ledger,
+            load_runtime_settings(
+                provider_validated,
+                operator_settings=settings if isinstance(settings, WebSettings) else None,
+                secret_service=secret_service,
+                user_id=user_id,
+                load_settings_dict=dependencies.load_settings_dict,
+                reframe_missing_parts=_reframe_settings_missing_parts,
+                secret_recorder=secret_recorder,
+            ),
+        )
     instantiated = _apply_phase(
         ledger,
         validate_runtime_plugins(
@@ -757,6 +765,7 @@ def _validate_pipeline_impl(
         ledger,
         validate_graph_structure(
             value_source_validated,
+            plugin_snapshot=plugin_snapshot,
             build_graph=build_graph,
             warning_to_validation_warning=_graph_warning_to_validation_warning,
             edge_patch_target_for_node_id=_edge_patch_target_for_node_id,
@@ -835,6 +844,7 @@ def validate_pipeline_for_trained_operator(
 
 
 if TYPE_CHECKING:
+    from elspeth.core.security.secret_audit import SecretAccessRecorder
     from elspeth.web.catalog.protocol import CatalogService
 
 

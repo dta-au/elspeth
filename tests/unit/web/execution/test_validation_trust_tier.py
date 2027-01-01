@@ -45,13 +45,17 @@ _ADJUDICATION_CANDIDATES = {
     # (it surfaced as a bare HTTP 500). R6 does not recognize the accumulated
     # violations.
     "_validation_materialization.py": ["R6:materialize_validation_yaml"] * 4,
-    # The owned InvalidDatabaseURL carries a closed reason enum. Only this
-    # member of the constructor error union can supply that diagnostic.
-    "_validation_runtime.py": ["R5:validate_runtime_plugins"],
+    # Only OutputConfigError carries the configured output name in the
+    # PluginConfigError family. Only InvalidDatabaseURL supplies a reason
+    # enum in the constructor error union. Both checks use owned classes.
+    # Graph validation distinguishes BlockingControlSharedOutputError by its owned class.
+    "_validation_runtime.py": ["R5:validate_runtime_plugins", "R5:validate_runtime_plugins", "R5:validate_graph_structure"],
     # Same closed-union discrimination as review_interpretations, at the
     # compiled-id identity seam (elspeth-ba01834a57): the strict materializer
     # returns CompositionState | InterpretationReviewPending, both owned types.
-    "validation.py": ["R5:_identity_state_for_compiled_ids", "R5:_validate_pipeline_impl"],
+    # The second check in _validate_pipeline_impl asks whether the resolver is
+    # the owned one that records each secret access; any other is refused.
+    "validation.py": ["R5:_identity_state_for_compiled_ids", "R5:_validate_pipeline_impl", "R5:_validate_pipeline_impl"],
 }
 
 _EXPECTED_SUPPRESSION_OBSERVATIONS = {

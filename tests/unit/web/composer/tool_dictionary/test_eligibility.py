@@ -4,26 +4,25 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import replace
-from pathlib import Path
 
 import pytest
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
-from elspeth.web.composer.tool_dictionary.eligibility import (
+from elspeth.web.composer.tools.declarations import ToolKind
+from tests.unit.web.composer.tool_dictionary import snapshot
+from tests.unit.web.composer.tool_dictionary.surfaces import (
     AdmissionMode,
     Carrier,
     EntryMember,
     EntryPath,
     Reach,
+    Registrar,
     SurfaceCapability,
     eligibility_for,
 )
-from elspeth.web.composer.tool_dictionary.owners import PythonOwnerRef, Registrar, resolve_owner
-from elspeth.web.composer.tools.declarations import ToolKind
-from tests.unit.web.composer.tool_dictionary import snapshot
 
 
-def test_live_paths_and_exclusions_have_resolvable_authorities() -> None:
+def test_live_paths_and_exclusions_match_dispatch() -> None:
     live = snapshot.snapshot_live_registrars()
     origins = live.origins()
     assert origins["set_metadata"] is Registrar.DECLARED
@@ -34,9 +33,6 @@ def test_live_paths_and_exclusions_have_resolvable_authorities() -> None:
         evidence = eligibility_for(live, name)
         assert len({(row.surface, row.capability) for row in evidence.rows}) == len(evidence.rows)
         assert evidence.members
-        for row in evidence.rows:
-            assert isinstance(row.authority, PythonOwnerRef)
-            assert resolve_owner(row.authority, Path(__file__).resolve().parents[5] / "src") is not None
     for name, paths in (
         ("new_session", {EntryPath.MCP}),
         ("request_advisor_hint", {EntryPath.WEB}),
@@ -84,6 +80,17 @@ def test_admission_modes_staging_and_replay_require_distinct_obligations() -> No
             for row in result.rows
             if row.capability in (SurfaceCapability.STAGEABLE, SurfaceCapability.REPLAYABLE)
         ] == [(SurfaceCapability.STAGEABLE, expected), (SurfaceCapability.STAGEABLE, expected), (SurfaceCapability.REPLAYABLE, expected)]
+
+
+def test_the_senior_stage_owes_what_the_planner_owes() -> None:
+    live = snapshot.snapshot_live_registrars()
+    for name in live.universe:
+        rows = [row for row in eligibility_for(live, name).rows if row.surface.member.path is EntryPath.PLANNER]
+        stages = {
+            carrier: [(row.surface.member.dialect, row.capability, row.reach) for row in rows if row.surface.carrier is carrier]
+            for carrier in (Carrier.PLANNER_TURN, Carrier.SENIOR_HATCH)
+        }
+        assert stages[Carrier.PLANNER_TURN] == stages[Carrier.SENIOR_HATCH] != []
 
 
 def test_listing_and_offer_do_not_establish_execution() -> None:

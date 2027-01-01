@@ -456,7 +456,7 @@ describe("ComposingIndicator live tool log (elspeth-3c2caf56a7)", () => {
       ],
       [
         "Attempted: upsert_node (not applied)",
-        "Adds a new transform or gate node, or replaces an existing one with the same id.",
+        "Adds or replaces a step, or changes an existing transform’s routing.",
       ],
       [
         "Cancelled: remove_node",

@@ -25,7 +25,6 @@ from elspeth.web.composer.graph_recovery import GraphRecoveryIntent
 from elspeth.web.composer.protocol import ComposerResult, ComposerService
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
-from elspeth.web.composer.stored_tool_invocation import EarlierReleaseStoredToolInvocationError
 from elspeth.web.sessions.graph_recovery import checkpoint_data
 from elspeth.web.sessions.models import chat_messages_table, composition_graph_parks_table, composition_states_table
 from elspeth.web.sessions.protocol import StoredGraphIntegrityError
@@ -173,7 +172,7 @@ async def test_malformed_head_refuses_before_validation_provider_or_chat_ingress
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("malformed_head", [True, False], ids=["graph-refuses", "ordinary-refuses"])
-@pytest.mark.parametrize("damage", ["earlier-release", "corrupt"])
+@pytest.mark.parametrize("damage", ["missing", "corrupt"])
 async def test_graph_integrity_precedes_advisor_history_tool_variant_checks(tmp_path, malformed_head, damage):
     app, service = _make_app(tmp_path)
     session = await service.create_session("alice", "Stored tool history", "local")
@@ -184,7 +183,7 @@ async def test_graph_integrity_precedes_advisor_history_tool_variant_checks(tmp_
     app.state.composer_service = composer
 
     async with _running_job(app, service, session.id, kind="compose_message", content="Help with the draft.") as job:
-        if damage == "earlier-release":
+        if damage == "missing":
             del envelope["invocation"]["display_result_variant"]
         else:
             envelope["invocation"]["display_result_variant"] = "unexpected_variant"
@@ -199,8 +198,8 @@ async def test_graph_integrity_precedes_advisor_history_tool_variant_checks(tmp_
         if malformed_head:
             await _assert_graph_refused(app, job, session.id)
         else:
-            expected_error = EarlierReleaseStoredToolInvocationError if damage == "earlier-release" else AuditIntegrityError
-            with pytest.raises(expected_error):
+            reason = "missing display_result_variant" if damage == "missing" else "invalid stored result variant"
+            with pytest.raises(AuditIntegrityError, match=reason):
                 await _run(app, job)
         composer.compose.assert_not_awaited()
 

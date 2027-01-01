@@ -1,6 +1,7 @@
 // src/components/blobs/BlobManager.tsx
 import { useEffect, useId, useLayoutEffect, useRef, useCallback, useMemo, useState } from "react";
-import { blobBannerMessages, useBlobStore } from "@/stores/blobStore";
+import { blobBannerMessages, canRetryUpload, useBlobStore } from "@/stores/blobStore";
+import { UPLOAD_READERS_NOTE } from "@/utils/bytes";
 import { useSessionStore } from "@/stores/sessionStore";
 import { sortedSourceEntries, sourceComponentId } from "@/utils/compositionState";
 import { AlertBanner, Button, Icon, Input } from "@/components/ui";
@@ -213,6 +214,7 @@ export function BlobManager({ onUseAsInput }: BlobManagerProps) {
   }, [pendingDelete, composeReady, draftUnavailable, listComplete, activeSessionId, compositionState]);
   // The file being uploaded from this panel, while the upload is in flight.
   const [uploadingName, setUploadingName] = useState<string | null>(null);
+  const [retry, setRetry] = useState<{session: string; button: React.ReactNode} | null>(null);
 
   const fileQuery = fileFilter.trim().toLowerCase();
   const visibleBlobs = useMemo(() => fileQuery === "" ? blobs
@@ -230,14 +232,14 @@ export function BlobManager({ onUseAsInput }: BlobManagerProps) {
   }, [visibleBlobs]);
 
   const handleUpload = useCallback(
-    async (e: React.ChangeEvent<HTMLInputElement>) => {
-      const file = e.target.files?.[0];
+    async (e: React.ChangeEvent<HTMLInputElement>, file = e.target.files?.[0]) => {
       if (!file || !activeSessionId) return;
+      setRetry(null);
       setUploadingName(file.name);
       try {
         await uploadBlob(activeSessionId, file);
-      } catch {
-        // Error is already in the store
+      } catch (err) {
+        if (canRetryUpload(err)) setRetry({session: activeSessionId, button: <Button onClick={() => void handleUpload(e, file)}>Retry {file.name}</Button>});
       } finally {
         setUploadingName(null);
         if (fileInputRef.current) {
@@ -312,6 +314,7 @@ export function BlobManager({ onUseAsInput }: BlobManagerProps) {
         >
           {uploadingName !== null ? "Uploading…" : "Upload"}
         </Button>
+        {retry?.session === activeSessionId && retry.button}
         {/* Mounted at rest (empty, visually hidden) so the in-progress text is
             announced. A live region, not a second role=status: the panel's
             status line below stays the one status. */}
@@ -334,6 +337,7 @@ export function BlobManager({ onUseAsInput }: BlobManagerProps) {
         />
       </div>
 
+      <p className="field-hint">{UPLOAD_READERS_NOTE}</p>
       <p ref={statusRef} tabIndex={-1} className="blob-manager-attached-summary" role="status" aria-live="polite">
         {revealMissMessage ?? (selectedNodeId && attached.size > 0 && listBelongsToSession && listError === null ? <>
           {isLoading ? `Checking files used by ${selectedNodeId}` : `${matchedIds.size} ${matchedIds.size === 1 ? "file" : "files"} used by ${selectedNodeId}`}

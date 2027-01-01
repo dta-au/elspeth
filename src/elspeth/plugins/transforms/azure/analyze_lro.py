@@ -44,8 +44,9 @@ from pydantic import Field, field_validator, model_validator
 from elspeth.contracts import Determinism
 from elspeth.contracts.audit_protocols import PluginAuditWriter
 from elspeth.contracts.audited_url import fingerprint_url
+from elspeth.contracts.call_dispatch import InvalidCallRequest
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
-from elspeth.contracts.enums import CallType
+from elspeth.contracts.enums import CallEffect, CallType
 from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded, PluginRetryableError, TransformErrorReason, is_capacity_error
 from elspeth.contracts.events import TelemetryEvent
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
@@ -179,7 +180,12 @@ class AzureAnalyzeConfig(TransformDataConfig):
     and implement ``all_output_field_names``.
     """
 
-    api_key: str = Field(..., repr=False, description="Resource API key (sent as Ocp-Apim-Subscription-Key).")
+    api_key: str = Field(
+        ...,
+        repr=False,
+        description="Resource API key (sent as Ocp-Apim-Subscription-Key).",
+        json_schema_extra={"elspeth_secret_config": True},
+    )
 
     source_mode: str = Field(..., pattern=r"^(url|base64)$", description="How the document reference is read: 'url' or 'base64'.")
     source_field: str = Field(..., description="Row field holding the document URL (url mode) or base64 string (base64 mode).")
@@ -385,6 +391,7 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
                 if self._recorder is None:
                     raise RuntimeError(f"{self.name}: recorder not initialized — call on_start() before processing")
                 self._http_clients[state_id] = AuditedHTTPClient(
+                    post_effect=CallEffect.PAID,
                     member_token=ctx.require_member_token(),
                     work_item=ctx.require_work_item(),
                     execution=self._recorder,
@@ -569,6 +576,8 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
                 response = do_call()
                 response.raise_for_status()
                 return response
+            except InvalidCallRequest:
+                raise self._row_failure({"reason": "api_error", "error_type": "invalid_request"}) from None
             except HTTPResponseBodyRefused as e:
                 # A refused body ends this row. Retrying a poll or resubmitting
                 # the document cannot change our response policy.

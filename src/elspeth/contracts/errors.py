@@ -34,6 +34,7 @@ FrameworkBugError = tier_1_error(
 )(_FrameworkBugError)
 
 if TYPE_CHECKING:
+    from elspeth.contracts.call_data import ModelRefusal
     from elspeth.contracts.checkpoint import ResumeRefusalCause
     from elspeth.contracts.coalesce_metadata import CoalesceMetadata
     from elspeth.contracts.coordination import RegisteredWorker
@@ -580,6 +581,7 @@ TransformErrorCategory = Literal[
     "empty_choices",
     "empty_completion",
     "unexpected_tool_calls",
+    "unexpected_finish_reason",
     "malformed_response",
     "missing_output_field",
     "response_truncated",
@@ -927,6 +929,10 @@ class TransformErrorReason(TypedDict):
     match_position: NotRequired[int]  # Start offset of match in field value
     match_length: NotRequired[int]  # Length of matched substring
     field_length: NotRequired[int]  # Total length of scanned field value
+    part_index: NotRequired[int]  # One-based request part containing the failure
+    part_count: NotRequired[int]  # Total request parts for this field
+    part_start: NotRequired[int]  # Inclusive character offset in the field
+    part_end: NotRequired[int]  # Exclusive character offset in the field
     categories: NotRequired[list[str] | dict[str, dict[str, Any]]]  # List of names OR detailed severity/threshold map
     attacks: NotRequired[dict[str, bool]]  # Prompt shield attack flags (user_prompt_attack, document_attack)
     coverage_key: NotRequired[str]  # Guardrail coverage bucket that was partial (textCharacters | images)
@@ -1081,6 +1087,20 @@ class GracefulShutdownError(Exception):
         )
 
 
+# TIER-2: Cooperative stop during a continued run's model check.
+class ModelCheckStopped(GracefulShutdownError):
+    def __init__(self, rows_processed: int, run_id: str, *, refusal: ModelRefusal | None = None) -> None:
+        super().__init__(rows_processed, run_id)
+        self.refusal = refusal
+
+    def __str__(self) -> str:
+        if self.refusal == "key_refused":
+            return "The model service refused the key during the start-up check. The run was stopped."
+        if self.refusal == "no_credit":
+            return "The model service reported no credit during the start-up check. The run was stopped."
+        return "The model service did not answer the start-up check before the run was stopped."
+
+
 # TIER-2: Control-flow signal for a stop (SIGINT/SIGTERM or a cancel) in the wait for a held lock at a start or takeover — not an audit fault.
 class RunStartStoppedError(GracefulShutdownError):
     """A stop ended the start or the takeover of a run while it waited for a held lock. No row was read."""
@@ -1150,17 +1170,6 @@ def is_confined_to_session_state(error: BaseException) -> bool:
         return False
     faults = [member for member in error.exceptions if carries_audit_integrity_failure(member)]
     return bool(faults) and all(is_confined_to_session_state(member) for member in faults)
-
-
-# TIER-2: An earlier release could legitimately record this format. AuditIntegrityError still stops resume.
-class EarlierReleaseTransformVerdictError(AuditIntegrityError):
-    """An earlier release recorded a transform verdict in its fallback format.
-
-    This release refuses to reinterpret the verdict. The run cannot be
-    resumed and the pipeline must be rerun from its source.
-    """
-
-    code: ClassVar[str] = "earlier_release_transform_verdict"
 
 
 # TIER-2: Authoring-state lowering defect — the state is malformed, no audit mutation has begun, and the author can repair and retry.
@@ -2971,9 +2980,8 @@ class ContractMergeError(ValueError):
     - a runtime coalesce fails that row (``contract_type_conflict``, routed
       through the coalesce's error edge): the two branches carry one row's
       data with different types, which is a fact about that row;
-    - the node-evolution writer re-raises it as ``FrameworkBugError``: a node's
-      emissions all carry one declared type per field (ADR-050), so a
-      conflict there is a bug in owned code;
+    - the node-evolution writer raises ``FrameworkBugError`` for a type
+      conflict in the data or a plugin error (ADR-050);
     - the build-time coalesce check translates the underlying
       ``UnionTypeConflictError`` into ``GraphValidationError`` before this
       class is ever built.
@@ -2981,8 +2989,7 @@ class ContractMergeError(ValueError):
     The description join used where several producers meet
     (``SchemaContract.merge_for_batch``) never raises this.
 
-    Inherits from ValueError because it represents an invalid combination
-    of schema contracts, not an external data issue.
+    Inherits from ValueError because the schema contracts conflict.
 
     Attributes:
         field: The field name with conflicting types

@@ -37,6 +37,7 @@ from scripts.ci_test_shards import (
     shard_index,
     validate_long_run_shards,
 )
+from tests.helpers.child_environment import child_environment
 from tests.unit.cicd.test_workflow_runner_isolation import _interpolate
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -513,9 +514,7 @@ def test_long_run_producer_with_real_pytest_cov(tmp_path: Path, case: str, outco
         encoding="utf-8",
     )
     database = tmp_path / "coverage-data"
-    environment = os.environ.copy()
-    for name in ("PYTEST_XDIST_WORKER", "PYTEST_XDIST_WORKER_COUNT", "PYTEST_XDIST_TESTRUNUID"):
-        environment.pop(name, None)
+    environment = child_environment()
     environment.update(
         PYTHONPATH=str(REPO_ROOT) + os.pathsep + environment.get("PYTHONPATH", ""),
         COVERAGE_FILE=str(database),
@@ -567,9 +566,7 @@ def test_plugin_preserves_marker_selection_and_reports_final_status(tmp_path: Pa
         encoding="utf-8",
     )
     selected: list[str] = []
-    environment = os.environ.copy()
-    for name in ("PYTEST_XDIST_WORKER", "PYTEST_XDIST_WORKER_COUNT", "PYTEST_XDIST_TESTRUNUID"):
-        environment.pop(name, None)
+    environment = child_environment()
     for index in range(4):
         report = tmp_path / f"report-{index}.json"
         result = subprocess.run(
@@ -658,9 +655,7 @@ def test_plugin_records_a_failing_pytest_exit(tmp_path: Path) -> None:
         "import pytest\n@pytest.mark.parametrize('case', range(40))\ndef test_failure(case): assert False\n", encoding="utf-8"
     )
     report = tmp_path / "shard.json"
-    environment = os.environ.copy()
-    for name in ("PYTEST_XDIST_WORKER", "PYTEST_XDIST_WORKER_COUNT", "PYTEST_XDIST_TESTRUNUID"):
-        environment.pop(name, None)
+    environment = child_environment()
     result = subprocess.run(
         [
             sys.executable,
@@ -701,9 +696,7 @@ def test_plugin_verifies_native_actions_commit_and_removes_stale_report(tmp_path
     sample.write_text(f"from pathlib import Path\ndef test_native(): Path({str(executed)!r}).touch()\n", encoding="utf-8")
     report = tmp_path / "shard.json"
     report.write_text('{"exit_status": 0}', encoding="utf-8")
-    environment = os.environ.copy()
-    for name in ("PYTEST_XDIST_WORKER", "PYTEST_XDIST_WORKER_COUNT", "PYTEST_XDIST_TESTRUNUID"):
-        environment.pop(name, None)
+    environment = child_environment()
     commit = evidence_identity(REPO_ROOT)["tested_commit"]
     environment.update(
         GITHUB_ACTIONS="true",
@@ -769,9 +762,7 @@ def test_manifest_binds_finalized_real_pytest_cov_database(tmp_path: Path) -> No
     )
     report = tmp_path / "shard.json"
     database = tmp_path / "coverage-data"
-    environment = os.environ.copy()
-    for name in ("PYTEST_XDIST_WORKER", "PYTEST_XDIST_WORKER_COUNT", "PYTEST_XDIST_TESTRUNUID"):
-        environment.pop(name, None)
+    environment = child_environment()
     environment["COVERAGE_FILE"] = str(database)
     result = subprocess.run(
         [
@@ -1139,9 +1130,7 @@ def _partition_run(
     case: str | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], Path]:
     report = tmp_path / f"{partition}-{case}-{index}.json"
-    environment = os.environ.copy()
-    for name in ("PYTEST_XDIST_WORKER", "PYTEST_XDIST_WORKER_COUNT", "PYTEST_XDIST_TESTRUNUID"):
-        environment.pop(name, None)
+    environment = child_environment()
     environment["PYTHONPATH"] = str(REPO_ROOT) + os.pathsep + environment.get("PYTHONPATH", "")
     result = subprocess.run(
         [
@@ -1308,7 +1297,7 @@ def test_partition_cli_requires_case_only_for_proof(tmp_path: Path, partition: s
 
 def test_all_without_shard_flags_still_refuses_case(tmp_path: Path) -> None:
     _partition_suite(tmp_path)
-    environment = os.environ.copy()
+    environment = child_environment()
     environment["PYTHONPATH"] = str(REPO_ROOT) + os.pathsep + environment.get("PYTHONPATH", "")
     completed = subprocess.run(
         [sys.executable, "-m", "pytest", "-p", "scripts.ci_test_shards", "-n", "0", "--ci-proof-case=no-escape"],
@@ -2007,7 +1996,6 @@ def test_workflow_requires_all_shards_and_combined_unchanged_floors() -> None:
     jobs = _activation_workflow_jobs()
     matrix = jobs["test"]["strategy"]["matrix"]
     assert matrix["shard"] == list(range(16))
-    assert jobs["test"]["strategy"]["max-parallel"] == 4
     assert jobs["test"]["env"]["PYTEST_WORKERS"] == "2"
     aggregate = jobs["coverage"]
     assert aggregate["needs"] == ["release-gate", "test", "landscape-proof", "timing-sensitive"]
@@ -2230,7 +2218,7 @@ def test_native_proof_result_must_succeed_before_evidence_or_ci_success(
     run = _activation_step(job, step_name)["run"]
     needs = {producer: {"result": proof_result if producer == required_producer else "success"} for producer in job["needs"]}
     run = _interpolate(run, {"needs": needs})
-    env = {**os.environ, "RUN_FULL": "true", "INTEGRATION_SKIP_ALLOWED": "false"}
+    env = {**os.environ, "RUN_FULL": "true"}
     completed = subprocess.run(["bash", "-e", "-c", run], env=env, capture_output=True, text=True, check=False, timeout=60)
     assert completed.returncode == (0 if proof_result == "success" else 1), completed.stdout + completed.stderr
 

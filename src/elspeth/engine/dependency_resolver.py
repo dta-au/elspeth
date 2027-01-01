@@ -16,6 +16,7 @@ from elspeth.contracts.pipeline_runner import PipelineRunner
 from elspeth.contracts.preflight import DependencyRunResult
 from elspeth.core.canonical import canonical_json
 from elspeth.core.dependency_config import DependencyConfig
+from elspeth.core.pipeline_yaml import pipeline_loader
 from elspeth.engine.error_boundary import reraise_if_engine_crash_through
 
 
@@ -30,7 +31,7 @@ def _load_depends_on(settings_path: Path) -> list[dict[str, str]]:
     """
     with settings_path.open(encoding="utf-8") as f:
         try:
-            loaded = yaml.safe_load(f)
+            loaded = yaml.load(f, Loader=pipeline_loader(yaml.SafeLoader))
         except yaml.YAMLError as exc:
             raise ValueError(f"Invalid YAML in {settings_path}: {exc}") from exc
 
@@ -148,7 +149,7 @@ def detect_cycles(
 def _hash_settings_file(path: Path) -> str:
     """SHA-256 hash of the canonical JSON representation of settings."""
     with path.open(encoding="utf-8") as f:
-        data = yaml.safe_load(f)
+        data = yaml.load(f, Loader=pipeline_loader(yaml.SafeLoader))
     canonical = canonical_json(data)
     return f"sha256:{hashlib.sha256(canonical.encode()).hexdigest()}"
 

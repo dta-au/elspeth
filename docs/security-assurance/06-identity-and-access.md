@@ -1,8 +1,10 @@
 # 06 — Identity and access
 
-**Status:** product control baseline complete; deployment records open ·
+**Status:** reviewed by AI, not by a person; deployment records open ·
 **Product source compared with:** ELSPETH `0.8.21` @
-`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28) · **Owner:** DTA Cloud
+`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28);
+selected checks for `0.8.22` @
+`dba8eb08cdb654b26b9420fbf0b5f4b88f2e045d` (2026-12-31) and `b64331d190` · **Owner:** DTA Cloud
 Engineering
 
 Describes how users are identified, authenticated and authorised, and how
@@ -10,8 +12,7 @@ their access is granted, reviewed and removed. It covers the web application.
 The command-line tool and the MCP servers do not authenticate their users;
 access to them is controlled by the host they run on (§ 5.3).
 
-Facts about the product were checked against the tree at the commit above,
-by reading the code and, where stated, by running it. Sections marked
+The headers identify the source comparisons. Sections marked
 **Deployment record** are completed in the controlled copy for each
 deployment, not in this public file.
 
@@ -87,9 +88,7 @@ controls are:
   the cookie's secret, is stored. The code expires after 900 seconds, and
   single use is enforced in the database. A handoff that is unknown, used,
   expired or sent without its cookie gets one answer, and the cookie is
-  removed with the answer. A browser keeps the four latest unfinished
-  sign-ins beside a new one, and any younger than 60 seconds; the callback
-  removes older ones. Both sign-in cookies are read under their exact name.
+  removed with the answer.
 - **Admission:** a token is issued only to an identity in the `active`
   state (§ 2.1). A first SSO sign-in creates a `pending` identity and is
   refused until an administrator activates it (§ 4).
@@ -159,16 +158,16 @@ in § 7.1.
 Every sign-in, whichever provider, ends with ELSPETH issuing its own session
 token (`src/elspeth/web/auth/session_token.py`) [EV-102].
 
-| Property | Value at `352430f4f659704d50efffc5dfca967ae9b73ebb` |
+| Property | Current value |
 |---|---|
 | Format and algorithm | JWT, HS256 |
 | Signing key | Derived from `secret_key` with HKDF-SHA256 under a purpose-specific label (`src/elspeth/web/key_derivation.py`). Placeholder, undersized (under 32 bytes) and single-repeated-byte keys are refused outside local test hosts ([01 § 7](01-system-overview-and-boundary.md#7-security-relevant-settings--deployment-record)) |
-| Claims | `sub` (the identity ID, never the username), `username` (display only), `provider`, `iss` = `elspeth`, `aud` (the deployment's `public_base_url`, or `elspeth-local`), `jti`, `iat`, `exp` |
+| Claims | `sub` (the identity ID, never the username), `username` (display only), `provider`, `iss` = `elspeth`, `aud` (the deployment's `public_base_url`, or `elspeth-local`), `jti`, `sid` (session retained across refresh), `credential_generation` (changes on local password reset), `iat`, `exp` |
 | Lifetime | 24 hours. A fixed constant, not a setting |
 | Refresh | `POST /api/auth/token`, local accounts only. A refreshed token keeps the original `iat`, and refresh is refused once that is more than 168 hours old. SSO users sign in again when the token expires |
-| Checked on every request | Signature, required claims, issuer and audience; `provider` must equal the deployment's provider, so a token survives neither a change of IdP nor use against another deployment; the identity must still be `active`. For local accounts, a verified credential row must also still exist |
-| Transport | `Authorization: Bearer` header. No session cookie, so the API has no cross-site request forgery surface. The single-page application keeps the token in browser local storage. A page takes it from there when it loads and then sends the token of the account it shows; a sign-in or sign-out in another tab does not change which account a page acts with |
-| Sign-out | `POST /api/auth/logout` records a `logout` event; the client discards the token. When the browser still holds another account's sign-in, the sign-in page names that account and offers to end that sign-in as well |
+| Checked on every request | Signature, required claims, issuer and audience; `provider` must equal the deployment's provider, so a token survives neither a change of IdP nor use against another deployment; the identity must be `active` and the session current. Local credentials must be verified and match the token’s generation |
+| Transport | `Authorization: Bearer` header. No session cookie, so the API has no cross-site request forgery surface. The single-page application keeps the token in browser local storage. |
+| Sign-out | `POST /api/auth/logout` revokes the session and every token refreshed from it, then records a `logout` event. Other sign-ins continue. |
 
 Because the `active` check runs on every request against the identity
 store, disabling an identity in ELSPETH takes effect on its next request,
@@ -268,15 +267,15 @@ revoked by administrators, never deleted, and optionally time-limited
 (`expires_at`). The vocabulary is closed — seven roles in `IdentityRole`,
 backed by a CHECK constraint [EV-107].
 
-| Role | Intended purpose | Enforced at `352430f4f659704d50efffc5dfca967ae9b73ebb` |
+| Role | Intended purpose | Enforced in the 0.8.22 source |
 |---|---|---|
 | `admin` | Deployment operations: identities, roles, approver relationships, quotas | Yes — every identity-administration and quota route (§ 3.1) |
 | `approver` | Decides approval requests; may appoint a curator for someone they directly oversee | Yes, when workflow governance is on (§ 2.5) |
 | `reviewer` | Attests review requests | Yes, when workflow governance is on |
 | `curator` | Accepts, rejects, deprecates and recalls library entries | Yes, when workflow governance is on |
 | `user` | Author and run pipelines; publish to and fork from the library | Owner workspace, authoring, execution, replay, cancellation, ticket issue and WebSocket consumption require a live unrevoked, unexpired, unscoped grant held by an active human identity for the authenticated configured provider. Chargeable admission and ticket boundaries re-check it transactionally [EV-104] |
-| `auditor` | Reserved for future read-only audit authority | Non-authorising at this commit: recording the role grants no additional route access [EV-104] |
-| `oversight` | Reserved for future oversight authority | Non-authorising at this commit: recording the role grants no additional route access; quota changes require `admin` [EV-104] |
+| `auditor` | Reserved for future read-only audit authority | Non-authorising in the 0.8.22 source: recording the role grants no additional route access [EV-104] |
+| `oversight` | Reserved for future oversight authority | Non-authorising in the 0.8.22 source: recording the role grants no additional route access; quota changes require `admin` [EV-104] |
 
 Rules the identity authority applies to every grant
 (`src/elspeth/web/coordination/identity_authority.py`):
@@ -307,9 +306,9 @@ role, relationship and quota mutations re-check the actor's authority inside
 the same sessions-database transaction as the change. Local
 credential administration is a separate two-store path: it performs a live
 per-request capability check before changing `auth.db`, and account deletion
-uses the fencing and compensation controls in § 3.3. A caller without the
-required capability gets `404 Not found`, so the existence of administrative
-routes is not confirmed to them.
+uses the fencing and compensation controls in § 3.3. Administrative routes return 404 to callers
+without the required capability. Owner workload routes return 403 when a
+signed-in person lacks the deployment-wide `user` role.
 
 Unauthenticated calls to protected API routes are refused with 401 [EV-105].
 The deliberately public authentication, configuration and status endpoints
@@ -332,9 +331,11 @@ found` in every failing case, so one user cannot probe for another's
 session IDs (`src/elspeth/web/sessions/ownership.py`,
 guarantees § 13.1) [EV-109].
 
-Two routes let one person see another's work, both read-only:
+Three features let people see another author's work without changing the original.
 
-- **Shareable review links** (§ 6).
+- **Shareable review links** can also permit import (§ 6).
+- **Library.** With governance on, signed-in users can list accepted entries.
+  A user with the `user` role can copy one into a new session.
 - **Governed inspection:** with workflow governance on, an approver or
   reviewer with an open request may inspect the requested composition, and
   each inspection writes an access-log record
@@ -478,13 +479,9 @@ identity and carries the
 administrator acts for themselves (`src/elspeth/web/auth/audit.py`,
 `src/elspeth/contracts/auth.py`).
 
-Pending-identity purge writes `pending_identities_purged` synchronously as one
-Landscape batch. The summary contains `batch_id`, configured retention,
-deleted count, exact deleted IDs and `has_more`; each attributable row names
-one deleted identity and the batch. Audit failure rolls back the Sessions
-deletion. The two stores do
-not form a distributed transaction, so the existing audit-before-Sessions-
-commit residual still applies [EV-812].
+Pending-identity purge records a summary and one event per deletion in a
+single batch. Audit failure rolls back the deletion. The two stores commit
+separately, with Landscape first [EV-812].
 
 ### 3.5 Deployment record
 
@@ -516,22 +513,14 @@ commit residual still applies [EV-812].
 Activated and retired identity records are not deleted. They anchor the
 person's audit history: sessions, runs and audit events refer to them
 (`src/elspeth/web/coordination/identity_authority.py`) [EV-113] [EV-114].
-Never-activated `pending` identities are the narrower exception. A live
-administrator can call `POST /api/auth/admin/identities/purge-pending`; the
-route reads `identity_pending_retention_days` (default 90), accepts no
-retention override, and deletes only rows with `first_seen_at < cutoff`.
-The authority locks the human-admin population, actor identity and actor role
-rows, re-checks the administrator, and only then samples the database clock.
-Each call deletes at most 200 rows in deterministic order through
-`DELETE … RETURNING`, returns the exact deleted identity IDs and `has_more`,
-and derives both the response and audit population from rows actually
-deleted. Activated, disabled and dormancy-re-pended identities remain
-ineligible [EV-812]. This is an explicit operation, not an automatic timer; the
-deployment records its cadence and evidence in § 4.1.
+An administrator can purge up to 200 never-activated `pending` identities
+per call if first seen more than `identity_pending_retention_days` ago
+(default 90 days). The response and audit identify each deletion. The
+deployment sets the schedule for this explicit operation in § 4.1 [EV-812].
 
 **Offboarding note.** Disabling a person at the IdP stops new sign-ins. A
 session token already issued remains valid until it expires (at most 24
-hours) unless the identity is also disabled in ELSPETH, which takes effect
+hours) unless the session ends or ELSPETH disables the identity, effective
 on the next request. Offboarding procedures should therefore do both.
 
 **Access review.** The identity list (`GET /api/auth/admin/identities`),
@@ -584,7 +573,7 @@ targets, review cadence and evidence location.
 
 ### 5.1 Inside the application
 
-Unattended machine-to-Web-API access is outside the 0.8.21 assessed use case.
+Unattended machine-to-Web-API access is outside the 0.8.22 assessed use case.
 The identity model reserves a `service` kind for a future organisation
 console acting on a person's behalf, restricted to `admin` or `oversight`,
 but service identity authentication is unimplemented. Pre-provisioning a
@@ -599,8 +588,7 @@ issuance, rotation, revocation, audit and route-authorisation assessment
 ### 5.2 Identities the application runs as
 
 The deployment bundles give the running service its own cloud identities,
-separate from any user. As shipped at
-`49c1845085d36811b120ef1c540048463e32aabc` [EV-115] [EV-116]:
+separate from any user. As shipped in the 0.8.22 source [EV-115] [EV-116]:
 
 | Bundle | Identity | Scope in the bundle |
 |---|---|---|
@@ -726,10 +714,12 @@ source; this table does not create a separate deployment test result.
 
 | ID | Item |
 |---|---|
+| EV-002 | Product guarantees |
 | EV-012 | SSO sign-in flow (existing entry) |
 | EV-101 | IdP profile registry and per-provider claim checks |
 | EV-102 | Session token issuer |
 | EV-103 | Local accounts: hashing, `auth.db` protection, registration modes |
+| EV-104 | Live `user` role, reserved roles and machine access |
 | EV-105 | Protected-route authentication tests and public-endpoint inventory |
 | EV-106 | `auth_events` schema and event vocabulary |
 | EV-107 | Role vocabulary and grant rules |

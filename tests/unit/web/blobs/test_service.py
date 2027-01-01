@@ -323,6 +323,12 @@ class TestSanitizeFilename:
     def test_normal_filename_passes_through(self) -> None:
         assert sanitize_filename("normal.csv") == "normal.csv"
 
+    @pytest.mark.parametrize("name", [" ", "folder/\t\u2003", " " * 200 + "a"])
+    def test_stored_upload_name_must_include_more_than_whitespace(self, name: str) -> None:
+        with pytest.raises(ValueError, match="blank"):
+            sanitize_filename(name)
+        assert sanitize_filename(" my data.csv ") == " my data.csv "
+
     def test_dot_raises(self) -> None:
         with pytest.raises(ValueError, match="Invalid filename"):
             sanitize_filename(".")

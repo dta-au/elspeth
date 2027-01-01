@@ -23,11 +23,12 @@ from elspeth.web.auth.models import UserIdentity
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.config import WebSettings
-from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, prompt_review_draft_from_options
+from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, PROMPT_SHIELD_USER_TERM, prompt_review_draft_from_options
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.protocol import CompositionStateData
 from tests.fixtures.identities import wire_test_pipeline_user_authority
 from tests.helpers.session_fences import acquire_compose_context
+from tests.helpers.web_sources import upload_source
 from tests.integration.web.conftest import _save_composition_state_with_compose_authority
 from tests.integration.web.test_secret_reference_scope_routes import _PROFILE_SECRET, _SECRET, _settings, _skip_catalog_prime
 from tests.unit.web.composer.test_tools import execute_tool
@@ -52,9 +53,7 @@ class _Session:
         return response.status_code, response.json()
 
     async def store(self, work_dir: Path, prompt: str, *, own_model: bool = False) -> UUID:
-        rows = work_dir / "blobs" / self.session_id / "input.csv"
-        rows.parent.mkdir(parents=True, exist_ok=True)
-        rows.write_text("text\nalpha\n", encoding="utf-8")
+        rows = await upload_source(self.app.state.session_engine, work_dir, self.session_id, b"text\nalpha\n")
         options: dict[str, Any] = {
             "profile": "text-model",
             "system_prompt": "You rate short texts.",
@@ -93,7 +92,7 @@ class _Session:
             source=SourceSpec(
                 plugin="csv",
                 on_success="rows",
-                options={"path": str(rows), "schema": {"mode": "flexible", "fields": ["text: str"]}},
+                options={"path": rows.storage_path, "blob_ref": str(rows.id), "schema": {"mode": "flexible", "fields": ["text: str"]}},
                 on_validation_failure="discard",
             ),
             nodes=(
@@ -249,6 +248,11 @@ async def test_prompt_then_term_then_prompt_again_leads_to_a_run(tmp_path: Path,
         await session.ask_for_the_term(await session.store(work_dir, OPEN_TERM))
         cards = {card["kind"]: card for card in (await session.load_page())[1]}
         assert set(cards) == {"vague_term", "llm_prompt_template"}
+        await session.edit(work_dir, "set_metadata", {"patch": {"name": "Review tones"}})
+        cards = {card["kind"]: card for card in (await session.load_page())[1]}
+        assert set(cards) == {"vague_term", "llm_prompt_template", "pipeline_decision"}
+        assert cards["pipeline_decision"]["user_term"] == PROMPT_SHIELD_USER_TERM
+        await session.approve(cards["pipeline_decision"])
         await session.approve(cards["llm_prompt_template"])
         [term] = await session.open_cards()
         await session.approve(term)
@@ -286,7 +290,10 @@ async def test_a_profile_chosen_after_an_accepted_model_leads_to_a_run(tmp_path:
         edited = await session.edit(work_dir, "patch_node_options", {"node_id": NODE, "patch": patch})
 
         rows = edited.nodes[0].options[INTERPRETATION_REQUIREMENTS_KEY]
-        assert [(row["kind"], row["status"]) for row in rows] == [("llm_prompt_template", "resolved")]
+        assert [(row["kind"], row["status"]) for row in rows] == [("llm_prompt_template", "resolved"), ("pipeline_decision", "pending")]
+        _, [shield] = await session.load_page()
+        assert shield["user_term"] == PROMPT_SHIELD_USER_TERM
+        await session.approve(shield)
         validation, cards_left = await session.load_page()
         assert validation["is_valid"] is True, validation
         assert cards_left == []

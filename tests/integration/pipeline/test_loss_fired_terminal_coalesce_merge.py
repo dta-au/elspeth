@@ -56,6 +56,7 @@ from elspeth.plugins.infrastructure.runtime_factory import instantiate_plugins_f
 from elspeth.plugins.transforms.llm.model_catalog import read_openrouter_catalog_snapshot_id
 from elspeth.plugins.transforms.value_transform import ValueTransform
 from tests.e2e.recovery.test_resume_late_follower_sink import _park_remaining_row
+from tests.helpers.count_group_followers import exercise_restricted_follower
 
 _HEAD = """
 sources:
@@ -404,7 +405,8 @@ def test_peer_parks_loss_fired_merge_before_parent_disposition(tmp_path: Path, m
                 parent = conn.execute(select(token_work_items_table).where(work.status == "leased")).one()
             assert ready.token_id == child.token_id
             assert parent.node_id == peer["graph"].get_transform_id_map()[1]
-            owner = _park_remaining_row(peer, ready.run_id)
+            with exercise_restricted_follower():
+                owner = _park_remaining_row(peer, ready.run_id)
             with db.connection() as conn:
                 row = conn.execute(select(token_work_items_table).where(work.work_item_id == ready.work_item_id)).one()
                 assert (row.status, row.pending_sink_name, row.lease_owner) == ("pending_sink", "merged", owner)

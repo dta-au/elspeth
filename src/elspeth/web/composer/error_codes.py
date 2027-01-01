@@ -162,11 +162,11 @@ _EMITTED_VALIDATION_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "edited_text_too_large",
         "empty_old",
         "llm_system_prompt_missing",
-        "llm_retry_budget_policy",
         "llm_user_prompt_missing",
         "locked_input_extras",
         "no_sinks_configured",
         "no_source_configured",
+        "input_copy_requires_one_source",
         "node_id_collides_with_source_or_sink",
         "node_not_found",
         "node_options_invalid",
@@ -259,6 +259,8 @@ _EMITTED_VALIDATION_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "source_blob_plugin_required",
         "source_blob_review_required",
         "source_blob_unavailable",
+        "source_file_review_required",
+        "source_file_review_stale",
         "proposal_resource_unavailable",
         "proposal_tool_not_eligible",
         "proposal_blob_reference_malformed",
@@ -323,6 +325,7 @@ _EMITTED_POLICY_AND_EXECUTION_ERROR_CODES: Final[frozenset[str]] = frozenset(
         # (web/execution/_rendered_pipeline_yaml.py).
         "resolved_pipeline_config_oversized",
         # Graph build refusals (core/dag/models.py GraphErrorCode).
+        "content_protection_error_route_shares_output",
         "outputs_share_write_target",
         # Plugin construction refusals (web/execution/_validation_runtime.py).
         "runtime_plugin_instantiation_failed",
@@ -355,9 +358,7 @@ _EMITTED_POLICY_AND_EXECUTION_ERROR_CODES: Final[frozenset[str]] = frozenset(
         # Session-route validation (persisted runtime-preflight failure, and
         # the YAML import's refusal of a prompt file it cannot verify, that an
         # export left out, or that is over an inline size cap; the last is PromptFileTooLargeError's
-        # code, which the prompt-file save route reports too).
-        # Not tool responses; registered so the census covers
-        # the whole web tree without a special case.
+        # code, shared with prompt-file saves and Composer binding tools).
         "runtime_preflight_failed",
         "import_prompt_file_unverified",
         "import_prompt_files_missing",
@@ -371,6 +372,8 @@ ARGUMENT_CATEGORY_BY_CODE: Final = MappingProxyType(
     {
         "invalid_metadata_name": ToolArgumentErrorCategory.MODEL_VALIDATION,
         "invalid_wire_envelope": ToolArgumentErrorCategory.WIRE_ENVELOPE,
+        "wire_json_bounds": ToolArgumentErrorCategory.WIRE_JSON_BOUNDS,
+        "wire_json_invalid": ToolArgumentErrorCategory.WIRE_JSON_INVALID,
         "wire_not_object": ToolArgumentErrorCategory.WIRE_NOT_OBJECT,
         "argument_canonicalization_failed": ToolArgumentErrorCategory.CANONICALIZATION,
         "model_validation": ToolArgumentErrorCategory.MODEL_VALIDATION,

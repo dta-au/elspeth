@@ -13,10 +13,13 @@ from copy import deepcopy
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 from litellm.exceptions import BadRequestError, ContextWindowExceededError
+from openai import APIStatusError
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
+from elspeth.contracts.configured_address import CONFIGURED_ADDRESS_ERROR
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
 from elspeth.web.composer.protocol import ComposerConvergenceError, ComposerHistoryMessage
 from elspeth.web.composer.provider_errors import classify_provider_failure
@@ -176,9 +179,9 @@ async def test_a_capacity_rejection_within_the_estimate_with_nothing_to_leave_ou
     assert len(provider.requests) == 1
     error = exc_info.value
     assert error.reason == "context_budget_exceeded"
-    assert error.evidence["ceiling"] == "provider"
-    assert error.evidence["largest_component"] in {"system", "catalog", "tools", "state", "current_message", "latest_tool_round", "other"}
-    assert error.evidence["request_bytes"] > 0
+    assert error.evidence.ceiling == "provider"
+    assert error.evidence.largest_component in {"system", "catalog", "tools", "state", "current_message", "latest_tool_round", "other"}
+    assert error.evidence.request_bytes > 0
     assert "gateway" in str(error)
     (call,) = error.llm_calls
     assert call.status is ComposerLLMCallStatus.BAD_REQUEST_ERROR
@@ -227,7 +230,7 @@ async def test_control_an_unrecognised_rejection_within_the_estimate_makes_no_si
 
 
 def _rejection_carrier(**extra: Any) -> _BadRequestLLMError:
-    secret = "sk-" + "a" * 40
+    secret = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     return _BadRequestLLMError(
         "LLM request rejected (BadRequestError)",
         provider_detail=f"GatewayError - request rejected by policy; api_key={secret} " + "detail " * 400,
@@ -257,7 +260,7 @@ def test_control_the_gateways_reason_is_shown_bounded_and_scrubbed_only_with_the
     shown = on["provider_detail"]
     assert isinstance(shown, str) and shown
     assert len(shown) <= 1_000
-    assert "sk-" + "a" * 40 not in shown
+    assert "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20 not in shown
     assert on["provider_status_code"] == 400
 
 
@@ -269,3 +272,12 @@ def test_control_the_operator_flag_still_governs_other_provider_failures() -> No
     detail = _litellm_error_detail("llm_unavailable", exc, expose_provider_error=False)
 
     assert "provider_detail" not in detail
+
+
+def test_configured_address_failure_never_exposes_the_answer_detail() -> None:
+    response = httpx.Response(307, request=httpx.Request("POST", "https://configured.example/v1"))
+    failure = APIStatusError("external-answer-detail", response=response, body=None)
+
+    detail = _litellm_error_detail("llm_unavailable", failure, expose_provider_error=True)
+
+    assert detail == {"error_type": "llm_unavailable", "detail": CONFIGURED_ADDRESS_ERROR}

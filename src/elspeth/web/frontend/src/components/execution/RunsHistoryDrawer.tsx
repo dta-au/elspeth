@@ -403,6 +403,9 @@ export function RunsHistoryDrawer({ onClose, runsOverride }: RunsHistoryDrawerPr
                   {run.status === "cancelled" && run.settlement != null && run.error && (
                     <span className="runs-history-settlement">{run.error}</span>
                   )}
+                  {run.resume_notice && (
+                    <span className="runs-history-settlement">{run.resume_notice}</span>
+                  )}
                   {/* Explicit per-run audit-integrity failure
                       (elspeth-d5578ccd98): the backend ships this marker
                       INSTEAD of accounting when the run's recorded token
@@ -608,7 +611,7 @@ function RunDiagnosticsPanel({
                 <div key={token.token_id}>
                   <span>{token.token_id}</span>{" "}
                   <span>
-                    row {token.row_index ?? "-"}
+                    {token.source_node_id}, source row index {token.row_index ?? "-"}
                     {token.terminal_outcome ? `, ${token.terminal_outcome}` : ""}
                     {token.states.map((state) => (
                       <span key={state.state_id}>

@@ -100,10 +100,10 @@ transforms:
 This ABN Lookup address is an example of a government search result page. The
 same options work with another page by changing its URL and query names. Use
 `query` for fixed parameters, such as `{page: '1'}`. A key, such as `api_key`,
-`jwt` or the `code` of an Azure function, is refused in both; it belongs in a fixed
-`url`, which the record holds with a fingerprint in the place of the key. A row-bound query value
-must be a string; missing, invalid, or oversized URLs fail before DNS. Query
-parameter names associated with credentials are rejected. Query values and the
+`jwt` or an Azure function `code`, is refused in both. In CLI settings supply
+the entire fixed `url` from your secret store as `url: "${SEARCH_URL}"`.
+The audit record holds a fingerprint in place of the key. A row-bound query value
+must be a string. Missing, invalid or oversized URLs fail before DNS. Query values and the
 resulting URL are audit evidence, so search terms should not contain secrets.
 
 ### Request headers
@@ -169,9 +169,9 @@ JSON response as text, ready for a downstream JSON transform; `markdown` and
 `text` accept HTML and other text responses, not `application/json`.
 
 POST does not follow redirects or retry failed requests automatically.
-Pipelines containing POST retrieval refuse automatic resume. Starting a new
-run can issue the request again, so use this mode only for endpoints where
-repeated retrieval is safe. Request JSON is retained in the HTTP audit trail;
+On resume an unfinished retrieval step sends its request again, including
+POST, even if the service answered. Use endpoints where repeated retrieval
+is safe. The HTTP audit trail retains request JSON, so
 do not put credentials in the body.
 
 ### Response syntax, charset, and size limits

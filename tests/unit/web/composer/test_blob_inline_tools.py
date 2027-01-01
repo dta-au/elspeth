@@ -561,8 +561,11 @@ class TestWireBlobInlineRef:
         requirements = options["interpretation_requirements"]
         # The slot the old prompt cited is gone; the file's own review is pending.
         assert [row["id"] for row in requirements if row["id"] == "req-rating"] == []
-        assert [(row["kind"], row["status"]) for row in requirements] == [("llm_prompt_template", "pending")]
-        # Only the file's prompt review is left to surface; the retired slot is not.
+        assert [(row["kind"], row["status"]) for row in requirements] == [
+            ("llm_prompt_template", "pending"),
+            ("pipeline_decision", "pending"),
+        ]
+        assert requirements[1]["user_term"] == "prompt_injection_shield_recommendation"
         sites = pending_execution_interpretation_sites(result.updated_state)
         kinds = [(site.kind.value, site.component_id) for site in sites]
         assert ("llm_prompt_template", "classify") in kinds
@@ -759,7 +762,11 @@ class TestWireBlobInlineRef:
 
         assert result.success is True, result.validation.errors
         requirements = result.updated_state.nodes[0].options["interpretation_requirements"]
-        assert [(row["kind"], row["status"]) for row in requirements] == [("llm_prompt_template", "pending")]
+        assert [(row["kind"], row["status"]) for row in requirements] == [
+            ("llm_prompt_template", "pending"),
+            ("pipeline_decision", "pending"),
+        ]
+        assert requirements[1]["user_term"] == "prompt_injection_shield_recommendation"
         sites = pending_execution_interpretation_sites(result.updated_state)
         assert not [site for site in sites if site.kind.value == "vague_term"]
         # The tool result names what the file superseded.
@@ -799,7 +806,11 @@ class TestWireBlobInlineRef:
 
         assert result.success is True, result.validation.errors
         requirements = result.updated_state.nodes[0].options["interpretation_requirements"]
-        assert [(row["kind"], row["status"]) for row in requirements] == [("llm_prompt_template", "pending")]
+        assert [(row["kind"], row["status"]) for row in requirements] == [
+            ("llm_prompt_template", "pending"),
+            ("pipeline_decision", "pending"),
+        ]
+        assert requirements[1]["user_term"] == "prompt_injection_shield_recommendation"
 
     def test_wiring_system_prompt_leaves_a_structured_prompt_intact(self, blob_env: dict[str, Any]) -> None:
         blob = _create_blob(blob_env, content="You are a careful assistant.")
@@ -1497,7 +1508,7 @@ class TestSetSourceFromBlobMode:
 
         assert result.success is False
         assert result.updated_state is state
-        assert "interpretation_requirements_invalid" in result.validation.errors[0].message
+        assert result.validation.errors[0].error_code == "interpretation_requirements_invalid"
         assert "sensitive-source-review" not in result.validation.errors[0].message
 
     def test_set_source_from_blob_emits_explicit_bind_source_mode(self, blob_env: dict[str, Any]) -> None:

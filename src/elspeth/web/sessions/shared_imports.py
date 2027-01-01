@@ -30,8 +30,10 @@ from elspeth.contracts.payload_identity import (
     ShareGrant,
 )
 from elspeth.core.payload_ledger.grants import ImportPending, ShareGrants
+from elspeth.web.composer_metadata import read_composer_metadata
 from elspeth.web.coordination.database_clock import database_now
 from elspeth.web.resource_identity import canonical_resource_uuid
+from elspeth.web.sessions.current_state import current_state_id as selected_state_id
 from elspeth.web.sessions.models import (
     blobs_table,
     composition_states_table,
@@ -42,11 +44,10 @@ from elspeth.web.sessions.models import (
 from elspeth.web.sessions.models import shared_import_attempts_table as attempts
 from elspeth.web.sessions.models import shared_import_files_table as files
 from elspeth.web.sessions.models import shared_imports_table as imports
-from elspeth.web.sessions.state_envelope import unwrap_state_column
 from elspeth.web.sessions.time_normalization import restore_utc
 
 if TYPE_CHECKING:
-    from elspeth.web.sessions.routes.composer.state import SharedImportFacts
+    from elspeth.web.composer_metadata import SharedImportFacts
 
 _METADATA = tuple(column for column in imports.c if column.name != "snapshot")
 _FILE_PAGE = 100
@@ -378,7 +379,7 @@ def _verify_seed_on(conn: Connection, manifest: CopyManifest, *, session_id: str
     seed = conn.execute(
         select(c.composer_meta).where(c.id == seed_id, c.session_id == session_id, c.provenance == "session_seed")
     ).scalar_one()
-    if conn.scalar(select(c.id).where(c.session_id == session_id).order_by(c.version.desc()).limit(1)) != result_id:
+    if conn.scalar(select(selected_state_id(session_id))) != result_id:
         raise AuditIntegrityError("Expected the exact shared import result state")
     copied = conn.execute(
         select(b.content_hash, b.id, b.filename, b.mime_type, b.size_bytes, b.status)
@@ -405,8 +406,8 @@ def _verify_seed_on(conn: Connection, manifest: CopyManifest, *, session_id: str
         "shared_from_state_id": str(manifest.source_state_id),
         "files": [{"sha256": item.content_hash, "blob_id": item.id} for item in copied],
     }
-    provenance = unwrap_state_column(seed)
-    if type(provenance) is not dict or provenance["shared_import"] != expected:
+    provenance = read_composer_metadata(seed)
+    if provenance is None or "shared_import" not in provenance or provenance["shared_import"] != expected:
         raise AuditIntegrityError("Shared import provenance differs from the accepted copy")
 
 

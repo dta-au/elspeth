@@ -13,12 +13,14 @@ from datetime import datetime
 from typing import Annotated, Any, ClassVar, Final, Literal, Self, get_args
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SerializeAsAny, WrapValidator, field_validator, model_validator
 
 from elspeth.contracts import OPERATION_TYPE_VALUES, NodeStateStatus, Operation, OperationType, TerminalOutcome
-from elspeth.contracts.errors import TransformErrorCategory
+from elspeth.contracts.errors import TransformErrorCategory, TransformSuccessReason
+from elspeth.contracts.generation import ModelWaitNotice
 from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.provider_rejection import SafeRequestRejection
+from elspeth.contracts.recorded_error import RecordedNodeError, node_error_variant
 from elspeth.web.sessions.protocol import (
     OPERATOR_COMPLETION_RUN_STATUS_VALUES,
     SessionRunStatus,
@@ -48,7 +50,6 @@ ValidationCheckName = Literal[
     "batch_transform_options",
     "interpretation_review",
     "blob_inline_refs",
-    "llm_retry_budget_policy",
     "llm_base_url_policy",
     "llm_tracing_policy",
     "aws_s3_endpoint_url_policy",
@@ -80,7 +81,6 @@ CHECK_SEMANTIC_CONTRACTS: Final[ValidationCheckName] = "semantic_contracts"
 CHECK_BATCH_TRANSFORM_OPTIONS: Final[ValidationCheckName] = "batch_transform_options"
 CHECK_INTERPRETATION_REVIEW: Final[ValidationCheckName] = "interpretation_review"
 CHECK_BLOB_INLINE_REFS: Final[ValidationCheckName] = "blob_inline_refs"
-CHECK_LLM_RETRY_BUDGET_POLICY: Final[ValidationCheckName] = "llm_retry_budget_policy"
 CHECK_LLM_BASE_URL_POLICY: Final[ValidationCheckName] = "llm_base_url_policy"
 CHECK_LLM_TRACING_POLICY: Final[ValidationCheckName] = "llm_tracing_policy"
 CHECK_AWS_S3_ENDPOINT_URL_POLICY: Final[ValidationCheckName] = "aws_s3_endpoint_url_policy"
@@ -116,7 +116,6 @@ VALIDATION_BLOCKING_CHECK_NAMES: tuple[ValidationCheckName, ...] = (
     CHECK_BATCH_TRANSFORM_OPTIONS,
     CHECK_INTERPRETATION_REVIEW,
     CHECK_BLOB_INLINE_REFS,
-    CHECK_LLM_RETRY_BUDGET_POLICY,
     CHECK_LLM_BASE_URL_POLICY,
     CHECK_LLM_TRACING_POLICY,
     CHECK_AWS_S3_ENDPOINT_URL_POLICY,
@@ -688,6 +687,14 @@ class RunWaitingFrame(_StrictResponse):
     since: datetime | None
 
 
+class ModelWaitFrame(_StrictResponse):
+    """Process-local snapshot. Like RunWaitingFrame this never enters the event log."""
+
+    run_id: str
+    event_type: Literal["model_wait"] = "model_wait"
+    wait: ModelWaitNotice | None
+
+
 class RunEvent(_StrictResponse):
     """WebSocket event payload for live progress streaming.
 
@@ -967,8 +974,10 @@ class RunDiagnosticNodeState(_StrictResponse):
     duration_ms: RunDiagnosticDurationMs | None
     started_at: datetime
     completed_at: datetime | None
-    error: Any | None = None
-    success_reason: Any | None = None
+    # Keep all admitted verdict evidence in the operator response, including
+    # plugin details and omission markers outside the universal discriminator.
+    error: Annotated[RecordedNodeError, WrapValidator(lambda value, _handler: node_error_variant(value)), SerializeAsAny()] | None = None
+    success_reason: TransformSuccessReason | None = None
 
 
 class RunDiagnosticLineageFrame(_StrictResponse):
@@ -984,6 +993,7 @@ class RunDiagnosticToken(_StrictResponse):
 
     token_id: str
     row_id: str
+    source_node_id: str
     row_index: int | None = Field(ge=0)
     lineage: list[RunDiagnosticLineageFrame]
     join_group_id: str | None
@@ -1256,6 +1266,7 @@ class RunStatusResponse(_StrictResponse):
     started_at: datetime | None
     finished_at: datetime | None
     accounting: RunAccounting | None = None
+    resume_notice: str | None = None
     error: str | None
     # One gate value: recovery settled the run and ``error`` says why.
     settlement: Literal["stopped_by_system"] | None = None
@@ -1287,6 +1298,7 @@ class RunResultsResponse(_StrictResponse):
     run_id: str
     status: TerminalSessionRunStatus
     accounting: RunAccounting | None = None
+    resume_notice: str | None = None
     landscape_run_id: str | None
     error: str | None
     discard_summary: DiscardSummary | None = None

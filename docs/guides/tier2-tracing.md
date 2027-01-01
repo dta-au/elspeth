@@ -1,6 +1,6 @@
 # Tier 2 Plugin Tracing Guide
 
-Tier 2 tracing provides deep LLM observability beyond the framework's Tier 1 telemetry. At `full` granularity Tier 1 reports external call events. This is the state of 0.8.21 and falls short of the promise that Tier 1 captures latency, status and content hashes for all external calls. Tier 2 can capture prompts, responses and token usage for LLM calls.
+Tier 2 tracing can capture prompts, responses and token usage for LLM calls. At `full` granularity Tier 1 reports external call events. **Not yet met in 0.8.22:** Tier 1 should capture latency, status and content hashes for all external calls.
 
 > **Langfuse SDK v5.2+ Required**
 >
@@ -92,7 +92,7 @@ fails at startup.
 
 ### What Gets Captured
 
-`enable_content_recording: true` asks the instrumentor to record content. Check Application Insights for the spans your client emits. ELSPETH calls `AzureOpenAI` from the OpenAI SDK. This is the state of 0.8.21 and falls short of the promise that full prompts, responses, token usage and errors are captured.
+`enable_content_recording: true` asks the instrumentor to record content. Check Application Insights for the spans your client emits. ELSPETH calls `AzureOpenAI` from the OpenAI SDK. **Not yet met in 0.8.22:** Azure AI tracing should capture full prompts, responses, token usage and errors.
 
 ### Process-Level Warning
 
@@ -161,7 +161,7 @@ uv sync --frozen --extra llm --extra tracing-langfuse
 > management and is thread-safe for concurrent pipeline execution.
 
 The Web Composer's operator telemetry custody depends on reviewed
-OpenTelemetry SDK internals. ELSPETH 0.8.21 locks the SDK and OTLP exporters
+OpenTelemetry SDK internals. ELSPETH 0.8.22 locks the SDK and OTLP exporters
 to 1.45.2 and the Prometheus exporter to 0.66b1. Keep those exact versions
 together when installing the web interface; its startup check refuses an
 unreviewed SDK or exporter version. Existing Langfuse `host`, credential and
@@ -190,7 +190,7 @@ For real-time plugins (llm with provider: azure, llm with provider: openrouter, 
 - Token ID for correlation with Landscape
 
 For multi-query plugins (llm with provider: azure and queries, llm with provider: openrouter and queries):
-- A span and generation per recorded call, with the query name and row identity on the span. This is the state of 0.8.21 and falls short of the promised trace per row with query count, success count and total latency
+- A span and generation per recorded call, with the query name and row identity on the span. **Not yet met in 0.8.22:** Each row should have a trace with query count, success count and total latency.
 
 ### Langfuse Advantages
 
@@ -211,7 +211,7 @@ the authoritative audit trail when optional tracing is unavailable.
 
 ## Using Both Tiers Together
 
-Tier 1 and Tier 2 serve different purposes and can (and should) be used together:
+You can use both tiers together. Before using `full`, check that Datadog is [approved for the call content](telemetry.md#granularity-levels).
 
 ```yaml
 # Tier 1: Framework telemetry to Datadog for operational monitoring
@@ -322,7 +322,7 @@ transforms:
 
 **Option 3: Use only Tier 1 with full granularity**
 ```yaml
-# Tier 1 at 'full' granularity captures external call details
+# Use full only if Azure Monitor is approved for prompts, replies and HTTP bodies.
 telemetry:
   enabled: true
   granularity: full  # Includes ExternalCallCompleted events
@@ -419,8 +419,8 @@ Tier 2 tracing can capture full prompts and responses. This may include:
      enable_content_recording: false  # Only capture metadata
    ```
 
-2. **Use Langfuse with data masking:**
-   Langfuse supports regex-based masking in the UI for viewing sensitive data.
+2. **Remove sensitive fields before the LLM step.**
+   Langfuse receives the prompt and response text. Use it only for content approved for that service.
 
 3. **Self-hosted Langfuse:**
    Deploy Langfuse in your own infrastructure to keep data within your security boundary.
@@ -438,12 +438,8 @@ Tier 2 tracing can capture full prompts and responses. This may include:
 
 ### Compliance Considerations
 
-| Requirement | Recommendation |
-|-------------|----------------|
-| GDPR | Use EU-region Langfuse or self-hosted |
-| HIPAA | Self-hosted Langfuse with BAA, or disable Tier 2 |
-| SOC 2 | Azure AI (inherits Azure compliance) or self-hosted |
-| Data minimization | `enable_content_recording: false` or no Tier 2 |
+Before enabling tracing, check which prompts and replies the service receives, where it stores them and how long it keeps them.
+Use the [privacy impact assessment method](../security-assurance/12-privacy-impact-assessment.md) to assess your deployment against the Australian Privacy Principles.
 
 ## Troubleshooting
 
@@ -488,10 +484,9 @@ Azure Monitor already configured — skipping duplicate initialization
 .venv/bin/python -c "from azure.monitor.opentelemetry import configure_azure_monitor"
 ```
 
-**Check connection string format:**
+**Check that the secret store supplied the connection string**
 ```bash
-# Should start with "InstrumentationKey=" or "IngestionEndpoint="
-echo $APPLICATIONINSIGHTS_CONNECTION_STRING
+: "${APPLICATIONINSIGHTS_CONNECTION_STRING:?load the connection string}"
 ```
 
 ### Traces Not Correlating with Landscape
@@ -502,7 +497,7 @@ Langfuse row spans include `token_id` in metadata for correlation. To link a Lan
 2. Look in the span metadata for `token_id`
 3. Query Landscape:
    ```bash
-   elspeth explain --run <run_id> --token <token_id>
+   elspeth explain --run <run_id> --token <token_id> --database <path/to/audit.db>
    ```
 
 **Note on Langfuse v5:** Use `metadata.token_id` for correlation with the ELSPETH Landscape audit trail.

@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-from dataclasses import fields, replace
+from dataclasses import asdict, fields, replace
 from typing import Any
 
 import pytest
 
+from elspeth.web.composer.call_arguments import RedactedToolArguments
 from elspeth.web.composer.proposals import ToolProposalSummary
-from elspeth.web.composer.state import CompositionState, NodeSpec, NodeType, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
+from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, NodeType, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.composer.yaml_generator import generate_pipeline_dict
 from elspeth.web.interpretation_state import GATE_CONDITION_AUTHORED_USER_TERM
 from tests.unit.web.composer.test_decision_rows_stay_owed import _apply, _decided, _gate, _state
 
@@ -29,7 +32,12 @@ GATE = NodeSpec(
 )
 SOURCE = SourceSpec(plugin="csv", on_success="rows", options={"path": "OPTION_CANARY"}, on_validation_failure="discard")
 OUTPUT = OutputSpec(name="main", plugin="csv", options={"path": "OPTION_CANARY"}, on_write_failure="discard")
-SENTENCE = ToolProposalSummary(summary="A sentence.", rationale="", affects=(), arguments_redacted_json={})
+SENTENCE = ToolProposalSummary(
+    summary="A sentence.",
+    rationale="",
+    affects=(),
+    redacted_arguments=RedactedToolArguments.of_call("get_expression_grammar", {}, telemetry=NoopRedactionTelemetry()),
+)
 
 # Every setting of a component with another value and what its line says. A new field without an entry fails here.
 NODE_CHANGES: dict[str, tuple[Any, str]] = {
@@ -113,6 +121,58 @@ def test_another_order_of_the_sources_is_named() -> None:
     assert _changes(before, after) == ('Order of the sources: ["a", "b"] becomes ["b", "a"].',)
 
 
+def test_merge_approval_matches_generated_settings() -> None:
+    merge = replace(
+        GATE,
+        node_type="coalesce",
+        branches={"a": "left", "b": "right"},
+        policy="require_all",
+        merge="nested",
+        options={},
+        condition=None,
+        routes=None,
+        on_success="main",
+    )
+    draft = _draft(merge)
+    (entry,) = generate_pipeline_dict(draft)["coalesce"]
+    assert entry["branches"] == {"a": "left", "b": "right"}
+    assert "input" not in entry and "on_error" not in entry
+    (line,) = _changes(_draft(None), draft)
+    assert 'branches {"a": "left", "b": "right"}' in line
+    assert "input" not in line and "on_error" not in line
+    assert _changes(draft, _draft(replace(merge, input="other", on_error="failures"))) == ()
+
+
+def test_edges_compare_drawings_including_multiplicity() -> None:
+    edge = EdgeSpec("feed", "source", "g", "on_success", None)
+    twin = replace(edge, id="other")
+    before = replace(_draft(), edges=(edge, twin))
+    renamed = replace(before, edges=(replace(edge, id="copy"), replace(edge, id="new")))
+    assert _changes(before, renamed) == ()
+    one = replace(before, edges=(edge,))
+    assert _changes(before, one) == ('Edge "other" from "source" to "g" is removed.',)
+    assert _changes(one, before) == ('Edge "other" from "source" to "g" is added.',)
+    relabelled = replace(edge, label="Orders")
+    # The original drawing survives as "other". Only the labelled copy is new.
+    assert _changes(one, replace(before, edges=(relabelled, twin))) == ('Edge "feed" labelled "Orders" from "source" to "g" is added.',)
+
+
+@pytest.mark.parametrize("change", [{"to_node": "main"}, {"from_node": "new"}, {"edge_type": "on_error"}])
+def test_same_id_can_join_different_endpoints(change: dict[str, Any]) -> None:
+    edge = EdgeSpec("feed", "source", "g", "on_success", None)
+    before = replace(_draft(), edges=(edge,))
+    removed, added = _changes(before, replace(before, edges=(replace(edge, **change),)))
+    assert removed == 'Edge "feed" from "source" to "g" is removed.'
+    assert added.endswith("is added.") and added != removed.replace("removed", "added")
+
+
+def test_only_the_label_changes() -> None:
+    edge = EdgeSpec("feed", "source", "g", "on_success", "Before")
+    before = replace(_state(_gate()), edges=(edge,))
+    after = _apply(before, ("upsert_edge", {**asdict(edge), "label": "New\nlabel"}))
+    assert _changes(before, after, "upsert_edge") == ('Edge "feed", label: "Before" becomes "New\\nlabel".',)
+
+
 @pytest.mark.parametrize("names", [("a", "b", "c"), ("2", "10", "1")], ids=["words", "numbers"])
 @pytest.mark.parametrize("node_type", ["row_union", "coalesce"])
 def test_another_order_of_the_branches_is_named(node_type: NodeType, names: tuple[str, str, str]) -> None:
@@ -129,7 +189,8 @@ def test_another_order_of_the_branches_is_named(node_type: NodeType, names: tupl
 def test_option_values_are_not_shown() -> None:
     before, after = _draft(), _draft(replace(GATE, options={"path": "OTHER_CANARY"}))
 
-    assert _changes(before, after) == ('Node "g": options change (values not shown).',)
+    assert _changes(before, after) == ('Node "g": other settings change. Their values are hidden.',)
+    assert all("CANARY" not in line for line in _changes(before, after))
     # The sentence of this tool says it already.
     assert _changes(before, after, "patch_node_options") == ()
 
@@ -137,7 +198,7 @@ def test_option_values_are_not_shown() -> None:
 def test_a_node_that_comes_or_goes_is_named_with_its_settings() -> None:
     settings = (
         'node_type "gate", input "rows", condition "row[\'score\'] >= 80", route "true" "main", route "false" "discard", '
-        'on_error "discard", options (values not shown).'
+        'on_error "discard", other settings hidden.'
     )
     assert _changes(_draft(None), _draft()) == (f'Node "g" is added: {settings}',)
     assert _changes(_draft(), _draft(None)) == (f'Node "g" is removed. It had: {settings}',)

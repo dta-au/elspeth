@@ -68,7 +68,7 @@ _SHARED_SAVE_CODES = frozenset({"prompt_file_too_large"})
 _REDACTION_VOCABULARY_SITE = ("composer/redaction.py", "<module>", "REGISTERED_ERROR_CODES")
 _PROMPT_REVIEW_HTTP_SITES = frozenset(
     {
-        ("execution/service.py", "_authoritative_state_preflight_sync", "exc.error_code"),
+        ("execution/service.py", "file_refusals", "exc.error_code"),
         ("execution/routes.py", "execute_pipeline", "exc.error_code"),
         ("sessions/routes/interpretation.py", "resolve_interpretation", "PromptFileReviewStale.error_code"),
         ("sessions/routes/workflow/approvals.py", "request_approval", "exc.error_code"),
@@ -144,7 +144,9 @@ _BLOB_INLINE_SITE = (
 _ARGUMENT_FORWARDERS: tuple[SiteKey, ...] = (
     ("composer/advisor_checkpoint.py", "_validate_advisor_arguments", "budget_rejection.code"),
     ("composer/advisor_checkpoint.py", "_validate_advisor_arguments", "exc.code"),
+    ("composer/tool_batch.py", "run_tool_batch", "not_object.code"),
     ("composer/tool_batch.py", "run_tool_batch", "rejection.code"),
+    ("composer/tool_batch.py", "run_tool_batch", "wire_category.value"),
     ("composer/tool_error_payloads.py", "arg_error_payload", "code"),
     ("composer/tools/_dispatch.py", "_validate_tool_arguments", "exc.code"),
 )
@@ -165,6 +167,7 @@ _PASS_THROUGH_SOURCES: dict[SiteKey, tuple[Upstream, ...]] = {
     ("composer/tools/generation.py", "_execute_explain_validation_error", "code"): (_GUIDANCE_CODES, _FUZZY_GUIDANCE_CODES),
     ("composer/tools/generation.py", "_execute_explain_validation_error", "named_code"): (_GUIDANCE_CODES, _EXACT_GUIDANCE_CODES),
     ("composer/tools/generation.py", "_execute_explain_validation_error", "matched_code"): (_GUIDANCE_CODES,),
+    ("composer/tools/generation.py", "_structural_preview_block", "error.error_code"): (_PIPELINE_VALIDATION_ERRORS,),
     ("composer/tools/sessions.py", "_legacy_source_rejection", "header_conflict.error_code"): (
         CodeSlot("composer/tools/sources.py", "_InlineCsvSourceRefusal"),
     ),
@@ -173,7 +176,7 @@ _PASS_THROUGH_SOURCES: dict[SiteKey, tuple[Upstream, ...]] = {
     ("composer/tools/state_inspection.py", "enforce_state_inspection_limit", "primary.error_code"): (_ENTRY,),
     ("composer/tools/transforms.py", "_apply_guarded_node_option_patch", "review_contract_error.error_code"): (_REVIEW_CONTRACT_ERROR,),
     ("composer/tools/transforms.py", "_commit_node_candidate", "review_contract_error.error_code"): (_REVIEW_CONTRACT_ERROR,),
-    ("composer/tools/transforms.py", "_execute_splice_transform", "review_contract_error.error_code"): (_REVIEW_CONTRACT_ERROR,),
+    ("composer/tools/transforms.py", "_splice_refusal", "review_contract_error.error_code"): (_REVIEW_CONTRACT_ERROR,),
     ("composer/turn_audit.py", "_state_payload_for_compose_turn", "error.error_code"): (_ENTRY,),
     ("execution/_validation_authoring.py", "lower_plugin_policy", "item.error_code"): (_POLICY_FINDING,),
     ("execution/_validation_diagnostics.py", "_reframe_settings_missing_parts", "_SETTINGS_MISSING_PART_REFRAMES[part][0]"): (
@@ -798,6 +801,32 @@ def test_frozen_entry_and_exception_instance_codes_are_censused(instance: bool) 
     missing = _unregistered_literals(_census_sites({entry: state, protocol: errors}))
     assert (entry, "__post_init__" if instance else "ValidationEntry", "zz_post_init_default") in missing
     assert (protocol, "__init__" if instance else "project", "zz_instance_override") in missing
+
+
+def test_inherited_error_constructor_tracks_calls_but_the_base_is_not_a_call() -> None:
+    source = """
+class ImportFailure(ValueError):
+    def __init__(self, message, error_code=None):
+        self.error_code = error_code
+class FieldFailure(ImportFailure): pass
+class HeaderFailure(ImportFailure): pass
+def load(exc):
+    assert isinstance(exc, FieldFailure | HeaderFailure)
+    FieldFailure('field')
+    HeaderFailure('header', error_code='plugin_options_invalid')
+    FieldFailure('field', 'zz_inherited')
+"""
+    census = _census({"planted.py": source})
+    sites = census.sites()
+    assert not _unreviewed_forwarders(sites)
+    assert _unregistered_literals(sites) == {("planted.py", "load", "zz_inherited")}
+    inputs = census.source_sites[CodeSlot("planted.py", "ImportFailure")]
+    assert {code for site in inputs for code in site.literals} == {"plugin_options_invalid", "zz_inherited"}
+    shadowed = source.replace("load(exc)", "load(exc, isinstance)")
+    assert {site.expression for site in _code_sites("planted.py", shadowed) if site.issue == "ambiguous callee"} == {
+        "FieldFailure",
+        "HeaderFailure",
+    }
 
 
 @pytest.mark.parametrize(
@@ -1763,7 +1792,6 @@ def _persisted_first_error(tool_name: str, error_code: str) -> dict[str, object]
         ("set_pipeline", "source_path_policy_invalid"),
         ("set_pipeline", "sink_path_policy_invalid"),
         ("set_pipeline", "provider_config_path_policy_invalid"),
-        ("set_pipeline", "llm_retry_budget_policy"),
         ("set_pipeline", "source_binding_ambiguous"),
         ("set_pipeline", "source_binding_context_unavailable"),
         ("set_pipeline", "inline_source_content_conflict"),

@@ -5,8 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, TypedDict, cast
 from uuid import UUID
 
 from jinja2 import TemplateSyntaxError
@@ -16,9 +15,10 @@ from elspeth.contracts.credential_material import REDACTED_CREDENTIAL_TEXT, is_s
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.prompt_guard import PROMPT_GUARD_MAX_TEXT_CHARACTERS, PromptGuardContentPart
-from elspeth.contracts.schema import SchemaConfig
+from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.core.templates import TemplateSourceRefusedError, extract_jinja2_fields
+from elspeth.web.composer import state as draft
 from elspeth.web.composer._validation_probe import inline_content_reference
 from elspeth.web.composer.advisor_prompt_files import (
     UNREAD_PROMPT_FILES,
@@ -36,6 +36,7 @@ from elspeth.web.composer.tools.sessions import (
     ADVISOR_TRIGGER_DETERMINISTIC_EARLY,
     ADVISOR_TRIGGER_DETERMINISTIC_END,
 )
+from elspeth.web.interpretation_state import structured_prompt_segments
 from elspeth.web.validation import _redact_sensitive_content
 
 if TYPE_CHECKING:
@@ -1099,6 +1100,27 @@ def _advisor_option_value(value: object, *, key: str | None = None) -> JsonValue
     raise InvariantError("Advisor graph contains an unsupported option value")
 
 
+class _AdvisorSchemaField(TypedDict):
+    name: str
+    type: str
+    required: bool
+    nullable: bool
+
+
+class _AdvisorSchema(TypedDict):
+    """What the advisor sees of a schema. The audit form may grow; this list grows only on purpose."""
+
+    mode: str
+    fields: list[_AdvisorSchemaField] | None
+    guaranteed_fields: NotRequired[list[str]]
+    required_fields: NotRequired[list[str]]
+    audit_fields: NotRequired[list[str]]
+
+
+def _advisor_schema_field(field: FieldDefinition) -> _AdvisorSchemaField:
+    return {"name": field.name, "type": field.field_type, "required": field.required, "nullable": field.nullable}
+
+
 @observation_boundary(
     tier=3,
     source="web-authored plugin schema option (untrusted nested metadata and field declarations)",
@@ -1119,17 +1141,16 @@ def _render_schema_for_advisor(raw_schema: object) -> str:
     except ValueError:
         return "<invalid schema>"
 
-    projection: dict[str, Any] = {
+    projection: _AdvisorSchema = {
         "mode": schema.mode,
-        "fields": [field.to_dict() for field in schema.fields] if schema.fields is not None else None,
+        "fields": [_advisor_schema_field(field) for field in schema.fields] if schema.fields is not None else None,
     }
-    for key, raw_values in (
-        ("guaranteed_fields", schema.guaranteed_fields),
-        ("required_fields", schema.required_fields),
-        ("audit_fields", schema.audit_fields),
-    ):
-        if raw_values is not None:
-            projection[key] = list(raw_values)
+    if schema.guaranteed_fields is not None:
+        projection["guaranteed_fields"] = list(schema.guaranteed_fields)
+    if schema.required_fields is not None:
+        projection["required_fields"] = list(schema.required_fields)
+    if schema.audit_fields is not None:
+        projection["audit_fields"] = list(schema.audit_fields)
     return json.dumps(projection, separators=(",", ":"))
 
 
@@ -1236,7 +1257,11 @@ def _pipeline_advisor_summary_units(
                     *required_parts,
                     PromptGuardContentPart("] ["),
                     *_render_options_for_advisor_parts(
-                        node.options, plugin=node.plugin, include_optional=include_optional, prompt_files=prompt_files
+                        node.options,
+                        plugin=node.plugin,
+                        include_optional=include_optional,
+                        prompt_files=prompt_files,
+                        prompt_segments=structured_prompt_segments(node),
                     ),
                     PromptGuardContentPart("]"),
                     *interpolation_parts,
@@ -1420,6 +1445,7 @@ def _csv_header_provenance(options: Mapping[str, Any]) -> str:
 def _render_options_for_advisor_parts(
     options: Mapping[str, Any],
     *,
+    prompt_segments: tuple[tuple[str, str], ...] = (),
     plugin: str | None = None,
     component: str = "node",
     include_optional: bool = True,
@@ -1568,7 +1594,22 @@ def _render_options_for_advisor_parts(
                 else:
                     value_parts.append((PromptGuardContentPart(f"{file_key}={text}"),))
         elif key in _ADVISOR_SUMMARY_PROMPT_VALUE_KEYS:
-            if type(safe_value) is str:
+            if (
+                key == "prompt_template"
+                and type(safe_value) is str
+                and prompt_segments
+                and safe_value == "".join(text for text, _ in prompt_segments)
+            ):
+                value_parts.append(
+                    (
+                        PromptGuardContentPart(f"{display_key}_untrusted_json="),
+                        *json_content_parts(
+                            json.dumps(safe_value),
+                            string_parts={(): tuple(PromptGuardContentPart(text) for text, _ in prompt_segments if text)},
+                        ),
+                    )
+                )
+            elif type(safe_value) is str:
                 value_parts.append(
                     (
                         PromptGuardContentPart(
@@ -1608,31 +1649,14 @@ def truncate_advisor_text(value: str, limit: int = _ADVISOR_SUMMARY_VALUE_MAX_CH
 def _node_required_input_fields(node: NodeSpec) -> list[str]:
     """Extract a node's declared ``required_input_fields`` as plain strings.
 
-    Reads the option in either the flat or nested ``options`` shape (mirroring
-    state.py's declared-input lookup). Absence yields no contract detail; a
-    present malformed value is internal composer-state drift and raises.
+    Null declares no contract. Never present a partial malformed list as valid.
     """
-    raw: Any
-    if "required_input_fields" in node.options:
-        raw = node.options["required_input_fields"]
-    elif "options" in node.options:
-        nested = node.options["options"]
-        if type(nested) not in (dict, MappingProxyType):
-            raise InvariantError("_node_required_input_fields: nested options must be dict-shaped when present")
-        nested_options = cast(Mapping[str, Any], nested)
-        if "required_input_fields" not in nested_options:
-            return []
-        raw = nested_options["required_input_fields"]
-    else:
+    raw = draft._declared_input_fields_option(node.options)
+    if raw is None or raw is draft._MISSING_DECLARED_INPUT_FIELDS:
         return []
-    if type(raw) not in (list, tuple):
-        raise InvariantError("_node_required_input_fields: required_input_fields must be a list or tuple when present")
-    fields: list[str] = []
-    for field in raw:
-        if type(field) is not str:
-            raise InvariantError("_node_required_input_fields: required_input_fields entries must be strings")
-        fields.append(field)
-    return fields
+    if (type(raw) is not list and type(raw) is not tuple) or any(type(field) is not str for field in raw):
+        return ["(invalid required_input_fields)"]
+    return list(raw)
 
 
 @observation_boundary(

@@ -222,15 +222,20 @@ class HeldSeatCases:
         )
         with _leader_transaction(ledger_db, members.token):
             sleep(2 * _WINDOW + 1.5)
-        ended = monotonic()
+        # The grace period runs on this clock only, so a slow host cannot start it again.
+        now = monotonic()
+        monkeypatch.setattr("elspeth.engine.answered_beats.monotonic", lambda: now)
         recovered = 0
-        while _worker_status(ledger_db) == "active" or _item_status(ledger_db) == TokenWorkStatus.LEASED.value:
-            assert monotonic() - ended < 10
+        # The leader's first answered beat, then nearly one grace period from it.
+        for step in (0.0, 0.5 * _WINDOW, 0.4 * _WINDOW):
+            now += step
             members.leader_beats()
             recovered += _sweep(ledger_db, members, monkeypatch)
-            sleep(0.05)
-        # One grace period from the leader's first answered beat, and room for a busy host.
-        assert monotonic() - ended < _WINDOW + 2
+            assert _worker_status(ledger_db) == "active"
+            assert _item_status(ledger_db) == TokenWorkStatus.LEASED.value
+        now += 0.2 * _WINDOW
+        members.leader_beats()
+        recovered += _sweep(ledger_db, members, monkeypatch)
         assert _worker_status(ledger_db) == "evicted"
         assert _item_status(ledger_db) == TokenWorkStatus.READY.value
         assert recovered == 1

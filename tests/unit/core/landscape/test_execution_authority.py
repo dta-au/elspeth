@@ -11,6 +11,7 @@ from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.engine import CoalesceParentCompletion
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import AuditIntegrityError, RunLeadershipLostError, RunMembershipLostError, SchedulerLeaseLostError
 from elspeth.contracts.node_state_context import GateEvaluationContext
 from elspeth.contracts.scheduler import TokenWorkItem
@@ -94,6 +95,7 @@ def test_follower_records_state_and_call_without_leader_seat() -> None:
         CallStatus.SUCCESS,
         RawCallPayload({"request": 1}),
         RawCallPayload({"response": 2}),
+        effect_class=CallEffect.READS,
         member_token=setup.member,
         work_item=setup.item,
     )
@@ -159,6 +161,7 @@ def test_stale_item_cannot_allocate_or_record_calls(verb: str) -> None:
                 CallType.HTTP,
                 CallStatus.SUCCESS,
                 RawCallPayload({}),
+                effect_class=CallEffect.READS,
                 member_token=setup.member,
                 work_item=setup.item,
             )
@@ -223,6 +226,7 @@ def test_stale_leader_cannot_mutate_operation(verb: str) -> None:
                 CallType.HTTP,
                 CallStatus.SUCCESS,
                 RawCallPayload({}),
+                effect_class=CallEffect.READS,
                 coordination_token=stale,
             )
     assert repo.get_operation(operation.operation_id).status == "open"
@@ -277,6 +281,7 @@ def test_operation_call_rechecks_authority_after_payload_storage() -> None:
             CallType.HTTP,
             CallStatus.SUCCESS,
             RawCallPayload({"request": 1}),
+            effect_class=CallEffect.READS,
             coordination_token=setup.recorder.coordination_token,
         )
     with setup.recorder.db.read_only_connection() as conn:
@@ -364,6 +369,7 @@ def test_independent_recorders_remap_only_owned_call_index_collisions(operation_
             CallType.HTTP,
             CallStatus.SUCCESS,
             RawCallPayload({"writer": 1}),
+            effect_class=CallEffect.READS,
             coordination_token=setup.recorder.coordination_token,
             call_index=first_index,
         )
@@ -372,6 +378,7 @@ def test_independent_recorders_remap_only_owned_call_index_collisions(operation_
             CallType.HTTP,
             CallStatus.SUCCESS,
             RawCallPayload({"writer": 2}),
+            effect_class=CallEffect.READS,
             coordination_token=setup.recorder.coordination_token,
             call_index=second_index,
         )
@@ -381,6 +388,7 @@ def test_independent_recorders_remap_only_owned_call_index_collisions(operation_
                 CallType.HTTP,
                 CallStatus.SUCCESS,
                 RawCallPayload({"writer": 3}),
+                effect_class=CallEffect.READS,
                 coordination_token=setup.recorder.coordination_token,
                 call_index=0,
             )
@@ -395,6 +403,7 @@ def test_independent_recorders_remap_only_owned_call_index_collisions(operation_
             CallType.HTTP,
             CallStatus.SUCCESS,
             RawCallPayload({"writer": 1}),
+            effect_class=CallEffect.READS,
             member_token=setup.member,
             work_item=setup.item,
         )
@@ -404,6 +413,7 @@ def test_independent_recorders_remap_only_owned_call_index_collisions(operation_
             CallType.HTTP,
             CallStatus.SUCCESS,
             RawCallPayload({"writer": 2}),
+            effect_class=CallEffect.READS,
             member_token=setup.member,
             work_item=setup.item,
         )
@@ -414,6 +424,7 @@ def test_independent_recorders_remap_only_owned_call_index_collisions(operation_
                 CallType.HTTP,
                 CallStatus.SUCCESS,
                 RawCallPayload({"writer": 3}),
+                effect_class=CallEffect.READS,
                 member_token=setup.member,
                 work_item=setup.item,
             )

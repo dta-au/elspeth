@@ -30,6 +30,7 @@ from elspeth.engine.orchestrator import Orchestrator
 from elspeth.engine.processor import RowProcessor
 from elspeth.engine.work_items import WorkItem
 from tests.helpers.cli_joiner import start_cli_joiner
+from tests.helpers.count_group_followers import at_source_end
 from tests.integration.pipeline import test_follower_escalation_window_resume as window
 
 
@@ -38,7 +39,8 @@ def _build(root: Path, purpose: SinkEffectExecutionPurpose, all_lost: bool) -> I
     # The CLI joiner resolves only shipped plugins. Use the same four-leaf
     # shape with a built-in passthrough batch and real transform discards.
     template = (
-        window._FOUR_LEAVES.replace("max_workers: 1", "max_workers: 2")
+        at_source_end(window._FOUR_LEAVES)
+        .replace("max_workers: 1", "max_workers: 2")
         .replace("plugin: test_passthrough_identity_batch", "plugin: batch_rank")
         .replace("output_mode: passthrough\n    options:", "output_mode: passthrough\n    options:\n      value_field: value")
     )

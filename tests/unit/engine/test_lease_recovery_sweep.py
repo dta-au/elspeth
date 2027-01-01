@@ -8,11 +8,7 @@ elspeth-0bae6d8a52):
 1. A sweep by a fresh ``lease_owner`` recovers every expired lease in one
    call — exactly once each, with an attempt bump and ``work_item_id``
    rotation — and never touches a live (unexpired) lease.
-2. Recovery order is the deterministic 3-key ORDER BY
-   ``(ingest_sequence, step_index, work_item_id)`` — including the
-   ``work_item_id`` last-resort tiebreaker for exact same-key collisions
-   (the same determinism contract as ``claim_ready``, archived issue
-   elspeth-6cb89db535).
+2. Recovery follows the same ingest, step and creation order as claims.
 3. The G1 self-steal guard extends PAST lease expiry: an expired lease is
    invisible to its own holder's sweep, even while that same sweep recovers
    other owners' expired leases. Recovery therefore requires a DIFFERENT
@@ -280,11 +276,8 @@ def test_sweep_recovers_every_expired_lease_exactly_once_and_never_live_leases()
     assert reclaimed == list(expired_tokens)
 
 
-def test_sweep_recovery_order_is_ingest_sequence_then_step_index_then_work_item_id() -> None:
-    """Multi-item recovery walks expired leases in the deterministic 3-key
-    order (ingest_sequence, step_index, work_item_id) — the work_item_id
-    last-resort tiebreaker resolves exact same-key collisions, mirroring the
-    claim_ready determinism contract (elspeth-6cb89db535)."""
+def test_sweep_and_reclaim_keep_ingest_step_and_creation_order() -> None:
+    """Rotating every attempt identity leaves the sibling order intact."""
     engine = _make_scheduler_engine()
     repo = TokenSchedulerRepository(engine)
     now = landscape_database_now(engine)
@@ -322,9 +315,12 @@ def test_sweep_recovery_order_is_ingest_sequence_then_step_index_then_work_item_
     RunCoordinationRepository(engine).depart_worker(member_token=worker)
     assert repo.recover_expired_leases(coordination_token=leader) == 4
 
-    tied_pair = sorted(("token-y", "token-z"), key=lambda token_id: items[token_id].work_item_id)
     recovery_order = [event["token_id"] for event in _recovery_events(engine)]
-    assert recovery_order == [*tied_pair, "token-w", "token-c"]
+    assert recovery_order == ["token-y", "token-z", "token-w", "token-c"]
+    for token_id in recovery_order:
+        claimed = repo.claim_ready(member_token=leader.membership, lease_owner=leader.worker_id, lease_seconds=30)
+        assert claimed is not None and claimed.token_id == token_id
+        assert claimed.work_item_id != items[token_id].work_item_id
 
 
 def test_expired_lease_is_invisible_to_its_own_holders_sweep() -> None:

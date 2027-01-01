@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from elspeth.web.composer import composition_completion as completion_module
+from tests.helpers.web_sources import graph_source
 from tests.unit.web.composer._helpers import _make_llm_response
 from tests.unit.web.composer._helpers import _stub_advisor_end_gate_clean as _stub_advisor_end_gate_clean
 from tests.unit.web.composer.test_service import (
@@ -38,12 +39,7 @@ async def test_rootless_tool_execution_is_preserved_without_lexical_retry() -> N
             {
                 "id": "source-call",
                 "name": "set_source",
-                "arguments": {
-                    "plugin": "csv",
-                    "on_success": "t1",
-                    "options": {"path": f"/data/blobs/{sid}/data.csv", "schema": {"mode": "observed"}},
-                    "on_validation_failure": "quarantine",
-                },
+                "arguments": {**graph_source("t1"), "on_validation_failure": "quarantine"},
             }
         ],
     )
@@ -58,7 +54,7 @@ async def test_rootless_tool_execution_is_preserved_without_lexical_retry() -> N
         result = await service.compose(_REQUEST, [], _empty_state(), session_id=sid)
     assert completion.call_count == 2
     assert result.repair_turns_used == 0
-    assert result.state.sources["source"].plugin == "csv"
+    assert result.state.sources["source"].plugin == "aws_s3"
     assert any(call.tool_name == "set_source" and call.status.value == "success" for call in result.tool_invocations)
 
 

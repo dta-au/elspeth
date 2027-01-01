@@ -25,11 +25,14 @@ from pydantic import Field, field_validator
 
 from elspeth.contracts.audit_protocols import PluginAuditWriter
 from elspeth.contracts.call_data import LLMCallRequest
+from elspeth.contracts.call_dispatch import InvalidCallRequest
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.chat_parts import ChatMessage, audit_messages, image_response_is_audit_safe, wire_messages
 from elspeth.contracts.completion_verdict import CompletionCheck
 from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import LimiterWaitExceeded, LimiterWaitInterrupted
+from elspeth.contracts.generation import model_refusal
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, require_bearer_token
 from elspeth.contracts.malformed_response import MalformedResponseError, MalformedResponseReason, ResponseRefusedError
 from elspeth.contracts.token_usage import TokenUsage
@@ -43,6 +46,7 @@ from elspeth.plugins.infrastructure.clients.http import (
 )
 from elspeth.plugins.infrastructure.clients.llm import (
     CONTEXT_LENGTH_PATTERNS,
+    SERVICE_AWAY_STATUSES,
     ContextLengthError,
     LLMClientError,
     MalformedGenerationError,
@@ -53,6 +57,7 @@ from elspeth.plugins.infrastructure.clients.llm import (
     apply_output_contract,
     classify_empty_completion,
     completion_declares_tools,
+    is_unreachable,
     wire_failure,
 )
 from elspeth.plugins.infrastructure.clients.response_text import ResponseAdmissionError, decode_response_text
@@ -204,7 +209,7 @@ class OpenRouterConfig(LLMConfig):
     # Override base model to make it required — OpenRouter has no deployment_name fallback
     model: str = Field(..., description="Model identifier (e.g., 'openai/gpt-4o')")
 
-    api_key: str = Field(..., description="OpenRouter API key", repr=False)
+    api_key: str = Field(..., description="OpenRouter API key", repr=False, json_schema_extra={"elspeth_secret_config": True})
     base_url: str = Field(
         default=OPENROUTER_BASE_URL,
         description="OpenRouter API base URL",
@@ -257,6 +262,7 @@ class OpenRouterConfig(LLMConfig):
         default=None,
         description="Tier 2 tracing configuration (langfuse only - azure_ai not supported)",
         repr=False,
+        json_schema_extra={"elspeth_secret_config": ["connection_string", "public_key", "secret_key"]},
     )
 
     # Value-source declaration: ``model`` must appear in the OpenRouter
@@ -365,7 +371,7 @@ class OpenRouterLLMProvider:
             LimiterWaitExceeded: local wait budget exhausted before dispatch (not retryable)
             RateLimitError: HTTP 429 (retryable)
             ServerError: HTTP 5xx (retryable)
-            NetworkError: Connection/timeout failures (retryable)
+            NetworkError: Connection/timeout failures and HTTP 408 (retryable)
             ContentPolicyError: Missing content with explicit provider refusal
                 or filtering (not retryable)
             MalformedGenerationError: A bounded re-request can satisfy the contract
@@ -411,6 +417,7 @@ class OpenRouterLLMProvider:
                     "/chat/completions",
                     response_classifier=parser.transport.classify,
                     timing=audit.timing,
+                    begin_completion=audit.begin,
                     json=request_body,
                     audit_json={**request_body, "messages": audit_messages(messages)},
                     response_admission=lambda response, body: image_response_is_audit_safe(messages, response, body=body),
@@ -418,16 +425,27 @@ class OpenRouterLLMProvider:
                 )
                 response.raise_for_status()
             except httpx.HTTPStatusError as e:
-                parser.observe_error(e.response)
+                valid = parser.observe_error(e.response)
                 declared = wire_failure(parser.data, "OpenRouter request failed")
-                if not declared.retryable:
-                    raise declared from e
                 status_code = e.response.status_code
+                # Whatever its body says, a 429 means: try again later.
+                if status_code != 429 and not declared.retryable:
+                    raise declared from e
                 body, detail = _summarize_http_error_body(e.response)
+                code = None
+                match parser.data:
+                    case {"error": {"code": str() as reported}} if valid:
+                        code = reported
+                if refusal := model_refusal(status_code, code=code):
+                    raise LLMClientError(f"HTTP {status_code}{detail}", refusal=refusal) from e
                 if status_code == 429:
                     raise RateLimitError(f"Rate limited (HTTP {status_code}){detail}") from e
+                elif status_code == 408:
+                    raise NetworkError(f"Request timed out (HTTP {status_code}){detail}") from e
                 elif status_code >= 500:
-                    raise ServerError(f"Server error (HTTP {status_code}){detail}") from e
+                    raise ServerError(
+                        f"Server error (HTTP {status_code}){detail}", service_away=status_code in SERVICE_AWAY_STATUSES
+                    ) from e
                 else:
                     # Check response body for context length indicators before
                     # falling through to generic LLMClientError. Imports the shared
@@ -445,6 +463,8 @@ class OpenRouterLLMProvider:
             except HTTPResponseAuditRejectedError as e:
                 raise LLMClientError("Provider response violated image audit policy", retryable=False) from e
             except HTTPResponseBodyRefused as e:
+                if e.response_payload.status_code == 429:
+                    raise RateLimitError("Rate limited (HTTP 429)") from e
                 if isinstance(e.reason, MalformedResponseReason):
                     raise MalformedGenerationError("malformed_response", message="Provider returned a malformed HTTP body") from e
                 raise LLMClientError("Provider response exceeded HTTP transport limits", retryable=False) from e
@@ -453,7 +473,7 @@ class OpenRouterLLMProvider:
                 # bytes the server sent, and this message reaches the audit
                 # row, the transform error and Langfuse. The original stays
                 # on __cause__.
-                raise NetworkError("Network error: OpenRouter request failed") from e
+                raise NetworkError("Network error: OpenRouter request failed", service_away=is_unreachable(e)) from e
 
             data, content, usage, finish_reason, response_model = _validate_chat_completion_response(response, parser=parser)
 
@@ -464,6 +484,9 @@ class OpenRouterLLMProvider:
                 finish_reason=finish_reason,
             )
             return audit.record_completion(result, data, completion_check)
+        except InvalidCallRequest as invalid:
+            primary_error = audit.record_invalid_request(invalid)
+            raise primary_error from None
         except InvalidHTTPHeaderValue:
             primary_error = audit.record_header_refusal()
             raise primary_error from None
@@ -540,6 +563,7 @@ class OpenRouterLLMProvider:
         with self._http_clients_lock:
             if cache_key not in self._http_clients:
                 self._http_clients[cache_key] = AuditedHTTPClient(
+                    post_effect=CallEffect.PAID,
                     execution=self._recorder,
                     run_id=self._run_id,
                     telemetry_emit=self._telemetry_emit,

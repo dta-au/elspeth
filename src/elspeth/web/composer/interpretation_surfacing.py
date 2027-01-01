@@ -6,10 +6,9 @@ provenance at construction; state and operation fences remain per call.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from datetime import UTC, datetime
-from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
 import structlog
@@ -17,7 +16,6 @@ import structlog
 from elspeth.contracts.composer_interpretation import InterpretationKind, InterpretationSource, InterpretationSurfaceOrigin
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
-from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.web.composer.held_draft import HeldDraft
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.source_demand import (
@@ -36,6 +34,7 @@ from elspeth.web.interpretation_state import (
     current_source_data_contract_demand,
     interpretation_sites,
     llm_prompt_review_refusal,
+    parse_interpretation_requirements,
     prompt_review_draft_from_options,
     refuse_unregistered_stored_decision_reviews,
     source_name_from_component_id,
@@ -43,6 +42,7 @@ from elspeth.web.interpretation_state import (
     validate_pipeline_decision_node_semantics,
     with_unfit_reviews_open,
 )
+from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale, malformed_prompt_file_binding
 
 if TYPE_CHECKING:
     from elspeth.web.sessions.protocol import InterpretationResolveError, PreparedInterpretationEventDraft, SessionServiceProtocol
@@ -61,26 +61,19 @@ def _has_pending_prompt_template_requirement(options: Mapping[str, Any], *, user
 
     if INTERPRETATION_REQUIREMENTS_KEY not in options:
         return False
-    raw = options[INTERPRETATION_REQUIREMENTS_KEY]
-    # NodeSpec freezes nested lists into tuples; pre-freeze test fixtures may
-    # still exercise the list form. Any other present shape is internal drift.
-    if type(raw) not in (list, tuple):
-        raise InvariantError("_has_pending_prompt_template_requirement: interpretation requirements must be a list or tuple")
-    matches = 0
-    for requirement in raw:
-        if type(requirement) not in (dict, MappingProxyType):
-            raise InvariantError("_has_pending_prompt_template_requirement: interpretation requirement entries must be dict-shaped")
-        requirement_map = cast(Mapping[str, Any], requirement)
-        requirement_kind = requirement_map["kind"] if "kind" in requirement_map else InterpretationKind.VAGUE_TERM.value
-        if requirement_kind != InterpretationKind.LLM_PROMPT_TEMPLATE.value:
-            continue
-        if requirement_map["status"] != "pending":
-            continue
-        requirement_term = requirement_map["user_term"]
-        if type(requirement_term) is not str:
-            raise InvariantError("_has_pending_prompt_template_requirement: prompt-template requirement user_term must be a string")
-        if requirement_term.strip() == user_term.strip():
-            matches += 1
+    try:
+        rows = parse_interpretation_requirements(options)
+    except TypeError as exc:
+        raise InvariantError(str(exc)) from exc
+    except (KeyError, ValueError) as exc:
+        raise InvariantError("_has_pending_prompt_template_requirement: invalid interpretation requirements") from exc
+    matches = sum(
+        1
+        for row in rows or ()
+        if row["kind"] == InterpretationKind.LLM_PROMPT_TEMPLATE.value
+        and row["status"] == "pending"
+        and row["user_term"].strip() == user_term.strip()
+    )
     # (Task 7 LOW-a) Mirror _matching_pending_requirement_index's EXACTLY-ONE
     # multiplicity: create_pending raises on 0 or >1 matching pending PT
     # requirements. Return True only on exactly one so a duplicate-requirement
@@ -89,17 +82,6 @@ def _has_pending_prompt_template_requirement(options: Mapping[str, Any], *, user
     return matches == 1
 
 
-@observation_boundary(
-    tier=3,
-    source="web-authored node/source options mapping (untrusted interpretation requirements)",
-    source_param="options",
-    suppresses=("R1", "R5"),
-    invariant=(
-        "returns the draft only when exactly one pending requirement matches "
-        "(kind, user_term); any missing, mistyped, or ambiguous requirement data "
-        "yields None and never raises"
-    ),
-)
 def _matching_requirement_draft(
     options: Mapping[str, Any],
     *,
@@ -109,24 +91,15 @@ def _matching_requirement_draft(
     """Return the ``draft`` of the single pending requirement matching
     ``(kind, user_term)``, or ``None`` when there is not exactly one."""
 
-    raw = options.get(INTERPRETATION_REQUIREMENTS_KEY)
-    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+    try:
+        rows = parse_interpretation_requirements(options)
+    except (KeyError, TypeError, ValueError):
         return None
-    matches: list[str] = []
-    for requirement in raw:
-        if not isinstance(requirement, Mapping):
-            continue
-        requirement_kind = requirement.get("kind", InterpretationKind.VAGUE_TERM.value)
-        if requirement_kind != kind.value:
-            continue
-        if requirement.get("status") != "pending":
-            continue
-        requirement_term = requirement.get("user_term")
-        if not isinstance(requirement_term, str) or requirement_term.strip() != user_term.strip():
-            continue
-        draft = requirement.get("draft")
-        if isinstance(draft, str) and draft:
-            matches.append(draft)
+    matches = [
+        row["draft"]
+        for row in rows or ()
+        if row["kind"] == kind.value and row["status"] == "pending" and row["user_term"].strip() == user_term.strip() and row["draft"]
+    ]
     return matches[0] if len(matches) == 1 else None
 
 
@@ -161,7 +134,7 @@ def _log_surface_skipped(
     affected_node_id: str,
     kind: InterpretationKind,
     repair_mode: bool,
-    exc: InterpretationResolveError,
+    exc: InterpretationResolveError | PromptFileReviewStale,
 ) -> None:
     """One warning line for a review card the writer refused and the surfacer skipped.
 
@@ -249,20 +222,27 @@ async def _auto_surface_prompt_template_reviews_for_state(
     from elspeth.web.sessions.protocol import InterpretationResolveError, PromptFileTooLargeError
 
     held = HeldDraft(state, current_state_id)
+    nodes = {node.id: node for node in state.nodes}
     for site in interpretation_sites(state):
         if site.kind is not InterpretationKind.LLM_PROMPT_TEMPLATE:
             continue
-        surfaced = _backend_surface_args_for_site(held.state, site)
-        if surfaced is None:
-            continue
-        affected_node_id, user_term, review_draft = surfaced
-        if (affected_node_id, user_term, InterpretationKind.LLM_PROMPT_TEMPLATE) in already_surfaced:
+        affected_node_id = site.component_id
+        if (affected_node_id, site.user_term, site.kind) in already_surfaced:
             continue
         # The transactional writer owns kind-specific reviewed-content
         # identity. Calling it for every candidate preserves idempotence across
         # unrelated state versions while allowing same-text skeleton changes to
         # supersede stale cards.
         try:
+            # An incomplete file marker cannot supply even the card draft.
+            # Keep the field-specific validation finding and skip this site.
+            node = nodes.get(affected_node_id)
+            if node is not None and malformed_prompt_file_binding(node):
+                raise PromptFileReviewStale(node_id=affected_node_id)
+            surfaced = _backend_surface_args_for_site(held.state, site)
+            if surfaced is None:
+                continue
+            affected_node_id, user_term, review_draft = surfaced
             written = await sessions_service.create_pending_interpretation_event(
                 session_id=UUID(session_id),
                 composition_state_id=UUID(held.state_id),
@@ -278,14 +258,10 @@ async def _auto_surface_prompt_template_reviews_for_state(
                 provider=provider,  # (D2)
                 composer_skill_hash=composer_skill_hash,  # (D2)
             )
-        except InterpretationResolveError as exc:
-            # Settlement keeps the unguarded raise: a fresh state that cannot
-            # accept its own surfacing IS a Tier-1 anomaly. A prompt file over
-            # an inline cap is not one: it can never run, so no card is owed
-            # for it in settlement or repair. That site stays fail-closed, and
-            # runtime validation reports the file as blob_inline_refs
-            # "oversized" with the cap, the refusal the planner and user see.
-            if not repair_mode and type(exc) is not PromptFileTooLargeError:
+        except (InterpretationResolveError, PromptFileReviewStale) as exc:
+            # A file that cannot supply a review snapshot stays blocked by
+            # runtime validation. Other steps still need their own cards.
+            if not repair_mode and type(exc) not in (PromptFileTooLargeError, PromptFileReviewStale):
                 raise
             # Repair cannot: the evidence read above is NOT atomic with this
             # write, and the site can be superseded in between — the node
@@ -393,11 +369,7 @@ def _backend_surface_args_for_site(
         model = options["model"] if "model" in options else None
         if type(model) is not str or not model:
             return None
-        # The site arises from `model` alone, but the writer
-        # (_find_llm_transform_node) also requires the step's prompts. Ask the
-        # writer's own condition; without them the site stays fail-closed at
-        # the run-time gate.
-        if llm_prompt_review_refusal(options) is not None:
+        if llm_prompt_review_refusal(options, model_choice=True) is not None:
             return None
         draft = _matching_requirement_draft(options, kind=site.kind, user_term=site.user_term)
         if draft is None or draft != model:
@@ -444,7 +416,7 @@ def _site_waits_for_prompt(state: CompositionState, site: InterpretationReviewSi
     what is missing (``llm_user_prompt_missing``). The card follows with the
     version that holds the last missing prompt.
     """
-    if site.kind not in (InterpretationKind.LLM_PROMPT_TEMPLATE, InterpretationKind.LLM_MODEL_CHOICE):
+    if site.kind is not InterpretationKind.LLM_PROMPT_TEMPLATE:
         return False
     return any(
         node.id == site.component_id and node.node_type == "transform" and node.plugin == "llm" and llm_prompt_missing(node)
@@ -877,19 +849,14 @@ class InterpretationSurfacing:
         missing_or_unresolvable: dict[tuple[str, str, InterpretationKind], None] = {}
         for site in sites:
             site_key = (site.component_id, site.user_term, site.kind)
-            if site_key not in pending_sites:
+            # A published card stays pending until the reply commits.
+            # Check every term still owed on this draft, without asking
+            # the model to reinstate a removed or settled term.
+            if site_key not in pending_sites or (
+                site.kind is InterpretationKind.VAGUE_TERM
+                and _resolvable_vague_term_count(state, node_id=site.component_id, term=site.user_term) != 1
+            ):
                 missing_or_unresolvable[site_key] = None
-        for event in events:
-            if event.kind is not InterpretationKind.VAGUE_TERM or event.affected_node_id is None or event.user_term is None:
-                continue
-            event_site_key = (event.affected_node_id, event.user_term.strip(), event.kind)
-            wiring_count = _resolvable_vague_term_count(
-                state,
-                node_id=event_site_key[0],
-                term=event_site_key[1],
-            )
-            if wiring_count != 1:
-                missing_or_unresolvable[event_site_key] = None
         return tuple(missing_or_unresolvable)
 
     async def _auto_surface_prompt_template_reviews(
@@ -965,7 +932,7 @@ class InterpretationSurfacing:
         out. The accepted state may carry such a site from before the
         proposal, and refusing here would make every later accept fail on it.
         A decision review whose term this release does not register is not
-        such a site: it refuses the session as recorded by an earlier release.
+        such a site. Its presence invalidates the session.
         """
         refuse_unregistered_stored_decision_reviews(state)
         return prepare_pending_interpretation_event_drafts_for_state(
@@ -1051,9 +1018,7 @@ class InterpretationSurfacing:
         status — untouched, so re-running it over a partially reviewed state
         neither duplicates live cards nor resurrects resolved ones.
 
-        The state is persisted, so a decision review in it whose term this
-        release does not register refuses the session as recorded by an
-        earlier release instead of being skipped as unsurfaceable.
+        An unregistered decision term in stored state invalidates the session.
         """
 
         if session_id is None or current_state_id is None:

@@ -16,7 +16,9 @@ from openai import RateLimitError as OpenAIRateLimitError
 from elspeth.contracts.composer_audit import PrivateFailureFacts
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus, ComposerRefusalCostSource
 from elspeth.contracts.composer_progress import ProviderSizeReason
+from elspeth.contracts.configured_address import CONFIGURED_ADDRESS_ERROR, configured_address_response
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.generation import EXHAUSTED_CREDIT_CODES
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.json_parser import parse_json_strict
 from elspeth.contracts.provider_rejection import RequestRejectionReason, SafeRequestRejection
@@ -90,7 +92,9 @@ def refusal_cost_source(status: ComposerLLMCallStatus, failure: BaseException, *
 
 
 def public_provider_error_class(exc: BaseException) -> str:
-    """Keep environment-specific header diagnostics on the configuration boundary."""
+    """Return a safe class name, or the configured-address operator sentence."""
+    if configured_address_response(exc):
+        return CONFIGURED_ADDRESS_ERROR
     return InvalidHTTPHeaderValue.__name__ if isinstance(exc, InvalidHTTPHeaderValue) else type(exc).__name__
 
 
@@ -172,7 +176,7 @@ def observe_rate_limit(exc: OpenAIRateLimitError, *, now: datetime | None = None
     budget_exhausted = (
         rate_limit_type is RateLimitType.BUDGET
         or (type(rate_limit_type) is str and rate_limit_type == RateLimitType.BUDGET.value)
-        or (type(code) is str and code == "insufficient_quota")
+        or (type(code) is str and code in EXHAUSTED_CREDIT_CODES)
     )
     response = exc.response
     milliseconds = response.headers.get("retry-after-ms")
@@ -463,14 +467,14 @@ def chained_provider_status(exc: BaseException) -> int | None:
     if isinstance(exc, chain_types.litellm_rate_limit):
         if not isinstance(wrapper, chain_types.openai_wrapper):
             return None
-        wrapper_status: object = wrapper.status_code
+        wrapper_status: int = wrapper.status_code
         if type(wrapper_status) is not int or wrapper_status != 413:
             return None
         lower = wrapper.__context__
         # Groq uses the same wrapper with an HTTPX status underneath.
         if not isinstance(lower, (chain_types.sdk_status, chain_types.masked_http_status)):
             return None
-        lower_status: object = lower.status_code
+        lower_status: int = lower.status_code
         return 413 if type(lower_status) is int and lower_status == 413 else None
     if isinstance(exc, chain_types.litellm_bad_request):
         if not isinstance(wrapper, chain_types.anthropic_wrapper):
@@ -521,6 +525,11 @@ def size_rejection_code(exc: BaseException | None) -> RequestRejectionReason | N
     return None if rejection is None else rejection.reason_code
 
 
+def _api_status(exc: APIStatusError) -> int:
+    """The HTTP status as a value: a subclass declares its usual status, the provider may have sent another."""
+    return exc.status_code
+
+
 def classify_provider_failure(exc: BaseException) -> ProviderFailure | None:
     """Classify gateway and SDK failures while preserving unrelated errors."""
     if isinstance(exc, PROVIDER_REQUEST_FAILURES):
@@ -534,6 +543,8 @@ def classify_provider_failure(exc: BaseException) -> ProviderFailure | None:
 
     if not isinstance(exc, OpenAIError):
         return None
+    if configured_address_response(exc):
+        return ProviderFailure(ComposerLLMCallStatus.API_ERROR, "unavailable", False)
     disposition = _provider_error_disposition(type(exc))
     if disposition == "auth":
         return ProviderFailure(ComposerLLMCallStatus.AUTH_ERROR, "auth", False)
@@ -543,13 +554,8 @@ def classify_provider_failure(exc: BaseException) -> ProviderFailure | None:
         assert isinstance(exc, OpenAIBadRequestError)
         admitted, specific_code_seen = _admit_request_rejection(exc)
         rejection = _admit_context_length_evidence(exc, admitted, specific_code_seen=specific_code_seen)
-        # A retained specific code takes precedence, as it does over context-limit
-        # evidence; then context-limit evidence, the more specific; otherwise an
-        # HTTP 413 says the request is too large for the provider or a proxy in
-        # front of it. The SDK annotates this status as 400; litellm sets the
-        # provider's own (413 for a Bedrock request-size rejection), so it is
-        # read as a value.
-        status: object = exc.status_code
+        # A retained specific code takes precedence, then context-limit evidence, then HTTP 413.
+        status = _api_status(exc)
         if (
             not specific_code_seen
             and rejection.reason_code != "context_length_exceeded"

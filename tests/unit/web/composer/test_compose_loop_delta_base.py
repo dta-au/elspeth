@@ -61,7 +61,7 @@ async def _delta_after_refusal(refusal: ValidationSummary) -> dict[str, Any]:
 
     def _execute(tool_name: str, arguments: dict[str, Any], current: CompositionState, *_args: Any, **kwargs: Any) -> ToolResult:
         admit_stand_in(kwargs["admission"])
-        if arguments["patch"]["name"] == "call-1":
+        if arguments.value["patch"]["name"] == "call-1":
             return ToolResult(success=False, updated_state=current, validation=refusal, affected_nodes=())
         return _apply_rename(current, kwargs["prior_validation"])
 

@@ -177,8 +177,10 @@ _AUTHORITY_SCOPE_PREFIXES = (
 # Scheduler discovery and rotation preparation use their own decision clocks.
 # SinkEffectLifecycle.reopen_plan opens one fenced_leader_transaction, +1 identity.
 # RunCoordinationRepository.leader_gone reads its own decision time under the seat lock.
+# SecretUseRepository.begin writes the pending access and its recording time: +1 identity.
+# Call begin and settlement share a fenced transaction. Command recording writes both access times (+4 identities).
 # Re-derived by RUNNING the gate.
-_CLOCK_BOUNDARY_DIGEST = "d346a7f987aa270bc12daafc06a8da0819b155d46d5fea94392eeef1bc18b4ac"
+_CLOCK_BOUNDARY_DIGEST = "3e011fa54405ddea6b7a621a9e3190aa6b85fa67fe0bfe2790d6271087d24b1c"
 
 
 def _name_has_clock_marker(name: str) -> bool:
@@ -268,10 +270,14 @@ _REVIEWED_CLOCK_BOUNDARY_IDENTITIES = frozenset(
         ("src/elspeth/core/landscape/execution/batches.py", "BatchRepository.create_batch"),
         ("src/elspeth/core/landscape/execution/batches.py", "BatchRepository.retry_batch"),
         ("src/elspeth/core/landscape/execution/batches.py", "BatchRepository.update_batch_status"),
+        ("src/elspeth/core/landscape/execution/calls.py", "CallAuditRepository._dispatch_transaction"),
         ("src/elspeth/core/landscape/execution/calls.py", "CallAuditRepository._record_operation_call_payload_refs"),
+        ("src/elspeth/core/landscape/execution/calls.py", "CallAuditRepository._settle_call"),
         ("src/elspeth/core/landscape/execution/calls.py", "CallAuditRepository.allocate_operation_call_index"),
+        ("src/elspeth/core/landscape/execution/calls.py", "CallAuditRepository.begin_call"),
         ("src/elspeth/core/landscape/execution/calls.py", "CallAuditRepository.record_operation_call"),
         ("src/elspeth/core/landscape/execution/calls.py", "CallAuditRepository.record_verification_decision"),
+        ("src/elspeth/core/landscape/secret_use_repository.py", "SecretUseRepository.record_command"),
         ("src/elspeth/core/landscape/execution/node_states.py", "NodeStateRepository.begin_node_states_many"),
         ("src/elspeth/core/landscape/execution/node_states.py", "NodeStateRepository.record_completed_node_state"),
         ("src/elspeth/core/landscape/execution/node_states.py", "NodeStateRepository.record_completed_node_state_on"),
@@ -336,7 +342,7 @@ _REVIEWED_CLOCK_BOUNDARY_IDENTITIES = frozenset(
         ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository.finalize_run"),
         ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository.record_preflight_results"),
         ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository.record_run_source"),
-        ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository.record_secret_resolutions"),
+        ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository.link_secret_occurrence"),
         ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository.record_source_field_resolution"),
         ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository.set_export_failed_unless_completed"),
         ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository.set_export_pending_unless_completed"),
@@ -3211,14 +3217,14 @@ class _ClockScanner(ast.NodeVisitor):
             # row as well as the query. Only READY consults database time.
             candidates = [fn for fn in ast.walk(self._tree) if isinstance(fn, ast.FunctionDef) and fn.name == "_candidate_on"]
             if len(candidates) != 1 or hashlib.sha256(stable_ast_dump(candidates[0]).encode()).hexdigest() != (
-                "4ba36411815bb255f3415f9a46990ccb238b5a7d3259f8d6a26264509abb5c91"
+                "a89254c5d5a4063ac72106bca38c1b67ebdb5fd64b6cba14cf8ecf00d15cc960"
             ):
                 return False
             shape = (
                 "select(token_work_items_table, source.label('source_sequence')).where(items.run_id == run_id, waiting_work_clause(status))",
                 "query.where(items.available_at <= read_landscape_decision_time(conn))",
                 "query.add_columns(pending_sink_bundle_clause().label('_pending_sink_bundle_complete'))",
-                "query.order_by(items.ingest_sequence, items.step_index, items.created_at, items.work_item_id).limit(1)",
+                "query.order_by(items.ingest_sequence, items.step_index, items.creation_seq).limit(1)",
                 "conn.execute(query)",
             )
             clauses = {
@@ -3512,7 +3518,9 @@ def _scan_sources(sources: dict[str, str]) -> tuple[ClockViolation, ...]:
                 export_renewal_proven=export_proven and relative == _COORDINATION_SOURCE,
             ).scan()
         )
-    forensic_transfers = _reviewed_call_created_at_transfers(sources) | _reviewed_source_row_transfers(sources)
+    forensic_transfers = (
+        _reviewed_call_created_at_transfers(sources) | _reviewed_source_row_transfers(sources) | _reviewed_dispatch_transfers(sources)
+    )
     return tuple(sorted(set(violations) - forensic_transfers))
 
 
@@ -3548,28 +3556,78 @@ def _reviewed_source_row_transfers(sources: dict[str, str]) -> set[ClockViolatio
     }
 
 
+def _reviewed_dispatch_transfers(sources: dict[str, str]) -> set[ClockViolation]:
+    """The two facades pass CallAdmission unchanged to the explicit begin_call signature.
+
+    Dispatch has no clock allowance. Pin its body to keep the fence independent
+    of process time. The sink's identically named settlement method writes
+    timing evidence on an already held connection.
+    Review both ends of each transfer again if any of those bodies change.
+    """
+    owners = {
+        "CallAuditRepository": "src/elspeth/core/landscape/execution/calls.py",
+        "ExecutionRepository": "src/elspeth/core/landscape/execution_repository.py",
+        "PluginAuditWriterAdapter": "src/elspeth/core/landscape/plugin_audit_writer.py",
+        "SinkEffectLifecycle": "src/elspeth/core/landscape/execution/sink_effect_lifecycle.py",
+    }
+    reviewed = {
+        "CallAuditRepository._dispatch_transaction": "c28630eacb3559af68a4134504d3c6b63c15c52cbd2254870925c090eba047e7",
+        "CallAuditRepository.begin_call": "e3a4a92c2d6c3e5087145b47e2e30a52ff4cf1c0a8d38aff71483e198b384067",
+        "CallAuditRepository._settle_call": "37ca819f5cde4894e667cd8e9a8b8848bb64592b22bb42f0c44ba321fe8472de",
+        "CallAuditRepository._settle_on": "76b580f1e87ddc0045ba8282a333bf42aea130b9ba47f29e94bf9304770463fd",
+        "SinkEffectLifecycle.record_attempt_result": "6de2d47cd302dbb728308a86763a610a6f5e8566f8ea02bba7dfc5ab9e2efc9a",
+        "SinkEffectLifecycle.mark_response_lost": "bfb4a8ac20bb3080faf4246e86c472650aec04fed534488559995b00047f1569",
+        "SinkEffectLifecycle._settle_call": "acec5082433e5cf5fbab378d9fafc6e799c3d8b2a989fbf328a8d2560a3c72b3",
+        "SinkEffectLifecycle._insert_call": "940491147696d79c8c84ccd2b1592e3cc2512819d2c4bad3633a31a228230170",
+        "ExecutionRepository.begin_call": "62c04a4493031655c794c311b40b0d3bc4017081694ee39b342b41f0dabccfa4",
+        "PluginAuditWriterAdapter.begin_call": "72f3f10db3a476cbcd0f87430829e3c5309689aef97b4a600e820d9f74b84673",
+    }
+    if not set(owners.values()) <= sources.keys():
+        return set()
+    records = [r for r in _function_records({p: sources[p] for p in owners.values()}) if r.symbol in reviewed]
+    if len(records) != len(reviewed) or {r.symbol for r in records} != reviewed.keys():
+        return set()
+    transfers: set[ClockViolation] = set()
+    for record in records:
+        owner, method = record.symbol.split(".")
+        if record.path != owners[owner] or hashlib.sha256(stable_ast_dump(record.node).encode()).hexdigest() != reviewed[record.symbol]:
+            return set()
+        for call in ast.walk(record.node):
+            if not isinstance(call, ast.Call):
+                continue
+            name = _terminal_name(call.func)
+            if name == "begin_call" and method == "begin_call":
+                [argument] = call.keywords
+                transfers.add(ClockViolation(record.path, record.symbol, argument.value.lineno, "dynamic-authority-kwargs", name))
+            elif name == "_settle_call" and owner == "SinkEffectLifecycle":
+                for keyword in call.keywords:
+                    if keyword.arg == "timestamp" or (keyword.arg == "latency_ms" and method == "mark_response_lost"):
+                        transfers.add(ClockViolation(record.path, record.symbol, keyword.value.lineno, "caller-clock-forwarding", name))
+    return transfers
+
+
 def _reviewed_call_created_at_transfers(sources: dict[str, str]) -> set[ClockViolation]:
     """Exact audit-only timestamp forwards; custody still uses the callee's DB fence.
 
     Pin both facades and the complete final callee. Any new authority use,
     changed receiver, or altered forwarding body withdraws this admission.
     """
-    # Both adapters forward provider latency and limiter wait separately. The timestamp
-    # still feeds the audit record only, under the existing database-time fence.
+    # Both adapters forward effect_class. One timestamp records creation and
+    # settlement of the finished call, still under the database-time fence.
     # The journal receives prepared call data and, after insertion, materialized references.
     reviewed = {
         (
             "src/elspeth/core/landscape/execution/calls.py",
             "CallAuditRepository.record_operation_call",
-        ): "1c634c379d550f46042fd1636a55d8138c3bea725bbd571f027e6d5c5127ecb9",
+        ): "53cff88f92b97df43dd544469cdd3200f904628b3dfdfa6068b7cd0c9edb02c2",
         (
             "src/elspeth/core/landscape/execution_repository.py",
             "ExecutionRepository.record_operation_call",
-        ): "30a0948a8c0c106085a248218120ca9737d59eb0168c21b617f272e0ae8b6729",
+        ): "b2ab0f781c454a1eff919da6e500be9707817e3e22701a3acb2159221bf0895d",
         (
             "src/elspeth/core/landscape/plugin_audit_writer.py",
             "PluginAuditWriterAdapter.record_operation_call",
-        ): "d9a82eca03a75bc2d5049d071b8dd0551ae7f5af0d25027cb92b0bad10f66427",
+        ): "579fe62d104476cf83381de53f042896d604a966abbf1908c12e44aa1de60e4f",
     }
     paths = {path for path, _symbol in reviewed}
     if not paths <= sources.keys():

@@ -11,7 +11,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Protocol, TypedDict, cast, final
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, Protocol, TypedDict, final
 from uuid import UUID
 
 from elspeth.contracts.blobs_inline import is_widened_blob_ref
@@ -21,11 +21,12 @@ from elspeth.contracts.composer_interpretation import (
     InterpretationKind,
     InterpretationSource,
 )
-from elspeth.contracts.composer_state import CompositionSourcesColumn
+from elspeth.contracts.composer_state import CompositionNodePayload, CompositionSourcePayload
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
+from elspeth.web.composer.implicit_decisions import merge_implicit_decisions_meta
 from elspeth.web.composer.source_demand import (
     build_source_data_contract_draft,
     parse_source_data_contract_accepted_fields,
@@ -41,6 +42,7 @@ from elspeth.web.interpretation_state import (
     SOURCE_COMPONENT_ID,
     DecisionValuesMissingError,
     InterpretationRequirement,
+    _source_authoring_metadata,
     approved_prompt_artifact_hash_from_options,
     current_source_data_contract_demand,
     llm_prompt_review_refusal,
@@ -114,6 +116,28 @@ class _InterpretationHashDomainV2Payload(TypedDict):
     model_version: str | None
     provider: str | None
     composer_skill_hash: str | None
+
+
+class _ReviewRequirementIdentity(TypedDict):
+    """The part of a pending review row that says what the review is about."""
+
+    id: str
+    kind: str
+    user_term: str
+    draft: str
+
+
+class _ReviewedContentIdentity(TypedDict):
+    """What one interpretation event reviews; ``stable_hash`` of it is the identity. The kind decides the last four keys."""
+
+    version: Literal[1]
+    kind: str
+    affected_node_id: str
+    user_term: str
+    requirement: NotRequired[_ReviewRequirementIdentity]
+    artifact_hash: NotRequired[str]
+    prompt_structure_hash: NotRequired[str]
+    legacy_prompt_hash: NotRequired[str]
 
 
 def _interpretation_hash_domain_v2(
@@ -216,7 +240,8 @@ def _find_llm_transform_node(
     *,
     affected_node_id: str,
     context: str,
-) -> Mapping[str, Any]:
+    model_choice: bool = False,
+) -> CompositionNodePayload:
     state = stored.record
     if state.nodes is None:
         raise InterpretationNodeMissingError(f"{context}: composition state has no nodes; node {affected_node_id!r} is not present")
@@ -225,9 +250,8 @@ def _find_llm_transform_node(
             continue
         opened_rows = _rows_with_unfit_reviews_open(stored, node_id=affected_node_id)
         if opened_rows is not None:
-            node = {**node, "options": {**node["options"], INTERPRETATION_REQUIREMENTS_KEY: opened_rows}}
-        node_type = node["node_type"] if "node_type" in node else None
-        if node_type != "transform" or "plugin" not in node:
+            node = {**node, "options": {**node["options"], INTERPRETATION_REQUIREMENTS_KEY: deep_thaw(opened_rows)}}
+        if node["node_type"] != "transform":
             raise InterpretationNodePluginMutatedError(
                 f"{context}: node {affected_node_id!r} has no LLM discriminator; expected node_type='transform' with plugin='llm'"
             )
@@ -236,11 +260,7 @@ def _find_llm_transform_node(
             raise InterpretationNodePluginMutatedError(
                 f"{context}: node {affected_node_id!r} has plugin {node_plugin!r}; only llm nodes carry interpretation review state"
             )
-        options = _require_mapping(
-            node["options"] if "options" in node else None,
-            message=f"{context}: node {affected_node_id!r} has no options mapping",
-        )
-        refusal = llm_prompt_review_refusal(options)
+        refusal = llm_prompt_review_refusal(node["options"], model_choice=model_choice)
         if refusal is not None:
             raise InterpretationPlaceholderConsumedError(f"{context}: node {affected_node_id!r} {refusal}")
         return node
@@ -252,7 +272,7 @@ def _find_interpretation_review_node(
     *,
     affected_node_id: str,
     context: str,
-) -> Mapping[str, Any]:
+) -> CompositionNodePayload:
     state = stored.record
     if state.nodes is None:
         raise InterpretationNodeMissingError(f"{context}: composition state has no nodes; node {affected_node_id!r} is not present")
@@ -261,7 +281,7 @@ def _find_interpretation_review_node(
             opened_rows = _rows_with_unfit_reviews_open(stored, node_id=affected_node_id)
             if opened_rows is None:
                 return node
-            return {**node, "options": {**node["options"], INTERPRETATION_REQUIREMENTS_KEY: opened_rows}}
+            return {**node, "options": {**node["options"], INTERPRETATION_REQUIREMENTS_KEY: deep_thaw(opened_rows)}}
     raise InterpretationNodeMissingError(f"{context}: node {affected_node_id!r} is not present in the composition state's nodes")
 
 
@@ -358,46 +378,19 @@ def _validate_pipeline_decision_semantics_from_state_record(
     )
 
 
-@trust_boundary(
-    tier=3,
-    source=(
-        "composer-authored options.interpretation_requirements value persisted inside "
-        "composition-state node/source options and read back from sessions storage"
-    ),
-    source_param="requirements_value",
-    suppresses=("R5",),
-    invariant=(
-        "raises InterpretationPlaceholderConsumedError when the requirements value is not a "
-        "list/tuple, an entry is not a mapping, a user_term is not a string, or there is not "
-        "exactly one pending matching requirement; never defaults a malformed shape"
-    ),
-    test_ref=("tests/unit/web/sessions/test_interpretation_trust_boundaries.py::test_matching_pending_requirement_index_rejects_non_list"),
-    test_fingerprint="6baf14f68736f1ca77f5a1b6b3450db0aebc5d44337d6646d54f7523b75e9bc3",
-)
 def _matching_pending_requirement_index(
-    requirements_value: object,
+    requirements: list[InterpretationRequirement],
     *,
     kind: InterpretationKind,
     user_term: str,
     context: str,
-) -> tuple[list[dict[str, Any]], int]:
-    if not isinstance(requirements_value, (list, tuple)):
-        raise InterpretationPlaceholderConsumedError(f"{context}: options.interpretation_requirements is not a list")
+) -> tuple[list[InterpretationRequirement], int]:
     normalized_user_term = user_term.strip()
-    requirements: list[dict[str, Any]] = []
-    matching_indexes: list[int] = []
-    for index, requirement_value in enumerate(requirements_value):
-        if not isinstance(requirement_value, Mapping):
-            raise InterpretationPlaceholderConsumedError(f"{context}: interpretation requirement entry is not a mapping")
-        requirement = dict(requirement_value)
-        requirement_kind = requirement["kind"] if "kind" in requirement else InterpretationKind.VAGUE_TERM.value
-        requirement_term = requirement["user_term"]
-        if type(requirement_term) is not str:
-            raise InterpretationPlaceholderConsumedError(f"{context}: interpretation requirement user_term is invalid")
-        requirement_status = requirement["status"] if "status" in requirement else None
-        if requirement_term.strip() == normalized_user_term and requirement_status == "pending" and requirement_kind == kind.value:
-            matching_indexes.append(index)
-        requirements.append(requirement)
+    matching_indexes = [
+        index
+        for index, row in enumerate(requirements)
+        if row["user_term"].strip() == normalized_user_term and row["status"] == "pending" and row["kind"] == kind.value
+    ]
     if len(matching_indexes) != 1:
         raise InterpretationPlaceholderConsumedError(
             f"{context}: does not contain exactly one pending {kind.value!r} requirement for {user_term!r}; found {len(matching_indexes)}"
@@ -411,18 +404,16 @@ def _review_requirement_identity(
     kind: InterpretationKind,
     user_term: str,
     context: str,
-) -> Mapping[str, str]:
+) -> _ReviewRequirementIdentity:
     requirements, matching_index = _matching_pending_requirement_index(
-        options[INTERPRETATION_REQUIREMENTS_KEY] if INTERPRETATION_REQUIREMENTS_KEY in options else None,
+        list(parse_interpretation_requirements(options, refusal=InterpretationPlaceholderConsumedError) or ()),
         kind=kind,
         user_term=user_term,
         context=context,
     )
     requirement = requirements[matching_index]
-    requirement_id = requirement["id"] if "id" in requirement else None
-    draft = requirement["draft"] if "draft" in requirement else None
-    if type(requirement_id) is not str or not requirement_id:
-        raise InterpretationPlaceholderConsumedError(f"{context}: review requirement id is missing or invalid")
+    requirement_id = requirement["id"]
+    draft = requirement["draft"]
     if type(draft) is not str:
         raise InterpretationPlaceholderConsumedError(f"{context}: review requirement draft is missing or invalid")
     return {
@@ -433,66 +424,20 @@ def _review_requirement_identity(
     }
 
 
-@trust_boundary(
-    tier=3,
-    source=(
-        "composer-authored options.interpretation_requirements value persisted inside "
-        "composition-state node/source options and read back from sessions storage"
-    ),
-    source_param="requirements_value",
-    suppresses=("R5",),
-    invariant=(
-        "raises InterpretationPlaceholderConsumedError when a PRESENT requirements value is not "
-        "a list/tuple, an entry is not a mapping, or a vague_term entry's user_term is not a "
-        "string; None (absent) is the legitimate legacy/unstaged case and returns False — a "
-        "malformed value is never silently routed to the legacy arm"
-    ),
-    test_ref=(
-        "tests/unit/web/sessions/test_interpretation_trust_boundaries.py::test_has_matching_vague_term_requirement_rejects_malformed_value"
-    ),
-    test_fingerprint="59dfeae2f6ebcac673f880e762d171bea173c3e31df18db78834d65d061c6214",
-)
 def _has_matching_vague_term_requirement(
-    requirements_value: object,
+    requirements: Sequence[InterpretationRequirement],
     *,
     user_term: str,
-    context: str,
     require_pending: bool,
 ) -> bool:
-    """Strict discriminator between the structured and legacy vague-term arms.
-
-    ``True`` — a well-formed vague_term requirement row matches ``user_term``
-    (and is pending, when ``require_pending``). ``False`` — the value is
-    absent (``None``) or holds no matching row: the legitimate legacy /
-    other-kinds case. Malformed shapes RAISE instead of reading as ``False``,
-    so corruption can never masquerade as "legacy node" and slip into the
-    ``prompt_template`` fallback (the bug class this replaces: the previous
-    inline ``isinstance(...) and any(...)`` scans silently classified a
-    non-list value or non-mapping row as legacy).
-    """
-    if requirements_value is None:
-        return False
-    if not isinstance(requirements_value, (list, tuple)):
-        raise InterpretationPlaceholderConsumedError(f"{context}: options.interpretation_requirements is not a list")
-    normalized_user_term = user_term.strip()
-    found = False
-    for requirement in requirements_value:
-        if not isinstance(requirement, Mapping):
-            raise InterpretationPlaceholderConsumedError(f"{context}: interpretation requirement entry is not a mapping")
-        requirement_kind = requirement["kind"] if "kind" in requirement else InterpretationKind.VAGUE_TERM.value
-        if requirement_kind != InterpretationKind.VAGUE_TERM.value:
-            continue
-        requirement_term = requirement["user_term"] if "user_term" in requirement else None
-        if type(requirement_term) is not str:
-            raise InterpretationPlaceholderConsumedError(f"{context}: interpretation requirement user_term is invalid")
-        if requirement_term.strip() != normalized_user_term:
-            continue
-        if require_pending:
-            requirement_status = requirement["status"] if "status" in requirement else None
-            if requirement_status != "pending":
-                continue
-        found = True
-    return found
+    """Check admitted rows, including resolved rows when comparing an earlier card."""
+    normalized = user_term.strip()
+    return any(
+        row["kind"] == InterpretationKind.VAGUE_TERM.value
+        and row["user_term"].strip() == normalized
+        and (not require_pending or row["status"] == "pending")
+        for row in requirements
+    )
 
 
 def _vague_term_placeholders(prompt_template: str, *, user_term: str) -> list[re.Match[str]]:
@@ -519,7 +464,7 @@ def _reviewed_content_identity(
     """
 
     state_record = stored.record
-    domain: dict[str, Any] = {
+    domain: _ReviewedContentIdentity = {
         "version": 1,
         "kind": kind.value,
         "affected_node_id": affected_node_id,
@@ -543,13 +488,10 @@ def _reviewed_content_identity(
             source["options"] if "options" in source else None,
             message=f"{context}: invented_source requires source.options",
         )
-        authoring = _require_mapping(
-            options[SOURCE_AUTHORING_KEY] if SOURCE_AUTHORING_KEY in options else None,
-            message=f"{context}: invented_source requires source.options.{SOURCE_AUTHORING_KEY}",
-        )
-        content_hash = authoring["content_hash"] if "content_hash" in authoring else None
-        if type(content_hash) is not str or not content_hash:
-            raise InterpretationPlaceholderConsumedError(f"{context}: source.options.{SOURCE_AUTHORING_KEY}.content_hash must be populated")
+        authoring = _source_authoring_metadata(options)
+        if authoring is None:
+            raise InterpretationPlaceholderConsumedError(f"{context}: invented_source requires source.options.{SOURCE_AUTHORING_KEY}")
+        content_hash = authoring["content_hash"]
         domain["requirement"] = _review_requirement_identity(
             options,
             kind=kind,
@@ -587,6 +529,7 @@ def _reviewed_content_identity(
             stored,
             affected_node_id=affected_node_id,
             context=context,
+            model_choice=kind is InterpretationKind.LLM_MODEL_CHOICE,
         )
     options = _require_mapping(
         node["options"] if "options" in node else None,
@@ -594,11 +537,9 @@ def _reviewed_content_identity(
     )
 
     if kind is InterpretationKind.VAGUE_TERM:
-        raw_requirements = options[INTERPRETATION_REQUIREMENTS_KEY] if INTERPRETATION_REQUIREMENTS_KEY in options else None
         structured_match = _has_matching_vague_term_requirement(
-            raw_requirements,
+            list(parse_interpretation_requirements(options, refusal=InterpretationPlaceholderConsumedError) or ()),
             user_term=user_term,
-            context=context,
             require_pending=False,
         )
         if structured_match:
@@ -741,46 +682,23 @@ def _patch_structured_interpretation_prompt(
 
     if INTERPRETATION_REQUIREMENTS_KEY not in options:
         return None
-    requirements_value = options[INTERPRETATION_REQUIREMENTS_KEY]
-    if not isinstance(requirements_value, (list, tuple)):
-        raise InterpretationPlaceholderConsumedError(
-            f"_patch_llm_transform_prompt: node {affected_node_id!r} options.interpretation_requirements is not a list"
-        )
-
+    requirements = list(parse_interpretation_requirements(options, refusal=InterpretationPlaceholderConsumedError) or ())
     matching_indexes: list[int] = []
     normalized_user_term = user_term.strip()
-    requirements: list[dict[str, Any]] = []
-    requirements_by_id: dict[str, Mapping[str, Any]] = {}
-    for index, requirement_value in enumerate(requirements_value):
-        if not isinstance(requirement_value, Mapping):
-            raise InterpretationPlaceholderConsumedError(
-                f"_patch_llm_transform_prompt: node {affected_node_id!r} interpretation requirement entry is not a mapping"
-            )
-        requirement = dict(requirement_value)
+    requirements_by_id: dict[str, InterpretationRequirement] = {}
+    for index, requirement in enumerate(requirements):
         requirement_id = requirement["id"]
-        requirement_term = requirement["user_term"]
-        if type(requirement_id) is not str or not requirement_id:
-            raise InterpretationPlaceholderConsumedError(
-                f"_patch_llm_transform_prompt: node {affected_node_id!r} interpretation requirement id is invalid"
-            )
-        if type(requirement_term) is not str:
-            raise InterpretationPlaceholderConsumedError(
-                f"_patch_llm_transform_prompt: node {affected_node_id!r} interpretation requirement user_term is invalid"
-            )
         if requirement_id in requirements_by_id:
             raise InterpretationPlaceholderConsumedError(
                 f"_patch_llm_transform_prompt: duplicate interpretation requirement id {requirement_id!r}"
             )
         requirements_by_id[requirement_id] = requirement
-        requirement_kind = requirement["kind"] if "kind" in requirement else InterpretationKind.VAGUE_TERM.value
-        requirement_status = requirement["status"] if "status" in requirement else None
         if (
-            requirement_term.strip() == normalized_user_term
-            and requirement_status == "pending"
-            and requirement_kind == InterpretationKind.VAGUE_TERM.value
+            requirement["user_term"].strip() == normalized_user_term
+            and requirement["status"] == "pending"
+            and requirement["kind"] == InterpretationKind.VAGUE_TERM.value
         ):
             matching_indexes.append(index)
-        requirements.append(requirement)
 
     # A node can legitimately carry interpretation_requirements for OTHER kinds
     # (the prompt-template and model-choice auto-stagers add one each to every
@@ -809,7 +727,7 @@ def _patch_structured_interpretation_prompt(
     matching_requirement = requirements[matching_index]
     matching_requirement_id = matching_requirement["id"]
     if llm_draft is not None:
-        current_draft = matching_requirement["draft"] if "draft" in matching_requirement else None
+        current_draft = matching_requirement["draft"]
         if type(current_draft) is not str or current_draft != llm_draft:
             raise InterpretationPlaceholderConsumedError(
                 f"_patch_llm_transform_prompt: vague_term event draft no longer matches "
@@ -846,9 +764,9 @@ def _patch_structured_interpretation_prompt(
             matched_ref_count += 1
             rendered.append(accepted_value)
             continue
-        stored_status = stored_requirement["status"] if "status" in stored_requirement else None
+        stored_status = stored_requirement["status"]
         if stored_status == "resolved":
-            accepted = stored_requirement["accepted_value"] if "accepted_value" in stored_requirement else None
+            accepted = stored_requirement["accepted_value"]
             if type(accepted) is not str:
                 raise InterpretationPlaceholderConsumedError(
                     f"_patch_llm_transform_prompt: resolved interpretation requirement {requirement_id!r} has no accepted value"
@@ -872,7 +790,7 @@ def _patch_structured_interpretation_prompt(
         )
 
     new_template = "".join(rendered)
-    updated_requirement = dict(matching_requirement)
+    updated_requirement = matching_requirement.copy()
     updated_requirement["status"] = "resolved"
     if event_id is not None:
         updated_requirement["event_id"] = event_id
@@ -888,7 +806,7 @@ def _patch_structured_interpretation_prompt(
     patched_options = dict(options)
     patched_options["prompt_template"] = new_template
     patched_options["approved_prompt_artifact_hash"] = approved_prompt_artifact_hash_from_options(patched_options)
-    patched_options[INTERPRETATION_REQUIREMENTS_KEY] = requirements
+    patched_options[INTERPRETATION_REQUIREMENTS_KEY] = deep_thaw(requirements)
     return patched_options
 
 
@@ -916,7 +834,7 @@ def _patch_llm_transform_prompt(
     accepted_value: str,
     event_id: str | None = None,
     llm_draft: str | None = None,
-) -> Sequence[Mapping[str, Any]]:
+) -> Sequence[CompositionNodePayload]:
     """Return a new ``nodes`` JSON sequence with the LLM transform's prompt
     template patched to embed ``accepted_value`` for ``user_term``.
 
@@ -953,7 +871,7 @@ def _patch_llm_transform_prompt(
             f"_patch_llm_transform_prompt: composition state has no nodes; node {affected_node_id!r} is not present"
         )
 
-    patched_nodes: list[Mapping[str, Any]] = []
+    patched_nodes: list[CompositionNodePayload] = []
     found = False
     for node in state.nodes:
         if node["id"] != affected_node_id:
@@ -1014,8 +932,8 @@ def _patch_llm_transform_prompt(
             llm_draft=llm_draft,
         )
         if structured_options is not None:
-            patched_node = dict(node)
-            patched_node["options"] = structured_options
+            patched_node = node.copy()
+            patched_node["options"] = deep_thaw(structured_options)
             patched_nodes.append(patched_node)
             continue
 
@@ -1047,7 +965,7 @@ def _patch_llm_transform_prompt(
         # the LLM transform plugin reads at execution time to populate the
         # Landscape ``calls.approved_prompt_artifact_hash`` column).
         new_template = f"{template[: placeholder_match.start()]}{accepted_value}{template[placeholder_match.end() :]}"
-        patched_node = dict(node)
+        patched_node = node.copy()
         patched_options = dict(options)
         patched_options["prompt_template"] = new_template
         patched_node["options"] = patched_options
@@ -1061,9 +979,7 @@ def _patch_llm_transform_prompt(
     return patched_nodes
 
 
-def _repended_file_prompt_requirements(
-    raw_requirements: Sequence[Any], parsed: Sequence[InterpretationRequirement], *, draft: str
-) -> list[Any]:
+def _repended_file_prompt_requirements(parsed: Sequence[InterpretationRequirement], *, draft: str) -> list[InterpretationRequirement]:
     """Requirements with any RESOLVED ``llm_prompt_template`` review returned to pending on ``draft``.
 
     Used only for a node with a prompt FILE after a vague-term resolve
@@ -1074,25 +990,21 @@ def _repended_file_prompt_requirements(
     re-render that approval no longer attests what runs: admission refuses and
     no card is pending. Re-pending in the resolve's own transaction lets the
     next surfacing pass issue a fresh card and snapshot of the rendered surface.
-    ``parsed`` is the owned parse of ``raw_requirements`` (same order); every
-    other row is carried through unchanged.
+    Every other row is carried through unchanged.
     """
-    if len(raw_requirements) != len(parsed):
-        raise AuditIntegrityError("interpretation requirements parse disagrees with the stored rows")
-    repended: list[Any] = []
-    for raw, requirement in zip(raw_requirements, parsed, strict=True):
+    repended: list[InterpretationRequirement] = []
+    for requirement in parsed:
         if requirement["kind"] == InterpretationKind.LLM_PROMPT_TEMPLATE.value and requirement["status"] == "resolved":
-            pending = dict(raw)
+            pending = requirement.copy()
             pending["status"] = "pending"
             pending["draft"] = draft
             pending["event_id"] = None
             pending["accepted_value"] = None
             pending["resolved_prompt_template_hash"] = None
-            if "accepted_artifact_hash" in pending:
-                pending["accepted_artifact_hash"] = None
+            pending["accepted_artifact_hash"] = None
             repended.append(pending)
         else:
-            repended.append(raw)
+            repended.append(requirement)
     return repended
 
 
@@ -1105,7 +1017,7 @@ def _resolve_vague_term(
     user_term: str,
     llm_draft: str,
     accepted_value: str,
-) -> tuple[CompositionSourcesColumn | None, list[Mapping[str, Any]], str | None]:
+) -> tuple[Mapping[str, CompositionSourcePayload] | None, list[CompositionNodePayload], str | None]:
     state_record = stored.record
     live_node = _find_llm_transform_node(
         stored,
@@ -1116,11 +1028,9 @@ def _resolve_vague_term(
         live_node["options"],
         message=f"resolve_interpretation_event: node {affected_node_id!r} options is not a mapping",
     )
-    requirements_value = live_options[INTERPRETATION_REQUIREMENTS_KEY] if INTERPRETATION_REQUIREMENTS_KEY in live_options else None
     has_structured_site = _has_matching_vague_term_requirement(
-        requirements_value,
+        list(parse_interpretation_requirements(live_options, refusal=InterpretationPlaceholderConsumedError) or ()),
         user_term=user_term,
-        context="resolve_interpretation_event",
         require_pending=True,
     )
     if not has_structured_site:
@@ -1152,10 +1062,10 @@ def _resolve_vague_term(
     patched_node = next(n for n in patched_nodes if n["id"] == affected_node_id)
     artifact_hash = approved_prompt_artifact_hash_from_options(patched_node["options"])
 
-    final_nodes: list[Mapping[str, Any]] = []
+    final_nodes: list[CompositionNodePayload] = []
     for n in patched_nodes:
         if n["id"] == affected_node_id:
-            node_with_hash = dict(n)
+            node_with_hash = n.copy()
             options_with_hash = dict(n["options"])
             options_with_hash["approved_prompt_artifact_hash"] = artifact_hash
             if prompt_file_binding_paths(options_with_hash):
@@ -1163,8 +1073,8 @@ def _resolve_vague_term(
                 parsed = parse_interpretation_requirements(options_with_hash)
                 draft_after = prompt_review_draft_from_options(options_with_hash)
                 if parsed is not None and draft_after is not None:
-                    options_with_hash[INTERPRETATION_REQUIREMENTS_KEY] = _repended_file_prompt_requirements(
-                        options_with_hash[INTERPRETATION_REQUIREMENTS_KEY], parsed, draft=draft_after
+                    options_with_hash[INTERPRETATION_REQUIREMENTS_KEY] = deep_thaw(
+                        _repended_file_prompt_requirements(parsed, draft=draft_after)
                     )
             node_with_hash["options"] = options_with_hash
             final_nodes.append(node_with_hash)
@@ -1261,7 +1171,7 @@ def _resolve_prompt_template_review(
     accepted_value: str,
     surfacing_structure_hash: str | None,
     file_snapshot: PromptReviewSnapshot | None = None,
-) -> tuple[CompositionSourcesColumn | None, list[Mapping[str, Any]], str | None]:
+) -> tuple[Mapping[str, CompositionSourcePayload] | None, list[CompositionNodePayload], str | None]:
     state_record = stored.record
     node = _find_llm_transform_node(
         stored,
@@ -1291,7 +1201,7 @@ def _resolve_prompt_template_review(
     # permanently bricked this review whenever a sibling vague_term was resolved
     # first (elspeth-e51216d305: the frozen surfacing draft could never again
     # equal the post-bake template). A genuine prompt edit changes the skeleton
-    # and is still rejected as stale. Legacy no-parts nodes have no skeleton;
+    # and is still rejected as stale. Prompts without parts have no skeleton;
     # they fall back to the original rendered-text equality.
     live_structure_hash = prompt_review_anchor_hash_from_options(options)
     if live_structure_hash is not None or surfacing_structure_hash is not None:
@@ -1309,7 +1219,7 @@ def _resolve_prompt_template_review(
             "resolve_interpretation_event: llm_prompt_template accepted value must equal the current prompt review draft"
         )
     requirements, matching_index = _matching_pending_requirement_index(
-        options[INTERPRETATION_REQUIREMENTS_KEY] if INTERPRETATION_REQUIREMENTS_KEY in options else None,
+        list(parse_interpretation_requirements(options, refusal=InterpretationPlaceholderConsumedError) or ()),
         kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
         user_term=user_term,
         context="resolve_interpretation_event",
@@ -1317,20 +1227,20 @@ def _resolve_prompt_template_review(
     # The event and runtime node share the effective artifact identity. The
     # requirement separately attests the authored surface/skeleton, so resolving
     # a vague-term slot does not invalidate the approval of that skeleton.
-    requirement = dict(requirements[matching_index])
+    requirement = requirements[matching_index].copy()
     requirement["status"] = "resolved"
     requirement["event_id"] = event_id
     requirement["accepted_value"] = accepted_value
-    artifact_hash = _refresh_prompt_review_evidence(options, cast(InterpretationRequirement, requirement), file_snapshot=file_snapshot)
+    artifact_hash = _refresh_prompt_review_evidence(options, requirement, file_snapshot=file_snapshot)
     requirements[matching_index] = requirement
 
-    final_nodes: list[Mapping[str, Any]] = []
+    final_nodes: list[CompositionNodePayload] = []
     for current_node in state_record.nodes or ():
         if current_node["id"] == affected_node_id:
-            patched_node = dict(current_node)
+            patched_node = current_node.copy()
             patched_options = dict(options)
             patched_options["approved_prompt_artifact_hash"] = artifact_hash
-            patched_options[INTERPRETATION_REQUIREMENTS_KEY] = requirements
+            patched_options[INTERPRETATION_REQUIREMENTS_KEY] = deep_thaw(requirements)
             patched_node["options"] = patched_options
             final_nodes.append(patched_node)
         else:
@@ -1373,9 +1283,9 @@ def resolved_prompt_review_matches_anchor(state_record: CompositionStateRecord, 
 
 def _refresh_resolved_prompt_template_review(
     state_record: CompositionStateRecord, *, affected_node_id: str, file_snapshot: PromptReviewSnapshot
-) -> list[Mapping[str, Any]]:
+) -> list[CompositionNodePayload]:
     """Refresh a previously accepted card after the owner saves its sole file."""
-    nodes: list[Mapping[str, Any]] = []
+    nodes: list[CompositionNodePayload] = []
     for node in state_record.nodes or ():
         if node["id"] != affected_node_id:
             nodes.append(node)
@@ -1388,7 +1298,7 @@ def _refresh_resolved_prompt_template_review(
         if len(matching) != 1:
             raise InterpretationPlaceholderConsumedError("editor save requires one resolved prompt review")
         options["approved_prompt_artifact_hash"] = _refresh_prompt_review_evidence(options, matching[0], file_snapshot=file_snapshot)
-        options[INTERPRETATION_REQUIREMENTS_KEY] = requirements
+        options[INTERPRETATION_REQUIREMENTS_KEY] = deep_thaw(requirements)
         nodes.append({**node, "options": options})
     return nodes
 
@@ -1401,42 +1311,36 @@ def _resolve_invented_source(
     user_term: str,
     llm_draft: str,
     accepted_value: str,
-) -> tuple[CompositionSourcesColumn, Sequence[Mapping[str, Any]] | None, None]:
+) -> tuple[Mapping[str, CompositionSourcePayload], Sequence[CompositionNodePayload] | None, None]:
     source_name = source_name_from_component_id(affected_node_id)
     if source_name is None:
         raise InterpretationNodeMissingError(
             "resolve_interpretation_event: invented_source must target a source component "
             f"({SOURCE_COMPONENT_ID!r} or {SOURCE_COMPONENT_ID!r}:<name>)"
         )
-    sources_map: CompositionSourcesColumn = _require_mapping(
-        state_record.sources,
-        message="resolve_interpretation_event: invented_source requires a persisted sources mapping",
-    )
-    source = _require_mapping(
-        sources_map[source_name] if source_name in sources_map else None,
-        message=f"resolve_interpretation_event: invented_source requires persisted source {source_name!r}",
-    )
-    options = _require_mapping(
-        source["options"] if "options" in source else None,
-        message="resolve_interpretation_event: invented_source requires source.options",
-    )
-    source_authoring = _require_mapping(
-        options[SOURCE_AUTHORING_KEY] if SOURCE_AUTHORING_KEY in options else None,
-        message=f"resolve_interpretation_event: invented_source requires source.options.{SOURCE_AUTHORING_KEY}",
-    )
-    content_hash = source_authoring["content_hash"] if "content_hash" in source_authoring else None
-    if type(content_hash) is not str or not content_hash:
+    sources_map = state_record.sources
+    if sources_map is None:
+        raise InterpretationPlaceholderConsumedError("resolve_interpretation_event: invented_source requires a persisted sources mapping")
+    if source_name not in sources_map:
         raise InterpretationPlaceholderConsumedError(
-            f"resolve_interpretation_event: source.options.{SOURCE_AUTHORING_KEY}.content_hash must be populated"
+            f"resolve_interpretation_event: invented_source requires persisted source {source_name!r}"
         )
+    source = sources_map[source_name]
+    options = source["options"]
+    source_authoring = _source_authoring_metadata(options)
+    if source_authoring is None:
+        raise InterpretationPlaceholderConsumedError(
+            f"resolve_interpretation_event: invented_source requires source.options.{SOURCE_AUTHORING_KEY}"
+        )
+    content_hash = source_authoring["content_hash"]
     requirements, matching_index = _matching_pending_requirement_index(
-        options[INTERPRETATION_REQUIREMENTS_KEY] if INTERPRETATION_REQUIREMENTS_KEY in options else None,
+        list(parse_interpretation_requirements(options, refusal=InterpretationPlaceholderConsumedError) or ()),
         kind=InterpretationKind.INVENTED_SOURCE,
         user_term=user_term,
         context="resolve_interpretation_event",
     )
-    requirement = dict(requirements[matching_index])
-    draft = requirement["draft"] if "draft" in requirement else None
+    requirement = requirements[matching_index].copy()
+    draft = requirement["draft"]
     if type(draft) is str and draft != llm_draft:
         raise InterpretationPlaceholderConsumedError(
             "resolve_interpretation_event: invented_source event draft does not match the source review requirement draft"
@@ -1447,17 +1351,17 @@ def _resolve_invented_source(
     requirement["accepted_artifact_hash"] = content_hash
     requirements[matching_index] = requirement
 
-    patched_authoring = dict(source_authoring)
+    patched_authoring = source_authoring.copy()
     patched_authoring["review_event_id"] = event_id
     patched_authoring["resolved_kind"] = InterpretationKind.INVENTED_SOURCE.value
     patched_options = dict(options)
-    patched_options[SOURCE_AUTHORING_KEY] = patched_authoring
-    patched_options[INTERPRETATION_REQUIREMENTS_KEY] = requirements
-    patched_source = dict(source)
+    patched_options[SOURCE_AUTHORING_KEY] = deep_thaw(patched_authoring)
+    patched_options[INTERPRETATION_REQUIREMENTS_KEY] = deep_thaw(requirements)
+    patched_source = source.copy()
     patched_source["options"] = patched_options
     # Splice only the reviewed source back into the sources map. Preserve the
-    # unchecked sibling entries as held by the record.
-    patched_sources: dict[object, object] = dict(sources_map.items())
+    # sibling entries as held by the record.
+    patched_sources = dict(sources_map)
     patched_sources[source_name] = patched_source
     return patched_sources, state_record.nodes, None
 
@@ -1470,7 +1374,7 @@ def _resolve_pipeline_decision_review(
     user_term: str,
     llm_draft: str,
     accepted_value: str,
-) -> tuple[CompositionSourcesColumn | None, list[Mapping[str, Any]], None]:
+) -> tuple[Mapping[str, CompositionSourcePayload] | None, list[CompositionNodePayload], None]:
     # The event's term is stored data. A term this release does not register
     # can never be hashed or resolved, so refuse it typed before the semantic
     # check would raise an untyped ValueError.
@@ -1488,13 +1392,13 @@ def _resolve_pipeline_decision_review(
         message=f"resolve_interpretation_event: node {affected_node_id!r} options is not a mapping",
     )
     requirements, matching_index = _matching_pending_requirement_index(
-        options[INTERPRETATION_REQUIREMENTS_KEY] if INTERPRETATION_REQUIREMENTS_KEY in options else None,
+        list(parse_interpretation_requirements(options, refusal=InterpretationPlaceholderConsumedError) or ()),
         kind=InterpretationKind.PIPELINE_DECISION,
         user_term=user_term,
         context="resolve_interpretation_event",
     )
-    requirement = dict(requirements[matching_index])
-    draft = requirement["draft"] if "draft" in requirement else None
+    requirement = requirements[matching_index].copy()
+    draft = requirement["draft"]
     if type(draft) is str and draft != llm_draft:
         raise InterpretationPlaceholderConsumedError(
             "resolve_interpretation_event: pipeline_decision event draft does not match the node review requirement draft"
@@ -1518,12 +1422,12 @@ def _resolve_pipeline_decision_review(
     requirement["accepted_artifact_hash"] = decision_hash
     requirements[matching_index] = requirement
 
-    final_nodes: list[Mapping[str, Any]] = []
+    final_nodes: list[CompositionNodePayload] = []
     for current_node in state_record.nodes or ():
         if current_node["id"] == affected_node_id:
-            patched_node = dict(current_node)
+            patched_node = current_node.copy()
             patched_options = dict(options)
-            patched_options[INTERPRETATION_REQUIREMENTS_KEY] = requirements
+            patched_options[INTERPRETATION_REQUIREMENTS_KEY] = deep_thaw(requirements)
             patched_node["options"] = patched_options
             final_nodes.append(patched_node)
         else:
@@ -1541,7 +1445,7 @@ def _resolve_model_choice_review(
     user_term: str,
     llm_draft: str,
     accepted_value: str,
-) -> tuple[CompositionSourcesColumn | None, list[Mapping[str, Any]], None]:
+) -> tuple[Mapping[str, CompositionSourcePayload] | None, list[CompositionNodePayload], None]:
     """Resolve an ``llm_model_choice`` review on an LLM node.
 
     Parallel to :func:`_resolve_pipeline_decision_review`. The reviewed
@@ -1581,13 +1485,13 @@ def _resolve_model_choice_review(
         message=f"resolve_interpretation_event: node {affected_node_id!r} options is not a mapping",
     )
     requirements, matching_index = _matching_pending_requirement_index(
-        options[INTERPRETATION_REQUIREMENTS_KEY] if INTERPRETATION_REQUIREMENTS_KEY in options else None,
+        list(parse_interpretation_requirements(options, refusal=InterpretationPlaceholderConsumedError) or ()),
         kind=InterpretationKind.LLM_MODEL_CHOICE,
         user_term=user_term,
         context="resolve_interpretation_event",
     )
-    requirement = dict(requirements[matching_index])
-    draft = requirement["draft"] if "draft" in requirement else None
+    requirement = requirements[matching_index].copy()
+    draft = requirement["draft"]
     if type(draft) is str and draft != llm_draft:
         raise InterpretationPlaceholderConsumedError(
             "resolve_interpretation_event: llm_model_choice event draft does not match the node review requirement draft"
@@ -1603,12 +1507,12 @@ def _resolve_model_choice_review(
     requirement["resolved_prompt_template_hash"] = model_choice_artifact_hash(accepted_value)
     requirements[matching_index] = requirement
 
-    final_nodes: list[Mapping[str, Any]] = []
+    final_nodes: list[CompositionNodePayload] = []
     for current_node in state_record.nodes or ():
         if current_node["id"] == affected_node_id:
-            patched_node = dict(current_node)
+            patched_node = current_node.copy()
             patched_options = dict(options)
-            patched_options[INTERPRETATION_REQUIREMENTS_KEY] = requirements
+            patched_options[INTERPRETATION_REQUIREMENTS_KEY] = deep_thaw(requirements)
             patched_options["model"] = accepted_value
             patched_node["options"] = patched_options
             final_nodes.append(patched_node)
@@ -1622,12 +1526,13 @@ def _resolve_model_choice_review(
 def _resolve_source_data_contract(
     state_record: CompositionStateRecord,
     *,
+    settled_by_opt_out: bool,
     event_id: str,
     affected_node_id: str,
     user_term: str,
     llm_draft: str,
     accepted_value: str,
-) -> tuple[CompositionSourcesColumn, Sequence[Mapping[str, Any]] | None, None]:
+) -> tuple[Mapping[str, CompositionSourcePayload], Sequence[CompositionNodePayload] | None, None]:
     """Resolve a ``source_data_contract`` acknowledgement (elspeth-da68332faf).
 
     Mirrors :func:`_resolve_invented_source` structurally, with two deliberate
@@ -1654,18 +1559,17 @@ def _resolve_source_data_contract(
             "resolve_interpretation_event: source_data_contract must target a source component "
             f"({SOURCE_COMPONENT_ID!r} or {SOURCE_COMPONENT_ID!r}:<name>)"
         )
-    sources_map: CompositionSourcesColumn = _require_mapping(
-        state_record.sources,
-        message="resolve_interpretation_event: source_data_contract requires a persisted sources mapping",
-    )
-    source = _require_mapping(
-        sources_map[source_name] if source_name in sources_map else None,
-        message=f"resolve_interpretation_event: source_data_contract requires persisted source {source_name!r}",
-    )
-    options = _require_mapping(
-        source["options"] if "options" in source else None,
-        message="resolve_interpretation_event: source_data_contract requires source.options",
-    )
+    sources_map = state_record.sources
+    if sources_map is None:
+        raise InterpretationPlaceholderConsumedError(
+            "resolve_interpretation_event: source_data_contract requires a persisted sources mapping"
+        )
+    if source_name not in sources_map:
+        raise InterpretationPlaceholderConsumedError(
+            f"resolve_interpretation_event: source_data_contract requires persisted source {source_name!r}"
+        )
+    source = sources_map[source_name]
+    options = source["options"]
     _same_source_name, demand = _source_data_contract_demand_from_state_record(
         state_record,
         affected_node_id=affected_node_id,
@@ -1682,7 +1586,7 @@ def _resolve_source_data_contract(
             "(explicit schema.fields, non-observed mode, or malformed schema block)"
         )
 
-    requirement_row: dict[str, Any] = {
+    requirement_row: InterpretationRequirement = {
         "id": f"source-data-contract-{source_name}",
         "kind": InterpretationKind.SOURCE_DATA_CONTRACT.value,
         "user_term": user_term.strip(),
@@ -1692,11 +1596,12 @@ def _resolve_source_data_contract(
         "accepted_value": accepted_value,
         "accepted_artifact_hash": source_data_contract_artifact_hash(demand),
         "resolved_prompt_template_hash": None,
+        "settled_by_opt_out": settled_by_opt_out,
     }
     # Validated accessor, not a hand walk: a malformed persisted row is a
     # Tier-1 audit anomaly and crashes here rather than being coerced.
     parsed_rows = parse_interpretation_requirements(options)
-    requirements: list[dict[str, Any]] = [dict(row) for row in parsed_rows] if parsed_rows is not None else []
+    requirements = list(parsed_rows) if parsed_rows is not None else []
     replaced = False
     for index, existing in enumerate(requirements):
         if InterpretationKind(existing["kind"]) is InterpretationKind.SOURCE_DATA_CONTRACT:
@@ -1710,12 +1615,12 @@ def _resolve_source_data_contract(
         requirements.append(requirement_row)
 
     patched_options = dict(stamped_options)
-    patched_options[INTERPRETATION_REQUIREMENTS_KEY] = requirements
-    patched_source = dict(source)
+    patched_options[INTERPRETATION_REQUIREMENTS_KEY] = deep_thaw(requirements)
+    patched_source = source.copy()
     patched_source["options"] = patched_options
     # Splice only the acknowledged source back; sibling sources keep their own
     # independent review authority.
-    patched_sources: dict[object, object] = dict(sources_map.items())
+    patched_sources = dict(sources_map)
     patched_sources[source_name] = patched_source
     return patched_sources, state_record.nodes, None
 
@@ -1946,27 +1851,15 @@ class _SessionPendingInterpretationPlanner:
                     f"({SOURCE_COMPONENT_ID!r} or {SOURCE_COMPONENT_ID!r}:<name>), got {affected_node_id!r}"
                 )
             source = sources[source_name] if sources is not None and source_name in sources else None
-            if type(source) not in (dict, MappingProxyType):
+            if source is None:
                 raise ValueError(f"create_pending_interpretation_event: invented_source requires persisted source {source_name!r}")
-            source = cast("Mapping[str, Any]", source)
-            source_options = source["options"] if "options" in source else None
-            if type(source_options) not in (dict, MappingProxyType):
+            source_options = source["options"]
+            source_authoring = _source_authoring_metadata(source_options)
+            if source_authoring is None:
                 raise ValueError(f"create_pending_interpretation_event: invented_source requires source.options.{SOURCE_AUTHORING_KEY}")
-            source_options = cast("Mapping[str, Any]", source_options)
-            if SOURCE_AUTHORING_KEY not in source_options:
-                raise ValueError(f"create_pending_interpretation_event: invented_source requires source.options.{SOURCE_AUTHORING_KEY}")
-            source_authoring = source_options[SOURCE_AUTHORING_KEY]
-            if type(source_authoring) not in (dict, MappingProxyType):
-                raise ValueError(f"create_pending_interpretation_event: source.options.{SOURCE_AUTHORING_KEY} must be a mapping")
-            source_authoring = cast("Mapping[str, Any]", source_authoring)
-            content_hash = source_authoring["content_hash"] if "content_hash" in source_authoring else None
-            if type(content_hash) is not str or not content_hash:
-                raise ValueError(
-                    f"create_pending_interpretation_event: source.options.{SOURCE_AUTHORING_KEY}.content_hash must be populated"
-                )
             try:
                 requirements, matching_index = _matching_pending_requirement_index(
-                    source_options[INTERPRETATION_REQUIREMENTS_KEY] if INTERPRETATION_REQUIREMENTS_KEY in source_options else None,
+                    list(parse_interpretation_requirements(source_options, refusal=InterpretationPlaceholderConsumedError) or ()),
                     kind=kind,
                     user_term=user_term,
                     context="create_pending_interpretation_event",
@@ -1976,7 +1869,7 @@ class _SessionPendingInterpretationPlanner:
                     "create_pending_interpretation_event: source.options.interpretation_requirements "
                     f"must contain exactly one pending {kind.value!r} requirement for {user_term!r}"
                 ) from exc
-            draft = requirements[matching_index]["draft"] if "draft" in requirements[matching_index] else None
+            draft = requirements[matching_index]["draft"]
             if type(draft) is not str or draft != llm_draft:
                 raise InterpretationDraftMismatchError(
                     "create_pending_interpretation_event: invented_source event draft does not match the source review requirement draft"
@@ -1998,7 +1891,7 @@ class _SessionPendingInterpretationPlanner:
             )
             try:
                 requirements, matching_index = _matching_pending_requirement_index(
-                    options[INTERPRETATION_REQUIREMENTS_KEY] if INTERPRETATION_REQUIREMENTS_KEY in options else None,
+                    list(parse_interpretation_requirements(options, refusal=InterpretationPlaceholderConsumedError) or ()),
                     kind=kind,
                     user_term=user_term,
                     context="create_pending_interpretation_event",
@@ -2008,7 +1901,7 @@ class _SessionPendingInterpretationPlanner:
                     "create_pending_interpretation_event: node options.interpretation_requirements "
                     f"must contain exactly one pending {kind.value!r} requirement for {user_term!r}"
                 ) from exc
-            draft = requirements[matching_index]["draft"] if "draft" in requirements[matching_index] else None
+            draft = requirements[matching_index]["draft"]
             if type(draft) is not str or draft != llm_draft:
                 raise InterpretationDraftMismatchError(
                     "create_pending_interpretation_event: pipeline_decision event draft does not match the node review requirement draft"
@@ -2052,17 +1945,17 @@ class _SessionPendingInterpretationPlanner:
                 anchor,
                 affected_node_id=affected_node_id,
                 context="create_pending_interpretation_event",
+                model_choice=kind is InterpretationKind.LLM_MODEL_CHOICE,
             )
             options = _require_mapping(
                 node["options"],
                 message=f"create_pending_interpretation_event: node {affected_node_id!r} options is not a mapping",
             )
             if kind is InterpretationKind.VAGUE_TERM:
-                requirements_value = options.get(INTERPRETATION_REQUIREMENTS_KEY)
+                requirements_value = list(parse_interpretation_requirements(options, refusal=InterpretationPlaceholderConsumedError) or ())
                 has_structured_match = _has_matching_vague_term_requirement(
                     requirements_value,
                     user_term=user_term,
-                    context="create_pending_interpretation_event",
                     require_pending=True,
                 )
                 if has_structured_match:
@@ -2073,7 +1966,7 @@ class _SessionPendingInterpretationPlanner:
                         context="create_pending_interpretation_event",
                     )
                     matched_requirement = requirements[matching_index]
-                    current_draft = matched_requirement["draft"] if "draft" in matched_requirement else None
+                    current_draft = matched_requirement["draft"]
                     if type(current_draft) is not str or current_draft != llm_draft:
                         raise InterpretationDraftMismatchError(
                             "create_pending_interpretation_event: vague_term event draft does not match "
@@ -2100,7 +1993,7 @@ class _SessionPendingInterpretationPlanner:
                     )
                 try:
                     _matching_pending_requirement_index(
-                        options[INTERPRETATION_REQUIREMENTS_KEY] if INTERPRETATION_REQUIREMENTS_KEY in options else None,
+                        list(parse_interpretation_requirements(options, refusal=InterpretationPlaceholderConsumedError) or ()),
                         kind=kind,
                         user_term=user_term,
                         context="create_pending_interpretation_event",
@@ -2238,7 +2131,7 @@ class _SessionPendingInterpretationPlanner:
             context="create_pending_interpretation_event",
         )
         resolved_hash: str | None
-        final_nodes: Sequence[Mapping[str, Any]] | None
+        final_nodes: Sequence[CompositionNodePayload] | None
         if kind is InterpretationKind.VAGUE_TERM:
             final_sources, final_nodes, resolved_hash = _resolve_vague_term(
                 live,
@@ -2273,6 +2166,7 @@ class _SessionPendingInterpretationPlanner:
         elif kind is InterpretationKind.SOURCE_DATA_CONTRACT:
             final_sources, final_nodes, resolved_hash = _resolve_source_data_contract(
                 live_state,
+                settled_by_opt_out=True,
                 event_id=str(event_id),
                 affected_node_id=affected_node_id,
                 user_term=user_term,
@@ -2310,7 +2204,12 @@ class _SessionPendingInterpretationPlanner:
             metadata_=live_state.metadata_,
             is_valid=False,
             validation_errors=None,
-            composer_meta=reviewed_live_state.composer_meta,
+            composer_meta=merge_implicit_decisions_meta(
+                reviewed_live_state.composer_meta,
+                state_from_record(replace(live_state, source=None, sources=final_sources, nodes=final_nodes)),
+            )
+            if kind is InterpretationKind.SOURCE_DATA_CONTRACT
+            else reviewed_live_state.composer_meta,
         )
         candidate = SessionPendingInterpretationValidationCandidate(
             digest=_pending_interpretation_validation_candidate_digest(live_state, patched_state),

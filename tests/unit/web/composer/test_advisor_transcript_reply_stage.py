@@ -635,8 +635,14 @@ async def test_csv_discovery_hints_match_intercepted_web_offer(receiving_path: s
     requests = [call.kwargs for call in transport.call_args_list]
     assert len(requests) == len(responses)
     assert all("_elspeth_tool_result_origin" not in message for request in requests for message in request["messages"])
-    for request in requests[1:]:
+    for index, request in enumerate(requests[1:], start=1):
         offered = {tool["function"]["name"] for tool in request["tools"]}
+        if receiving_path == "last_chance" and index == len(requests) - 1:
+            assert offered == {"handoff_to_user", "restore_parked_graph"}
+            assert "closing reply" in request["messages"][-1]["content"]
+            plain = one_hint(csv_hints, "CSV headers are normalized to lowercase").text
+            _assert_csv_hints_on_sent_offer(request, expected_present=plain, expected_absent=inspect_text, expect_quote=False)
+            continue
         assert offered & candidate_tools == {selected_tool}
         included, excluded = (inspect_text, review_text) if selected_tool == "inspect_source" else (review_text, inspect_text)
         _assert_csv_hints_on_sent_offer(request, expected_present=included, expected_absent=excluded, expect_quote=False)

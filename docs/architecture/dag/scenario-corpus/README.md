@@ -66,7 +66,9 @@ For a corpus harness case:
 2. Add the case to the matching manifest scenario with the narrowest honest
    workflow: `build`, `run`, or `recovery`.
 3. Add a top-level `kind: harness` evidence record with the same
-   `<scenario-id>:<case-id>` locator and only the stages it proves.
+   `<scenario-id>:<case-id>` locator and exact stages in order. `build` needs
+   `config, build`. A `run` adds `runtime, audit` (only `runtime` for
+   `semantic_runtime`). `recovery` requires `config, build, runtime, audit, recovery`.
 4. Reference the evidence only from cells its assertions directly prove.
 5. Extend the table-driven production-path integration assertions when the
    common expectation schema is insufficient.

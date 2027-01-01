@@ -18,7 +18,7 @@ from uuid import UUID
 
 import structlog
 from fastapi import HTTPException, Request
-from sqlalchemy import func, select
+from sqlalchemy import Connection, func, select
 
 from elspeth.contracts import CallType
 from elspeth.contracts.plugin_capabilities import PluginCapability
@@ -127,6 +127,17 @@ class _LiveTutorialRun:
     response: TutorialRunResponse
     run_record: RunRecord
     projection: _LiveTutorialProjection
+
+
+@dataclass(frozen=True, slots=True)
+class _AuditedArtifact:
+    """The audited facts of one artifact that the tutorial output is read from."""
+
+    artifact_id: str
+    artifact_type: str
+    path_or_uri: str
+    content_hash: str
+    size_bytes: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,7 +269,7 @@ async def _require_tutorial_launch_readiness(
     *,
     request: Request,
     user: UserIdentity,
-    session_id: Any,
+    session_id: UUID,
     settings: WebSettings,
     session_service: SessionServiceProtocol,
 ) -> UUID:
@@ -369,7 +380,7 @@ async def _run_live_tutorial(
     *,
     request: Request,
     user: UserIdentity,
-    session_id: Any,
+    session_id: UUID,
     state_id: UUID,
     settings: WebSettings,
     session_service: SessionServiceProtocol,
@@ -485,7 +496,7 @@ async def _run_live_tutorial(
 
 async def _wait_for_terminal_run(
     session_service: SessionServiceProtocol,
-    run_id: Any,
+    run_id: UUID,
     *,
     timeout_seconds: float,
 ) -> RunRecord:
@@ -520,7 +531,14 @@ def _project_live_tutorial_output(settings: WebSettings, *, run_id: str, landsca
         )
         source_data_hash = _coalesce_run_source_hashes(source_hashes, run_id=run_id)
         artifact_rows = tuple(
-            conn.execute(
+            _AuditedArtifact(
+                artifact_id=row.artifact_id,
+                artifact_type=row.artifact_type,
+                path_or_uri=row.path_or_uri,
+                content_hash=row.content_hash,
+                size_bytes=row.size_bytes,
+            )
+            for row in conn.execute(
                 select(
                     artifacts_table.c.artifact_id,
                     artifacts_table.c.artifact_type,
@@ -557,23 +575,25 @@ def _coalesce_run_source_hashes(source_hashes: Sequence[str], *, run_id: str) ->
     return stable_hash({"source_data_hashes": list(source_hashes)})
 
 
-def _count_calls_for_run(conn: Any, landscape_run_id: str) -> int:
+def _count_calls_for_run(conn: Connection, landscape_run_id: str) -> int:
     state_call_count = conn.execute(
         select(func.count())
         .select_from(calls_table.join(node_states_table, calls_table.c.state_id == node_states_table.c.state_id))
         .where(node_states_table.c.run_id == landscape_run_id)
         .where(calls_table.c.call_type == CallType.LLM.value)
+        .where(calls_table.c.settled_at.is_not(None))
     ).scalar_one()
     operation_call_count = conn.execute(
         select(func.count())
         .select_from(calls_table.join(operations_table, calls_table.c.operation_id == operations_table.c.operation_id))
         .where(operations_table.c.run_id == landscape_run_id)
         .where(calls_table.c.call_type == CallType.LLM.value)
+        .where(calls_table.c.settled_at.is_not(None))
     ).scalar_one()
     return int(state_call_count) + int(operation_call_count)
 
 
-def _count_discarded_rows(conn: Any, landscape_run_id: str) -> int:
+def _count_discarded_rows(conn: Connection, landscape_run_id: str) -> int:
     """Count rows the source DISCARDED for this run.
 
     A discarded row is a Landscape validation_errors entry whose ``destination`` is
@@ -599,7 +619,7 @@ def _has_stored_row_format_suffix(path_or_uri: str) -> bool:
 
 
 def _read_audited_artifact_bytes(
-    artifact: Any,
+    artifact: _AuditedArtifact,
     *,
     allowed: Sequence[Path],
     run_id: str,
@@ -637,7 +657,9 @@ def _read_audited_artifact_bytes(
     )
 
 
-def _rows_from_artifacts(artifact_rows: Sequence[Any], *, data_dir: Path, run_id: str, session_id: str) -> list[dict[str, Any]]:
+def _rows_from_artifacts(
+    artifact_rows: Sequence[_AuditedArtifact], *, data_dir: Path, run_id: str, session_id: str
+) -> list[dict[str, Any]]:
     """Project the rows produced by a tutorial run from its file artifacts.
 
     Three distinct Tier-1 failure modes are surfaced separately rather than

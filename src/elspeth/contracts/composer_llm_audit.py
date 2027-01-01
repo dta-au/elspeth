@@ -1,11 +1,11 @@
 """Composer LLM-call audit primitives (L0).
 
 Captures metadata for each outbound model call made by the web composer.
-The record deliberately stores request/response metadata, integrity hashes,
-and provider-supplied reasoning artifacts only when the provider returns them.
-It never stores raw prompts, system prompt text, tool specs, or full provider
-responses. Construction sites in L3 compute canonical hashes for the actual
-messages/tools payloads sent to LiteLLM.
+The private provider-request record deliberately stores the bounded, filtered
+logical messages and tool specifications prepared for LiteLLM. The public call
+record keeps request/response metadata and integrity hashes; provider-supplied
+reasoning artifacts are retained only when the provider returns them. Full
+provider responses are not stored.
 
 Layer: L0 (contracts). Imports nothing above contracts.
 """
@@ -15,10 +15,13 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, Final, Literal, Protocol, Self, get_args
+from types import MappingProxyType
+from typing import Any, Final, Literal, NotRequired, Protocol, Self, TypedDict, get_args
+
+from pydantic import JsonValue
 
 from elspeth.contracts.composer_audit import PrivateFailureFacts, PrivateReceivedDiagnostic
 from elspeth.contracts.composer_provider_context import PrivateProviderContext
@@ -27,6 +30,9 @@ from elspeth.contracts.freeze import deep_thaw, freeze_fields, require_int
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.provider_rejection import ReasonSource
 
+type AdmittedThinkingArtifact = tuple[MappingProxyType[str, str], ...] | str | None
+"""The native thinking blocks of one response, the fixed text for blocks that could not be read, or none."""
+
 # The composer call a context-budget decision was made for: a compose-loop
 # call, the reply stage's call, a planner call, or an escape-hatch call.
 ContextBudgetSurface = Literal["compose_loop", "reply", "planner", "hatch"]
@@ -34,6 +40,8 @@ ContextBudgetSurface = Literal["compose_loop", "reply", "planner", "hatch"]
 # call earlier in this exchange, the session's stored calls, or neither (the
 # policy's fallback rate).
 ContextBudgetDensitySource = Literal["live_call", "stored_call", "fallback"]
+ContextBudgetPricingMode = Literal["anchored", "authored_prefix"]
+ReasoningArtifactField = Literal["reasoning_content", "reasoning_details", "thinking_blocks"]
 
 ContextBudgetAnchorStatus = Literal[
     "no_previous_call",
@@ -79,6 +87,154 @@ _VALID_PROVIDER_COST_SOURCES = {
 PROVIDER_SERVED_UNRECOGNISED: Final[str] = "unrecognised"
 
 
+class ReasoningWithholdRecord(TypedDict):
+    """One removed provider reasoning field, as the call record holds it."""
+
+    surface: str
+    category: CredentialCategory
+    detector_version: str
+    field_class: ReasoningArtifactField
+
+
+class RequestByteSplitRecord(TypedDict):
+    """The measured parts of one request, as the call record holds them."""
+
+    message_bytes: list[int]
+    tools_bytes: int | None
+    total_bytes: int
+
+
+class ContextBudgetWire(TypedDict):
+    """One context-budget decision, as the call record holds it.
+
+    A key that is absent was not recorded: absence never means "false".
+    """
+
+    policy_hash: str
+    bytes_per_token: str
+    estimated_tokens_before: int
+    estimated_tokens_after: int
+    request_wire_bytes: int
+    shed_history_indices: list[int]
+    stubbed_tool_call_ids: list[str]
+    shed_hatch_event_indices: list[int]
+    pricing_mode: NotRequired[ContextBudgetPricingMode]
+    anchor_prompt_tokens: NotRequired[int | None]
+    anchor_wire_bytes: NotRequired[int]
+    anchor_shared_bytes: NotRequired[int]
+    decision_wire_bytes: NotRequired[int]
+    decision_wire_bytes_after: NotRequired[int]
+    anchor_status: NotRequired[ContextBudgetAnchorStatus | None]
+    authored_bytes: NotRequired[int | None]
+    authored_refuted: NotRequired[bool]
+    over_estimate: NotRequired[bool]
+    max_prompt_tokens: NotRequired[int | None]
+    retry_after_provider_rejection: NotRequired[bool]
+    surface: NotRequired[ContextBudgetSurface]
+    density_source: NotRequired[ContextBudgetDensitySource]
+    measured_bytes_per_token: NotRequired[str]
+
+
+class LLMCallRecord(TypedDict):
+    """One composer model call as its audit sidecar holds it.
+
+    Every public field of :class:`ComposerLLMCall`; the private evidence is
+    never part of it.
+    """
+
+    model_requested: str
+    model_returned: str | None
+    status: str
+    prompt_tokens: int | None
+    completion_tokens: int | None
+    total_tokens: int | None
+    latency_ms: int
+    provider_request_id: str | None
+    messages_hash: str
+    tools_spec_hash: str | None
+    declared_tool_names: list[str]
+    started_at: str
+    finished_at: str
+    error_class: str | None
+    error_message: str | None
+    temperature: float | None
+    seed: int | None
+    finish_reason: str | None
+    cached_prompt_tokens: int | None
+    cache_creation_input_tokens: int | None
+    cache_read_input_tokens: int | None
+    reasoning_tokens: int | None
+    reasoning_content: str | None
+    reasoning_details: JsonValue
+    thinking_blocks: list[dict[str, str]] | str | None
+    reasoning_withholds: list[ReasoningWithholdRecord]
+    provider_cost: float | None
+    pricing_model: str | None
+    provider_cost_source: ComposerCallCostSource
+    max_completion_tokens_requested: int | None
+    planner_policy_hash: str | None
+    planner_call_ordinal: int | None
+    call_id: str | None
+    provider_served: str | None
+    tool_contract_dialect: str | None
+    strict_tool_count: int | None
+    request_byte_split: RequestByteSplitRecord | None
+    context_budget: ContextBudgetWire | None
+    rejection_reason_source: ReasonSource | None
+
+
+class LLMCallPublicRecord(TypedDict):
+    """The part of a recorded model call that session messages may show, in stored order.
+
+    The provider's reasoning is left out, because it can repeat hidden prompt or
+    tool text: ``reasoning_content``, ``reasoning_details`` and ``thinking_blocks``.
+    """
+
+    call_id: str | None
+    model_requested: str
+    model_returned: str | None
+    status: str
+    finish_reason: str | None
+    prompt_tokens: int | None
+    completion_tokens: int | None
+    total_tokens: int | None
+    cached_prompt_tokens: int | None
+    cache_creation_input_tokens: int | None
+    cache_read_input_tokens: int | None
+    reasoning_tokens: int | None
+    reasoning_withholds: list[ReasoningWithholdRecord]
+    latency_ms: int
+    provider_request_id: str | None
+    messages_hash: str
+    tools_spec_hash: str | None
+    declared_tool_names: list[str]
+    started_at: str
+    finished_at: str
+    error_class: str | None
+    error_message: str | None
+    temperature: float | None
+    seed: int | None
+    provider_cost: float | None
+    provider_cost_source: ComposerCallCostSource
+    pricing_model: str | None
+    max_completion_tokens_requested: int | None
+    planner_policy_hash: str | None
+    planner_call_ordinal: int | None
+    provider_served: str | None
+    tool_contract_dialect: str | None
+    strict_tool_count: int | None
+    request_byte_split: RequestByteSplitRecord | None
+    context_budget: ContextBudgetWire | None
+    rejection_reason_source: ReasonSource | None
+
+
+class LLMCallAuditEnvelope(TypedDict):
+    """The stored ``tool_calls`` envelope of one public model-call record."""
+
+    _kind: Literal["llm_call_audit"]
+    call: LLMCallPublicRecord
+
+
 @dataclass(frozen=True, slots=True)
 class ReasoningWithhold:
     """Value-free evidence of one removed provider reasoning field."""
@@ -86,9 +242,9 @@ class ReasoningWithhold:
     surface: str
     category: CredentialCategory
     detector_version: str
-    field_class: Literal["reasoning_content", "reasoning_details", "thinking_blocks"]
+    field_class: ReasoningArtifactField
 
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self) -> ReasoningWithholdRecord:
         return {
             "surface": self.surface,
             "category": self.category,
@@ -189,7 +345,7 @@ class ComposerLLMRequestByteSplit:
         if self.total_bytes != expected_total:
             raise ValueError(f"total_bytes {self.total_bytes} does not reconcile with the sum of its components ({expected_total})")
 
-    def to_dict(self) -> dict[str, list[int] | int | None]:
+    def to_dict(self) -> RequestByteSplitRecord:
         """JSON-friendly dict for sidecar serialization."""
         return {
             "message_bytes": list(self.message_bytes),
@@ -213,11 +369,8 @@ class ComposerContextBudgetRecord:
     shed; never any content. ``bytes_per_token`` records the byte rate the
     estimate applied: the policy fallback, or the anchor's measured density
     when that is denser, for the byte arm (``pricing_mode`` ``authored_prefix``,
-    which since policy schema v4 prices every byte, not only an authored
-    prefix); ``"1.0"`` for anchored pricing, which uses a measured prompt count
-    plus one token per non-shared byte. ``conservative`` (one token per byte)
-    is no longer written. Older records carry the older meanings and remain
-    readable; ``policy_hash`` tells the two apart.
+    which prices every byte). Anchored pricing records ``"1.0"`` and uses a
+    measured prompt count plus one token per non-shared byte.
     ``request_wire_bytes`` is the size of the request this
     call sent: the canonical JSON of its ``{messages, tools}``, which counts
     content, tool-call arguments, thinking blocks and tool definitions. The
@@ -226,7 +379,7 @@ class ComposerContextBudgetRecord:
     UPPER BOUND on the estimate of the request sent, not that estimate: it
     credits each shed segment with a lower bound of what shedding it saves
     and includes the decision's re-render allowance, so it can be larger
-    than ``request_wire_bytes`` over the persisted conservative or fallback
+    than ``request_wire_bytes`` over the persisted byte
     rate. ``request_byte_split`` on the call stays the content split.
     The shed decisions are by position
     (``shed_history_indices``, ``shed_hatch_event_indices``, ascending) or by
@@ -241,7 +394,7 @@ class ComposerContextBudgetRecord:
     shed_history_indices: tuple[int, ...]
     stubbed_tool_call_ids: tuple[str, ...]
     shed_hatch_event_indices: tuple[int, ...]
-    pricing_mode: Literal["anchored", "conservative", "authored_prefix"] | None = None
+    pricing_mode: ContextBudgetPricingMode | None = None
     anchor_prompt_tokens: int | None = None
     anchor_wire_bytes: int = 0
     anchor_shared_bytes: int = 0
@@ -252,9 +405,8 @@ class ComposerContextBudgetRecord:
     authored_refuted: bool | None = None
     # Whether this request was sent although its estimate was above
     # ``max_prompt_tokens`` (the token setting it was judged against), with
-    # everything that could be left out already left out. ``None`` on a record
-    # written before these fields existed, or by a path that still refuses
-    # over the estimate: absence never means "false".
+    # everything that could be left out already left out. Absence means
+    # that the decision did not report this comparison.
     over_estimate: bool | None = None
     max_prompt_tokens: int | None = None
     # ``True`` on the one retry sent after the provider rejected the previous
@@ -267,8 +419,7 @@ class ComposerContextBudgetRecord:
     # margin), set exactly when one was used; ``bytes_per_token`` stays the rate
     # the estimate applied, which an anchor may lower. The call's own status,
     # ``error_message`` and ``rejection_reason_source`` say whether the request
-    # was accepted. ``None`` on a record written before these were kept:
-    # absence means unknown.
+    # was accepted. Absent evidence is unknown.
     surface: ContextBudgetSurface | None = None
     density_source: ContextBudgetDensitySource | None = None
     measured_bytes_per_token: str | None = None
@@ -288,7 +439,7 @@ class ComposerContextBudgetRecord:
             _require_component_bytes(value, name)
         if self.authored_bytes is not None:
             _require_component_bytes(self.authored_bytes, "authored_bytes")
-        if self.pricing_mode is not None and self.pricing_mode not in {"anchored", "conservative", "authored_prefix"}:
+        if self.pricing_mode is not None and self.pricing_mode not in get_args(ContextBudgetPricingMode):
             raise ValueError("invalid pricing_mode")
         if self.authored_refuted is not None and type(self.authored_refuted) is not bool:
             raise TypeError("authored_refuted must be bool or None")
@@ -377,9 +528,9 @@ class ComposerContextBudgetRecord:
             shed_hatch_event_indices=tuple(sorted(hatch)),
         )
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> ContextBudgetWire:
         """JSON-friendly dict for sidecar serialization."""
-        result = {
+        result: ContextBudgetWire = {
             "policy_hash": self.policy_hash,
             "bytes_per_token": self.bytes_per_token,
             "estimated_tokens_before": self.estimated_tokens_before,
@@ -390,16 +541,14 @@ class ComposerContextBudgetRecord:
             "shed_hatch_event_indices": list(self.shed_hatch_event_indices),
         }
         if self.pricing_mode is not None:
-            result.update(
-                pricing_mode=self.pricing_mode,
-                anchor_prompt_tokens=self.anchor_prompt_tokens,
-                anchor_wire_bytes=self.anchor_wire_bytes,
-                anchor_shared_bytes=self.anchor_shared_bytes,
-                decision_wire_bytes=self.decision_wire_bytes,
-                decision_wire_bytes_after=self.decision_wire_bytes_after,
-                anchor_status=self.anchor_status,
-                authored_bytes=self.authored_bytes,
-            )
+            result["pricing_mode"] = self.pricing_mode
+            result["anchor_prompt_tokens"] = self.anchor_prompt_tokens
+            result["anchor_wire_bytes"] = self.anchor_wire_bytes
+            result["anchor_shared_bytes"] = self.anchor_shared_bytes
+            result["decision_wire_bytes"] = self.decision_wire_bytes
+            result["decision_wire_bytes_after"] = self.decision_wire_bytes_after
+            result["anchor_status"] = self.anchor_status
+            result["authored_bytes"] = self.authored_bytes
         if self.authored_refuted is not None:
             result["authored_refuted"] = self.authored_refuted
         if self.over_estimate is not None:
@@ -548,8 +697,7 @@ class ComposerLLMCall:
     (``http_status``), or ELSPETH's fixed-wording match on the provider's
     message (``message_pattern``). ``sdk_class`` is not typed evidence: on some
     routes (Anthropic, Bedrock, OpenAI-compatible) litellm itself assigns that
-    class by matching the provider's wording. ``None`` on every other call, and
-    on records written before it was kept.
+    class by matching the provider's wording. ``None`` on every other call.
     """
 
     model_requested: str
@@ -576,7 +724,7 @@ class ComposerLLMCall:
     reasoning_tokens: int | None = None
     reasoning_content: str | None = None
     reasoning_details: Any | None = None
-    thinking_blocks: Any | None = None
+    thinking_blocks: AdmittedThinkingArtifact = None
     reasoning_withholds: tuple[ReasoningWithhold, ...] = field(default=(), kw_only=True)
     provider_cost: float | None = None
     # Catalog identity configured for fallback pricing, independent of routing.
@@ -760,21 +908,49 @@ class ComposerLLMCall:
             and self.private_request is None
         )
 
-    def to_dict(self) -> dict[str, Any]:
-        """JSON-friendly dict for sidecar serialization."""
-        raw = {
-            field.name: deep_thaw(getattr(self, field.name))
-            for field in fields(self)
-            if field.name not in {"private_failure", "private_diagnostics", "private_request"}
+    def to_dict(self) -> LLMCallRecord:
+        """JSON-friendly record for sidecar serialization, in field order, without the private evidence."""
+        return {
+            "model_requested": self.model_requested,
+            "model_returned": self.model_returned,
+            "status": self.status.value,
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "total_tokens": self.total_tokens,
+            "latency_ms": self.latency_ms,
+            "provider_request_id": self.provider_request_id,
+            "messages_hash": self.messages_hash,
+            "tools_spec_hash": self.tools_spec_hash,
+            "declared_tool_names": list(self.declared_tool_names),
+            "started_at": self.started_at.isoformat(),
+            "finished_at": self.finished_at.isoformat(),
+            "error_class": self.error_class,
+            "error_message": self.error_message,
+            "temperature": self.temperature,
+            "seed": self.seed,
+            "finish_reason": self.finish_reason,
+            "cached_prompt_tokens": self.cached_prompt_tokens,
+            "cache_creation_input_tokens": self.cache_creation_input_tokens,
+            "cache_read_input_tokens": self.cache_read_input_tokens,
+            "reasoning_tokens": self.reasoning_tokens,
+            "reasoning_content": self.reasoning_content,
+            "reasoning_details": deep_thaw(self.reasoning_details),
+            "thinking_blocks": deep_thaw(self.thinking_blocks),
+            "reasoning_withholds": [event.to_dict() for event in self.reasoning_withholds],
+            "provider_cost": self.provider_cost,
+            "pricing_model": self.pricing_model,
+            "provider_cost_source": self.provider_cost_source,
+            "max_completion_tokens_requested": self.max_completion_tokens_requested,
+            "planner_policy_hash": self.planner_policy_hash,
+            "planner_call_ordinal": self.planner_call_ordinal,
+            "call_id": self.call_id,
+            "provider_served": self.provider_served,
+            "tool_contract_dialect": self.tool_contract_dialect.value if self.tool_contract_dialect is not None else None,
+            "strict_tool_count": self.strict_tool_count,
+            "request_byte_split": self.request_byte_split.to_dict() if self.request_byte_split is not None else None,
+            "context_budget": self.context_budget.to_dict() if self.context_budget is not None else None,
+            "rejection_reason_source": self.rejection_reason_source,
         }
-        raw["status"] = self.status.value
-        raw["tool_contract_dialect"] = self.tool_contract_dialect.value if self.tool_contract_dialect is not None else None
-        raw["request_byte_split"] = self.request_byte_split.to_dict() if self.request_byte_split is not None else None
-        raw["context_budget"] = self.context_budget.to_dict() if self.context_budget is not None else None
-        raw["reasoning_withholds"] = [event.to_dict() for event in self.reasoning_withholds]
-        raw["started_at"] = self.started_at.isoformat()
-        raw["finished_at"] = self.finished_at.isoformat()
-        return raw
 
 
 # Every source that can recognise a rejection's reason. ``unavailable`` names a

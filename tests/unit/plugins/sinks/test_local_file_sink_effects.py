@@ -12,11 +12,13 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from inspect import signature
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads, stable_hash
 from elspeth.contracts.results import ArtifactDescriptor
+from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.contracts.sink_effects import (
     RestrictedSinkEffectContext,
     SinkEffectDescriptorMode,
@@ -30,6 +32,8 @@ from elspeth.contracts.sink_effects import (
 )
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine.orchestrator.preflight import validate_sink_effect_capability
+from elspeth.plugins.infrastructure import display_headers
+from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.infrastructure.preflight import plugin_preflight_mode
 from elspeth.plugins.sinks import _local_file_effects as local_effects
 from elspeth.plugins.sinks._diversion_attribution import build_diversion_attribution
@@ -37,6 +41,7 @@ from elspeth.plugins.sinks.csv_sink import CSVRowRejectedError, CSVSink
 from elspeth.plugins.sinks.document_sink import DocumentSink
 from elspeth.plugins.sinks.json_sink import JSONSink
 from elspeth.plugins.sinks.text_sink import TextSink
+from elspeth.testing import make_field
 from tests.fixtures.base_classes import inject_write_failure
 
 _SCHEMA = {"mode": "observed"}
@@ -69,6 +74,7 @@ def _prepare(
     effect_id: str,
     rows: list[dict[str, object]],
     predecessor=None,
+    first_publication=None,
     predecessor_rows: list[dict[str, object]] | None = None,
     fallback: bool = False,
 ):
@@ -99,6 +105,7 @@ def _prepare(
                 members=members, target_snapshot_members=snapshot, target_delivered_member_count=len(snapshot)
             ),
             inspection=inspection,
+            first_publication=first_publication,
         ),
         _CTX,
     )
@@ -169,6 +176,11 @@ def test_custom_header_refusal_is_per_row(tmp_path: Path, fmt: str, schema, bad:
     ],
 )
 def test_missing_declared_header_still_stops_preparation(tmp_path: Path, fmt: str, schema, field: str) -> None:
+    if fmt == "csv":
+        with pytest.raises(PluginConfigError, match="Map every declared CSV field in headers or use headers: normalized"):
+            _custom_sink(tmp_path / "out.csv", fmt, schema, headers={"id": "ID"})
+        assert not (tmp_path / "out.csv").exists()
+        return
     sink = _custom_sink(tmp_path / f"out.{fmt}", fmt, schema, headers={"id": "ID"})
     with pytest.raises(ValueError, match=f"CUSTOM header mode has no mapping for field '{field}'"):
         _prepare(sink, effect_id="a" * 64, rows=[{"id": "1", field: "Ada"}])
@@ -201,6 +213,79 @@ def test_csv_append_keeps_existing_unmapped_column(tmp_path: Path, schema) -> No
     assert sink.commit_effect(plan, _CTX).accepted_ordinals == (0,)
     assert not sink._get_diversions()
     assert path.read_text().splitlines() == ["ID,NAME,note", "1,Ada,old", "2,Bob,new"]
+
+
+@pytest.mark.parametrize("fmt", ["csv", "jsonl"])
+@pytest.mark.parametrize("marker", ["__diverted_from", "__diversion_reason", "__diversion_timestamp"])
+def test_fixed_append_counts_declared_marker_once(tmp_path: Path, fmt: str, marker: str) -> None:
+    path = tmp_path / f"out.{fmt}"
+    headers = {"id": "ID", marker: "Declared"}
+    schema = {"mode": "fixed", "fields": ["id: str", f"{marker}: str"]}
+    row = {"id": "1", "__diverted_from": "out", "__diversion_reason": "r", "__diversion_timestamp": "t", "note": "extra"}
+    for i in ("1", "2"):
+        sink = _custom_sink(path, fmt, schema, mode="append", headers=headers)
+        plan = _prepare(sink, effect_id=i * 64, rows=[{**row, "id": i}], fallback=True)
+        assert sink.commit_effect(plan, _CTX).accepted_ordinals == (0,)
+    if fmt == "csv":
+        reader = csv.DictReader(path.read_text().splitlines())
+        assert reader.fieldnames is not None and len(reader.fieldnames) == len(set(reader.fieldnames))
+        written = list(reader)
+    else:
+        written = [json.loads(line) for line in path.read_text().splitlines()]
+    assert written == [{headers.get(k, k): v for k, v in row.items()} | {"ID": i} for i in ("1", "2")]
+    incomplete = dict(written[0])
+    del incomplete[next(key for key in incomplete if key.startswith("__"))]
+    if fmt == "csv":
+        path.write_text(",".join(incomplete) + "\n")
+    else:
+        path.write_text(json.dumps(incomplete) + "\n")
+    assert not sink.validate_output_target().valid
+
+
+@pytest.mark.parametrize(("fmt", "mode"), [("json", "write"), ("jsonl", "write"), ("jsonl", "append")])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_json_fallback_collision_refuses_only_that_row(tmp_path: Path, fmt: str, mode: str, reverse: bool) -> None:
+    path = tmp_path / f"out.{fmt}"
+    sink = _custom_sink(path, fmt, _SCHEMA, headers={"id": "x"}, mode=mode)
+    markers = {"__diverted_from": "out", "__diversion_reason": "r", "__diversion_timestamp": "t"}
+    pair = {"x": "left", "x__fallback": "right"}
+    if reverse:
+        pair = dict(reversed(pair.items()))
+    bad = {"id": "1", **pair, **markers}
+    good = {"id": "2", "x": "kept", **markers}
+    plan = _prepare(sink, effect_id="b" * 64, rows=[bad, good], fallback=True)
+    assert plan.safe_evidence["diversion_attribution"] == _expected_diversion_attribution(sink)
+    assert sink.commit_effect(plan, _CTX).accepted_ordinals == (1,)
+    (refusal,) = sink._get_diversions()
+    assert refusal.row_index == 0 and refusal.kind.value == "output_schema_mismatch"
+    assert refusal.reason == "Two fields of this row need the same output key: x__fallback"
+    expected = {"x": "2", "x__fallback": "kept", **markers}
+    assert json.loads(path.read_text()) == ([expected] if fmt == "json" else expected)
+
+
+def test_jsonl_append_needs_the_rendered_diversion_marker(tmp_path: Path) -> None:
+    path = tmp_path / "out.jsonl"
+    schema = {"mode": "fixed", "fields": ["id: str", "__diverted_from: str"]}
+    headers = {"id": "__diversion_reason", "__diverted_from": "From"}
+    row = {"id": "1", "__diverted_from": "out", "__diversion_reason": "r", "__diversion_timestamp": "t"}
+    sink = _custom_sink(path, "jsonl", schema, mode="append", headers=headers)
+    sink.commit_effect(_prepare(sink, effect_id="a" * 64, rows=[row], fallback=True), _CTX)
+    assert sink.validate_output_target().valid
+    written = json.loads(path.read_text())
+    assert written.pop("__diversion_reason__fallback") == "r"
+    path.write_text(json.dumps(written) + "\n")
+    assert not sink.validate_output_target().valid
+
+
+def test_json_resolves_original_headers_once_per_write(tmp_path: Path) -> None:
+    path = tmp_path / "out.jsonl"
+    sink = _custom_sink(path, "jsonl", _SCHEMA, headers="original")
+    field = make_field("id", str, original_name="Record ID", required=True, source="declared")
+    sink.set_output_contract(SchemaContract(mode="FIXED", fields=(field,), locked=True))
+    with patch.object(display_headers, "resolve_headers", wraps=display_headers.resolve_headers) as resolve:
+        sink.commit_effect(_prepare(sink, effect_id="a" * 64, rows=[{"id": "1"}, {"id": "2"}]), _CTX)
+    assert [json.loads(line) for line in path.read_text().splitlines()] == [{"Record ID": "1"}, {"Record ID": "2"}]
+    assert resolve.call_count == 1
 
 
 def test_jsonl_fallback_names_survive_reordered_rebuild_and_fixed_append(tmp_path: Path) -> None:
@@ -282,12 +367,14 @@ def test_refuses_only_unmapped_row_in_second_batch(tmp_path: Path, fmt: str, mod
     path = tmp_path / f"out.{fmt}"
     first = _custom_sink(path, fmt, schema, mode=mode)
     prior: list[dict[str, object]] = [{"id": "0", "name": "Ada"}]
-    result = first.commit_effect(_prepare(first, effect_id="a" * 64, rows=prior), _CTX)
+    first_plan = _prepare(first, effect_id="a" * 64, rows=prior)
+    result = first.commit_effect(first_plan, _CTX)
     sink = _custom_sink(path, fmt, schema, mode=mode)
     plan = _prepare(
         sink,
         effect_id="b" * 64,
         predecessor=result.descriptor,
+        first_publication=first_plan,
         predecessor_rows=prior,
         rows=[{"id": "1", "name": "Bob", "note": "private"}, {"id": "2", "name": "Cam"}],
     )
@@ -486,7 +573,7 @@ def test_csv_effect_thaws_nested_values_before_serialization(tmp_path: Path) -> 
     plan = _prepare(sink, effect_id="b1" * 32, rows=[{"id": 1, "metadata": {"tags": ["a", "b"]}}])
 
     with _stage_path(plan).open(newline="", encoding="utf-8") as stream:
-        assert list(csv.DictReader(stream)) == [{"id": "1", "metadata": "{'tags': ['a', 'b']}"}]
+        assert list(csv.DictReader(stream)) == [{"id": "1", "metadata": '{"tags": ["a", "b"]}'}]
 
 
 def test_local_effect_evidence_rejects_missing_or_unmatched_diversion_attribution(tmp_path: Path) -> None:
@@ -798,6 +885,7 @@ def test_append_successor_effects_preserve_pre_run_baseline(tmp_path: Path) -> N
         effect_id="ab" * 32,
         rows=[{"id": 2}],
         predecessor=first_result.descriptor,
+        first_publication=first,
         predecessor_rows=[{"id": 1}],
     )
     second_sink.commit_effect(second, _CTX)

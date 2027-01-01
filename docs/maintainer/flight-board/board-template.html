@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{RELEASE}} flight board</title>
+<meta name="claude:search" content="Status board for the ELSPETH {{RELEASE}} release, drawn as an air traffic control picture. Each planned package is an aircraft, placed by stage: parked on the apron, taking off, cruising, descending, or on the release runway. Shows the planned order, the open decisions and a strip per package. A release tracker or kanban in airfield form.">
+<style>
+:root{color-scheme:light dark;
+--bg:light-dark(#e7ebe7,#0b1819);--ink:light-dark(#132020,#e4ede9);--mute:light-dark(#4d5e5c,#93a9a5);
+--scope:#0e3134;--scope2:#164447;--grid:#2c6266;--sky:#d9efe9;
+--panel:light-dark(#ffffff,#122426);--line:light-dark(#c9d2cf,#24403f);
+--strip:#f2e8c6;--stripink:#211d10;--done:#2f80d4;--done2:#7fb3e8;--red:#e8402f;--buff:#e9d38f;--held:#ff4fd8;--core:#ffc93c;--fit:#b9a2ff;--bugs:#ff8a6b}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:24px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "B612",system-ui,sans-serif;overflow-x:clip}
+.band{padding-block:clamp(24px,4vw,56px);padding-inline:max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+header.band{background:var(--scope);color:#e8f3ef;padding-bottom:20px}
+h1{font-size:clamp(30px,4.6vw,50px);line-height:1.06;margin:0 0 10px;font-weight:700;max-width:24ch}
+h2{font-size:clamp(24px,3vw,32px);line-height:1.1;margin:0 0 6px}
+.lede{color:#b9d3cd;margin:0;max-width:68ch}
+.figs{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,190px),1fr));gap:12px 28px;margin:24px 0 8px}
+.fig b{display:block;font-size:clamp(30px,4vw,44px);line-height:1}
+.fig span{color:#b9d3cd;font-size:14px}
+.fig.r b{color:#ff8a7a}.fig.d b{color:#8fc3f5}
+#scopebox{margin-top:18px;background:radial-gradient(120% 140% at 100% 100%,var(--scope2),var(--scope) 70%);border:1px solid var(--grid);border-radius:14px;padding:6px 6px 0}
+#scope{display:block;width:100%}
+#ro{min-height:3.2em;margin:10px 4px 14px;color:#e8f3ef;font-size:15px}
+#ro b{color:#fff}
+.bar{display:flex;height:34px;border-radius:8px;overflow:hidden;margin:14px 0 8px;border:1px solid var(--line)}
+.bar div{height:100%}
+.keys{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:14px;color:var(--mute)}
+.keys i{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:6px;vertical-align:-1px}
+.stack{display:grid;gap:28px}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px}
+.wx{list-style:none;margin:12px 0 0;padding:0}
+.wx li{padding:12px 0;border-top:1px solid var(--line)}
+.wx li:first-child{border-top:0}
+.wx b{display:block}
+.wx.two{columns:2 380px;column-gap:36px}.wx.two li{break-inside:avoid}.wx.two li:first-child{border-top:1px solid var(--line)}
+.dh{font-size:18px;margin:22px 0 0}
+.wx .hot b{color:var(--red)}
+.wx span{color:var(--mute);font-size:15px}
+.lane{display:grid;grid-template-columns:5.5em minmax(0,1fr) 4.5em;gap:10px;align-items:center;margin:9px 0;font-size:15px}
+.lane .t{height:14px;border-radius:7px;background:var(--line);overflow:hidden}
+.lane .t div{height:100%;background:var(--done)}
+.lane em{font-style:normal;color:var(--mute);text-align:right}
+.bugbar{display:flex;height:22px;border-radius:6px;overflow:hidden;margin:12px 0 8px}
+.sec{margin-top:34px}
+.sec h3{font-size:20px;margin:0 0 2px}
+.sec p.d{margin:0 0 12px;color:var(--mute);font-size:15px}
+.bay{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,360px),1fr));gap:10px}
+.strip{display:grid;grid-template-columns:9.3em minmax(0,1fr);background:var(--strip);color:var(--stripink);border-radius:4px;border-left:8px solid var(--hold,#8a8f8e);box-shadow:0 1px 0 rgba(0,0,0,.18);min-height:72px}
+.strip>div{padding:8px 10px}
+.cs{border-right:1px dashed #b9ab7e;font-weight:700;font-size:13px;line-height:1.15;overflow-wrap:anywhere}
+.cs small{display:block;font-weight:400;font-size:13px;color:#6b6142;margin-top:4px}
+.bd b{display:block;font-size:15px;line-height:1.25}
+.bd span{display:block;font-size:13px;color:#4f4733;line-height:1.35;margin-top:3px}
+.bg{border-left:1px dashed #b9ab7e;font-size:13px;text-align:right;white-space:nowrap;color:#4f4733}
+.bg b{color:#b4261a}.cs small.sz{margin-top:8px;color:#4f4733}.cs small b{color:#b4261a}.cs small i{font-style:normal;color:#8a5a00;font-weight:700}
+.cl{display:inline-block;font-size:13px;font-weight:700;border-radius:3px;padding:1px 7px;margin:0 6px 5px 0;color:#1b1430}.cl.core{background:#ffc93c}.cl.fit{background:#b9a2ff}.cl.bugs{background:#ff8a6b}.bd .cl{display:block;width:max-content;color:#1b1430}
+#cls{display:flex;flex-wrap:wrap;gap:6px 20px;margin:10px 4px 0;font-size:15px}#cls i{display:inline-block;width:13px;height:13px;border-radius:3px;margin-right:7px;vertical-align:-1px}
+.strip.held{border-left:14px solid var(--held)}.held .hw{display:inline-block;background:#8f0f70;color:#fff;font-weight:700;border-radius:3px;padding:2px 7px;margin:0 0 5px}
+.strip.blk{outline:2px solid var(--red);outline-offset:-2px}
+.strip:target,.strip.hi{box-shadow:0 0 0 3px var(--done)}
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chip{background:var(--panel);border:1px solid var(--line);border-left:6px solid var(--done);border-radius:4px;padding:6px 10px;font-size:14px}
+.chip.p{border-left-color:var(--done2)}
+.off{columns:2 300px;font-size:15px;color:var(--mute);padding-left:18px}
+footer{color:var(--mute);font-size:14px}
+.moved{margin:0;color:#e8f3ef;font-size:15px}.moved b{color:#8fd1c3}
+.needs{margin:0;padding:10px 14px;border-left:4px solid #ffdb8f;background:#153e40;border-radius:4px;font-size:15px}.needs b{color:#ffdb8f;margin-right:8px}
+.progs{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:16px 28px;margin-top:20px}
+.prog b{font-size:clamp(24px,3vw,32px);line-height:1.1}.prog span{color:#b9d3cd;font-size:14px;display:block}
+.prog i{display:block;height:12px;border-radius:6px;background:#2a4f52;overflow:hidden;margin:8px 0 6px}.prog i u{display:block;height:100%;background:var(--done2)}
+summary{cursor:pointer}summary h3{display:inline-block}summary:focus-visible{outline:2px solid var(--done)}
+@media (prefers-reduced-motion:no-preference){#scope .ac{transition:transform .15s}}
+@media(max-width:520px){.figs{grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.fig span{display:block;font-size:13px;line-height:1.35}.fig b{margin-bottom:5px}header .wrap>div:first-child{font-size:12px!important}h1{font-size:26px}}.ac{cursor:pointer}.ac:focus-visible{outline:2px solid white}.chip.hi{box-shadow:0 0 0 3px var(--done)}.bd,.chip{overflow-wrap:anywhere}
+.active a:first-child{grid-column:1/-1}
+.active{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,250px),1fr));gap:12px;margin-top:19px}
+.active a{padding:15px 18px;border-radius:10px;display:flex;flex-direction:column;background:#153e40;color:#effaf6;border:1px solid #396265;text-decoration:none;gap:6px}
+.active a:focus-visible,.active a:hover{outline:2px solid #8fd1c3}
+.active small,.active em{font-size:12.5px;letter-spacing:.04em;font-weight:700;color:#ffdb8f;font-style:normal}
+.active a+a small,.active a+a em{color:#94dcca}.active strong{font-size:19px;line-height:1.28}.active span{color:#d1e2de;font-size:15px;margin-bottom:auto}.active em{margin-top:4px}
+.wx li:target{outline:2px solid var(--done);outline-offset:5px}
+</style>
+</head>
+<body>
+<header class="band">
+<div class="wrap">
+<div style="color:#8fd1c3;font-size:14px;font-weight:700;margin-bottom:12px">ELSPETH &nbsp; / &nbsp; {{RELEASE}} &nbsp; / &nbsp; {{STAMP}}</div>
+<h1>{{H1}}</h1>
+<p class="moved">{{MOVED}}</p>
+<div id="scopebox">
+<svg id="scope" role="group" aria-label="Airfield with one aircraft per package part, placed by stage: parked on the apron, taking off, cruising, descending, or on the release runway"></svg>
+</div>
+<p id="ro" aria-live="polite">{{RO}}</p>
+<p class="needs"><b>Needs you</b> {{NEEDS}}</p>
+<div class="progs">
+{{PROGRESS}}</div>
+<p class="lede" style="margin-top:22px">{{LEDE}}</p>
+<p class="lede" style="margin-top:8px;color:#ffdd90">{{NOTE}}</p>
+<div class="figs">
+{{FIGS}}</div>
+<div class="active" aria-label="Work in groups">
+{{CARDS}}</div>
+</div>
+</header>
+
+<section class="band">
+<div class="wrap">
+<h2>Work by stage</h2>
+<div class="bar" id="bar"></div>
+<div class="keys" id="keys"></div>
+</div>
+</section>
+
+<section class="band" style="padding-top:0">
+<div class="wrap stack">
+<div class="panel">
+<h2>{{WHYTITLE}}</h2>
+<ul class="wx two">
+{{WHY}}</ul>
+</div>
+{{MOVEDOUT}}<div class="panel">
+<h2>Decisions that shape the plan</h2>
+<p style="margin:0;color:var(--mute);font-size:15px">{{DECINTRO}}</p>
+<h3 class="dh">{{HOLDTITLE}}</h3>
+<ul class="wx two">
+{{HOLDING}}</ul>
+<details><summary><h3 class="dh">{{LATERTITLE}}</h3></summary>
+<ul class="wx two">
+{{LATER}}</ul></details>
+</div>
+</div>
+</section>
+
+<section class="band" style="padding-top:0">
+<div class="wrap" id="board">
+<h2>Flight strips</h2>
+<p style="margin:0;color:var(--mute)">{{STRIPSINTRO}}</p>
+</div>
+</section>
+
+<section class="band" style="padding-top:0">
+<div class="wrap">
+<h2>Off the board</h2>
+<ul class="off">
+{{OFF}}</ul>
+<footer style="margin-top:28px">{{FOOTER}}</footer>
+</div>
+</section>
+
+<script>
+{
+const S=[
+{k:'gnd',n:'Grounded',d:'Planned, not started'},
+{k:'cpt',n:'Concept',d:'Scope is still open'},
+{k:'dsn',n:'Design',d:'Design or diagnosis is still open'},
+{k:'que',n:'Queued',d:'Briefed, waiting for a builder'},
+{k:'bld',n:'Building',d:'Implementation is under way'},
+{k:'prv',n:'Proving',d:'Failing-first tests, reviews and fix rounds'},
+{k:'rdy',n:'Ready',d:'Cleared, waiting to land'},
+{k:'lnd',n:'Landing',d:'Integration checks in progress'},
+{k:'psh',n:'Landed',d:'On the integration branch'},
+{k:'rel',n:'Released',d:'In the published release'}];
+const P=[
+/*P*/
+/*P-END*/].map(a=>({id:a[0],n:a[1],s:a[2],z:a[3],w:a[4],note:a[5]||'Not started.',blk:!!a[6],held:a[7],age:a[8],c:a[9]}));
+const R=[
+/*R*/
+/*R-END*/].map(a=>({id:a[0],n:a[1],s:a[2],z:'',w:0,note:a[3],blk:!!a[4],held:a[5],age:a[6],rep:true}));
+const DEP={{GROUPNAMES}};
+const A=[...R,...P];const CN={core:'Our core',fit:'If it fits',bugs:'Bug repairs'};
+const idx=Object.fromEntries(S.map((s,i)=>[s.k,i]));
+const by=k=>P.filter(p=>p.s===k),all=k=>A.filter(p=>p.s===k);
+const cnt=k=>{const r=R.filter(p=>p.s===k).length,n=by(k).length;return r?`${n} + ${r}`:`${n}`};
+const total=P.length;
+const ramp=i=>`color-mix(in oklab, var(--done) ${Math.round(8+(i-1)*92/8)}%, light-dark(#d8dedb,#2a3b3b))`;
+const fill=s=>s.k==='rel'?'var(--done)':s.k==='psh'?'var(--done2)':s.k==='gnd'?'light-dark(#a9b5b2,#465b5c)':ramp(idx[s.k]);
+const side=p=>p.rep?(p.blk?'<b>Blocks<br>release</b>':'Repair'):(p.z?`Size ${p.z}`:'Not sized')+(p.s==='gnd'?`<br>${DEP[p.w]}`:'');
+
+document.getElementById('bar').innerHTML=S.map(s=>{const c=by(s.k).length,q=by(s.k).filter(p=>p.held).length,seg=(m,bg,t)=>m?`<div style="width:${m/total*100}%;background:${bg}" title="${t}: ${m}"></div>`:'';return seg(c-q,fill(s),s.n)+seg(q,'var(--held)',s.n+', holding')}).join('');
+document.getElementById('keys').innerHTML=S.map(s=>`<span><i style="background:${fill(s)}"></i>${s.n} ${by(s.k).length}</span>`).join('')+`<span><i style="background:var(--held)"></i>Holding ${P.filter(p=>p.held).length}, counted in building or proving</span>`;
+
+const order=['lnd','rdy','prv','bld','que','dsn','cpt','gnd'];
+const holder={lnd:'var(--red)',rdy:'#2a9d8f',prv:'#d8a326',bld:'#c96f2a',que:'#7a7fb8',dsn:'#9b8a6a',cpt:'#b9b4a4',gnd:'#6f7775'};
+document.getElementById('board').insertAdjacentHTML('beforeend',order.filter(k=>all(k).length).map(k=>{const s=S[idx[k]],list=all(k),fold=k==='gnd';return `<div class="sec">${fold?'<details><summary>':''}<h3>${s.n} \u00b7 ${cnt(k)}</h3>${fold?'</summary>':''}<p class="d">${s.d}</p><div class="bay">${list.map(p=>`<article class="strip${p.blk?' blk':''}${p.held?' held':''}" id="s-${p.id}" style="--hold:${holder[k]}"><div class="cs">${p.rep?p.id.slice(2).replaceAll('-',' '):p.id}${p.age?`<small>${p.age} in ${s.n.toLowerCase()}</small>`:''}<small class="sz">${side(p)}</small></div><div class="bd">${p.c?`<span class="cl ${p.c}">${CN[p.c]}</span>`:''}${p.held?`<span class="hw">Holding while ${s.n.toLowerCase()}</span>`:''}<b>${p.n}</b><span>${p.held?p.held+' ':''}${p.note}</span></div></article>`).join('')}</div>${fold?'</details>':''}</div>`}).join('')+
+['psh','rel'].filter(k=>all(k).length).map(k=>{const s=S[idx[k]],list=all(k);return `<div class="sec"><h3>${s.n} \u00b7 ${cnt(k)}</h3><p class="d">${s.d}</p><div class="chips">${list.map(p=>`<span class="chip${k==='psh'?' p':''}" id="s-${p.id}">${p.c?`<span class="cl ${p.c}">${CN[p.c]}</span>`:''}${p.rep?'Repair':p.id} \u00b7 ${p.n}</span>`).join('')}</div></div>`}).join(''));
+
+{const u=P.filter(p=>p.s!=='psh'&&p.s!=='rel'),c=k=>u.filter(p=>p.c===k).length,q=document.createElement('p');q.id='cls';q.innerHTML=`<span><i style="background:var(--core)"></i><b>Our core</b> ${c('core')} parts</span><span><i style="background:var(--bugs)"></i><b>Bug repairs</b> ${c('bugs')} parts</span>${c('fit')?`<span><i style="background:var(--fit)"></i><b>If it fits</b> ${c('fit')} parts</span>`:''}<span><i style="background:var(--done2)"></i>Landed</span>`;document.getElementById('scopebox').after(q);}
+const svg=document.getElementById('scope'),ro=document.getElementById('ro');
+const plane='M-9 -1.6 L-2 -1.6 L-5.5 -8 L-3 -8 L3 -1.6 L7.5 -1.6 Q10 0 7.5 1.6 L3 1.6 L-3 8 L-5.5 8 L-2 1.6 L-9 1.6 L-10 4 L-11.5 4 L-10.5 0 L-11.5 -4 L-10 -4 Z';
+const show=p=>{const s=S[idx[p.s]];ro.innerHTML='';const b=document.createElement('b');b.textContent=p.rep?p.n:`${p.id} \u00b7 ${p.n}`;ro.append(b,` \u2014 ${p.c?CN[p.c]+'. ':''}${p.held?'Holding while '+s.n.toLowerCase():s.n}${p.z?', size '+p.z:''}. `+(p.age?`${p.age} in this stage. `:'')+(p.s==='rel'||p.s==='psh'?s.d+'.':(p.held?p.held+' ':'')+p.note));};
+// The apron (grounded) column is GW columns wide, so parked aircraft sit in a few rows on the ground.
+const GW=4,onGround=k=>k==='gnd'||k==='psh'||k==='rel';
+const draw=()=>{
+const SW=svg.clientWidth,ox=SW<740?44:0,W=SW-ox,n=S.length;
+const wt=S.map(s=>s.k==='gnd'?GW:1),cw=W/wt.reduce((a,b)=>a+b,0);
+const X=[];let acc=0;wt.forEach(w=>{X.push(acc);acc+=w*cw});
+const g=Math.max(11,Math.min(22,cw/3.1));
+const per=i=>Math.max(1,Math.floor((wt[i]*cw-8)/g));
+const rows=i=>Math.max(1,Math.ceil(all(S[i].k).length/per(i)));
+const depth=Math.max(...S.map((s,i)=>(rows(i)-1)*g));
+const narrow=cw<74,held=A.some(p=>p.held),lab=narrow?(held?136:108):held?66:48,H=Math.max(276,lab+depth+168);
+svg.setAttribute('height',H);svg.setAttribute('viewBox',`${-ox} 0 ${SW} ${H}`);
+const ground=H-lab-14,top=52;
+const air=S.map((s,i)=>i).filter(i=>!onGround(S[i].k));
+const ALT={cpt:.42,dsn:.8,que:1,bld:1,prv:.74,rdy:.48,lnd:.22},TILT={cpt:-16,dsn:-16,prv:12,rdy:12,lnd:12};
+const low=ground-34-depth,gy=j=>low-ALT[S[air[j]].k]*(low-top);
+const rw=idx.psh,ap=idx.gnd,ah=rows(ap)*g+g*.45;
+let h='';
+for(let i=1;i<n;i++)h+=`<line x1="${X[i]}" y1="12" x2="${X[i]}" y2="${ground}" stroke="var(--grid)" stroke-opacity=".45" stroke-dasharray="2 5"/>`;
+h+=`<rect x="${X[ap]+4}" y="${ground-ah}" width="${wt[ap]*cw-8}" height="${ah}" rx="3" fill="#1b3b3e" stroke="var(--grid)" stroke-dasharray="5 4"/>`;
+h+=`<text x="${X[ap]+8}" y="${ground-ah-8}" fill="#8fd1c3" font-size="13">apron</text>`;
+h+=`<rect x="${X[rw]}" y="${ground}" width="${W-X[rw]-6}" height="12" rx="2" fill="#2a3436"/><line x1="${X[rw]+6}" y1="${ground+6}" x2="${W-12}" y2="${ground+6}" stroke="#e8f3ef" stroke-width="1.5" stroke-dasharray="10 8"/>`;
+h+=`<line x1="0" y1="${ground}" x2="${X[rw]}" y2="${ground}" stroke="var(--grid)"/>`;
+h+=`<polyline points="${X[air[0]]-3},${ground-2} ${air.map((i,j)=>`${X[i]+cw/2},${gy(j)-g*.8}`).join(' ')} ${X[rw]+10},${ground-2}" fill="none" stroke="#8fd1c3" stroke-opacity=".55" stroke-width="1.5" stroke-dasharray="6 6"/>`;
+let below=0;/* narrow: labels stand to the right, so the next column starts under them */
+S.forEach((s,i)=>{const list=all(s.k),w=wt[i]*cw,pp=per(i),x0=X[i]+(w-Math.min(pp,Math.max(list.length,1))*g)/2+g/2,j0=air.indexOf(i);
+const aged=list.some(p=>p.age),gx=aged?Math.max(g,36):g,pa=aged?(narrow?1:Math.max(1,Math.floor((w+8)/gx))):pp,rg=aged?(narrow?17:g+18):g,xa=aged?(narrow?X[i]+w/2:X[i]+w/2-(Math.min(pa,list.length)-1)*gx/2):x0,y0=j0>=0?Math.max(gy(j0),narrow&&list.length?below:0):0;
+list.forEach((p,j)=>{const cx=xa+(j%pa)*gx,r=Math.floor(j/pa),cy=j0>=0?y0+r*rg:ground-g*.7-r*g;
+if(p.age)h+=`<text x="${narrow?cx+g*.7:cx}" y="${narrow?cy+4:cy+g*.6+10}" fill="#e8f3ef" font-size="13" text-anchor="${narrow?'start':'middle'}">${p.age}</text>`;
+const col=s.k==='rel'?'var(--done)':s.k==='psh'?'var(--done2)':p.held?'var(--held)':p.blk?'var(--red)':p.c?`var(--${p.c})`:s.k==='gnd'?'#b7c5c1':'var(--buff)';
+const ink=`stroke="${p.held&&p.blk?'var(--red)':p.rep?'#fff':'#0b1d1f'}" stroke-width="${p.rep||(p.held&&p.blk)?1.8:p.held?.6:1.2}"`;
+h+=`<g class="ac" role="button" aria-label="${p.id} \u00b7 ${p.n} \u00b7 ${p.c?CN[p.c]+' \u00b7 ':''}${s.n}${p.held?', holding':''}" tabindex="0" data-i="${A.indexOf(p)}" transform="translate(${cx} ${cy}) rotate(${TILT[s.k]||0}) scale(${g/24*(p.held?1.12:1)})"><title>${p.id}: ${p.n}${p.held?' (holding)':''}</title><path d="${plane}" fill="${col}" ${ink}/></g>`;});
+below=aged?y0+list.length*rg:0;
+const tx=X[i]+w/2,ty=ground+30,q=list.filter(p=>p.held).length;
+h+=narrow?`<text x="${tx}" y="${ty}" fill="#cfe5df" font-size="13" text-anchor="end" transform="rotate(-60 ${tx} ${ty})">${s.n} ${cnt(s.k)}${q?`<tspan fill="var(--held)" font-weight="700"> \u00b7 ${q} hold</tspan>`:''}</text>`:`<text x="${tx}" y="${ty}" fill="#cfe5df" font-size="13" text-anchor="middle">${s.n}</text><text x="${tx}" y="${ty+18}" fill="#fff" font-size="15" font-weight="700" text-anchor="middle">${cnt(s.k)}</text>`+(q?`<text x="${tx}" y="${ty+35}" fill="var(--held)" font-size="13" font-weight="700" text-anchor="middle">${q} holding</text>`:'');});
+const mid=(a,b)=>(X[idx[a]]+X[idx[b]]+cw)/2;
+h+=[['take-off',mid('cpt','dsn')-(narrow?10:0)],['cruise',mid('que','bld')+(narrow?8:0)],['descent',mid('prv','lnd')]].map(([t,x])=>`<text x="${x}" y="18" fill="#8fd1c3" font-size="13" text-anchor="middle">${t}</text>`).join('')+`<text x="${W-8}" y="18" fill="#8fd1c3" font-size="13" text-anchor="end">${narrow?'':'release runway'}</text>`;
+svg.innerHTML=h;};
+const unfold=()=>{const e=location.hash&&document.getElementById(decodeURIComponent(location.hash.slice(1))),f=e&&e.closest('details');if(f){f.open=true;e.scrollIntoView({block:'center'});}};
+addEventListener('hashchange',unfold);document.querySelectorAll('.active a').forEach(a=>a.addEventListener('click',()=>{const e=document.getElementById(a.hash.slice(1)),f=e&&e.closest('details');if(f)f.open=true;}));unfold();
+const sro=new ResizeObserver(draw);sro.observe(svg);
+const pick=e=>{const a=e.target.closest('.ac');if(!a)return;const p=A[+a.dataset.i];show(p);return p};
+svg.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();e.target.dispatchEvent(new MouseEvent('click',{bubbles:true}));}});svg.addEventListener('pointerover',pick);svg.addEventListener('focusin',pick);
+svg.addEventListener('click',e=>{const p=pick(e);if(!p)return;const el=document.getElementById('s-'+p.id);if(el){const f=el.closest('details');if(f)f.open=true;document.querySelectorAll('.hi').forEach(x=>x.classList.remove('hi'));el.classList.add('hi');el.scrollIntoView({behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth',block:'center'});}});
+}
+</script>
+</body>
+</html>

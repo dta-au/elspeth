@@ -19,10 +19,10 @@ import hashlib
 import json
 import math
 import os
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Final, TypedDict, TypeGuard, cast
+from typing import TYPE_CHECKING, Final, TypedDict, TypeGuard, cast
 from uuid import UUID, uuid4
 
 if TYPE_CHECKING:
@@ -56,6 +56,7 @@ from elspeth.contracts.composer_messages import (
     lower_for_provider,
 )
 from elspeth.contracts.composer_progress import ComposerProgressEvent, ComposerProgressSink, ProviderSizeReason
+from elspeth.contracts.composer_provider_request import FunctionTool
 from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata, carries_audit_integrity_failure
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardTrust
@@ -67,6 +68,7 @@ from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.compartments import ChatIngressInput, CompositionIngressRecord, chat_ingress_input, compartment_ingress_record
 from elspeth.web.composer import no_tool_policy as _no_tool_policy
 from elspeth.web.composer._compose_loop_carriers import (
+    StoredAssistantToolCall,
     _AdmittedAssistantMessage,
     _AdmittedLLMCompletion,
     _AdmittedToolCall,
@@ -91,6 +93,7 @@ from elspeth.web.composer.application_policy import PluginPolicyContextFactory
 from elspeth.web.composer.audit import BufferingRecorder, ComposerToolCancellation, ComposerToolFailure
 from elspeth.web.composer.availability import ComposerAvailability as ComposerAvailability  # re-export; genuine home is availability.py
 from elspeth.web.composer.availability import compute_availability
+from elspeth.web.composer.call_arguments import TurnCallArguments
 from elspeth.web.composer.chargeable_admission import ComposerChargeableAdmission
 from elspeth.web.composer.composer_preflight import ComposerPreflight
 from elspeth.web.composer.composition_completion import (
@@ -161,7 +164,10 @@ from elspeth.web.composer.protocol import (
     ComposerRuntimePreflightError,
     ComposerServiceError,
     ComposerSettings,
+    ContextBudgetEvidence,
+    ProviderSizeEvidence,
     RetainedOperationContext,
+    ToolCallCapEvidence,
     retained_operation_context_message,
 )
 from elspeth.web.composer.provider_config import (
@@ -178,6 +184,7 @@ from elspeth.web.composer.provider_errors import (
     request_size_rejection,
 )
 from elspeth.web.composer.provider_gateway import (
+    INCOMPLETE_ANSWER_NOTICE,
     ProviderGateway,
     _BadRequestLLMError,
     _MalformedLLMResponseError,
@@ -191,7 +198,7 @@ from elspeth.web.composer.recovery_controls import (
     recovery_context_message,
     recovery_tool_definitions,
 )
-from elspeth.web.composer.reply_stage_refusal import ReplyStageRefusal
+from elspeth.web.composer.reply_stage_refusal import ComposeLoopContextBudgetComponent, ReplyStageRefusal
 from elspeth.web.composer.schema_disclosure import SchemaDisclosureTracker
 from elspeth.web.composer.session_tool import SessionToolOwner
 from elspeth.web.composer.skills import assert_skill_hash_unchanged_on_disk
@@ -211,7 +218,7 @@ from elspeth.web.execution.runtime_preflight import RuntimePreflightCoordinator
 from elspeth.web.execution.schemas import (
     ValidationResult,
 )
-from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
+from elspeth.web.interpretation_state import InconsistentSessionDataError
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
 from elspeth.web.required_work import RequiredWorkBinding
@@ -708,7 +715,7 @@ class _ContextBudgetRefusalScope:
 
 def _context_budget_component_bytes(
     split: ComposerLLMRequestByteSplit, *, state_index: int, latest_start: int | None, latest_stop: int, sheddable_bytes: int
-) -> dict[str, int]:
+) -> dict[ComposeLoopContextBudgetComponent, int]:
     """Name each component of a request sized per message on the wire; ``other`` excludes what could still be shed.
 
     ``split`` is :func:`message_wire_split` of the request the decision
@@ -723,7 +730,7 @@ def _context_budget_component_bytes(
     sizes = split.message_bytes
     if latest_start is not None and latest_start <= state_index + 1:
         raise InvariantError("compose-loop tool round precedes the current user message")
-    named = {
+    named: dict[ComposeLoopContextBudgetComponent, int] = {
         "system": sizes[0],
         "catalog": sizes[1],
         "tools": split.tools_bytes if split.tools_bytes is not None else 0,
@@ -748,6 +755,8 @@ _ELIDE_ADVISOR_EXCHANGE_AT_FINALIZE: Final[bool] = True
 
 
 def _unusable_response_notice(reason: str) -> str:
+    if reason == INCOMPLETE_ANSWER_NOTICE:
+        return reason
     return (
         f"Your previous response was discarded and none of its tool calls ran: {reason}. "
         "Send the intended tool calls again. Give each call a new unique ID, a declared tool name and one JSON object of arguments."
@@ -1057,17 +1066,26 @@ class ComposerServiceImpl:
         cls,
         catalog: CatalogService,
         settings: ComposerSettings,
-        **kwargs: Any,
+        *,
+        sessions_service: SessionServiceProtocol | None = None,
+        session_engine: Engine | None = None,
+        secret_service: WebSecretResolver | None = None,
+        blob_service: BlobServiceProtocol | None = None,
+        runtime_preflight_coordinator: RuntimePreflightCoordinator | None = None,
     ) -> ComposerServiceImpl:
         """Explicit non-web composition root with unrestricted local catalog access."""
         snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
         return cls(
             catalog=catalog,
             settings=settings,
+            sessions_service=sessions_service,
+            session_engine=session_engine,
+            secret_service=secret_service,
+            blob_service=blob_service,
+            runtime_preflight_coordinator=runtime_preflight_coordinator,
             plugin_snapshot_factory=lambda _user_id: snapshot,
             operator_profile_registry=None,
             _composition_root=_TRAINED_OPERATOR_COMPOSITION_ROOT,
-            **kwargs,
         )
 
     async def _run_one_turn_for_test(
@@ -1358,11 +1376,11 @@ class ComposerServiceImpl:
                 advisor_history=advisor_history,
             )
             if self._session_engine is not None and session_id is not None and session_operation_context is not None:
-                from elspeth.web.composer.tools.blobs import _locked_read_ready_blob
+                from elspeth.web.composer.tools.blobs import BlobToolRecord, _locked_read_ready_blob
 
                 history_engine = self._session_engine
 
-                def read_advisor_history_blob(blob_id: str) -> tuple[Mapping[str, Any], bytes] | None:
+                def read_advisor_history_blob(blob_id: str) -> tuple[BlobToolRecord, bytes] | None:
                     record, raw = _locked_read_ready_blob(
                         history_engine,
                         session_id,
@@ -1552,7 +1570,7 @@ class ComposerServiceImpl:
     def _enforce_tool_call_cap(
         self,
         *,
-        assistant_tool_calls: Sequence[_AdmittedToolCall],
+        observed: int,
         state: CompositionState,
         initial_version: int,
         composition_turns_used: int,
@@ -1563,7 +1581,6 @@ class ComposerServiceImpl:
     ) -> None:
         """Reject an admitted completion whose tool batch exceeds the shared cap."""
 
-        observed = len(assistant_tool_calls)
         if observed <= self._max_tool_calls_per_turn:
             return
         self._telemetry.tool_call_cap_exceeded_total.add(1)
@@ -1575,10 +1592,7 @@ class ComposerServiceImpl:
             tool_invocations=() if persisted_tool_call_turn else recorder.invocations,
             llm_calls=recorder.llm_calls,
             reason="tool_call_cap_exceeded",
-            evidence={
-                "observed": observed,
-                "cap": self._max_tool_calls_per_turn,
-            },
+            evidence=ToolCallCapEvidence(observed=observed, cap=self._max_tool_calls_per_turn),
             failed_turn=failed_turn,
         )
 
@@ -1586,7 +1600,7 @@ class ComposerServiceImpl:
         self,
         *,
         messages: list[ComposerMessage],
-        tools: list[dict[str, Any]],
+        tools: list[FunctionTool],
         recorder: BufferingRecorder,
         turn_evidence: TurnEvidence | None,
         budget_frame: _ContextBudgetFrame,
@@ -1598,7 +1612,7 @@ class ComposerServiceImpl:
         progress: ComposerProgressSink | None,
         reply_stage: bool = False,
         shed_all_history: bool = False,
-    ) -> tuple[list[ComposerMessage], list[dict[str, Any]], BlobDeliveryAttempt | None, ComposerContextBudgetRecord]:
+    ) -> tuple[list[ComposerMessage], list[FunctionTool], BlobDeliveryAttempt | None, ComposerContextBudgetRecord]:
         """Freeze the selected input, fit it to the context budget, and derive the gateway's exact marked hash.
 
         Shedding is applied to the copy before cache markers are added, so the
@@ -1700,7 +1714,7 @@ class ComposerServiceImpl:
         self,
         *,
         messages: list[ComposerMessage],
-        tools: list[dict[str, Any]],
+        tools: list[FunctionTool],
         frame: _ContextBudgetFrame,
         recorder: BufferingRecorder,
         refusal_scope: _ContextBudgetRefusalScope,
@@ -1882,7 +1896,7 @@ class ComposerServiceImpl:
     def _context_budget_refusal(
         self,
         refusal: ContextBudgetRefusal,
-        component_bytes: Mapping[str, int],
+        component_bytes: Mapping[ComposeLoopContextBudgetComponent, int],
         scope: _ContextBudgetRefusalScope,
     ) -> ComposerConvergenceError:
         """Build the pre-dispatch refusal for a request the context budget cannot fit."""
@@ -1894,22 +1908,21 @@ class ComposerServiceImpl:
             tool_invocations=scope.recorder.invocations,
             llm_calls=scope.recorder.llm_calls,
             reason="context_budget_exceeded",
-            evidence={
-                "ceiling": refusal.ceiling,
-                "estimated_tokens": refusal.estimated_tokens,
-                # Wire bytes: the measure both ceilings are judged on.
-                "request_bytes": refusal.request_bytes,
-                "max_prompt_tokens": self._context_budget_policy.max_prompt_tokens,
-                "max_request_bytes": self._context_budget_policy.max_request_bytes,
-                "largest_component": largest_component(component_bytes),
-            },
+            evidence=ContextBudgetEvidence(
+                ceiling=refusal.ceiling,
+                estimated_tokens=refusal.estimated_tokens,
+                request_bytes=refusal.request_bytes,
+                max_prompt_tokens=self._context_budget_policy.max_prompt_tokens,
+                max_request_bytes=self._context_budget_policy.max_request_bytes,
+                largest_component=largest_component(component_bytes),
+            ),
             failed_turn=scope.failed_turn,
         )
 
     def _provider_capacity_refusal(
         self,
         budget_record: ComposerContextBudgetRecord,
-        component_bytes: Mapping[str, int],
+        component_bytes: Mapping[ComposeLoopContextBudgetComponent, int],
         scope: _ContextBudgetRefusalScope,
         provider_reason: ProviderSizeReason,
     ) -> ComposerConvergenceError:
@@ -1930,16 +1943,14 @@ class ComposerServiceImpl:
             tool_invocations=scope.recorder.invocations,
             llm_calls=scope.recorder.llm_calls,
             reason="context_budget_exceeded",
-            evidence={
-                "ceiling": "provider",
-                # The typed reason the user's text is chosen by.
-                "provider_reason": provider_reason,
-                "estimated_tokens": budget_record.estimated_tokens_after,
-                "request_bytes": budget_record.request_wire_bytes,
-                "max_prompt_tokens": self._context_budget_policy.max_prompt_tokens,
-                "max_request_bytes": self._context_budget_policy.max_request_bytes,
-                "largest_component": largest_component(component_bytes),
-            },
+            evidence=ProviderSizeEvidence(
+                provider_reason=provider_reason,
+                estimated_tokens=budget_record.estimated_tokens_after,
+                request_bytes=budget_record.request_wire_bytes,
+                max_prompt_tokens=self._context_budget_policy.max_prompt_tokens,
+                max_request_bytes=self._context_budget_policy.max_request_bytes,
+                largest_component=largest_component(component_bytes),
+            ),
             failed_turn=scope.failed_turn,
         )
 
@@ -1965,7 +1976,7 @@ class ComposerServiceImpl:
         self,
         *,
         llm_messages: list[ComposerMessage],
-        tools: list[dict[str, Any]],
+        tools: list[FunctionTool],
         state: CompositionState,
         initial_version: int,
         deadline: float,
@@ -1980,6 +1991,7 @@ class ComposerServiceImpl:
         provider_owner: ProviderInvocationOwner | None = None,
         turn_evidence: TurnEvidence | None = None,
         last_chance: bool = False,
+        persisted_tool_call_turn: bool = False,
     ) -> _CallModelOutcome:
         """Phase P1 of the compose loop — one LLM call with cap enforcement.
 
@@ -2050,6 +2062,33 @@ class ComposerServiceImpl:
                 )
                 await self._require_unused_tool_call_ids(completion, session_id, recorder)
             except _MalformedLLMResponseError as unusable:
+                if last_chance and unusable.empty_reply is not None:
+                    # The final editing round can close without prose. Keep the
+                    # admitted reply for normal qualification and publication.
+                    completion = unusable.empty_reply
+                    break
+                if last_chance and unusable.rejected_reply_calls:
+                    # An unoffered edit never reaches dispatch. Account for its
+                    # batch against the same cap and preserve the saved draft.
+                    self._enforce_tool_call_cap(
+                        observed=unusable.rejected_reply_calls,
+                        state=state,
+                        initial_version=initial_version,
+                        composition_turns_used=composition_turns_used,
+                        discovery_turns_used=discovery_turns_used,
+                        recorder=recorder,
+                        failed_turn=failed_turn,
+                        persisted_tool_call_turn=persisted_tool_call_turn,
+                    )
+                    raise ComposerConvergenceError.capture(
+                        max_turns=composition_turns_used + discovery_turns_used,
+                        budget_exhausted="composition",
+                        state=state,
+                        initial_version=initial_version,
+                        tool_invocations=() if persisted_tool_call_turn else recorder.invocations,
+                        llm_calls=recorder.llm_calls,
+                        failed_turn=failed_turn,
+                    ) from unusable
                 if unusable.rerequest_reason is None or rerequests >= _RESPONSE_REREQUEST_BUDGET:
                     raise
                 rerequests += 1
@@ -2104,9 +2143,8 @@ class ComposerServiceImpl:
             break
         if last_chance:
             return _CallModelOutcome(completion=completion, delivery=delivery)
-        assistant_tool_calls = completion.tool_batch.calls
         self._enforce_tool_call_cap(
-            assistant_tool_calls=assistant_tool_calls,
+            observed=len(completion.tool_batch.calls),
             state=state,
             initial_version=initial_version,
             composition_turns_used=composition_turns_used,
@@ -2124,7 +2162,7 @@ class ComposerServiceImpl:
         self,
         *,
         tool_outcomes: tuple[_ToolOutcome, ...],
-        decoded_args_by_call_id: Mapping[str, Mapping[str, Any]],
+        decoded_args_by_call_id: Mapping[str, TurnCallArguments],
         private_authorings: tuple[PrivateToolAuthoring, ...],
         private_invocations: tuple[ComposerToolInvocation, ...],
         assistant_message: _AdmittedAssistantMessage,
@@ -2331,7 +2369,7 @@ class ComposerServiceImpl:
         turn_evidence: TurnEvidence,
         persist: _PersistOutcome,
         llm_messages: list[ComposerMessage],
-        tools: list[dict[str, Any]],
+        tools: list[FunctionTool],
         recorder: BufferingRecorder,
         anti_anchor: AntiAnchorTracker,
         progress: ComposerProgressSink | None,
@@ -2677,16 +2715,19 @@ class ComposerServiceImpl:
                         # call record is written; the refusal's own audit row records
                         # what was measured, and a trusted notice below tells the user
                         # why there is no reply.
+                        measured = refusal.evidence
+                        if type(measured) is not ContextBudgetEvidence:
+                            raise AuditIntegrityError("A refused reply stage requires the measured size of its request") from refusal
                         reply = None
                         reply_refused_by_context_budget = True
                         await self._completion._persist_reply_stage_refusal(
                             ReplyStageRefusal(
-                                ceiling=refusal.evidence["ceiling"],
-                                estimated_tokens=refusal.evidence["estimated_tokens"],
-                                request_wire_bytes=refusal.evidence["request_bytes"],
-                                max_prompt_tokens=refusal.evidence["max_prompt_tokens"],
-                                max_request_bytes=refusal.evidence["max_request_bytes"],
-                                largest_component=refusal.evidence["largest_component"],
+                                ceiling=measured.ceiling,
+                                estimated_tokens=measured.estimated_tokens,
+                                request_wire_bytes=measured.request_bytes,
+                                max_prompt_tokens=measured.max_prompt_tokens,
+                                max_request_bytes=measured.max_request_bytes,
+                                largest_component=measured.largest_component,
                             ),
                             session_id=session_id,
                             session_operation_context=session_operation_context,
@@ -2944,8 +2985,14 @@ class ComposerServiceImpl:
                 # is resent once with the earlier turns left out, as on every
                 # other compose-loop call.
                 last_chance_call = await self._call_model_turn(
-                    llm_messages=llm_messages,
-                    tools=tools,
+                    llm_messages=[
+                        *llm_messages,
+                        SystemMessage(
+                            "Editing has ended. Give a closing reply based on the tool results, or use one recovery control alone.",
+                            trust=PromptGuardTrust.INSTRUCTION,
+                        ),
+                    ],
+                    tools=recovery_tool_definitions(self._planner_dialect),
                     state=state,
                     initial_version=initial_version,
                     deadline=deadline,
@@ -2962,6 +3009,7 @@ class ComposerServiceImpl:
                     provider_owner=provider_owner,
                     turn_evidence=turn_evidence,
                     last_chance=True,
+                    persisted_tool_call_turn=persisted_tool_call_turn,
                 )
                 completion = last_chance_call.completion
                 final_delivery = last_chance_call.delivery
@@ -2971,7 +3019,7 @@ class ComposerServiceImpl:
                 if recovery_result is not None:
                     return _ClassifyOutcome(action="return", result=recovery_result)
                 self._enforce_tool_call_cap(
-                    assistant_tool_calls=completion.tool_batch.calls,
+                    observed=len(completion.tool_batch.calls),
                     state=state,
                     initial_version=initial_version,
                     composition_turns_used=new_composition_turns_used,
@@ -3620,7 +3668,7 @@ class ComposerServiceImpl:
                     RecursionError,
                     SystemError,
                     AuditIntegrityError,
-                    EarlierReleaseStoredDataError,
+                    InconsistentSessionDataError,
                     BaseExceptionGroup,
                 ) as fatal_failure:
                     from elspeth.web.composer.tool_batch import requires_tool_integrity_drain
@@ -4138,7 +4186,7 @@ class ComposerServiceImpl:
     async def _call_llm_before_deadline(
         self,
         messages: list[ComposerMessage],
-        tools: list[dict[str, Any]],
+        tools: list[FunctionTool],
         state: CompositionState,
         initial_version: int,
         deadline: float,
@@ -4296,7 +4344,7 @@ class _ComposeLoopDiagnostics:
 
     tool_outcomes: tuple[_ToolOutcome, ...] = ()
     pre_state_id: str | None = None
-    redacted_assistant_tool_calls: tuple[Mapping[str, Any], ...] = ()
+    redacted_assistant_tool_calls: tuple[StoredAssistantToolCall, ...] = ()
     redacted_tool_rows: tuple[RedactedToolRow, ...] = ()
     audit_outcome: AuditOutcome | None = None
 
@@ -4307,8 +4355,7 @@ class ComposeLoopTestResult:
 
     assistant_message: str
     raw_assistant_content: str | None = None
-    tool_outcomes: tuple[Any, ...] = ()
-    persisted_assistant_row: Any | None = None
+    tool_outcomes: tuple[_ToolOutcome, ...] = ()
     # What the compose loop already committed for the turn's assistant row,
     # threaded off ``ComposerResult.persisted_assistant_content``. Exposed so
     # compose-loop tests can pin the threading the turn-end writers depend on
@@ -4317,14 +4364,14 @@ class ComposeLoopTestResult:
     persisted_assistant_content: str | None = None
     # Whether that row was persisted from the terminal model turn itself.
     persisted_assistant_matches_terminal_model_turn: bool = False
-    persisted_assistant_tool_calls: tuple[Any, ...] = ()
-    persisted_tool_row_content: tuple[Any, ...] = ()
+    persisted_assistant_tool_calls: tuple[StoredAssistantToolCall, ...] = ()
+    persisted_tool_row_content: tuple[str, ...] = ()
     audit_outcome: AuditOutcome | None = None
     pre_state_id: str | None = None
     # Buffered per-call audit invocations so dispatch-branch tests can
     # assert recorder state without
     # touching the persistence machinery directly.
-    tool_invocations: tuple[Any, ...] = ()
+    tool_invocations: tuple[ComposerToolInvocation, ...] = ()
     # Final-gate ValidationResult carried on the returned ComposerResult.
     # Exposed so compose-loop tests can assert on the turn's readiness
     # (e.g. the fail-closed orphaned-interpretation gate) without bypassing
@@ -4333,7 +4380,7 @@ class ComposeLoopTestResult:
     advisor_gate_decision: AdvisorGateDecision | None = None
 
     @property
-    def tool_outcomes_for_assertion(self) -> tuple[Any, ...]:
+    def tool_outcomes_for_assertion(self) -> tuple[_ToolOutcome, ...]:
         """Backward-compatible assertion surface for compose-loop tests."""
 
         return self.tool_outcomes

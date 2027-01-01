@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
 from elspeth.contracts import FrameworkBugError
 from elspeth.contracts.field_spelling import NO_SOURCE_RENAMES, SourceFieldRenames
+from elspeth.contracts.plugin_capabilities import CapabilityDeclaration
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import OutputFieldDeclaration
 from elspeth.core.config import GateSettings, QueueSettings, SourceSettings, TransformSettings
@@ -81,6 +82,7 @@ class _Transform:
     on_error: str | None = None
     on_success: str | None = "output"
     creates_tokens = False
+    policy_capabilities: ClassVar[frozenset[CapabilityDeclaration]] = frozenset()
     declared_output_fields: frozenset[str] = frozenset()
     declared_input_fields: frozenset[str] = frozenset()
     declared_string_input_fields: frozenset[str] = frozenset()

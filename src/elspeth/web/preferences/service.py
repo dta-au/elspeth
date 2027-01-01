@@ -19,12 +19,14 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Literal, NotRequired, TypedDict
 
 from opentelemetry import metrics
-from sqlalchemy import String, select
+from sqlalchemy import Row, Select, String, select
 from sqlalchemy import cast as sql_cast
+from sqlalchemy.dialects.postgresql import Insert as PostgreSQLInsert
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import Insert as SQLiteInsert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Engine
 
@@ -135,7 +137,10 @@ def prior_read_is_serialised(dialect_name: str) -> bool:
     return dialect_name == "sqlite"
 
 
-def _select_preferences_for_user(user_id: str) -> Any:
+type PreferencesColumns = tuple[datetime | None, str | None, str | None, str | None, str | None, str | None, bool, datetime]
+
+
+def _select_preferences_for_user(user_id: str) -> Select[PreferencesColumns]:
     """Select preferences with tutorial timestamp kept as raw text.
 
     SQLAlchemy's SQLite DateTime result processor raises before the
@@ -180,6 +185,32 @@ class TutorialProgressConflict(RuntimeError):
     """A late resume-state write tried to repopulate a completed tutorial."""
 
 
+type _ProgressField = Literal["tutorial_stage", "tutorial_session_id", "tutorial_run_id", "tutorial_source_data_hash"]
+
+
+class _PreferencesColumns(TypedDict):
+    user_id: str
+    freeform_intro_dismissed_at: datetime | None
+    tutorial_completed_at: datetime | None
+    show_advanced: bool
+    updated_at: datetime
+    tutorial_stage: str | None
+    tutorial_session_id: str | None
+    tutorial_run_id: str | None
+    tutorial_source_data_hash: str | None
+
+
+class _PreferencesUpdate(TypedDict):
+    updated_at: datetime
+    freeform_intro_dismissed_at: NotRequired[datetime | None]
+    tutorial_completed_at: NotRequired[datetime | None]
+    show_advanced: NotRequired[bool]
+    tutorial_stage: NotRequired[str | None]
+    tutorial_session_id: NotRequired[str | None]
+    tutorial_run_id: NotRequired[str | None]
+    tutorial_source_data_hash: NotRequired[str | None]
+
+
 class PreferencesService:
     """Reads and writes per-user composer preferences."""
 
@@ -220,17 +251,11 @@ class PreferencesService:
 
         return await run_sync_in_worker(_sync)
 
-    def _row_to_prefs(self, row: Any, user_id: str) -> ComposerPreferences:
+    def _row_to_prefs(self, row: Row[PreferencesColumns], user_id: str) -> ComposerPreferences:
         """Convert a DB row to the response model with a Tier-1 read guard.
 
         A stored tutorial stage outside the validated set is a fault we
         caused (bug, tampering, or DB corruption).
-
-        ``row: Any`` matches the established sessions/service.py
-        convention (see lines 326, 346, 1945, 2836) and avoids
-        ``type: ignore[attr-defined]`` noise on every column access.
-        SQLAlchemy ``Row`` objects don't have a useful static type for
-        the column attributes the engine exposes via dot access.
         """
         tutorial_completed_at = _decode_tutorial_completed_at(user_id, row.tutorial_completed_at)
         stage = row.tutorial_stage
@@ -294,7 +319,7 @@ class PreferencesService:
         # Tutorial resume fields (elspeth-918f4434b3) — each carries the same
         # absent-vs-explicit-null discrimination as the tutorial
         # timestamps. See the completion-clears-progress rule below.
-        progress_fields = (
+        progress_fields: tuple[_ProgressField, ...] = (
             "tutorial_stage",
             "tutorial_session_id",
             "tutorial_run_id",
@@ -377,7 +402,7 @@ class PreferencesService:
                 # any in-progress tutorial. Without this rule a stale
                 # ``tutorial_stage`` would resurrect a mid-tutorial resume
                 # after a reset, breaking the restart-cleanly contract.
-                def _resolve_progress(name: str) -> str | None:
+                def _resolve_progress(name: _ProgressField) -> str | None:
                     if progress_in_payload[name]:
                         value: str | None = getattr(payload, name)
                         return value
@@ -390,16 +415,19 @@ class PreferencesService:
 
                 resolved_progress = {name: _resolve_progress(name) for name in progress_fields}
 
-                values: dict[str, object] = {
+                values: _PreferencesColumns = {
                     "user_id": user_id,
                     "freeform_intro_dismissed_at": resolved_intro,
                     "tutorial_completed_at": resolved_tutorial,
                     "show_advanced": resolved_advanced,
                     "updated_at": now,
-                    **resolved_progress,
+                    "tutorial_stage": resolved_progress["tutorial_stage"],
+                    "tutorial_session_id": resolved_progress["tutorial_session_id"],
+                    "tutorial_run_id": resolved_progress["tutorial_run_id"],
+                    "tutorial_source_data_hash": resolved_progress["tutorial_source_data_hash"],
                 }
                 dialect = conn.dialect.name
-                stmt: Any
+                stmt: SQLiteInsert | PostgreSQLInsert
                 if dialect == "sqlite":
                     stmt = sqlite_insert(user_preferences_table).values(**values)
                 elif dialect == "postgresql":
@@ -409,7 +437,7 @@ class PreferencesService:
                         "PreferencesService requires an atomic upsert for session database "
                         f"dialect {dialect!r}; supported dialects: sqlite, postgresql"
                     )
-                update_clause: dict[str, object] = {"updated_at": now}
+                update_clause: _PreferencesUpdate = {"updated_at": now}
                 if intro_in_payload:
                     update_clause["freeform_intro_dismissed_at"] = payload.freeform_intro_dismissed_at
                 if tutorial_in_payload:

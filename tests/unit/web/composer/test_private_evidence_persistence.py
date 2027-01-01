@@ -27,6 +27,7 @@ from elspeth.web.composer.audit import (
 )
 from elspeth.web.composer.audit_storage import private_tool_invocation_draft, redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.authority_hashing import composer_authority_canonical_json
+from elspeth.web.composer.call_arguments import CustodySafeArguments
 from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence, build_private_tool_evidence, diagnostic_evidence_identity
 from elspeth.web.composer.pipeline_planner import PlannerCustodyConfig, PlannerOriginatingMessage
 from elspeth.web.composer.protocol import ComposerRuntimePreflightError
@@ -41,6 +42,7 @@ from elspeth.web.sessions.routes import _helpers
 from elspeth.web.sessions.transcript_reads import validate_transcript_private_custody
 from tests.helpers.session_fences import acquire_compose_context
 from tests.helpers.tool_calls import begin_dispatch
+from tests.helpers.web_sources import inline_csv_source
 from tests.unit.web.composer._helpers import _empty_state, _make_llm_response
 from tests.unit.web.composer.conftest import _make_settings, _mock_catalog
 from tests.unit.web.composer.test_compose_loop_persistence import _tool_batch_response
@@ -187,12 +189,34 @@ def private_writer(tmp_path):
 
 
 def _normal_kwargs(session, context, evidence):
+    from elspeth.contracts.composer_result_origin import ToolResultVariant
+
+    companion = VisibleToolEvent.capture(
+        context=context,
+        request_id=None,
+        tool_call_id="private-call",
+        tool_name="create_blob",
+        received_arguments=None,
+        effective_arguments=None,
+        selected_result=None,
+        result_variant=ToolResultVariant.COMPLETED,
+        display_arguments="{}",
+        display_result="{}",
+    )
     return {
         "session_id": str(session.id),
         "assistant_content": "",
         "raw_content": None,
-        "redacted_assistant_tool_calls": ({"id": "private-call", "function": {"name": "create_blob"}},),
-        "redacted_tool_rows": (RedactedToolRow("private-call", "{}", None),),
+        "redacted_assistant_tool_calls": (
+            {
+                "id": "private-call",
+                "type": "function",
+                "function": {"name": "create_blob", "arguments": "{}"},
+                "strict_sent": None,
+                "wire_conformant": None,
+            },
+        ),
+        "redacted_tool_rows": (RedactedToolRow("private-call", "{}", None, companion),),
         "private_tool_evidence": (evidence,),
         "parent_composition_state_id": None,
         "expected_current_state_id": None,
@@ -200,6 +224,62 @@ def _normal_kwargs(session, context, evidence):
         "plugin_crash_pending": False,
         "session_operation_context": context,
     }
+
+
+@pytest.mark.asyncio
+async def test_companion_required_before_visible_write(private_writer):
+    service, session, context, evidence = private_writer
+    args = _normal_kwargs(session, context, evidence)
+    (row,) = args["redacted_tool_rows"]
+    args["redacted_tool_rows"] = (replace(row, visible_event=None),)
+    with pytest.raises(AuditIntegrityError, match="Visible tool evidence"):
+        await service.persist_compose_turn_async(**args)
+    assert await service.get_messages(session.id) == []
+    await service.persist_compose_turn_async(**_normal_kwargs(session, context, evidence))
+    assert [row.role for row in await service.get_messages(session.id)] == ["assistant", "tool", "audit"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "defect", ["missing", "extra", "id", "oversize", "surrogate", "blank", "arguments", "function", "flag", "duplicate", "empty"]
+)
+async def test_assistant_calls_admitted_at_hydration_and_fork(private_writer, defect):
+    from elspeth.web.sessions.composer_effect_receipts import normalize_untyped_chat_tool_calls
+
+    service, session, context, evidence = private_writer
+    args = _normal_kwargs(session, context, evidence)
+    await service.persist_compose_turn_async(**args)
+    later = await service.add_message(session.id, "user", "Next", writer_principal="route_user_message", session_operation_context=context)
+    first, *_ = await service.get_messages(session.id)
+    original = deep_thaw(first.tool_calls)
+    assert original == list(args["redacted_assistant_tool_calls"])
+    assert _helpers._message_response(first).tool_calls == original
+    assert normalize_untyped_chat_tool_calls(first.tool_calls, role="assistant") == original
+    assert normalize_untyped_chat_tool_calls(None, role="assistant") is None
+    (call,) = original
+    bad = {
+        "missing": [{k: v for k, v in call.items() if k != "wire_conformant"}],
+        "extra": [dict(call, unknown=True)],
+        "id": [dict(call, id=42)],
+        "oversize": [dict(call, id="x" * 257)],
+        "surrogate": [dict(call, id="\ud800")],
+        "blank": [dict(call, function=dict(call["function"], name=" "))],
+        "arguments": [dict(call, function=dict(call["function"], arguments="[]"))],
+        "function": [dict(call, function=[])],
+        "flag": [dict(call, strict_sent=1)],
+        "duplicate": [call, call],
+        "empty": [],
+    }[defect]
+    with pytest.raises(AuditIntegrityError):
+        normalize_untyped_chat_tool_calls(bad, role="assistant")
+    with service._engine.begin() as conn:
+        conn.execute(update(chat_messages_table).where(chat_messages_table.c.id == str(first.id)).values(tool_calls=bad))
+    with pytest.raises(AuditIntegrityError):
+        await service.get_messages(session.id, include_private_evidence=False)
+    listing = await service.get_messages(session.id, include_private_evidence=False, for_listing=True)
+    assert listing[0].tool_calls is listing[0].raw_content is None
+    assert listing[0].content == "The saved tool calls could not be read."
+    assert listing[-1].id == later.id and listing[-1].content == "Next"
 
 
 @pytest.mark.asyncio
@@ -589,7 +669,8 @@ async def test_send_turn_propagates_unlocated_private_transcript_refusal(tmp_pat
 async def test_numeric_domain_argument_error_keeps_checkpoint_and_explicit_unavailable_evidence(private_writer):
     service, session, context, _ = private_writer
     call = _AdmittedToolCall("numeric-call", _AdmittedToolFunction("get_pipeline_state", json.dumps({"limit": 2**60})))
-    dispatch, _ = begin_dispatch_or_arg_error("numeric-call", "get_pipeline_state", {"limit": 2**60}, version_before=0, actor="test")
+    arguments = CustodySafeArguments.of_call("get_pipeline_state", {"limit": 2**60})
+    dispatch, _ = begin_dispatch_or_arg_error("numeric-call", "get_pipeline_state", arguments, version_before=0, actor="test")
     invocation = finish_arg_error(
         dispatch,
         error_class="ToolArgumentError",
@@ -601,7 +682,7 @@ async def test_numeric_domain_argument_error_keeps_checkpoint_and_explicit_unava
         sessions_service=service,
         redaction_telemetry=NoopRedactionTelemetry(),
         tool_outcomes=(_ToolOutcome(call, None, "ToolArgumentError", ToolArgumentErrorCategory.SCHEMA_BOUND, "invalid number", 0, 0),),
-        decoded_args_by_call_id={"numeric-call": {"limit": 2**60}},
+        decoded_args_by_call_id={"numeric-call": arguments},
         private_authorings=(
             PrivateToolAuthoring("numeric-call", "get_pipeline_state", dispatch.arguments_canonical, None, call.function.arguments),
         ),
@@ -965,8 +1046,7 @@ async def test_aborted_batch_after_prior_checkpoint_retains_original_inline_rece
     arguments = json.loads(original.tool_batch.calls[0].function.arguments)
     pipeline = arguments["pipeline"]
     inline_content = "value\noriginal failed batch receipt\n"
-    pipeline["source"]["options"].pop("path")
-    pipeline["source"]["inline_blob"] = {"filename": "original.csv", "mime_type": "text/csv", "content": inline_content}
+    pipeline["source"] = inline_csv_source(pipeline["source"], "original.csv", inline_content)
     responses = [
         _tool_batch_response(
             ("prior-durable", "set_metadata", {"patch": {"name": "Prior durable mutation", "description": "Synthetic description"}})
@@ -1078,12 +1158,7 @@ async def test_actual_child_cancellation_joins_private_display_cohort_before_rou
     original = fake_llm_one_set_pipeline_tool_call.take_response()
     arguments = json.loads(original.tool_batch.calls[0].function.arguments)
     pipeline = arguments["pipeline"]
-    pipeline["source"]["options"].pop("path")
-    pipeline["source"]["inline_blob"] = {
-        "filename": "authored.csv",
-        "mime_type": "text/csv",
-        "content": "value\nroute cancellation receipt\n",
-    }
+    pipeline["source"] = inline_csv_source(pipeline["source"], "authored.csv", "value\nroute cancellation receipt\n")
     original_cancel = asyncio.CancelledError()
 
     async def completion(**kwargs):
@@ -1249,8 +1324,7 @@ async def test_rejected_receipt_then_fatal_assertion_drains_private_audit_before
     original = fake_llm_one_set_pipeline_tool_call.take_response()
     arguments = json.loads(original.tool_batch.calls[0].function.arguments)
     pipeline = arguments["pipeline"]
-    pipeline["source"]["options"].pop("path")
-    pipeline["source"]["inline_blob"] = {"filename": "authored.csv", "mime_type": "text/csv", "content": "value\nfatal batch receipt\n"}
+    pipeline["source"] = inline_csv_source(pipeline["source"], "authored.csv", "value\nfatal batch receipt\n")
     original_failure = AssertionError("private primary assertion detail")
     original_cause = ValueError("original cause")
     original_failure.__cause__ = original_cause

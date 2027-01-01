@@ -12,7 +12,7 @@ import os
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import NoReturn, cast
+from typing import NoReturn, Protocol, cast
 from uuid import UUID
 
 from opentelemetry import metrics
@@ -249,6 +249,18 @@ def _store_decision(
     if epoch_moved:
         return "mutation_during_compute"
     return bracketing[0]
+
+
+class _BoundRuntimePreflight(Protocol):
+    def __call__(
+        self,
+        state: CompositionState,
+        user_id: str | None,
+        session_id: str | None,
+        plugin_snapshot: PluginAvailabilitySnapshot | None = ...,
+        *,
+        blob_reads: BlobReadLog | None = ...,
+    ) -> ValidationResult: ...
 
 
 class ComposerPreflight:
@@ -552,7 +564,7 @@ class ComposerPreflight:
         bracketing: list[PreflightEvidence | PreflightReuseDeclineReason] = []
 
         async def worker() -> ValidationResult:
-            preflight: Callable[..., ValidationResult]
+            preflight: _BoundRuntimePreflight
             if interpretation_tolerant and blob_operation_context is not None:
                 preflight = functools.partial(
                     self.runtime_preflight,
@@ -565,15 +577,18 @@ class ComposerPreflight:
                 preflight = functools.partial(self.runtime_preflight, session_operation_context=blob_operation_context)
             else:
                 preflight = self.runtime_preflight
-            args = (state, user_id, session_id) if plugin_snapshot is None else (state, user_id, session_id, plugin_snapshot)
             if blob_store is None:
-                return await run_sync_in_worker(cast(Callable[..., ValidationResult], preflight), *args)
-            unbracketed = cast(Callable[..., ValidationResult], preflight)
+                if plugin_snapshot is None:
+                    return await run_sync_in_worker(preflight, state, user_id, session_id)
+                return await run_sync_in_worker(preflight, state, user_id, session_id, plugin_snapshot)
 
-            def bracketed(*call_args: object) -> ValidationResult:
+            def bracketed() -> ValidationResult:
                 before = self._read_preflight_evidence(state, blob_operation_context, user_id, session_id)
                 observed = BlobReadLog()
-                result = unbracketed(*call_args, blob_reads=observed)
+                if plugin_snapshot is None:
+                    result = preflight(state, user_id, session_id, blob_reads=observed)
+                else:
+                    result = preflight(state, user_id, session_id, plugin_snapshot, blob_reads=observed)
                 bracketing.append(
                     _judge_bracket(
                         before,
@@ -585,7 +600,7 @@ class ComposerPreflight:
                 )
                 return result
 
-            return await run_sync_in_worker(bracketed, *args)
+            return await run_sync_in_worker(bracketed)
 
         # The deadline belongs to this awaiter. The coordinator retains its
         # worker after a timeout so another caller joins the same work.

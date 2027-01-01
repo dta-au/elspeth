@@ -226,7 +226,7 @@ _MUTATION_APIS: tuple[MutationApi, ...] = (
             "record_run_source",
             "update_run_source_contract",
             "update_run_status",
-            "record_secret_resolutions",
+            "link_secret_occurrence",
             "record_preflight_results",
             "record_readiness_check",
             "set_export_status",
@@ -722,7 +722,7 @@ def _verb_authority_scope(path: str, method: str) -> str:
 # writes its prepared associations and obligations in publication._write_staged_on.
 # The members of a source pin are inserted by pins.store_drafted_pin_on, before the namespace
 # is locked; those of a share pin still by pins._issue.
-_EXPECTED_DML_COUNT = 182
+_EXPECTED_DML_COUNT = 188
 # D8.1 (P4-D8 elspeth-43ddb79074): 6ca139a7… → 504d39e2…. Count 139 and the write set
 # unchanged; twelve construction FINGERPRINTS moved because the constructions
 # themselves were rewritten to fence first / execute once: the eleven
@@ -897,7 +897,7 @@ _EXPECTED_DML_COUNT = 182
 # Admission records fresh inputs separately from both dialects' idempotent uses.
 # Inheritance, grants, import decisions and refusals replace the holder and purge writes.
 # The canonical postgresql_insert name changes only write_uses_on (0676472a5241b806 -> f85307d995f69a81).
-_EXPECTED_DML_INVENTORY_SHA256 = "074ed0a48c8b254dc08dc0df734d9d7133ca5116ca4bb74a54679845c04b032f"
+_EXPECTED_DML_INVENTORY_SHA256 = "f166d1974e604e67cadfdc72acb9c0c62ca4bc90b3697610b992c420ea24f540"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -960,8 +960,8 @@ _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
         ("runs", "insert"),
         ("runs", "update"),
         ("scheduler_events", "insert"),
-        ("secret_resolutions", "delete"),
         ("secret_resolutions", "insert"),
+        ("secret_resolutions", "update"),
         ("sidecar_journal_outbox", "insert"),
         ("sink_effect_attempts", "insert"),
         ("sink_effect_attempts", "update"),
@@ -1151,7 +1151,7 @@ _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
 # One method renews a sink effect's lease: 244 -> 243. Arrived 1:
 # _SinkEffectLeaseHeartbeat._renew -> heartbeat_lease. Departed 2: refresh_and_check
 # and _run, which now call it with the same coordination token. Same scan.
-_EXPECTED_CALL_COUNT = 243
+_EXPECTED_CALL_COUNT = 241
 # Release integration retains the ACA callers and the Dataverse lifecycle
 # wrapper: six validation writes move from load() to _load_rows().
 # AGG-ERROR-EDGE: 0b7a9382… -> d82c45a5…, the one caller added above.
@@ -1210,7 +1210,7 @@ _EXPECTED_CALL_COUNT = 243
 # which the new record_source_end shares, with the same coordination token. 244 with the rows above.
 # The count of skipped blank lines moves within TextSource from load to _record_skipped_blank_lines. Still 244.
 # 6fa2d3ec... -> the value below, the arrival and the two departures at _EXPECTED_CALL_COUNT.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "a1068ac2bb45745cd418cf1b7bf09aed71e2bb52de69c5e9b8885ec70ed65e20"
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "508bc6062c3b64f964c616bb6d4439b24cb8173ca96164608bbdcff91f5f4609"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
@@ -1295,7 +1295,9 @@ _EXPECTED_PRODUCTION_CALLER_SHA256 = "a1068ac2bb45745cd418cf1b7bf09aed71e2bb52de
 # store_staged_rows_on arrive; two to renew_staging_on, issue_source_pin_on -> _issue and
 # _write_on -> _write_staged_on depart, and _publish_on -> _write_on moves back.
 # LedgerStore.record_file_failure.save calls record_coordination_event on the ledger's fenced connection.
-_EXPECTED_SUBORDINATE_EDGE_COUNT = 183
+# SinkEffectLifecycle.begin_attempt has one call of _insert_call instead of two, inside the same
+# fenced transaction: d9ced9702559ad8b (ordinal 1) departs.
+_EXPECTED_SUBORDINATE_EDGE_COUNT = 189
 # Export retry repair: 154 edges remain; _reserve_export -> _lock_stream moves
 # 30cdda6842ae896d -> 79fef0a1995bd81d because create excludes existing winners.
 # Measured by the gate's scanner against 49c184508: one moved, no arrivals/departures.
@@ -1346,7 +1348,7 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 183
 # archive of the base: four arrived, three departed. The same seven beside the renewals above: 273 -> 274.
 # Beside them, the two renamed callers of _insert_event_on in rejections: 9606d4e8… -> the value below.
 # Measured by the gate's scanner on the merged tree: 274 before and after.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "4e5a462c4702dc5407fa7d1c9d1473b5064c349d9b44c158d5bf96890b4541d1"
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "023234d26912716d39300930335600aae5f4849c91afc702e516aa6d035ecd10"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -2517,6 +2519,8 @@ def _required_authority(path: str, symbol: str) -> str:
         return "RunCoordinationMutationAuthority"
     if path == _RUN_LIFECYCLE_PATH:
         return "RunLifecycleMutationAuthority"
+    if (path, symbol) in _SECRET_WRITES:
+        return "SecretUseAuditAuthority"
     if path == "src/elspeth/core/landscape/run_start_admission.py":
         return "RunStartAdmissionMutationAuthority"
     if "/data_flow/" in path or path == _DATA_FLOW_PATH:
@@ -3827,6 +3831,7 @@ def _startup_payload_scope(owner, resolver):
     Require the exact staged context, the ExitStack registration/removal
     around the exact unpack and the two matching cleanup receivers. Only the
     later effect callback may rebind the factory and store, never the token.
+    Secret accesses of a command are linked to the run by their occurrence under the same token.
     """
     path = "src/elspeth/engine/orchestrator/run_lifecycle.py"
     if resolver.unit.path != path or _symbol(owner) != "RunLifecycleCoordinator.run":
@@ -3860,7 +3865,7 @@ def _startup_payload_scope(owner, resolver):
         if (
             isinstance(statement, ast.With)
             and hashlib.sha256(stable_ast_dump(statement).encode()).hexdigest()
-            == "914801800cb68090e5c8f8f4c609448f15049ade6adb505732be5f79d6045313"
+            == "9884ddd24c3c2618ee03575403683af3f557053388b0e977e86544c433465838"
             and resolver.qualified_name(statement.items[0].context_expr.func, use=statement) == "contextlib.ExitStack"
             and all(
                 resolver.qualified_name(node, use=node) == expected
@@ -5524,6 +5529,14 @@ def _caller_authority_violations(units: Iterable[SourceUnit]) -> tuple[str, ...]
                     violations.append(f"{unit.path}:{call.lineno} {_symbol(call)} .{call.func.attr} run_id is not capability token.run_id")
                 continue
             token_keywords = [keyword for keyword in call.keywords if keyword.arg in _AUTHORITY_PARAMETER_NAMES]
+            if identity == (_SINK_EXECUTOR, _BEFORE_SEND) and call.func.attr == "begin_attempt":
+                # The zero-argument callback captures the enclosing method's required leader parameter.
+                outer = next(_ancestors(owner))
+                if isinstance(outer, ast.FunctionDef) and _reviewed_writer(outer, "1c203424cb0506a8403e8455"):
+                    owner = outer
+                else:
+                    violations.append(f"{unit.path}:{call.lineno} {_symbol(call)} .begin_attempt lacks the captured leader token")
+                    continue
             if len(token_keywords) != 1 or not proof.expression(token_keywords[0].value, owner, resolver, call, scope):
                 violations.append(f"{unit.path}:{call.lineno} {_symbol(call)} .{call.func.attr} lacks one exact current token")
                 continue
@@ -6784,8 +6797,17 @@ _reserve_CANCEL_CONSUMERS = {
     # step 5: this digest holds it.
     # If a damaged lease record prevents recovery after failed adoption, the
     # worker completes the projection, clears pending recovery and re-raises.
-    "src/elspeth/web/sessions/composer_turn.py": "a9ed21417ff73e9f3bdc6b775df88d06aa865a487b17fdfcd01043cd5655b647",
-    "src/elspeth/web/sessions/composer_async_worker.py": "01eb506c988ff1c8d51f2b6582865cca7ca1dd3c994dbc1d21777bd65eb8f215",
+    # The retained history says whether the previous turn ended unfinished, and
+    # a refused key leaves no exception text in the progress evidence. No
+    # cancellation or history step changed.
+    # The stored-data error the turn re-raises has a new class name.
+    "src/elspeth/web/sessions/composer_turn.py": "a3e68985c49357e24b3043ea0a015433457bc28af6cc6315ef90179747f2372a",
+    # The settled log line also names the HTTP status and a listed error type.
+    # A claimed request whose stored body cannot be read is settled as failed
+    # before it takes a lease. No cancellation or history step changed.
+    # A poll whose store refuses the write waits like one that got no answer, under its own log name.
+    # No cancellation, custody or history step changed.
+    "src/elspeth/web/sessions/composer_async_worker.py": "e783c608d538fa7b9eb07c6fc9e9efc683481f9e7e22f0de5bd0e1ff7fc5a35d",
 }
 
 
@@ -9121,7 +9143,7 @@ def _reserve_selected_origin_effect_failures(
             return ast.dump(producers[0].value, include_attributes=False) == ast.dump(
                 ast.parse(
                     "(SessionOperationFenceLost, SessionOperationConflictError, StaleComposeStateError, "
-                    "FingerprintKeyMissingError, SecretDecryptionError, HTTPException, EarlierReleaseStoredDataError)",
+                    "FingerprintKeyMissingError, SecretDecryptionError, HTTPException, InconsistentSessionDataError)",
                     mode="eval",
                 ).body,
                 include_attributes=False,
@@ -10824,7 +10846,7 @@ def _reserve_exception_registration_effect(units, app_uses):
             for statement in registrar.body[1:]
         )
         or hashlib.sha256(stable_ast_dump(registrar).encode("utf-8")).hexdigest()
-        != "4fdd913edb12f7f556ddb7d968627f29b0e64000b02c2b21f52817d4fef5b61b"
+        != "6097d4e9184c443ea917d4b30428bd35321cc74440154b2476043d90a38ee989"
     ):
         return ["application exception registration has unreviewed source-visible effects"], None
     imports = [
@@ -10971,8 +10993,8 @@ def _reserve_captured_composer_receiver(units, dto_read, compose_call):
     ):
         return ["composer turn function annotations have unreviewed definition effects"], None
     title_task, title = title_tasks[0], titles[0]
-    prefix = outer.body[4:index] + outer.body[index + 1 : 21]
-    if index != 15 or not _reserve_composer_receiver.receiver_transfer_prefix(prefix):
+    prefix = outer.body[4:index] + outer.body[index + 1 : 22]
+    if index != 16 or not _reserve_composer_receiver.receiver_transfer_prefix(prefix):
         return ["captured composer receiver interval has an unreviewed effect"], None
     session_service_stores = [
         node
@@ -10988,7 +11010,7 @@ def _reserve_captured_composer_receiver(units, dto_read, compose_call):
     suffix = outer.body[index + 1 : index + 7]
     dispatch = _reserve_composer_receiver.composer_dispatch_calls(suffix[5]) if len(suffix) == 6 else None
     if (
-        index != 15
+        index != 16
         or [type(statement).__name__ for statement in prelude] != ["ImportFrom", "AsyncFunctionDef"]
         or [type(statement).__name__ for statement in suffix] != ["AnnAssign", "AnnAssign", "Assign", "Assign", "If", "Try"]
         or not isinstance(prelude[0], ast.ImportFrom)
@@ -11200,10 +11222,14 @@ _reserve_SINK_OWNER_DIGESTS = {
     # which complete_aggregation_result and _probe_existing_aggregation_receipt both call. No sink effect use changed.
     # A node state takes its attempt with the place where its claim began, and superseded_call_ids reads the calls that a
     # later claim made again. No sink effect use changed.
-    "ExecutionRepository": "0fdf153ea26ba11ae7649496e5f98973722638de17f3debea1cfa8a9b1899c73",
+    # Reviewed: begin_call and the effect class are handed to the call recorder. No sink effect use changed.
+    "ExecutionRepository": "90d9af842ee907b19649aa698360f715db2e43e11b9f7f25a660473c68d44a6e",
     # Reviewed: published_before reads the effects before one and their artifacts, and writes nothing.
     # Reviewed: heartbeat_lease passes the retry flag to the same lifecycle owner. The reservation receiver is unchanged.
-    "SinkEffectRepository": "bc30c281486e42197713bd09ca77ca28a536f92649aa7e832ff295c5d4b31052",
+    # Reviewed: first_publication reads the first finalized publication of a stream and writes nothing.
+    # Reviewed: an admitted attempt can be recorded at its first send, and a late answer names its attempt; the lifecycle owner checks both.
+    # The repository shares a bounded history of verified uniform paths across publications.
+    "SinkEffectRepository": "541e73ad00660d088c134dc5dc36081aa1b3ae41129884299ae73b446da648cf",
     # Reviewed: origins are read, and token and state rows locked, a page at a time in ascending ID order. The checks stay.
     # The read of the open states finds them by token ID and only checks the run.
     "SinkEffectReservation": "d71007d23a46fb5d92e8428f98e95cd94abe3f625bb792d9213f6313d916c94b",
@@ -11220,7 +11246,17 @@ _reserve_SINK_OWNER_DIGESTS = {
     # Reviewed: the shared shutdown reader starts the file lock grace period. Authority and fenced renewal calls are unchanged.
     # Reviewed: the wait for a local file lock checks the caller's ownership at most once a second. The checks around the
     # lease refresh after the lock is taken are unchanged, and no reserve or publication use changed.
-    "SinkEffectCoordinator": "6a627a2e642d9bf1a1cdcfbc81e4326d3c1a268b2abd7ac0f7921e7df90e92b4",
+    # Reviewed: a sink that asks for it gets the first finalized publication of its stream, which the coordinator reads.
+    # Reservation, authority and renewal calls are unchanged.
+    # Reviewed: reconciliation distinguishes a current record lookup from a delivery status.
+    # The uncertainty report reads the durable members. Reservation and write authority are unchanged.
+    # An error that ends a member pass carries the uncertain writes as a note. Reservation and write authority are unchanged.
+    # Reviewed: a returned answer is recorded by _record_returned, which renews the lease first and keeps a late answer beside the new owner's intent.
+    # A refused answer is still recorded by _build_returned_record. Reservation is unchanged.
+    # Pipeline claims inspect afresh. A recorded commit can keep a write on hold before restaging.
+    # The same fenced begin_attempt checks first publication for both scopes.
+    # A sink can request terminal paths. Accepted predecessors use the shared outcome read. Reservation is unchanged.
+    "SinkEffectCoordinator": "8fcb8769eaa99aa33a8a72783aa27c931c5e113824e9920cc00d9d0beb5eb609",
 }
 # Every member the coordinator keeps, with the value its constructor gives it.
 _reserve_SINK_COORDINATOR_MEMBERS = (
@@ -11248,15 +11284,22 @@ _reserve_SINK_COORDINATOR_MEMBERS = (
 _reserve_SINK_COORDINATOR_USES = {
     "execute": ("self._execute(sink)",),
     "execute_with_lease_wait": ("self._execute(sink)",),
-    "_execute": ("self._effects.get_members()", "self._effects.reserve()", "self._execute_effect(sink)"),
+    "_execute": (
+        "isinstance(sink)",
+        "self._effects.get_members()",
+        "self._effects.reserve()",
+        "self._execute_effect(sink)",
+        "sink.requires_terminal_path",
+    ),
     "_wait_until_predecessor_finalized": ("self._effects.get_effect()",),
     "_held_lease_remaining_seconds": ("self._effects.lease_validity_seconds()",),
-    "_member_attempt_context": ("self._factory.execution",),
+    "_member_attempt_context": ("self._effects.begin_attempt()", "self._factory.execution"),
     "_execute_effect": (
         "self._factory.data_flow.get_node_contracts()",
         "self._plan_and_execute(sink)",
         "self._plan_and_execute(sink)",
     ),
+    "_unknown_write": ("self._effects.get_members()",),
     "_plan_and_execute": (
         "self._effects",
         "self._execute_effect_under_lease(sink)",
@@ -11290,48 +11333,49 @@ _reserve_SINK_COORDINATOR_USES = {
         "self._effects.get_attempts()",
         "self._effects.get_members()",
         "self._effects.get_members()",
-        "self._no_write_was_applied(sink)",
+        "self._member_check(sink)",
         "self._reconcile_member(sink)",
     ),
-    "_no_write_was_applied": ("isinstance(sink)", "sink.write_was_refused()"),
-    "_member_dispatch": ("self._effects.mark_response_lost()", "self._effects.record_attempt_result()"),
+    "_member_check": ("isinstance(sink)", "sink.write_was_refused()"),
+    "_member_dispatch": ("self._effects.mark_response_lost()",),
     "_reconcile_member": (
         "isinstance(sink)",
         "self._effects.begin_attempt()",
-        "self._effects.record_attempt_result()",
         "sink.effect_call_type",
         "sink.reconcile_fresh_member_effect()",
         "sink.reconcile_member_effect()",
     ),
-    "_commit_member": (
-        "isinstance(sink)",
-        "self._effects.begin_attempt()",
-        "self._effects.record_attempt_result()",
-        "sink.commit_member_effect()",
-        "sink.effect_call_type",
-    ),
+    "_commit_member": ("isinstance(sink)", "self._effects.begin_attempt()", "sink.commit_member_effect()", "sink.effect_call_type"),
     "_latest_exact_member_result": ("self._effects.get_attempts()",),
     "_request_for_effect": ("self._effects.get_members()",),
-    "_target_snapshot_members": ("self._effects.get_members()",),
+    "_target_snapshot_members": (
+        "self._effects.get_members()",
+        "self._effects.recent_uniform_paths",
+        "self._effects.recent_uniform_paths.append()",
+    ),
     "_restore_routing_context_members": (
         "self._effects.get_effect()",
         "self._effects.get_members()",
         "self._factory",
         "self._factory",
-        "self._factory.query.get_token_outcomes_for_tokens()",
     ),
+    "_completed_outcomes": ("self._factory.query.get_token_outcomes_for_tokens()",),
     "_persist_pipeline_member_payloads": ("self._factory.payload_store",),
     "_hydrate_member": ("self._factory.payload_store",),
     "_prepare": (
+        "isinstance(sink)",
         "self._effects",
         "self._effects.begin_attempt()",
         "self._effects.claim_preparation()",
         "self._effects.complete_plan()",
+        "self._effects.first_publication()",
         "self._effects.get_attempts()",
         "self._effects.mark_response_lost()",
-        "self._effects.record_attempt_result()",
+        "self._is_member_effect_adapter(sink)",
+        "sink.effect_call_type",
         "sink.effect_call_type",
         "sink.inspect_effect()",
+        "sink.needs_first_publication",
         "sink.prepare_effect()",
     ),
     "_lease": (
@@ -11344,18 +11388,11 @@ _reserve_SINK_COORDINATOR_USES = {
         "self._effects.begin_attempt()",
         "self._effects.get_attempts()",
         "self._effects.mark_response_lost()",
-        "self._effects.record_attempt_result()",
         "self._needs_new_plan(sink)",
         "sink.effect_call_type",
         "sink.reconcile_effect()",
     ),
-    "_commit": (
-        "self._effects.begin_attempt()",
-        "self._effects.mark_response_lost()",
-        "self._effects.record_attempt_result()",
-        "sink.commit_effect()",
-        "sink.effect_call_type",
-    ),
+    "_commit": ("self._effects.begin_attempt()", "self._effects.mark_response_lost()", "sink.commit_effect()", "sink.effect_call_type"),
     "_close_abandoned_attempts": ("self._effects.get_attempts()", "self._effects.mark_response_lost()"),
     "_build_returned_record": (
         "self._effects.mark_response_lost()",
@@ -11370,6 +11407,12 @@ _reserve_SINK_COORDINATOR_USES = {
     "_predecessor_descriptor": ("self._effects.published_before()",),
     "_load_finalized": ("self._factory.execution.get_artifacts()",),
     "_require_effect": ("self._effects.get_effect()",),
+    "_record_returned": (
+        "self._effects.lease_validity_seconds()",
+        "self._effects.mark_response_lost()",
+        "self._effects.record_attempt_result()",
+        "self._effects.record_attempt_result()",
+    ),
 }
 
 
@@ -12035,7 +12078,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/web/coordination/repository.py",
             "_SessionOperationAuthorityRepository",
-            "979b0590f0f649cf1a74c74176a1e9f1a5a9377dc5259448c02e4ed96a5caad8",
+            "7c4656b3d574088341dc7cb79552b9a80b30c6870f602952ac9048b1930257a4",
         ),
         (
             "src/elspeth/web/coordination/repository.py",
@@ -12568,7 +12611,7 @@ def _reserve_retained_failure_transfer_receipts(units):
     failure = _reserve_node_at(index[service_path], "SessionServiceImpl.fail_composer_async_operation")
     # Keep the independently checked history/cancellation structure even when a
     # caller grammar is deliberately rebound by an adversarial control.
-    prefix = turn.body[37].body[4:15] + turn.body[37].body[16:21]
+    prefix = turn.body[37].body[4:16] + turn.body[37].body[17:22]
     if not _reserve_composer_receiver.receiver_transfer_prefix(prefix):
         return ["retained/private transfer history ownership or cancellation changed"], frozenset()
     expected = {
@@ -12759,6 +12802,35 @@ def _reserve_supported_boundary(units):
             error_carrier_calls.update({(worker_path, id(inner)), (worker_path, id(outer))})
     if len(error_carrier_calls) != 2 or not error_carrier_calls <= actual_nodes:
         return _reserve_ProtectedBoundary(("normal worker error settlement transfer changed",), (), (), (), ())
+    # A request whose stored body cannot be read ends in the handler that builds
+    # its error. The one value goes from that constructor to this settlement only.
+    unreadable = [
+        handler
+        for handler in ast.walk(job)
+        if isinstance(handler, ast.ExceptHandler)
+        and handler.type is not None
+        and ast.unparse(handler.type) == "ComposerOperationDamagedError"
+    ]
+    built = [statement for handler in unreadable for statement in handler.body if ast.unparse(statement).startswith("failure = ")]
+    ended = [
+        node
+        for handler in unreadable
+        for node in ast.walk(handler)
+        if isinstance(node, ast.Call)
+        and ast.unparse(node)
+        == "run_sync_in_worker(self._authority.settle_unstarted, claim, session_id=sid, operation_id=operation_id, failure=failure)"
+    ]
+    if (
+        len(unreadable) != 1
+        or len(built) != 1
+        or not isinstance(built[0], ast.Assign)
+        or not isinstance(built[0].value, ast.Call)
+        or ast.unparse(built[0].value.func) != "ComposerOperationError"
+        or len(ended) != 1
+        or sum(isinstance(node, ast.Name) and node.id == "failure" for node in ast.walk(job)) != 2
+    ):
+        return _reserve_ProtectedBoundary(("normal worker unreadable request settlement transfer changed",), (), (), (), ())
+    error_carrier_calls.add((worker_path, id(ended[0])))
     # These are the current owned data carriers for protected Error/Running
     # instances.  Bind each Call to the already qualified definition on these
     # same SourceUnit ASTs.  Nested Calls are checked at their own sites; an
@@ -16242,8 +16314,18 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # Two more engine listeners, and a shorter lock request of a stopped run that writes its end.
     # Those are the whole difference; locked EMPTY admission, occupancy and stamping are unchanged.
     # The six payload tables change schema requirements only. The stamp still requires locked EMPTY admission.
-    "src/elspeth/core/landscape/database.py": "6923bf0b74994424297f903ffa338bb4c2ab40b0d85c18ae82c4b5920cc4e5e8",
-    "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
+    # The secret access record adds its required columns, checks, indexes and triggers to the schema admission.
+    # Locked EMPTY admission and stamping are unchanged.
+    # The insert of a secret access record has its own trigger entry. Admission and stamping are unchanged.
+    # The schema names the secret access and call columns, and opening an existing store says whether one was found.
+    # A missing SQLite store is refused when creation is off. Stamping, guards and clock issuance are unchanged.
+    # The trigger list has a public name, and the audit query profile reads it. The SQL, stamping, guards and clock issuance are unchanged.
+    # Both constructors and the read-only engine note the driver's code of a refused write, and a failed
+    # SQLCipher connect is reported as sqlite3 reports it. No statement, schema entry or guard changed.
+    # Locked EMPTY admission and stamping are unchanged.
+    "src/elspeth/core/landscape/database.py": "54c0689f8bd72a707ea032ca515f3df7aabcbb65fe3e92081977c6472b3cc4dd",
+    # PostgreSQL reflects restored varchar arrays with per-literal casts. Empty-target admission and stamping are unchanged.
+    "src/elspeth/core/schema_shape.py": "e80e689425be84ff4ab55f28d1b8162b80aab32f61d8c3e3324715634ad74a37",
 }
 
 
@@ -18163,6 +18245,28 @@ def _subordinate_helper_resolution_violations(
     return tuple(violations)
 
 
+_SECRET_USE = _LANDSCAPE_PREFIX + "secret_use_repository.py"
+_CALL_AUDIT = _LANDSCAPE_PREFIX + "execution/calls.py"
+_SINK_LIFECYCLE = _LANDSCAPE_PREFIX + "execution/sink_effect_lifecycle.py"
+_SINK_EXECUTOR = "src/elspeth/engine/executors/sink_effects.py"
+_BEFORE_SEND = "SinkEffectCoordinator._member_attempt_context.before_send"
+_SINK_RESULT = (_SINK_LIFECYCLE, "SinkEffectLifecycle.record_attempt_result")
+_SINK_SETTLE = (_SINK_LIFECYCLE, "SinkEffectLifecycle._settle_call")
+# Access can precede a run. Each settlement requires one pending, unsettled row.
+# Linking requires at least one unlinked row for the occurrence.
+_SECRET_WRITES = {
+    (_SECRET_USE, "SecretUseRepository.begin"): (("insert",), "b4772065c161c0ca67690a5d"),
+    (_SECRET_USE, "SecretUseRepository.record_command"): (("insert", "update"), "b12879b5c5f8fe5e3814e49b"),
+    (_SECRET_USE, "SecretUseRepository._settle"): (("update",), "b4902d2dc464a0623fcf6ced"),
+    (_SECRET_USE, "SecretUseRepository.link_occurrence_to_existing_run"): (("update",), "6f5e12da371155a70e77bd4e"),
+}
+
+
+def _reviewed_writer(node: ast.AST, digest: str) -> bool:
+    """Bind the complete method, including branch order, predicates and row-count checks."""
+    return hashlib.sha256(stable_ast_dump(node).encode()).hexdigest()[:24] == digest
+
+
 _NON_RUN_DML_WRITERS = {
     ("src/elspeth/core/landscape/auth_audit_repository.py", "AuthAuditRepository._insert_auth_events"): (
         "auth_events",
@@ -18285,8 +18389,13 @@ def _only_the_standing_lock_wait(opener: ast.Call, resolver: _Resolver) -> bool:
 
 def _non_run_writer_violation(node: ast.FunctionDef | ast.AsyncFunctionDef, dml: Sequence[DmlIdentity]) -> str | None:
     key = (_resolver_for_node(node).unit.path, _symbol(node))
-    table, operation, _rationale = _NON_RUN_DML_WRITERS[key]
     actual = Counter((site.table, site.operation) for site in dml if (site.path, site.symbol) == key)
+    if key in _SECRET_WRITES:
+        operations, digest = _SECRET_WRITES[key]
+        if actual != Counter(("secret_resolutions", op) for op in operations) or not _reviewed_writer(node, digest):
+            return "secret access write or conditional settlement changed"
+        return None
+    table, operation, _rationale = _NON_RUN_DML_WRITERS[key]
     if actual != Counter({(table, operation): 1}):
         return "non-run writer write set differs from its exact admitted table and operation"
     return _non_run_writer_connection_violation(node)
@@ -18408,7 +18517,16 @@ _REVIEWED_REGISTRY_MODULES = {
     # stop: both writable constructors install these two listeners after keep_connections_alive.
     # begin_write notes how long a run holds the lock itself, and a stopped run that writes its end
     # asks with a shorter limit. Guard installation and order, write intent and clock issuance are unchanged.
-    "src/elspeth/core/landscape/database.py": "6fd67c305ce7870b468e7e4a8e93f415ab9e1b21a5f6aa4309205995fe3bcec0",
+    # The secret access record adds its required columns, checks, indexes and triggers to the schema admission.
+    # Deadline guard installation, journal attachment and clock issuance are unchanged.
+    # The insert of a secret access record has its own trigger entry. Guards, journal and clock issuance are unchanged.
+    # The schema names the secret access and call columns, and opening an existing store says whether one was found.
+    # A missing SQLite store is refused when creation is off. Stamping, guards and clock issuance are unchanged.
+    # The trigger list has a public name, and the audit query profile reads it. The SQL, stamping, guards and clock issuance are unchanged.
+    # Both constructors and the read-only engine note the driver's code of a refused write, and a failed
+    # SQLCipher connect is reported as sqlite3 reports it. No statement, schema entry or guard changed.
+    # Guard installation and order, write intent and clock issuance are unchanged.
+    "src/elspeth/core/landscape/database.py": "7eebf3ee8e6b7a75625763f105f47e260af29a582ae43e26f8dde3c98f8f4a7f",
     # ed3327b4… -> the value below: a confirmation read that has an arbitration budget of
     # its own is repeated in a loop inside the confirmation. The guard, the commit route
     # checks, the independent transaction and the required lookup are unchanged, and the
@@ -19464,7 +19582,12 @@ if locked_row is None:
     raise AuditIntegrityError(
         f"Scheduler claim_pending_sink: candidate disappeared before locking run_id={run_id!r} work_item_id={candidate_id!r}."
     )
-if row["row_id"] != locked_row["row_id"] or row["ingest_sequence"] != locked_row["ingest_sequence"]:
+if (
+    row["row_id"] != locked_row["row_id"]
+    or row["ingest_sequence"] != locked_row["ingest_sequence"]
+    or row["step_index"] != locked_row["step_index"]
+    or row["creation_seq"] != locked_row["creation_seq"]
+):
     raise AuditIntegrityError("Scheduler claim order changed during preparation")
 row = locked_row
 parked = None
@@ -19517,7 +19640,12 @@ def _deadline_target_lock_before(use, function, resolver, proof, parameters, *, 
         expected = ast.parse("""
 if locked_row is None:
     return None
-if row["row_id"] != locked_row["row_id"] or row["ingest_sequence"] != locked_row["ingest_sequence"]:
+if (
+    row["row_id"] != locked_row["row_id"]
+    or row["ingest_sequence"] != locked_row["ingest_sequence"]
+    or row["step_index"] != locked_row["step_index"]
+    or row["creation_seq"] != locked_row["creation_seq"]
+):
     raise AuditIntegrityError("Scheduler claim order changed during preparation")
 row = locked_row
 if membership_fenced and row["status"] == TokenWorkStatus.READY.value:
@@ -20816,7 +20944,7 @@ async def _materialize_durable_cancellation(self, run: RunRecord, lease: Session
                     repositories.run_coordination.release_seat(token=token)
                 return
             existing = repositories.run_lifecycle.get_run(str(run.id))
-            config = json.loads(existing.settings_json) if existing is not None else deep_thaw(cancellation.audit_safe_config)
+            config = canonical_json_loads(existing.settings_json) if existing is not None else deep_thaw(cancellation.audit_safe_config)
             repositories.run_lifecycle.materialize_cancelled_permit(binding, config, hashing.CANONICAL_VERSION, payload_admission=cancellation_for_permit(db, root=self._settings.get_payload_store_path(), permit=binding, policy=_web_payload_policy(self._settings)), openrouter_catalog_sha256=cancellation.openrouter_catalog_sha256, openrouter_catalog_source=cancellation.openrouter_catalog_source, initiated_by_user_id=cancellation.user_id, auth_provider_type=cancellation.auth_provider_type, web_plugin_policy_evidence=replace(cancellation.web_plugin_policy_evidence, admission_decision=permit.admission_decision) if cancellation.web_plugin_policy_evidence is not None else None, pre_effect_guard=lease.guard_external_effect)
     await run_sync_in_worker(materialize)
 """
@@ -20854,6 +20982,7 @@ def _cancelled_caller_payload_is_proven(unit: SourceUnit, outer: ast.AsyncFuncti
     dependencies = {
         "require_ready_payload_root": "elspeth.core.payload_ledger.provisioning.require_ready_payload_root",
         "cancellation_for_permit": "elspeth.core.payload_ledger.permit.cancellation_for_permit",
+        "canonical_json_loads": "elspeth.contracts.hashing.canonical_json_loads",
         "resolve_deployment_state_mode": "elspeth.web.deployment_contract.resolve_deployment_state_mode",
         "RunPayloadPolicy": "elspeth.contracts.payload_policy.RunPayloadPolicy",
         "hashing": "elspeth.contracts.hashing",
@@ -22046,6 +22175,22 @@ def test_cancelled_permit_caller_requires_current_hashing_module():
         assert not _cancelled_permit_caller_is_proven(mutated, call, mutated_proof)
 
 
+def test_prepared_cancellation_requires_the_canonical_settings_reader():
+    path = "src/elspeth/web/execution/service.py"
+    source = (_repo_root() / path).read_text()
+
+    def proven(candidate):
+        unit = _parse_source(path, candidate)
+        outer = _function_index((unit,))[path, "ExecutionServiceImpl._materialize_durable_cancellation"]
+        return _cancelled_caller_payload_is_proven(unit, outer)
+
+    assert proven(source)
+    assert not proven(source.replace("canonical_json_loads(existing.settings_json)", "json.loads(existing.settings_json)"))
+    assert not proven(
+        source.replace("from elspeth.contracts.hashing import canonical_json_loads", "from other import canonical_json_loads")
+    )
+
+
 def test_failed_web_stage_requires_exact_disposition_and_confirmed_pre_handoff_failure():
     path = "src/elspeth/web/execution/service.py"
     unit = _parse_source(path, (_repo_root() / path).read_text())
@@ -22399,7 +22544,7 @@ def complete_barrier(self, *, barrier_key: str, consumed_token_ids: Sequence[str
             existing_terminal_rows = [row for chunk in bind_budget_chunks(sorted_terminal_token_ids, binds_per_item=1) for row in conn.execute(select(token_outcomes_table.c.token_id).where(token_outcomes_table.c.run_id == coordination_token.run_id).where(token_outcomes_table.c.token_id.in_(chunk)).where(token_outcomes_table.c.completed == 1)).all()]
             if existing_terminal_rows:
                 raise AuditIntegrityError(f'Scheduler barrier completion for run_id={run_id!r} barrier_key={barrier_key!r} would duplicate terminal outcomes for token_ids={sorted((str(row.token_id) for row in existing_terminal_rows))!r}.')
-        blocked_rows = conn.execute(select(token_work_items_table).where(*blocked_predicates).order_by(token_work_items_table.c.ingest_sequence, token_work_items_table.c.step_index, token_work_items_table.c.work_item_id)).mappings().all()
+        blocked_rows = conn.execute(select(token_work_items_table).where(*blocked_predicates).order_by(token_work_items_table.c.ingest_sequence, token_work_items_table.c.step_index, token_work_items_table.c.creation_seq)).mappings().all()
         self._payloads.existing_on(conn, blocked_rows)
         blocked_by_token: dict[str, list[RowMapping]] = {}
         for row in blocked_rows:
@@ -22450,7 +22595,7 @@ def complete_barrier(self, *, barrier_key: str, consumed_token_ids: Sequence[str
         record_terminal_outcomes_guarded(conn, run_id=coordination_token.run_id, outcomes=terminal_outcomes, recorded_at=database_now)
         self._transition_passthrough_pending_sink(conn, run_id=coordination_token.run_id, barrier_key=barrier_key, blocked_rows=blocked_rows, passthrough_emissions=passthrough_emissions, emission_context=emission_context, database_now=database_now, parked_lease_owner=pending_sink_lease_owner)
         pending = [prepare_fresh_pending_sink_item(conn, run_id=coordination_token.run_id, emission=emission, context=emission_context, database_now=database_now, parked_lease_owner=pending_sink_lease_owner, refusal_prefix=f'Scheduler barrier completion for run_id={coordination_token.run_id!r} barrier_key={barrier_key!r}') for emission in fresh_emissions]
-        ready = [self._prepare_ready_emission(conn, run_id=coordination_token.run_id, barrier_key=barrier_key, emission=emission, emission_context=emission_context, database_now=database_now, claim_order_at=database_now - timedelta(microseconds=len(emitted_ready) - emission_index - 1)) for emission_index, emission in enumerate(emitted_ready)]
+        ready = [self._prepare_ready_emission(conn, run_id=coordination_token.run_id, barrier_key=barrier_key, emission=emission, emission_context=emission_context, database_now=database_now) for emission in emitted_ready]
         insert_work_items(conn, values=[values for values, _event in (*pending, *ready)], operation='barrier-completion emissions')
         self._payloads.publish_batch_on(conn, run_id=run_id, item_ids=[event.work_item_id for _values, event in (*pending, *ready)] + [blocked_by_token[emission.token_id][0]['work_item_id'] for emission in passthrough_emissions], prepared=prepared)
         self._events.record_many(conn, records=[event for _values, event in (*pending, *ready)])
@@ -22485,12 +22630,11 @@ def _park_source_quarantine_on(self, conn: Connection, *, run_id: str, emission:
 """
 
 _NULL_DEADLINE_RECIPES[("src/elspeth/core/landscape/scheduler/barrier.py", "BarrierJournalRepository._prepare_ready_emission")] = r"""
-def _prepare_ready_emission(self, conn: Connection, *, run_id: str, barrier_key: str, emission: BarrierEmission, emission_context: PendingParkContext, database_now: datetime, claim_order_at: datetime) -> tuple[dict[str, object], SchedulerEventRecord]:
+def _prepare_ready_emission(self, conn: Connection, *, run_id: str, barrier_key: str, emission: BarrierEmission, emission_context: PendingParkContext, database_now: datetime) -> tuple[dict[str, object], SchedulerEventRecord]:
     if emission.row_id is None or emission.step_index is None or emission.ingest_sequence is None:
         raise AuditIntegrityError(f'Scheduler barrier completion for run_id={run_id!r} barrier_key={barrier_key!r} ready emission token_id={emission.token_id!r} requires row_id, step_index and ingest_sequence; the inserted journal row must be a complete resume cursor.')
     validate_work_item_references(conn, run_id=run_id, token_id=emission.token_id, row_id=emission.row_id, ingest_sequence=emission.ingest_sequence, node_id=emission.node_id, coalesce_node_id=emission.coalesce_node_id)
     values = ready_work_item_values(run_id=run_id, token_id=emission.token_id, row_id=emission.row_id, node_id=emission.node_id, step_index=emission.step_index, ingest_sequence=emission.ingest_sequence, row_payload_json=emission.row_payload_json, available_at=read_landscape_transaction_time(conn), attempt=emission.attempt, queue_key=emission.queue_key, barrier_key=emission.barrier_key, on_success_sink=emission.on_success_sink, join_group_id=emission.join_group_id, lineage_path=emission.lineage_path, coalesce_node_id=emission.coalesce_node_id, coalesce_name=emission.coalesce_name, row_union_name=emission.row_union_name, collector_name=emission.collector_name)
-    values['created_at'] = claim_order_at
     event = SchedulerEventRecord(event_type=SchedulerEventType.ENQUEUE, run_id=run_id, token_id=emission.token_id, work_item_id=str(values['work_item_id']), node_id=emission.node_id, from_status=None, to_status=TokenWorkStatus.READY, from_lease_owner=None, to_lease_owner=None, from_attempt=None, to_attempt=emission.attempt, recorded_at=database_now, context=emission_context)
     return (values, event)
 """
@@ -22607,7 +22751,7 @@ _NULL_DEADLINE_IMPORT_RECIPES = {
         "ImportFrom(module='__future__', names=[alias(name='annotations')], level=0)",
         "ImportFrom(module='collections.abc', names=[alias(name='Mapping'), alias(name='Sequence')], level=0)",
         "ImportFrom(module='dataclasses', names=[alias(name='dataclass')], level=0)",
-        "ImportFrom(module='datetime', names=[alias(name='UTC'), alias(name='datetime'), alias(name='timedelta')], level=0)",
+        "ImportFrom(module='datetime', names=[alias(name='UTC'), alias(name='datetime')], level=0)",
         "ImportFrom(module='sqlalchemy', names=[alias(name='bindparam'), alias(name='func'), alias(name='select'), alias(name='update')], level=0)",
         "ImportFrom(module='sqlalchemy.engine', names=[alias(name='Connection'), alias(name='RowMapping')], level=0)",
         "ImportFrom(module='sqlalchemy.exc', names=[alias(name='SQLAlchemyError')], level=0)",
@@ -23233,7 +23377,6 @@ from elspeth.core.landscape.schema import (
     rows_table,
     run_sources_table,
     run_start_admissions_table,
-    secret_resolutions_table,
     sink_effects_table,
 )
 
@@ -23316,7 +23459,6 @@ class RunStartAdmissionRepository:
             conn.execute(delete(run_sources_table).where(run_sources_table.c.run_id == binding.run_id))
             conn.execute(delete(nodes_table).where(nodes_table.c.run_id == binding.run_id))
             conn.execute(delete(preflight_results_table).where(preflight_results_table.c.run_id == binding.run_id))
-            conn.execute(delete(secret_resolutions_table).where(secret_resolutions_table.c.run_id == binding.run_id))
 
     def mark_executing(self, binding: RunStartPermitBinding, *, coordination_token: CoordinationToken) -> None:
         if coordination_token.run_id != binding.run_id:
@@ -24019,6 +24161,10 @@ def _transaction_order_violations(
 
     def connection_arguments(call: ast.Call, helper: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.expr]:
         positional_parameters = [argument.arg for argument in (*helper.args.posonlyargs, *helper.args.args) if argument.arg != "self"]
+        if (_resolver_for_node(helper).unit.path, _symbol(helper)) == (_SINK_LIFECYCLE, "SinkEffectLifecycle._insert_call"):
+            if not _reviewed_writer(helper, "940491147696d79c8c84ccd2"):
+                return []
+            positional_parameters = positional_parameters[1:]  # Bound classmethod receives cls.
         values: list[ast.expr] = [keyword.value for keyword in call.keywords if keyword.arg == "conn"]
         if "conn" in positional_parameters and positional_parameters.index("conn") < len(call.args):
             values.append(call.args[positional_parameters.index("conn")])
@@ -24106,8 +24252,48 @@ def _transaction_order_violations(
             return f"{edge.classification} write counts drifted: expected={sorted(expected.items())!r} actual={sorted(actual.items())!r}"
         return None
 
+    def sink_result_violation(caller: ast.FunctionDef | ast.AsyncFunctionDef) -> str | None:
+        # Only the original dispatch may settle late, on the token's run, with late=True.
+        contexts = _fenced_contexts(caller)
+        settle = index.get(_SINK_SETTLE)
+        if (
+            len(contexts) != 1
+            or contexts[0].fence not in _LEADER_FENCE_QUALIFIED
+            or not _reviewed_writer(caller, "6de2d47cd302dbb728308a86")
+            or settle is None
+            or not _reviewed_writer(settle, "acec5082433e5cf5fbab378d")
+        ):
+            return "sink dispatch or late settlement changed"
+        return None
+
     def fenced_owner_edge_violation(helper_key: tuple[str, str], caller_key: tuple[str, str]) -> str | None:
         caller = index[caller_key]
+        if caller_key == _SINK_RESULT and helper_key == _SINK_SETTLE:
+            return sink_result_violation(caller)
+        if caller_key[0] == helper_key[0] == _CALL_AUDIT and (caller_key[1], helper_key[1]) in {
+            ("CallAuditRepository.begin_call", "CallAuditRepository._insert_allocated_call"),
+            ("CallAuditRepository._settle_call", "CallAuditRepository._settle_on"),
+        }:
+            dispatch = index.get((_CALL_AUDIT, "CallAuditRepository._dispatch_transaction"))
+            # The operation id selects the leader fence and its parent check. The item fence is unchanged.
+            if dispatch is None or not _reviewed_writer(dispatch, "c28630eacb3559af68a41345"):
+                return "call dispatch transaction changed"
+            fences = [context.fence for context in _fenced_contexts(dispatch)]
+            if len(fences) != 2 or fences[0] not in _ITEM_FENCE_QUALIFIED or fences[1] not in _LEADER_FENCE_QUALIFIED:
+                return "dispatch requires the item and leader fences"
+            if caller.name == "begin_call":
+                # Opening and settling hand the dispatch the operation id of the same call.
+                return None if _reviewed_writer(caller, "e3a4a92c2d6c3e5087145b47") else "call opening changed"
+            # Only leadership, membership or lease loss may settle the matching SENT call without journal or publication.
+            resolver = _resolver_for_node(caller)
+            losses = [n for n in ast.walk(caller) if isinstance(n, ast.Name) and n.id.endswith("LostError")]
+            if any(resolver.qualified_name(n, use=n) != f"elspeth.contracts.errors.{n.id}" for n in losses):
+                return "unresolved loss handler"
+            if not _reviewed_writer(caller, "37ca819f5cde4894e667cd8e") or not _reviewed_writer(
+                index[helper_key], "76b580f1e87ddc0045ba8282"
+            ):
+                return "call settlement or loss handler changed"
+            return None
         caller_violation = _function_fence_violation(caller, bound_run_subjects=_run_start_bound_subjects(caller, unit_list))
         if caller_violation is not None:
             return f"is not fenced: {caller_violation}"
@@ -24291,7 +24477,11 @@ def _transaction_order_violations(
             and all(site.table in _PAYLOAD_LEDGER_TABLES for site in dml if (site.path, site.symbol) == (path, symbol))
         ):
             continue
-        if (path, symbol) in _NON_RUN_DML_WRITERS:
+        if (path, symbol) == _SINK_RESULT:
+            if reason := sink_result_violation(node):
+                violations.append(f"{path}:{symbol} {reason}")
+            continue
+        if (path, symbol) in _NON_RUN_DML_WRITERS or (path, symbol) in _SECRET_WRITES:
             reason = _non_run_writer_violation(node, dml)
             if reason is not None:
                 violations.append(f"{path}:{symbol} {reason}")
@@ -29614,6 +29804,46 @@ def test_authority_establishment_exception_is_exact_and_non_release() -> None:
         assert _establishment_live_write_counts(establishment, units, dml) == Counter(
             {(table, operation): count for table, operation, count in establishment.write_counts}
         )
+
+
+@pytest.mark.parametrize(
+    ("path", "before", "after", "reason"),
+    [
+        (
+            _SECRET_USE,
+            "connection.execute(secret",
+            "connection.execute(runs_table.insert())\n                connection.execute(secret",
+            "secret access write",
+        ),
+        (_SECRET_USE, '.where(secret_resolutions_table.c.outcome == "pending")', "", "secret access write"),
+        (_CALL_AUDIT, "engine, member_token=state.member_token", "engine, member_token=other", "dispatch transaction changed"),
+        (_CALL_AUDIT, "token=leader, window_seconds=", "token=other, window_seconds=", "dispatch transaction changed"),
+        (_CALL_AUDIT, "c.status == CallStatus.SENT,", "", "call settlement or loss handler"),
+        (_CALL_AUDIT, "except (RunLeadershipLostError,", "except (Exception, RunLeadershipLostError,", "call settlement or loss handler"),
+        (_CALL_AUDIT, "conn, outcome, None, None", "conn, outcome, None, publication", "call settlement or loss handler"),
+        (_SINK_LIFECYCLE, "or self._dispatches.get(result.attempt_id) is not late_return", "", "sink dispatch or late settlement"),
+        (_SINK_LIFECYCLE, "operation.run_id != coordination_token.run_id", "False", "sink dispatch or late settlement"),
+        (
+            _SINK_EXECUTOR,
+            "begin_attempt(attempt, coordination_token=",
+            "begin_attempt(attempt, coordination_token=other or ",
+            "captured leader token",
+        ),
+    ],
+)
+def test_reviewed_audit_writers_require_exact_authority(path, before, after, reason):
+    def issues(source):
+        units = (_parse_source(path, source),)
+        if path == _SINK_EXECUTOR:
+            return _caller_authority_violations(units)
+        return _transaction_order_violations(units, scan_dml_identities(units))
+
+    source = (_repo_root() / path).read_text()
+    assert before in source and not any(reason in issue for issue in issues(source))
+    changed = issues(source.replace(before, after, 1))
+    matches = [issue for issue in changed if reason in issue]
+    assert matches, changed
+    print(matches[0])
 
 
 def test_landscape_mutation_api_inventory_is_literal_complete_and_cardinality_one() -> None:

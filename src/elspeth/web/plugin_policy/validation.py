@@ -14,7 +14,7 @@ from elspeth.contracts.aws_s3 import S3ProfiledAuditIdentities, S3ProfiledAuditI
 from elspeth.contracts.aws_textract import TextractProfiledAuditIdentities, TextractProfiledAuditIdentity
 from elspeth.contracts.blobs_inline import is_widened_blob_ref
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
-from elspeth.contracts.plugin_capabilities import ControlMode, ControlRole, WebConfigAuthority
+from elspeth.contracts.plugin_capabilities import ControlMode, WebConfigAuthority
 from elspeth.contracts.secrets import OptionSecretReference
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.core.secrets import collect_option_secret_references
@@ -28,10 +28,11 @@ from elspeth.web.plugin_policy.coverage import (
     _source_component_id,
     _stable_source_items,
     control_coverage_findings,
-    direct_queue_sources_text,
+    control_coverage_repair,
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.plugin_policy.profiles import LoweredPluginConfig
+from elspeth.web.plugin_policy.protection_routes import authored_protection_route_message, content_protection_shared_outputs
 from elspeth.web.provider_config_policy import web_aws_s3_endpoint_url_policy_error
 
 
@@ -335,164 +336,33 @@ def _power_automate_origin_finding(component: _Component, approved_origins: tupl
     )
 
 
-# Per-diagnosis remediation for coverage findings, keyed on the finding's
-# ``reason`` — never on the stage. The diagnoses have distinct repairs, and a
-# stage-level string cannot be right for all of them: telling
-# an input-domination (prompt_shield) author to "set on_error to 'discard'"
-# names a repair that cannot address the finding, while the error-route
-# conflict has exactly that one authorable repair. Total over
-# ``ControlCoverageFinding.reason`` (pinned by test); a KeyError here means a
-# new reason was added without deciding its remediation.
-_CONTROL_COVERAGE_SUGGESTIONS: dict[str, str] = {
-    "input_not_dominated": (
-        "Interpose the required control transform upstream of the named node so every "
-        "path carrying data into it passes the control first: route the producer (or "
-        "source) through the control, then connect the control's output to this node. "
-        "Then validate again. If that layout is not possible, say so; " + REQUIRED_CONTROL_MODE_FACT
-    ),
-    "input_fields_unprovable": (
-        "Do not scope a control to a guessed field list. Place a "
-        "blocking control after any downstream rewrites and set fields: 'all', or give the "
-        "node an explicit options.required_input_fields list naming every field its prompt "
-        "reads (the template sees exactly those fields) and then protect those exact fields. "
-        "Validate again."
-    ),
-    "output_not_post_dominated": (
-        "Wire the required control transform so it sits on every path that carries the "
-        "named node's output before any sink, then validate again. If a conforming "
-        "layout is not possible, say so; " + REQUIRED_CONTROL_MODE_FACT
-    ),
-    "output_error_route_not_post_dominated": (
-        "Set the named node's on_error to 'discard' — an on_error route is a separate "
-        "write path and no control can sit on it (on_error may only name a sink or "
-        "'discard'). Then validate again. If failed rows must be kept in a quarantine "
-        "sink, say so; " + REQUIRED_CONTROL_MODE_FACT
-    ),
-    "output_validation_failure_route_not_post_dominated": (
-        "Set the named source's on_validation_failure to 'discard'. The current graph "
-        "cannot interpose a required output control on a source validation-failure "
-        "route. Then validate again. If failed rows must be kept in a quarantine sink, "
-        "say so; " + REQUIRED_CONTROL_MODE_FACT
-    ),
-}
-
-
-def _field_set(fields: tuple[str, ...]) -> str:
-    """Render a coverage field set for an author-facing message."""
-    return f"[{', '.join(fields)}]" if fields else "none provable"
-
-
 def _control_coverage_finding(coverage: ControlCoverageFinding) -> PluginPolicyFinding:
-    """Name unrepairable alternate routes and their one authorable repair.
-
-    The bare "not covered" message told authors nothing about WHY an
-    otherwise-correct pipeline was rejected, and the on_error case is the one
-    that reads as a contradiction: the planner is taught to route failures to a
-    quarantine sink, then a required output control rejects the pipeline for
-    doing exactly that. The conflict is real and the rejection is correct — an
-    on_error edge writes rows to a sink without passing the control, so it is
-    an independent output path.
-
-    The repair to name is ``discard``. A transform's ``on_error`` may name a
-    sink, the literal ``discard`` or, on a branch, the ``coalesce`` or
-    ``row_union`` that closes it, where the row ends as with ``discard``
-    (rule 9 in ``core/dag/builder.py``). ``on_error`` is mandatory
-    (``transform_missing_on_error``) — so no control transform can sit on an
-    error branch. Do NOT offer interposing the control on the error branch: the
-    graph rejects that edge (``transform_on_error_unknown_sink`` at the composer
-    surface, ``No producer for connection`` when built), so a planner that
-    followed the advice would ping-pong between two rejections.
-
-    The source-side ``on_validation_failure`` route has the same topology
-    constraint: it may write directly to a sink, but the current graph cannot
-    interpose a control on that route. Preserving failed rows is a real need
-    with an operator-owned answer; the only authoring repair under REQUIRED is
-    ``discard``. Naming that escape hatch keeps the author from concluding the
-    requirement is a bug. See ``docs/reference/configuration.md`` — "Required
-    controls and error routing".
-    """
-    if coverage.reason == "output_error_route_not_post_dominated" and coverage.uncovered_stream is not None:
-        message = (
-            f"Node '{coverage.component_id}' routes its on_error rows to the "
-            f"'{coverage.uncovered_stream}' sink, which is an independent output path: those rows "
-            f"are written without passing the required '{coverage.capability.value}' "
-            f"{coverage.role.value} control, so this node is not covered. A transform's on_error "
-            "may only name a sink or 'discard', so no control can be interposed on an error "
-            "branch — set this node's on_error to 'discard'. That drops the failed row's content "
-            "(nothing reaches a sink to inspect later) while the audit trail still records its "
-            "terminal outcome and content hash. Failed rows cannot be kept in a quarantine sink "
-            f"while the '{coverage.capability.value}' control is required; {REQUIRED_CONTROL_MODE_FACT}"
+    """Use the same bounded adjacent-placement repair on every validation surface."""
+    repair = control_coverage_repair(coverage)
+    component_label = "Source" if coverage.component_type == "source" else "Node"
+    prefix = (
+        f"{component_label} {coverage.component_id!r} does not meet the required "
+        f"{coverage.capability.value} {coverage.role.value} placement."
+    )
+    if coverage.reason in (
+        "output_error_route_not_post_dominated",
+        "output_validation_failure_route_not_post_dominated",
+    ):
+        route_option = "on_error" if coverage.reason == "output_error_route_not_post_dominated" else "on_validation_failure"
+        route = repr(coverage.uncovered_stream) if coverage.uncovered_stream is not None else "its configured sink"
+        interposition = (
+            "no control can be interposed on an error branch; on_error may only name a sink or 'discard'"
+            if route_option == "on_error"
+            else "no transform control can be interposed on the source validation-failure branch"
         )
-    elif coverage.reason == "output_validation_failure_route_not_post_dominated" and coverage.uncovered_stream is not None:
         message = (
-            f"Source '{coverage.component_id}' routes rows that fail schema validation to the "
-            f"'{coverage.uncovered_stream}' sink through on_validation_failure. The current "
-            "graph cannot interpose a required output control on that independent write path, "
-            f"so the source is not covered by the required '{coverage.capability.value}' "
-            "output control. Set on_validation_failure to 'discard'. That drops the failed "
-            "row's content while the audit trail still records its terminal outcome and "
-            "content hash. Failed rows cannot be kept in a quarantine sink while this control "
-            f"is required; {REQUIRED_CONTROL_MODE_FACT}"
+            f"{prefix} The {route_option} route {route} is an independent output path and {interposition}. "
+            f"{repair} Discard keeps the audit outcome and content hash, not the failed row content; "
+            f"{REQUIRED_CONTROL_MODE_FACT}"
         )
-    elif coverage.reason == "input_fields_unprovable" and not coverage.open_way:
-        if coverage.scanned_fields:
-            message = (
-                f"Node '{coverage.component_id}' has a required '{coverage.capability.value}' "
-                f"{coverage.role.value} control upstream, but its own protected field set is not an explicit "
-                "declaration, so a control scoped to specific fields cannot be credited: protected fields "
-                f"{_field_set(coverage.protected_fields)}, control scans {_field_set(coverage.scanned_fields)}. "
-                "The prompt template sees exactly options.required_input_fields; with that list empty ([], the "
-                "whole row) or not declared, only fields: 'all' covers it."
-            )
-        else:
-            message = (
-                f"Node '{coverage.component_id}' has a required '{coverage.capability.value}' "
-                f"{coverage.role.value} control, but its protected field set is not an explicit declaration "
-                f"(known fields: {_field_set(coverage.protected_fields)}). The prompt template sees exactly "
-                "options.required_input_fields; with that list empty ([], the whole row) or not declared, "
-                "a control scoped to specific fields cannot cover it. Place a blocking control after any "
-                "downstream rewrites with fields: 'all', or declare required_input_fields as the fields the "
-                "prompt reads."
-            )
     else:
-        component_label = "Source" if coverage.component_type == "source" else "Node"
-        message = (
-            f"{component_label} '{coverage.component_id}' is not covered by the required "
-            f"'{coverage.capability.value}' {coverage.role.value} control."
-        )
-        if coverage.protected_fields and coverage.scanned_fields:
-            message += (
-                f" It reads row fields {_field_set(coverage.protected_fields)}, while the nearest "
-                f"upstream control scans {_field_set(coverage.scanned_fields)}."
-            )
-        elif coverage.role is ControlRole.OUTPUT and coverage.protected_fields:
-            plain = tuple(field for field in coverage.protected_fields if field not in coverage.copied_fields)
-            copies = coverage.copied_fields
-            plain_text = f" The control does not scan {_field_set(plain)}." if plain else ""
-            copy_text = f" Copies of a protected field count too; scan {_field_set(copies)} as well." if copies else ""
-            alternative = "" if plain else ", or write a changed value into a new field"
-            message += (
-                plain_text
-                + copy_text
-                + f" Use fields: 'all' there, or add the named fields if they still exist at the control{alternative}."
-            )
-    message += direct_queue_sources_text(coverage.direct_queue_sources)
-    # A way past the control is a matter of wiring, whatever the fields say.
-    suggestion = _CONTROL_COVERAGE_SUGGESTIONS["input_not_dominated" if coverage.open_way else coverage.reason]
-    if coverage.reason == "input_not_dominated" and coverage.protected_fields and coverage.scanned_fields:
-        # Both field sets are populated only when a control provably dominates
-        # the input (coverage.py decides that with the credit walk itself), so
-        # this rejection is a SCOPE mismatch on correct wiring. The keyed
-        # suggestion would send the author to interpose a control that is
-        # already interposed — a repair that re-emits the same topology and
-        # draws the same rejection.
-        suggestion = (
-            f"The control already covers every path into this node, so do not move it: it scans "
-            f"{_field_set(coverage.scanned_fields)} while the node reads row fields "
-            f"{_field_set(coverage.protected_fields)}. Extend the control's 'fields' to include every "
-            "field the node reads (or set it to 'all'), or change the node so it only reads fields the "
-            "control already scans. Then validate again. If neither is possible, say so; " + REQUIRED_CONTROL_MODE_FACT
-        )
+        message = repair if coverage.reason == "input_media_unsupported" else f"{prefix} {repair}"
+    suggestion = f"{repair} Then validate again. If that placement is not possible, say so; {REQUIRED_CONTROL_MODE_FACT}"
     return PluginPolicyFinding(
         stage="required_control_coverage",
         component_id=coverage.component_id,
@@ -688,7 +558,7 @@ def _lower_profiled_components(
                     message = (
                         f"Plugin '{plugin_id}' profile-bound options include operator-private option(s) "
                         "(provider/model/credential/pacing settings such as pool_size or "
-                        "max_capacity_retry_seconds). Remove them — the operator profile supplies these."
+                        "max_capacity_retry_seconds). Remove them."
                     )
             elif str(exc) == "unsafe_s3_object_key":
                 message = (
@@ -844,12 +714,28 @@ def validate_authored_composition_state(
     catalog: ProfileValidationCatalog,
 ) -> ProfileAwareValidationResult:
     """Validate authored state once through the principal's policy boundary."""
+    protection_entries = tuple(
+        ValidationEntry(
+            component=f"node:{finding.node_name}",
+            message=authored_protection_route_message(finding, snapshot),
+            severity="high",
+            error_code="content_protection_error_route_shares_output",
+        )
+        for finding in content_protection_shared_outputs(state, snapshot=snapshot, catalog=catalog)
+    )
     if snapshot.is_trained_operator:
+        validation = state.validate()
+        if protection_entries:
+            validation = replace(
+                validation,
+                is_valid=False,
+                errors=(*protection_entries, *validation.errors),
+            )
         return ProfileAwareValidationResult(
             authored_state=state,
             executable_state=state,
             policy_findings=(),
-            validation=state.validate(),
+            validation=validation,
         )
 
     policy = validate_plugin_policy(
@@ -866,13 +752,15 @@ def validate_authored_composition_state(
     if blocking_entries:
         summary = ValidationSummary(
             is_valid=False,
-            errors=blocking_entries,
+            errors=(*protection_entries, *blocking_entries),
             warnings=evidence_entries,
         )
     else:
         executable_summary = policy.executable_state.validate()
         summary = replace(
             executable_summary,
+            is_valid=not protection_entries and executable_summary.is_valid,
+            errors=(*protection_entries, *executable_summary.errors),
             warnings=(*evidence_entries, *executable_summary.warnings),
         )
 

@@ -38,7 +38,8 @@ GOOD = "Rate {{ row.text }}."
 
 REFUSED = {
     "over-the-byte-bound": (
-        "Rate {{ row.text }}. " + "x" * LIMIT,
+        # Keep prose within the import limit so the plugin checks template bytes.
+        "Rate {{ row.text }}. {#" + "x" * LIMIT + "#}",
         lambda text: (
             f"prompt_template is {len(text.encode())} bytes; the limit for one prompt template is {LIMIT} bytes. "
             "Shorten it, or move reference text into a file_inject step and read it from the row."
@@ -104,9 +105,13 @@ def _probe_warnings(state: CompositionState) -> list[tuple[str, str]]:
     return [(entry.component, entry.message) for entry in state.validate().warnings if "contract probe" in entry.message]
 
 
-@pytest.mark.parametrize("name", REFUSED)
+@pytest.mark.parametrize("name", [*REFUSED, "over-both-bounds"])
 def test_authoring_names_the_step_with_the_plugins_sentence(name: str) -> None:
-    text, sentence = REFUSED[name]
+    if name == "over-both-bounds":
+        text = "Rate {{ row.text }}. " + "x" * LIMIT
+        _, sentence = REFUSED["over-the-byte-bound"]
+    else:
+        text, sentence = REFUSED[name]
     state = _state(text)
 
     validation = state.validate()
@@ -129,6 +134,23 @@ def test_any_other_probe_failure_keeps_exactly_todays_warning() -> None:
         )
     ]
     assert not any(entry.component == "node:bravo" and entry.error_code == "plugin_options_invalid" for entry in state.validate().errors)
+
+
+@pytest.mark.asyncio
+async def test_too_much_prose_names_the_middle_step_before_import(tmp_path: Path) -> None:
+    app, sessions = _profile_app(tmp_path)
+    session = await sessions.create_session("alice", "Three steps", "local")
+    client = SyncASGITestClient(app)
+    url = f"/api/sessions/{session.id}/state/yaml"
+    text = "Rate {{ row.text }}. " + "x" * LIMIT
+    refused = client.post(url, json={"yaml": yaml.safe_dump(_pipeline(text), sort_keys=False)})
+    assert refused.status_code == 400
+    detail = refused.json()["detail"]
+    assert "Step bravo, prompt_template" in detail
+    assert "Shorten the inline prompt to at most 100 words and 1000 prose characters" in detail
+    assert await sessions.get_current_state(session.id) is None
+    retried = client.post(url, json={"yaml": yaml.safe_dump(_pipeline(GOOD), sort_keys=False)})
+    assert retried.status_code == 200, retried.text
 
 
 async def _imported_session(tmp_path: Path, bravo_prompt: str) -> tuple[Any, Any, Any]:

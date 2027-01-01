@@ -102,7 +102,9 @@ from elspeth.contracts.composer_audit import ComposerToolStatus, ToolArgumentErr
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.composer_messages import AssistantMessage, ComposerMessage, ToolCallRecord
 from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
+from elspeth.web.composer.call_arguments import CustodySafeArguments
 from elspeth.web.composer.provider_gateway import composer_loop_tool_definitions
+from elspeth.web.composer.schema_disclosure import SchemaDisclosureTracker
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.tools._common import normalize_tool_result_validation
 from elspeth.web.sessions.models import sessions_table
@@ -158,9 +160,8 @@ def test_server_rewrite_keeps_set_pipeline_wrapped_in_provider_transcript() -> N
         call_index=0,
         tool_name="set_pipeline",
         tool_call_id="call_pipeline",
-        arguments=semantic_arguments,
+        arguments=CustodySafeArguments.of_call("set_pipeline", semantic_arguments),
         dialect=ToolContractDialect.NONE,
-        semantic=True,
     )
     assert messages[0] is active.message and active.message.tool_calls
     encoded = active.message.tool_calls[0].arguments
@@ -779,3 +780,44 @@ async def test_arm_get_plugin_schema_success_marks_type_name_loaded(
         f"got {schemas_loaded!r}.  mark_plugin_schema_loaded must be called after a "
         "successful get_plugin_schema dispatch — inspect tool_batch.py (get_plugin_schema success branch)."
     )
+
+
+@pytest.mark.asyncio
+async def test_one_batch_marks_each_disclosed_plugin_schema_once(
+    fake_composer_service: ComposerServiceImpl,
+    result_session_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only a schema that the handler returned counts as loaded: no repeat from the cache, no refused call."""
+    marked: list[tuple[str | None, str, str]] = []
+    original = SchemaDisclosureTracker.mark_plugin_schema_loaded
+
+    def record(tracker: SchemaDisclosureTracker, session_id: str | None, plugin_type: str, plugin_name: str) -> None:
+        marked.append((session_id, plugin_type, plugin_name))
+        original(tracker, session_id, plugin_type, plugin_name)
+
+    monkeypatch.setattr(SchemaDisclosureTracker, "mark_plugin_schema_loaded", record)
+    batch: list[dict[str, str]] = [
+        {"plugin_type": "source", "name": "csv"},
+        {"name": "csv", "plugin_type": "source"},
+        {"plugin_type": "source", "name": ""},
+        {"name": "csv"},
+        {"plugin_type": "sink", "name": "csv"},
+    ]
+    calls = [
+        _FakeToolCall(id=f"call_{index}", function=_FakeFunction(name="get_plugin_schema", arguments=json.dumps(arguments)))
+        for index, arguments in enumerate(batch)
+    ]
+    first_response = _FakeLLMResponse(choices=[_FakeChoice(message=_FakeMessage(content=None, tool_calls=calls))])
+    llm = _FakeComposeLLM((first_response, _fake_llm_response(content="Done.")))
+
+    result = await fake_composer_service._run_one_turn_for_test(llm=llm, session_id=result_session_id)
+
+    assert [(invocation.status, invocation.cache_hit) for invocation in result.tool_invocations] == [
+        (ComposerToolStatus.SUCCESS, False),
+        (ComposerToolStatus.SUCCESS, True),
+        (ComposerToolStatus.FAILED, False),
+        (ComposerToolStatus.ARG_ERROR, False),
+        (ComposerToolStatus.SUCCESS, False),
+    ]
+    assert marked == [(result_session_id, "source", "csv"), (result_session_id, "sink", "csv")]

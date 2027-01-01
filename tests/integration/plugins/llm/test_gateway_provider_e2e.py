@@ -88,6 +88,7 @@ import uvicorn
 
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.scheduler import TokenWorkItem
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.mock_audit import mock_item_audit_authority
 
 # --- sys.path shim -----------------------------------------------------
@@ -152,6 +153,8 @@ class FakeAuditRecorder:
     def allocate_operation_call_index(self, operation_id: str, *, coordination_token: CoordinationToken) -> int:
         self._next_index += 1
         return self._next_index - 1
+
+    begin_call = begin_recording
 
     def record_call(self, **call: Any) -> SimpleNamespace:
         return self._record(call, parent_id=call["state_id"])

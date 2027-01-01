@@ -11,7 +11,7 @@ import pytest
 from elspeth.contracts import CallStatus, CallType, NodeType
 from elspeth.contracts.audit_export import AUDIT_EXPORT_SERIALIZATION_VERSION
 from elspeth.contracts.call_data import RawCallPayload
-from elspeth.contracts.enums import RunMode
+from elspeth.contracts.enums import CallEffect, RunMode
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.landscape.exporter import LandscapeExporter
 from elspeth.core.landscape.schema import call_verifications_table, runs_table
@@ -42,6 +42,7 @@ def verified_exporter():
             operations["source"].operation_id,
             CallType.HTTP,
             CallStatus.SUCCESS,
+            effect_class=CallEffect.READS,
             request_data=RawCallPayload({"url": "https://example.test"}),
             coordination_token=leader_coordination_token(factory, "source"),
         )
@@ -49,6 +50,7 @@ def verified_exporter():
             operations["verify"].operation_id,
             CallType.HTTP,
             CallStatus.SUCCESS,
+            effect_class=CallEffect.READS,
             request_data=RawCallPayload({"url": "https://example.test"}),
             source_call_id=source_call.call_id if is_match is not None else None,
             coordination_token=leader_coordination_token(factory, "verify"),
@@ -85,6 +87,11 @@ def test_export_contains_exact_verification_evidence(verified_exporter, export_f
         derivation_config=replace(exporter.derive_run_bundle("verify", sign=signed).config, export_format=export_format),
     )
     records = [json.loads(line) for chunk in bundle.chunk_bytes for line in chunk.splitlines()]
+    (run,) = (record for record in records if record["record_type"] == "run")
+    assert (run["run_mode"], run["replay_from_run_id"]) == ("verify", "source")
+    assert {record["call_id"]: record["source_call_id"] for record in records if record["record_type"] == "call"} == {
+        decision.current_call_id: decision.source_call_id for decision in decisions
+    }
     verdicts = [record for record in records if record["record_type"] == "call_verification"]
     if signed:
         for verdict in verdicts:

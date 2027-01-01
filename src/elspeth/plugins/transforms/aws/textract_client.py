@@ -25,6 +25,7 @@ from elspeth.contracts.audit import Call
 from elspeth.contracts.call_data import HTTPCallError, RawCallPayload
 from elspeth.contracts.call_mode import CallModeSession, ReplayCallEvidence
 from elspeth.contracts.coordination import WorkerMembershipToken
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, PluginRetryableError, TransformErrorReason
 from elspeth.contracts.events import ExternalCallCompleted
 from elspeth.contracts.freeze import deep_freeze, freeze_fields
@@ -50,6 +51,7 @@ from elspeth.plugins.transforms.aws.textract_result import (
 
 if TYPE_CHECKING:
     from elspeth.contracts.audit_protocols import CallRecorder
+    from elspeth.contracts.call_dispatch import PendingCall
     from elspeth.contracts.contexts import LimiterProtocol
 
 logger = structlog.get_logger(__name__)
@@ -459,8 +461,8 @@ def _bounded_string(value: object, *, maximum: int) -> str:
     return value
 
 
-def _parse_response_metadata(response: Mapping[str, Any]) -> tuple[bool, int]:
-    """Return ``(request_id_present, attempts)`` from the response's ``ResponseMetadata``.
+def _parse_response_metadata(response: Mapping[str, Any]) -> tuple[object, int]:
+    """Read the attempt count before validating the optional request ID.
 
     botocore attaches ``ResponseMetadata`` to every real response; a fake that
     omits it counts as one attempt with no request id. Its two optional members
@@ -468,15 +470,19 @@ def _parse_response_metadata(response: Mapping[str, Any]) -> tuple[bool, int]:
     than defaulting.
     """
     if "ResponseMetadata" not in response:
-        return False, 1
+        return None, 1
     metadata = _mapping(response["ResponseMetadata"])
     retry_attempts: object = metadata["RetryAttempts"] if "RetryAttempts" in metadata else 0
     if type(retry_attempts) is not int or not 0 <= retry_attempts <= 10:
         raise TextractResponseError
     request_id = metadata["RequestId"] if "RequestId" in metadata else None
+    return request_id, retry_attempts + 1
+
+
+def _request_id_present(request_id: object) -> bool:
     if request_id is not None and (type(request_id) is not str or not 1 <= len(request_id) <= 256):
         raise TextractResponseError
-    return request_id is not None, retry_attempts + 1
+    return request_id is not None
 
 
 def _fingerprint(value: str) -> str:
@@ -670,6 +676,10 @@ class _TextractAuditedClient(AuditedClientBase):
         )
         return evidence
 
+    @staticmethod
+    def _effect(request_payload: RawCallPayload) -> CallEffect:
+        return CallEffect.READS if request_payload.data["operation"] == "get_document_analysis" else CallEffect.PAID
+
     def _prepare_dispatch(
         self,
         *,
@@ -721,12 +731,15 @@ class _TextractAuditedClient(AuditedClientBase):
         timing: CallTiming,
         telemetry_request: RawCallPayload,
         telemetry_response: RawCallPayload,
+        pending: PendingCall | None = None,
         replay_evidence: ReplayCallEvidence | None = None,
         lookup_request: RawCallPayload | None = None,
         classifier_failure: Exception | None = None,
         poll_page: tuple[TextractPoll, ParsedAnalysisPage] | None = None,
     ) -> Call:
         call = self._record_call(
+            pending=pending,
+            effect_class=self._effect(request_payload),
             call_index=call_index,
             call_type=CallType.HTTP,
             status=status,
@@ -1047,11 +1060,17 @@ class TextractClient(_TextractAuditedClient):
         )
         terminal_error: Exception | None = None
         attempts = 1
+        pending = None
         try:
+            send = self._sdk_client.start_document_analysis
+            pending = self._begin_call(
+                call_index=call_index, call_type=CallType.HTTP, request_data=request_payload, effect_class=self._effect(request_payload)
+            )
             with timing.provider_call():
-                raw_response = self._sdk_client.start_document_analysis(**sdk_request)
+                raw_response = send(**sdk_request)
             response = _mapping(raw_response)
-            request_id_present, attempts = _parse_response_metadata(response)
+            request_id, attempts = _parse_response_metadata(response)
+            request_id_present = _request_id_present(request_id)
             if "JobId" not in response:
                 raise TextractResponseError
             job_id = _bounded_string(response["JobId"], maximum=_MAX_JOB_ID_LENGTH)
@@ -1098,6 +1117,7 @@ class TextractClient(_TextractAuditedClient):
             }
         )
         self._record_mode_outcome(
+            pending=pending,
             call_index=call_index,
             status=call_status,
             request_payload=request_payload,
@@ -1281,11 +1301,17 @@ class TextractClient(_TextractAuditedClient):
         attempts = 1
         classifier_failure: Exception | None = None
         error_payload: RawCallPayload | None
+        pending = None
         try:
+            send = self._sdk_client.get_document_analysis
+            pending = self._begin_call(
+                call_index=call_index, call_type=CallType.HTTP, request_data=request_payload, effect_class=self._effect(request_payload)
+            )
             with timing.provider_call():
-                raw_response = self._sdk_client.get_document_analysis(**sdk_request)
+                raw_response = send(**sdk_request)
             response = _mapping(raw_response)
-            request_id_present, attempts = _parse_response_metadata(response)
+            request_id, attempts = _parse_response_metadata(response)
+            request_id_present = _request_id_present(request_id)
             returned_next_token = (
                 _bounded_string(response["NextToken"], maximum=_MAX_NEXT_TOKEN_LENGTH) if "NextToken" in response else None
             )
@@ -1357,6 +1383,7 @@ class TextractClient(_TextractAuditedClient):
             }
         )
         call = self._record_mode_outcome(
+            pending=pending,
             call_index=call_index,
             status=call_status,
             request_payload=request_payload,
@@ -1517,11 +1544,17 @@ class TextractInlineClient(_TextractAuditedClient):
         attempts = 1
         classifier_failure: Exception | None = None
         error_payload: RawCallPayload | None
+        pending = None
         try:
+            send = self._sdk_client.analyze_document
+            pending = self._begin_call(
+                call_index=call_index, call_type=CallType.HTTP, request_data=request_payload, effect_class=self._effect(request_payload)
+            )
             with timing.provider_call():
-                raw_response = self._sdk_client.analyze_document(**sdk_request)
+                raw_response = send(**sdk_request)
             response = _mapping(raw_response)
-            request_id_present, attempts = _parse_response_metadata(response)
+            request_id, attempts = _parse_response_metadata(response)
+            request_id_present = _request_id_present(request_id)
             semantic_response, frozen_semantic = self._bounded_semantic_response(
                 response,
                 exclude=frozenset({"ResponseMetadata"}),
@@ -1578,6 +1611,7 @@ class TextractInlineClient(_TextractAuditedClient):
             }
         )
         self._record_mode_outcome(
+            pending=pending,
             call_index=call_index,
             status=call_status,
             request_payload=request_payload,

@@ -10,7 +10,8 @@ import {
 } from "react";
 import { Button, Icon, Input } from "@/components/ui";
 import { useSessionStore } from "@/stores/sessionStore";
-import { uploadRefusalMessage, useBlobStore } from "@/stores/blobStore";
+import { canRetryUpload, uploadRefusalMessage, useBlobStore } from "@/stores/blobStore";
+import { UPLOAD_READERS_NOTE } from "@/utils/bytes";
 import { useInterpretationEventsStore } from "@/stores/interpretationEventsStore";
 import { PREFILL_CHAT_INPUT_EVENT } from "@/components/catalog/PluginCard";
 import { MessageLengthNotice } from "@/components/chat/MessageLengthNotice";
@@ -203,7 +204,7 @@ export function ChatInput({
   const setText = isControlled
     ? (v: string) => controlledOnChange?.(v)
     : setInternalText;
-  const [uploadStatus, setUploadStatus] = useState<string | null>(null);
+  const [uploadStatus, setUploadStatus] = useState<React.ReactNode>(null);
   // The file being uploaded from this control, while the upload is in flight.
   const [uploadingName, setUploadingName] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -235,10 +236,11 @@ export function ChatInput({
   const setTextRef = useRef(setText);
   setTextRef.current = setText;
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
+  useEffect(() => setUploadStatus(null), [activeSessionId]);
   const composeTimeoutReady = useSessionStore((s) => s.compositionStateLoaded);
-  const earlierReleaseConversation = useSessionStore((s) => s.earlierReleaseConversation);
+  const inconsistentConversation = useSessionStore((s) => s.inconsistentConversation);
   const needsRecovery = useSessionStore((s) => s.unavailableCompositionHead !== null);
-  const blockedReason = earlierReleaseConversation ?? (needsRecovery ? COMPOSE_RECOVERY_REQUIRED : null);
+  const blockedReason = inconsistentConversation ?? (needsRecovery ? COMPOSE_RECOVERY_REQUIRED : null);
   const awaitingComposeTimeout = !composeTimeoutReady;
   const composeBlocked = awaitingComposeTimeout || blockedReason !== null;
   // Phase 5a Task 1 — empty-state placeholder primes the user to type data
@@ -339,8 +341,7 @@ export function ChatInput({
     }
   }
 
-  async function handleFileSelect(e: ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
+  async function handleFileSelect(e: ChangeEvent<HTMLInputElement>, file = e.target.files?.[0]) {
     if (!file || !activeSessionId) return;
 
     const uploadRequestId = crypto.randomUUID();
@@ -379,7 +380,8 @@ export function ChatInput({
       if (accepted) {
         // The reason is shown here: opening the file manager reloads the
         // list, which clears the store's copy of it.
-        setUploadStatus(uploadRefusalMessage(err));
+        setUploadStatus(<>{uploadRefusalMessage(err)}{canRetryUpload(err) &&
+          <Button onClick={() => void handleFileSelect(e, file)}>Retry {file.name}</Button>}</>);
       }
     } finally {
       setUploadingName(null);
@@ -403,7 +405,7 @@ export function ChatInput({
       )}
       {uploadingName !== null && (
         <div role="status" className="chat-input-upload-status">
-          Uploading {uploadingName}…
+          Uploading {uploadingName}… <span>{UPLOAD_READERS_NOTE}</span>
         </div>
       )}
       {blockedReason !== null ? (
@@ -422,7 +424,7 @@ export function ChatInput({
           placeholder={effectivePlaceholder}
           aria-label="Message input"
           aria-describedby={blockedReason !== null ? blockedReasonId : messageLengthCount(text) === null ? hintId : `${hintId} ${lengthId}`}
-          disabled={earlierReleaseConversation !== null}
+          disabled={inconsistentConversation !== null}
           rows={4}
           className="chat-input-textarea"
         />
@@ -441,7 +443,7 @@ export function ChatInput({
               onClick={() => fileInputRef.current?.click()}
               disabled={!activeSessionId || uploadingName !== null}
               className="chat-input-icon-btn chat-input-upload-btn"
-              title="Upload file"
+              title={`Upload file. ${UPLOAD_READERS_NOTE}`}
               aria-label="Upload file"
             >
               <Icon name="upload" className="chat-input-icon" />

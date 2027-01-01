@@ -17,7 +17,7 @@ import pytest
 import elspeth.plugins.infrastructure.clients as clients_pkg
 from elspeth.contracts import CallStatus
 from elspeth.contracts.call_mode import ReplayCallEvidence
-from elspeth.contracts.enums import RunMode
+from elspeth.contracts.enums import CallEffect, RunMode
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.security.web import SSRFSafeRequest
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
@@ -94,6 +94,7 @@ def _admission_outcome(method: str, **kwargs: Any) -> str:
     """Return 'refused: <msg>' when admission refuses, 'network' when it dispatches."""
     execution: Any = _ExecutionRepositoryFake()
     client = AuditedHTTPClient(
+        post_effect=CallEffect.CHANGES,
         **mock_audit_authority(),
         execution=execution,
         state_id="test-state-001",
@@ -161,6 +162,7 @@ def _replay_client(error_data: dict[str, Any]) -> tuple[AuditedHTTPClient, Any]:
     execution: Any = _ExecutionRepositoryFake()
     session: Any = _ErrorReplaySession(error_data)
     client = AuditedHTTPClient(
+        post_effect=CallEffect.CHANGES,
         **mock_audit_authority(),
         execution=execution,
         state_id="test-state-001",

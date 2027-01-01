@@ -8,7 +8,6 @@ Verifies that:
 """
 
 import base64
-import socket
 import time
 from collections.abc import Iterator, Sequence
 from contextlib import closing, contextmanager
@@ -26,7 +25,7 @@ from elspeth.contracts.audit import decode_call_error
 from elspeth.contracts.call_data import HTTPCallError, HTTPCallRequest, HTTPCallResponse, HTTPRedirectReplayHop
 from elspeth.contracts.call_mode import ReplayCallEvidence
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
-from elspeth.contracts.enums import RunMode
+from elspeth.contracts.enums import CallEffect, RunMode
 from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, LimiterWaitInterrupted
 from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
@@ -38,9 +37,11 @@ from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
 from elspeth.plugins.infrastructure.clients import http as http_client_module
 from elspeth.plugins.infrastructure.clients.base import CallTiming
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient, HTTPResponseBodyRefused
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.factories import accept_http_response
 from tests.fixtures.landscape import leader_coordination_token, make_recorder_with_run, register_test_node
 from tests.fixtures.mock_audit import mock_audit_authority
+from tests.helpers.deadline_waits import blocked_dns
 from tests.unit.plugins.transforms import test_web_scrape_pagination as web
 
 
@@ -134,6 +135,8 @@ class FakeCallRecorder:
     def allocate_operation_call_index(self, operation_id: str, *, coordination_token: CoordinationToken) -> int:
         raise AssertionError(f"Unexpected operation call index allocation for {operation_id}")
 
+    begin_call = begin_recording
+
     def record_call(self, **kwargs: Any) -> SimpleNamespace:
         self.calls.append(kwargs)
         return SimpleNamespace(**kwargs)
@@ -159,6 +162,7 @@ def http_client(monkeypatch):
     monkeypatch.setattr("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", client_factory)
 
     client = AuditedHTTPClient(
+        post_effect=CallEffect.CHANGES,
         **mock_audit_authority(),
         execution=FakeCallRecorder(),
         state_id="test-state-001",
@@ -318,6 +322,7 @@ def test_successful_redirect_archives_complete_hop_for_replay(ssrf_validator, ht
 
 def test_redirect_limiter_wait_uses_service_cap_and_records_refusal(ssrf_validator, http_client, monkeypatch):
     http_client._timeout = 0.2
+    monkeypatch.setattr(time, "monotonic", lambda: 10.0)
     ssrf_validator.queue(_make_ssrf_request("https://example.com/end"))
     http_client._test_ephemeral_client.queue_get(_make_final_response())
     waits = 0
@@ -796,6 +801,7 @@ def test_chain_replays_archived_waits_and_verifies_fresh_calls(ssrf_validator, m
                     transport.queue_get(httpx.Response(terminal, content=b"terminal", request=httpx.Request("GET", end.connection_url)))
             with closing(
                 AuditedHTTPClient(
+                    post_effect=CallEffect.CHANGES,
                     execution=execution,
                     state_id=None,
                     operation_id=operation.operation_id,
@@ -918,21 +924,18 @@ def test_terminal_redirect_agrees_with_parent_before_replay_writes(http_client, 
 
 @pytest.mark.timing_sensitive
 def test_redirect_dns_uses_remaining_request_budget_and_records_one_refusal(http_client, monkeypatch):
-    http_client._timeout = 0.05
+    # The first answer and its record use the same budget; the lookup must still be reached.
+    http_client._timeout = 1.0
     http_client._test_ephemeral_client.queue_get(_make_redirect_response("/end"), _make_final_response())
     monkeypatch.setattr(http_client_module, "validate_url_for_ssrf", web_security.validate_url_for_ssrf)
 
-    def slow_resolver(*_args: Any, **_kwargs: Any) -> list[tuple[int, int, int, str, tuple[str, int]]]:
-        time.sleep(0.3)
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
-
-    monkeypatch.setattr(socket, "getaddrinfo", slow_resolver)
-    started = time.monotonic()
-    with pytest.raises(httpx.ConnectTimeout):
-        http_client.request_ssrf_safe(
-            "GET", _make_ssrf_request("https://example.com/start"), response_classifier=accept_http_response, follow_redirects=True
-        )
-    assert time.monotonic() - started < 0.2
+    with blocked_dns():
+        started = time.monotonic()
+        with pytest.raises(httpx.ConnectTimeout):
+            http_client.request_ssrf_safe(
+                "GET", _make_ssrf_request("https://example.com/start"), response_classifier=accept_http_response, follow_redirects=True
+            )
+        assert time.monotonic() - started < 5
     redirects = [call for call in http_client._execution.calls if call["call_type"] is CallType.HTTP_REDIRECT]
     assert len(redirects) == 1
     assert redirects[0]["status"] is CallStatus.ERROR

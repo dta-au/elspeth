@@ -258,6 +258,7 @@ _CALLABLE_IMPORTS = {
     "Query": "fastapi",
     "Response": "fastapi.responses",
     "BlobMetadataResponse": "elspeth.web.blobs.schemas",
+    "session_storage_quota_detail": "elspeth.web.blobs.schemas",
     "sanitize_filename": "elspeth.web.blobs.service",
     "detect_mime_type": "elspeth.web.blobs.sniff",
     "require_no_credential_material": "elspeth.web.credential_guard",
@@ -322,7 +323,7 @@ _PRODUCTION_ENDPOINT_PREAMBLE_AST_SHA256 = {
     # delete_blob: the docstring names the idempotent, cleanup-capable contract.
     "delete_blob": "24bded45619a8b1ff30e436119136e59b1a8e8427fd205cac69cd09d3a96a04e",
 }
-_PRODUCTION_IMPORTS_AST_SHA256 = "b454c1da1ae23b518a1f5000c8f01e07c8a341b274a86347741cb594bd93938b"
+_PRODUCTION_IMPORTS_AST_SHA256 = "def1ea159c21295edc0500408c55adf01212ca3de9081b04fb16755f24d82c77"
 _DOWNLOAD_REGISTRATION = '@router.get("/{blob_id}/content", response_class=Response, responses={200: BLOB_DOWNLOAD_RESPONSE})'
 _SYNTHETIC_IMPORTS_AST_SHA256 = "bf22ef9fa736a3b377459ffb25425e51850ed2d339a2c51f72351e5375010eff"
 _SYNTHETIC_WRITE_IMPORTS_AST_SHA256 = "0431decf9ad787dbcdc2524b11016fcf8d7ff4777c6ed4881ee1c8a977c4bdb5"
@@ -334,9 +335,10 @@ _PRODUCTION_TOP_LEVEL_DEFINITIONS = (
     (ast.FunctionDef, "create_blobs_router"),
 )
 _PRODUCTION_ENDPOINT_POST_ACQUIRE_AST_SHA256 = {
-    # Both creates and the delete bind the user origin inside the lease.
-    "create_blob_upload": "7cbfcac7c1d5e25caa69dcca81909172cfe0c0339fc515e73696d6622e3afb32",
-    "create_blob_inline": "29d49a010ef1ad74e5305eecc44cd3fae117aca12026a4526195b525ae7e5374",
+    # Both creates and the delete bind the user origin inside the lease. A full
+    # storage answers both creates with limit, usage and bytes needed from one formatter.
+    "create_blob_upload": "157029a0355ff7a85d5ac6271a3661bc504a96bfc7e661980764f2554e953d11",
+    "create_blob_inline": "be87ab51b339ddf481ceae1c64a62b03aa3720fffab5dc2efccb299c3aa427e3",
     "get_blob_metadata": "adb9f4e1d2d73c3acf7783031fcc1b70ba31776e277458cd0d51f753284356aa",
     # The download response exposes a digest of the same fenced bytes the editor shows.
     "download_blob_content": "bae2531d9f7a98b3df3008d6cfe4efba236a83a29cc3615b1cc947db799505bc",
@@ -368,6 +370,7 @@ _ALLOWED_ROUTE_CALLABLES = {
             "blob_service.create_blob",
             "UserRequest",
             "_blob_response",
+            "session_storage_quota_detail",
             "lease.close",
         }
     ),
@@ -384,6 +387,7 @@ _ALLOWED_ROUTE_CALLABLES = {
             "UserRequest",
             "str",
             "_blob_response",
+            "session_storage_quota_detail",
             "lease.close",
         }
     ),
@@ -3454,7 +3458,7 @@ def test_blob_read_vocabulary_is_present_in_epoch_51_without_protocol_bump() -> 
     # Epoch 76 requires effective graph-review facts from committed terminal cohorts.
     # Epoch 78 binds quota custody and output storage reservations, retaining blob_read.
     # Epoch 79 stores prompt file approval evidence and retains blob_read.
-    assert SESSION_SCHEMA_EPOCH == 85
+    assert SESSION_SCHEMA_EPOCH == 89
     assert WEB_COORDINATION_PROTOCOL_VERSION == 1
     kind_check = next(
         constraint for constraint in session_operation_fences_table.constraints if constraint.name == "ck_session_operation_fences_kind"

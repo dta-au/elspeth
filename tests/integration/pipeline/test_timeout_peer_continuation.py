@@ -28,6 +28,7 @@ from elspeth.engine.coalesce_executor import CoalesceExecutor, CoalesceOutcome
 from elspeth.engine.orchestrator import Orchestrator
 from elspeth.engine.orchestrator.follower import build_follower_processor
 from elspeth.engine.processor import RowProcessor
+from tests.helpers.count_group_followers import exercise_restricted_follower
 from tests.integration.pipeline import test_nearest_bound_continuation as nested
 
 
@@ -69,7 +70,8 @@ def test_timeout_merge_published_once_before_collector_intake(tmp_path: Path, mo
 
     def join(run_id: str) -> tuple[WorkerMembershipToken, RunPayloadStore]:
         binding = require_ready_payload_root(db, env["payload_store"].base_path)
-        member = orchestrator.join_run(run_id, settings, config=env["config"], graph=graph, payload_binding=binding)
+        with exercise_restricted_follower():
+            member = orchestrator.join_run(run_id, settings, config=env["config"], graph=graph, payload_binding=binding)
         return member, member_payload_store(db, binding=binding, member_token=member, dependencies=dependencies)
 
     def drain(member: WorkerMembershipToken, store: RunPayloadStore) -> None:
@@ -97,7 +99,7 @@ def test_timeout_merge_published_once_before_collector_intake(tmp_path: Path, mo
                 first = conn.execute(
                     select(work.run_id, work.node_id)
                     .where(work.status == "ready")
-                    .order_by(work.ingest_sequence, work.step_index, work.created_at, work.work_item_id)
+                    .order_by(work.ingest_sequence, work.step_index, work.creation_seq)
                     .limit(1)
                 ).first()
             if first and first.node_id == right_node:

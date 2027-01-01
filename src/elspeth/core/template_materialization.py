@@ -10,6 +10,7 @@ from typing import Any, Literal
 import yaml
 
 from elspeth.contracts.enums import RunMode
+from elspeth.core.pipeline_yaml import pipeline_loader
 
 PluginCollectionName = Literal["transforms", "aggregations"]
 ContentKind = Literal["text", "yaml"]
@@ -392,7 +393,8 @@ class TemplateOptionMaterializer:
         if rule.content_kind == "text":
             return file_path.read_text(encoding="utf-8")
         try:
-            loaded = yaml.safe_load(file_path.read_text(encoding="utf-8"))
+            with file_path.open(encoding="utf-8") as stream:
+                loaded = yaml.load(stream, Loader=pipeline_loader(yaml.SafeLoader))
             return loaded if loaded is not None else {}
         except yaml.YAMLError as e:
             raise TemplateFileError(f"Invalid YAML in lookup file: {e}") from e

@@ -6,26 +6,34 @@ import pytest
 from jsonschema import Draft202012Validator
 
 from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
-from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.web.composer.planner_authoring_aids import PlannerPluginContract
 from elspeth.web.composer.protocol import ToolArgumentError
-from elspeth.web.composer.provider_discovery_response import (
-    argument_error_response,
-    projected_plugin_contract_response,
-)
+from elspeth.web.composer.provider_discovery_response import argument_error_response
+from elspeth.web.composer.response_contracts import AdmittedResponse
 
 
-def test_projected_plugin_contract_preserves_owned_encoding_bytes():
+def test_planner_plugin_contract_preserves_owned_encoding_bytes() -> None:
     contract = PlannerPluginContract(
         "transform/example", "known-hash", {"type": "object", "properties": {}}, {"fields": []}, (ComposerHint("hint é"),)
     )
-    response = projected_plugin_contract_response(contract)
-    assert json.dumps(response.to_wire()) == json.dumps(contract.to_dict())
-    response.to_wire()["json_schema"]["properties"]["extra"] = {"type": "string"}
-    assert json.dumps(response.to_wire()) == json.dumps(contract.to_dict())
-    with pytest.raises(FrameworkBugError, match="cannot be cached"):
-        response.readmit(None)
+    expected = {
+        "plugin_id": "transform/example",
+        "schema_hash": "known-hash",
+        "json_schema": {"type": "object", "properties": {}},
+        "knob_schema": {"fields": []},
+        "composer_hints": [{"text": "hint é", "requires_tools": []}],
+        "aggregation_output_modes": [],
+        "usage_when_not_to_use": None,
+        "web_config_authority": "user_configurable",
+        "secret_requirements": [],
+    }
+    payload = contract.to_dict()
+    assert json.dumps(payload) == json.dumps(expected)
+    schema = payload["json_schema"]
+    assert isinstance(schema, dict)
+    schema["properties"]["extra"] = {"type": "string"}
+    assert json.dumps(contract.to_dict()) == json.dumps(expected)
 
 
 def test_planner_plugin_contract_rejects_string_hints_at_construction() -> None:
@@ -50,9 +58,12 @@ def test_argument_error_projection_preserves_exact_bytes(code, category):
             else f"Tool 'get_plugin_schema' failed: {error.safe_message}"
         ),
     }
-    assert json.dumps(response.to_wire()) == json.dumps(expected)
-    with pytest.raises(FrameworkBugError, match="cannot be cached"):
-        response.readmit(None)
+    assert not isinstance(response, AdmittedResponse)
+    first = response.to_wire()
+    second = response.to_wire()
+    assert type(first) is type(second) is dict
+    assert first == second and first is not second
+    assert json.dumps(first) == json.dumps(expected)
 
 
 @pytest.mark.parametrize(

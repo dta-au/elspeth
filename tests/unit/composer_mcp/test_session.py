@@ -184,8 +184,9 @@ class TestSessionManager:
         newer = original.with_metadata({"name": "newer"})
         saved = manager.save_if_current(sid, newer, expected_token=checkout.token)
 
-        with pytest.raises(ValueError, match="stale"):
+        with pytest.raises(StaleSessionVersionError, match="stale") as refusal:
             manager.save_if_current(sid, original, expected_token=saved.token)
+        assert f"incoming version {original.version}, on-disk version {newer.version}" in str(refusal.value)
 
         loaded = manager.load(sid)
         assert loaded.metadata.name == "newer"
@@ -243,8 +244,10 @@ class TestSessionManager:
         stale_branch = checkout.state.with_metadata({"name": "stale-branch"})
 
         manager.save_if_current(sid, winner, expected_token=checkout.token)
-        with pytest.raises(StaleSessionVersionError):
+        with pytest.raises(StaleSessionVersionError) as refusal:
             manager.save_if_current(sid, stale_branch, expected_token=checkout.token)
+        assert stale_branch.version == winner.version
+        assert f"both copies are version {winner.version} but their contents differ" in str(refusal.value)
 
         assert SessionManager(scratch_dir).load(sid) == winner
 
@@ -453,8 +456,10 @@ class TestSessionManager:
         checkout = manager.checkout(sid)
 
         manager.delete(sid)
-        with pytest.raises(StaleSessionVersionError):
+        with pytest.raises(StaleSessionVersionError) as refusal:
             manager.save_if_current(sid, state, expected_token=checkout.token)
+        assert f"incoming version {state.version}, no saved session (on-disk version 0)" in str(refusal.value)
+        assert "Reload" not in str(refusal.value)
         manager.save(sid, state)
 
         assert SessionManager(scratch_dir).load(sid) == state

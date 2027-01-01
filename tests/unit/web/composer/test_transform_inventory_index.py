@@ -25,6 +25,7 @@ from elspeth.web.catalog.schemas import ConfigFieldSummary, PluginSecretRequirem
 from elspeth.web.catalog.service import CatalogServiceImpl
 from elspeth.web.composer.pipeline_planner import _planner_information_classes, _tool_information_keys
 from elspeth.web.composer.planner_authoring_aids import discovery_digest
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.tools import generation, transforms
 from elspeth.web.composer.tools._common import ToolContext
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
@@ -169,14 +170,14 @@ def test_listing_description_names_the_details_tool_not_configuration_metadata()
 
 
 def test_transform_index_does_not_claim_complete_configuration_discovery() -> None:
-    keys = _tool_information_keys("list_transforms", {})
+    keys = _tool_information_keys("list_transforms", ReceivedToolArguments({}))
     assert keys == ("catalog.selection", "catalog.inventory.transform")
     classes = _planner_information_classes(keys)
     assert classes == (ComposerPlannerInformationClass.CATALOG_SELECTION, ComposerPlannerInformationClass.CATALOG_SELECTION)
     assert ComposerPlannerInformationClass.CATALOG_DETAILS_TRANSFORM not in classes
     # Sources and sinks still return their full summaries and keep their detail keys.
-    assert _tool_information_keys("list_sources", {}) == ("catalog.selection", "catalog.details.source")
-    assert _tool_information_keys("list_sinks", {}) == ("catalog.selection", "catalog.details.sink")
+    assert _tool_information_keys("list_sources", ReceivedToolArguments({})) == ("catalog.selection", "catalog.details.source")
+    assert _tool_information_keys("list_sinks", ReceivedToolArguments({})) == ("catalog.selection", "catalog.details.sink")
 
 
 def test_an_omitted_transform_prohibition_is_returned_whole_by_that_plugins_schema(monkeypatch: pytest.MonkeyPatch) -> None:

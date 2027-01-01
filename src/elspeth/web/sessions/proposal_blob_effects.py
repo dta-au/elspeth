@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Any, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from elspeth.contracts.blobs import BlobRecord
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import stable_hash
 from elspeth.web.sessions.proposal_blob_refs import proposal_blob_reference_ids
+
+if TYPE_CHECKING:
+    from sqlalchemy import Connection
 
 APPLIED_BLOB_PROPOSAL_TOOLS = frozenset({"update_blob", "delete_blob"})
 
@@ -119,7 +122,7 @@ def blob_row_snapshot_payload(row: Any) -> BlobSnapshotPayload:
 
 
 def record_applied_blob_proposal_effect(
-    conn: Any,
+    conn: Connection,
     *,
     session_id: str,
     accepting_proposal_id: str,

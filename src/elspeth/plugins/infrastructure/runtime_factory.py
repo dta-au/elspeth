@@ -27,6 +27,7 @@ from elspeth.engine.orchestrator.preflight import (
     validate_audit_export_sink_type_capability,
     validate_sink_effect_type_capability,
 )
+from elspeth.plugins.infrastructure.config_base import PluginConfigError
 
 if TYPE_CHECKING:
     from elspeth.core.config import (
@@ -39,6 +40,21 @@ if TYPE_CHECKING:
     )
     from elspeth.core.dag.wiring import WiredTransform
     from elspeth.plugins.infrastructure.power_automate_nonlive import PowerAutomateNonliveConstruction
+
+
+class OutputConfigError(PluginConfigError):
+    """A plugin settings error attributed to the output that supplied the options."""
+
+    def __init__(self, output_name: str, error: PluginConfigError) -> None:
+        super().__init__(
+            f"Output {output_name!r}: {error}",
+            cause=error.cause,
+            plugin_class=error.plugin_class,
+            plugin_name=error.plugin_name,
+            component_type=error.component_type,
+            field=error.field,
+        )
+        self.output_name = output_name
 
 
 class PluginPlacementError(ValueError):
@@ -205,6 +221,14 @@ def instantiate_plugins_from_config(
                     component_type="transform",
                 )
             transform = transform_cls(dict(plugin_config.options))
+            if plugin_config.plugin == "llm":
+                from elspeth.plugins.transforms.llm.transform import LLMTransform
+
+                candidate: TransformProtocol | LLMTransform = transform
+                if isinstance(candidate, LLMTransform):
+                    candidate.step_name = plugin_config.name
+                    if candidate.profile_alias is not None:
+                        candidate.key_entry = config.llm_profiles[candidate.profile_alias].credential_ref
             transform.on_success = plugin_config.on_success
             transform.on_error = plugin_config.on_error
             transforms.append(WiredTransform(plugin=transform, settings=plugin_config))
@@ -329,7 +353,12 @@ def instantiate_plugins_from_config(
                     http_post_factory = power_automate_sink.make_http_post_factory()
                     sink = power_automate_sink
             else:
-                sink = sink_cls(dict(sink_config.options))
+                try:
+                    sink = sink_cls(dict(sink_config.options))
+                except PluginConfigError as exc:
+                    if sink_config.plugin != "csv":
+                        raise
+                    raise OutputConfigError(sink_name, exc) from exc
             sinks[sink_name] = sink
             sinks[sink_name]._on_write_failure = sink_config.on_write_failure
             resolved_mode = (
@@ -584,7 +613,12 @@ def validate_sink_effect_eligibility_from_raw_config(
         sink_type = manager.get_sink_by_name(plugin_name)
         mode: ResolvedSinkEffectMode | None = None
         if issubclass(sink_type, BaseSink):
-            mode = sink_type._resolve_sink_effect_mode(options, purpose=purpose)
+            try:
+                mode = sink_type._resolve_sink_effect_mode(options, purpose=purpose)
+            except PluginConfigError as exc:
+                if plugin_name != "csv":
+                    raise
+                raise OutputConfigError(sink_name, exc) from exc
             if mode is not None and type(mode) is not ResolvedSinkEffectMode:
                 raise TypeError("Sink _resolve_sink_effect_mode must return ResolvedSinkEffectMode or None")
         validate_sink_effect_type_capability(

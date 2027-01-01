@@ -7,7 +7,7 @@ description: "Use when reconciling append-only storage with retention obligation
 
 ## Overview
 
-These are design options. ELSPETH 0.8.21 removes no stored payload files.
+These are design options. ELSPETH 0.8.22 removes no stored payload files.
 `elspeth purge` and `elspeth reconcile-payloads` both refuse with exit code 2.
 
 **Append-only storage and right-to-be-forgotten look like a contradiction — and they are, if you treat them as such. The reconciliation is not "exception handling"; it is a primary design property of the trail, made explicit in the schema and the threat model.**

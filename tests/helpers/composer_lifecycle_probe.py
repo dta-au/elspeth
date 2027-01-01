@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import os
 import sys
@@ -243,7 +244,12 @@ def child(directory: Path, mode: str) -> None:
 
 
 if __name__ == "__main__":
-    if sys.argv[2] == "embedded-unowned":
-        embedded_without_owner(Path(sys.argv[1]))
-    else:
-        child(Path(sys.argv[1]), sys.argv[2])
+    try:
+        if sys.argv[2] == "embedded-unowned":
+            embedded_without_owner(Path(sys.argv[1]))
+        else:
+            child(Path(sys.argv[1]), sys.argv[2])
+    finally:
+        # As the shipped runner does: without it, collecting the loaded application
+        # uses up about half of the two seconds the supervisor allows for the exit.
+        gc.freeze()

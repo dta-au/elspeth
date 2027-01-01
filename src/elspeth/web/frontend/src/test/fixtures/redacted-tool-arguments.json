@@ -193,7 +193,7 @@
         "source_name": "source",
         "patch": "{\"_option_shape\":\"mapping\",\"entry_count\":2,\"value_shape_counts\":{\"mapping\":0,\"scalar\":2,\"sequence\":0,\"set\":0}}"
       },
-      "proposal_summary": "Update source options."
+      "proposal_summary": "Update options for source \"source\"."
     },
     "patch_node_options_one_mapping": {
       "tool": "patch_node_options",

@@ -19,10 +19,11 @@ import pytest
 from pydantic import ValidationError
 
 from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools._common import ToolContext
 from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
-from elspeth.web.composer.tools.binding import BoundToolCall, ReceivedToolArguments, ToolArgumentBinding
+from elspeth.web.composer.tools.binding import BoundToolCall, ToolArgumentBinding
 from elspeth.web.composer.tools.blobs import admit_blob_mutation
 from elspeth.web.composer.tools.sessions import SetPipelineCandidate, build_set_pipeline_candidate
 from tests.unit.web.composer.tool_parity import ArgumentErrorFields, ParitySurface, ToolParityFixture, blobs, sessions

@@ -137,6 +137,26 @@ def test_base_uses_named_volumes_for_writable_cli_paths() -> None:
     assert not any(volume.startswith("./output:") or volume.startswith("./state:") for volume in service["volumes"])
 
 
+@pytest.mark.parametrize("rendered", [False, True])
+def test_cli_default_audit_directory_has_its_own_writable_volume(rendered: bool) -> None:
+    from sqlalchemy.engine import make_url
+
+    from elspeth.core.config import LandscapeSettings
+
+    document = _rendered_bundle() if rendered else _load(BASE_COMPOSE)
+    service = _service(document, "elspeth")
+    database = make_url(LandscapeSettings().url).database
+    assert database
+    directory = str((Path(service["working_dir"]) / database).parent)
+    assert "elspeth_cli_data" in document["volumes"]
+    if rendered:
+        (mount,) = (v for v in service["volumes"] if v["target"] == directory)
+        assert mount["type"] == "volume" and mount["source"] == "elspeth_cli_data"
+        assert not mount.get("read_only", False)
+    else:
+        assert f"elspeth_cli_data:{directory}" in service["volumes"]
+
+
 def test_no_compose_artifact_defaults_to_latest() -> None:
     for path in (BASE_COMPOSE, POSTGRES_COMPOSE, WEB_COMPOSE):
         text = path.read_text(encoding="utf-8")

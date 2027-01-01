@@ -17,7 +17,7 @@ boundary instead of being silently reinterpreted by the route layer.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Final, Literal
+from typing import Final, Literal, NotRequired, TypedDict
 from uuid import UUID
 
 import pydantic
@@ -29,6 +29,8 @@ from elspeth.contracts.composer_interpretation import (
     InterpretationSource,
     InterpretationSurfaceOrigin,
 )
+from elspeth.contracts.composer_llm_audit import LLMCallAuditEnvelope
+from elspeth.contracts.composer_planner_audit import PlannerAttemptAuditEnvelope
 from elspeth.contracts.composer_progress import ComposerProgressPhase, ComposerProgressReason
 from elspeth.contracts.tool_calls import PROVIDER_TOOL_CALL_ID_MAX_LENGTH
 from elspeth.web.composer.advisor_checkpoint_telemetry import (
@@ -37,6 +39,10 @@ from elspeth.web.composer.advisor_checkpoint_telemetry import (
     AdvisorCheckpointVerdictSource,
     AdvisorPublicationVerdict,
 )
+from elspeth.web.composer.authority_hashing import ORDERED_BRANCH_NODE_TYPES
+from elspeth.web.composer.stored_tool_invocation import ListedToolInvocationEnvelope, StoredToolInvocationEnvelope
+from elspeth.web.composer.visible_tool_event import ListedVisibleToolEvent, VisibleResponseGapEnvelope, VisibleToolEventEnvelope
+from elspeth.web.composer_metadata import ComposerMetadata
 from elspeth.web.execution.schemas import (
     DiscardSummary,
     RunAccounting,
@@ -53,6 +59,7 @@ from elspeth.web.sessions.composer_operations import (
     ComposerOperationStatus,
     require_canonical_operation_id,
 )
+from elspeth.web.sessions.proposal_payloads import ProposalDisplay, PublicProposalEvent
 from elspeth.web.sessions.protocol import (
     ComposerDensityDefault,
     ComposerTrustMode,
@@ -203,8 +210,26 @@ class RecomposeRequest(_SessionOperationRequest):
         return _canonical_request_uuid(value)
 
 
-type ToolCallObject = dict[str, JsonValue]
-type ToolCallList = list[ToolCallObject]
+class _ListedFunction(TypedDict):
+    name: str
+    arguments: str
+
+
+class _ListedRejection(TypedDict):
+    error_code: str
+    guidance: list[str]
+
+
+class ListedAssistantCall(TypedDict):
+    id: str
+    type: Literal["function"]
+    function: _ListedFunction
+    strict_sent: bool | None
+    wire_conformant: bool | None
+    result_unavailable: NotRequired[Literal[True]]
+    outcome: NotRequired[str]
+    applied_state_version: NotRequired[int | None]
+    rejection: NotRequired[_ListedRejection]
 
 
 class ChatMessageSegmentResponse(_StrictResponse):
@@ -257,6 +282,27 @@ class AdvisorEndReviewPassResponse(_StrictResponse):
     publication_verdict: AdvisorPublicationVerdict | None
 
 
+class _ListedPublicCall(LLMCallAuditEnvelope):
+    """Run diagnostics attach the run to the same public call record."""
+
+    run_id: NotRequired[str]
+
+
+_EndReviewEnvelope = TypedDict(
+    "_EndReviewEnvelope", {"_kind": Literal["advisor_checkpoint_pass_audit"], "pass": AdvisorEndReviewPassResponse}
+)
+type _ListedSidecar = (
+    ListedToolInvocationEnvelope
+    | ListedVisibleToolEvent
+    | StoredToolInvocationEnvelope
+    | VisibleToolEventEnvelope
+    | _ListedPublicCall
+    | VisibleResponseGapEnvelope
+    | PlannerAttemptAuditEnvelope
+    | _EndReviewEnvelope
+)
+
+
 class ChatMessageResponse(_StrictResponse):
     """Response for a single chat message.
 
@@ -281,7 +327,7 @@ class ChatMessageResponse(_StrictResponse):
     content: str
     raw_content: str | None = None
     segments: list[ChatMessageSegmentResponse]
-    tool_calls: ToolCallList | None = None
+    tool_calls: list[ListedAssistantCall] | list[_ListedSidecar] | None = None
     created_at: datetime
     composition_state_id: str | None = None
     tool_call_id: str | None = None
@@ -356,6 +402,34 @@ class PipelineProposalMetadataResponse(_StrictResponse):
     custody_result: Literal["not_required", "ready"]
 
 
+class DeclaredOrder(_StrictResponse):
+    """Names in declaration order, captured before canonical JSON sorts maps."""
+
+    sources: list[str]
+    branches: dict[str, list[str]]
+
+    @classmethod
+    def from_graph(cls, sources: object, nodes: object) -> DeclaredOrder:
+        """Read thawed JSON. A malformed container must never imply an empty order."""
+        if sources is not None and type(sources) is not dict:
+            raise TypeError("Expected a named source map")
+        if nodes is not None and type(nodes) is not list:
+            raise TypeError("Expected a list of nodes")
+        branches: dict[str, list[str]] = {}
+        if nodes is not None:
+            for node in nodes:
+                if type(node) is not dict:
+                    raise TypeError("Expected a node object")
+                if "branches" not in node or node["node_type"] not in ORDERED_BRANCH_NODE_TYPES:
+                    continue
+                names = node["branches"]
+                if type(names) is list or type(names) is dict:
+                    branches[node["id"]] = list(names)
+                elif names is not None:
+                    raise TypeError("Expected named branches")
+        return cls(sources=list(sources) if sources is not None else [], branches=branches)
+
+
 class CompositionProposalResponse(_StrictResponse):
     id: str
     session_id: str
@@ -365,7 +439,8 @@ class CompositionProposalResponse(_StrictResponse):
     summary: str
     rationale: str
     affects: list[str]
-    arguments_redacted_json: CompositionObject
+    arguments_redacted_json: ProposalDisplay
+    declared_order: DeclaredOrder
     base_state_id: str | None = None
     committed_state_id: str | None = None
     audit_event_id: str | None = None
@@ -388,7 +463,7 @@ class ProposalEventResponse(_StrictResponse):
     proposal_id: str | None = None
     event_type: ProposalEventType
     actor: str
-    payload: CompositionObject
+    payload: PublicProposalEvent
     created_at: datetime
 
 
@@ -416,6 +491,7 @@ class CompositionStateResponse(_StrictResponse):
     session_id: str
     version: int
     sources: dict[str, CompositionObject] | None = None
+    declared_order: DeclaredOrder
     nodes: CompositionObjectList | None = None
     edges: CompositionObjectList | None = None
     outputs: CompositionObjectList | None = None
@@ -429,7 +505,7 @@ class CompositionStateResponse(_StrictResponse):
     # Operational/audit metadata produced by the composer pipeline.
     # Known keys include ``repair_turns_used`` and ``implicit_decisions``.
     # Copies carry the source metadata; historical states may have none.
-    composer_meta: CompositionObject | None = None
+    composer_meta: ComposerMetadata | None = None
     plugin_policy_findings: list[PluginPolicyFindingResponse] = pydantic.Field(default_factory=list)
 
 
@@ -437,6 +513,7 @@ class CompositionStateVersionResponse(CompositionStateResponse):
     """History-only annotation, outside the immutable revert receipt hash domain."""
 
     is_milestone: bool
+    is_unfinished: bool
 
 
 class UnavailableCompositionStateVersionResponse(_StrictResponse):
@@ -446,7 +523,7 @@ class UnavailableCompositionStateVersionResponse(_StrictResponse):
     session_id: str
     version: int = Field(gt=0)
     created_at: datetime
-    error_type: Literal["composition_state_unavailable", "session_conversation_earlier_release"]
+    error_type: Literal["composition_state_unavailable"]
 
 
 class ForkSessionRequest(_SessionOperationRequest):
@@ -488,15 +565,31 @@ class RevertStateRequest(_SessionOperationRequest):
     state_id: UUID | Literal["empty"]
     # A confirmation binds its observed head into the receipt. Ordinary reverts
     # without a confirmation retain their existing request identity.
-    expected_current_state_id: UUID | None = Field(default=None, exclude_if=lambda value: value is None)
+    expected_current_state_id: UUID | None = None
+
+    @pydantic.model_serializer(mode="wrap")
+    def _serialize_revert(self, handler: pydantic.SerializerFunctionWrapHandler) -> dict[str, str | UUID | None]:
+        """An explicit null fences an empty session. Omission makes no such claim."""
+        data: dict[str, str | UUID | None] = handler(self)
+        if "expected_current_state_id" not in self.model_fields_set and "expected_current_state_id" in data:
+            del data["expected_current_state_id"]
+        return data
 
     @field_validator("expected_current_state_id", mode="before")
     @classmethod
-    def _parse_expected_head(cls, value: object) -> UUID:
+    def _parse_expected_head(cls, value: object) -> UUID | None:
+        if value is None:
+            return None
         head = _canonical_request_uuid(value)
         if head is None:
             raise ValueError("expected_current_state_id must be a canonical UUID")
         return head
+
+    @pydantic.model_validator(mode="after")
+    def _check_empty_target(self) -> RevertStateRequest:
+        if self.state_id == "empty" and "expected_current_state_id" in self.model_fields_set and self.expected_current_state_id is None:
+            raise ValueError("An empty session cannot be reset")
+        return self
 
     @field_validator("state_id", mode="before")
     @classmethod
@@ -516,6 +609,7 @@ class RunResponse(_StrictResponse):
     session_id: str
     status: SessionRunStatus
     accounting: RunAccounting | None = None
+    resume_notice: str | None = None
     # Explicit per-run integrity failure (elspeth-d5578ccd98): when the run's
     # recorded token outcomes fail canonical validation, the list surface
     # ships this marker INSTEAD of accounting so the corrupt run stays
@@ -639,6 +733,7 @@ class InterpretationEventResponse(_StrictResponse):
     # differ from inline tool/amendment limits; reads must not reject an
     # already admitted staged artifact or its accepted-as-drafted value.
     llm_draft: str | None = None
+    earlier_answer: str | None = None
     # Only on open pipeline_decision cards, and only in the list response.
     # Read from the draft, never from the LLM's text.
     decision: DecisionMatterResponse | None = None
@@ -797,6 +892,7 @@ class ListInterpretationEventsResponse(_StrictResponse):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     events: list[InterpretationEventResponse]
+    omitted_ids: list[str] = Field(default_factory=list)
 
 
 class OptOutSummaryResponse(_StrictResponse):
@@ -826,6 +922,7 @@ class OptOutSummaryResponse(_StrictResponse):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     events: list[InterpretationEventResponse]
+    omitted_ids: list[str] = Field(default_factory=list)
 
 
 # Forward reference resolution

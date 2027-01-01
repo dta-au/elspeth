@@ -5,11 +5,11 @@ from __future__ import annotations
 import asyncio
 import sys
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import Any, Final
+from typing import Any, Final, Literal, Unpack
 
 import httpcore
 import httpx
@@ -19,11 +19,13 @@ from openai import OpenAIError
 from elspeth.contracts.composer_llm_audit import ComposerContextBudgetRecord, ComposerLLMCallStatus, ToolContractDialect
 from elspeth.contracts.composer_messages import ComposerMessage, lower_for_provider
 from elspeth.contracts.composer_provider_context import PrivateProviderContext
+from elspeth.contracts.composer_provider_request import FunctionTool, ProviderMessage
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, require_bearer_token, require_provider_headers
 from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence, PromptGuardMode, PromptGuardRole
 from elspeth.contracts.provider_rejection import ReasonSource
 from elspeth.contracts.trust_boundary import trust_boundary
+from elspeth.core.litellm_policy import configure_litellm_clients
 from elspeth.plugins.transforms.llm.model_catalog import OPENROUTER_LITELLM_PREFIX
 from elspeth.web.composer._compose_loop_carriers import (
     UnusableModelResponse,
@@ -60,6 +62,7 @@ from elspeth.web.composer.provider_quota import (
     quota_provider_calls,
     required_provider_audit_scope,
 )
+from elspeth.web.composer.provider_request_kwargs import ProviderRequestKwargs, ProviderRequestOptions
 from elspeth.web.composer.reasoning import apply_reasoning_kwargs
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tool_offer import ToolOffer
@@ -73,7 +76,8 @@ from elspeth.web.credential_guard import (
 )
 from elspeth.web.credential_scan import CredentialScanSurface
 
-_COMPOSER_LLM_SEED_PARAM: Final[str] = "seed"
+_COMPOSER_LLM_SEED_PARAM: Final = "seed"
+INCOMPLETE_ANSWER_NOTICE: Final = "Your answer contains an incomplete Unicode character. Send the answer again as valid UTF-8 text."
 
 
 class _MalformedLLMResponseError(ComposerServiceError):
@@ -87,6 +91,8 @@ class _MalformedLLMResponseError(ComposerServiceError):
         text_received: bool = False,
         credential_surface: CredentialScanSurface = "composer_provider_response",
         rerequest_reason: str | None = None,
+        rejected_reply_calls: int = 0,
+        empty_reply: _AdmittedLLMCompletion | None = None,
     ) -> None:
         provider_metadata = _require_no_credential_material_in_completion_fields(
             content=None,
@@ -100,6 +106,8 @@ class _MalformedLLMResponseError(ComposerServiceError):
         # Set when asking the model again can repair the response. It never
         # repeats a submitted value, so the compose loop may show it to the model.
         self.rerequest_reason = rerequest_reason
+        self.rejected_reply_calls = rejected_reply_calls
+        self.empty_reply = empty_reply
 
 
 def advisor_provider_failure_types() -> tuple[type[Exception], ...]:
@@ -233,6 +241,15 @@ def _admit_captured_composer_llm_completion(
 
     from elspeth.web.composer.tool_batch import _admit_tool_batch
 
+    if message.content is not None:
+        try:
+            message.content.encode("utf-8")
+        except UnicodeEncodeError:
+            raise _MalformedLLMResponseError(
+                "The model returned an incomplete Unicode character.",
+                provider_metadata=provider_metadata,
+                rerequest_reason=INCOMPLETE_ANSWER_NOTICE,
+            ) from None
     try:
         admitted_batch = _admit_tool_batch(tool_calls)
     except UnusableModelResponse as exc:
@@ -316,7 +333,7 @@ class _BadRequestLLMError(ComposerServiceError):
         self.sent_over_estimate = sent_over_estimate
 
 
-def _apply_openrouter_app_identity(kwargs: dict[str, Any]) -> None:
+def _apply_openrouter_app_identity(kwargs: ProviderRequestOptions) -> None:
     """Brand OpenRouter-routed composer calls as ELSPETH, not LiteLLM.
 
     LiteLLM injects its own OpenRouter attribution headers on every request
@@ -336,8 +353,8 @@ def _apply_openrouter_app_identity(kwargs: dict[str, Any]) -> None:
     survives whichever one OpenRouter honours. Caller-supplied headers win: we
     only fill the identity keys we own (``setdefault``).
     """
-    model = kwargs["model"] if "model" in kwargs else None
-    if model is None or not model.startswith(OPENROUTER_LITELLM_PREFIX):
+    model = kwargs["model"]
+    if not model.startswith(OPENROUTER_LITELLM_PREFIX):
         return
 
     # Lazy import: providers/openrouter.py pulls httpx and the provider stack,
@@ -361,7 +378,7 @@ def _apply_openrouter_app_identity(kwargs: dict[str, Any]) -> None:
     kwargs["extra_headers"] = headers
 
 
-def _apply_openrouter_usage_accounting(kwargs: dict[str, Any]) -> None:
+def _apply_openrouter_usage_accounting(kwargs: ProviderRequestOptions) -> None:
     """Pin OpenRouter's usage-accounting opt-in on the request, explicitly.
 
     The audit's provider cost (``response_usage.cost``) and in-band cache
@@ -377,14 +394,14 @@ def _apply_openrouter_usage_accounting(kwargs: dict[str, Any]) -> None:
     ``usage`` is an OpenRouter-proprietary request field, so non-openrouter/
     models are never touched. A caller-supplied ``usage`` value wins.
     """
-    model = kwargs["model"] if "model" in kwargs else None
-    if model is None or not model.startswith(OPENROUTER_LITELLM_PREFIX):
+    model = kwargs["model"]
+    if not model.startswith(OPENROUTER_LITELLM_PREFIX):
         return
     if "usage" not in kwargs:
         kwargs["usage"] = {"include": True}
 
 
-def _apply_endpoint_kwargs(kwargs: dict[str, Any], *, base_url: str | None, api_key: str | None) -> None:
+def _apply_endpoint_kwargs(kwargs: ProviderRequestOptions, *, base_url: str | None, api_key: str | None) -> None:
     """Add ``api_base``/``api_key`` to a LiteLLM kwargs dict, role-scoped.
 
     Both are omitted entirely when unset (the no-regression guarantee: an
@@ -399,7 +416,7 @@ def _apply_endpoint_kwargs(kwargs: dict[str, Any], *, base_url: str | None, api_
         kwargs["api_key"] = api_key
 
 
-def composer_loop_tool_definitions(dialect: ToolContractDialect) -> list[dict[str, Any]]:
+def composer_loop_tool_definitions(dialect: ToolContractDialect) -> list[FunctionTool]:
     """Return the tool list the freeform compose loop sends, in LiteLLM function format.
 
     The compose loop and the boot probe both call this, so the probe sends
@@ -428,12 +445,12 @@ def composer_loop_tool_definitions(dialect: ToolContractDialect) -> list[dict[st
 def build_composer_loop_request_kwargs(
     *,
     model: str,
-    messages: Sequence[Mapping[str, Any]],
-    tools: Sequence[Mapping[str, Any]],
+    messages: list[ProviderMessage],
+    tools: Sequence[FunctionTool],
     settings: ComposerSettings,
     api_base: str | None,
     api_key: str | None,
-) -> dict[str, Any]:
+) -> ProviderRequestKwargs:
     """Build the LiteLLM kwargs of one freeform compose-loop or prose call.
 
     ``_call_llm``, ``_call_text_llm`` and the boot probe's loop-list request
@@ -441,7 +458,7 @@ def build_composer_loop_request_kwargs(
     endpoint kwargs cannot drift between the probe and production. An empty
     ``tools`` sequence omits the key (the prose call).
     """
-    kwargs: dict[str, Any] = {
+    kwargs: ProviderRequestKwargs = {
         "model": model,
         "messages": messages,
         # The Composer loop owns retries and records each provider attempt.
@@ -517,7 +534,7 @@ async def _litellm_acompletion(
     prepared_advisor_content: tuple[PreparedAdvisorContent, ...] | None = None,
     provider_custody: ProviderCallCustody | None = None,
     on_provider_dispatch: Callable[[], None] | None = None,
-    **kwargs: Any,
+    **kwargs: Unpack[ProviderRequestKwargs],
 ) -> Any:
     """Dispatch through LiteLLM after rechecking the configured route.
 
@@ -540,9 +557,10 @@ async def _litellm_acompletion(
     # intentionally excluded.  The dynamic messages are the Web/Composer
     # control content that crosses the provider boundary.
     kwargs = deepcopy(kwargs)
-    kwargs["messages"] = prompt_guard_evidence.for_transport(kwargs["messages"])
-    credential_messages: list[Mapping[str, Any]] = []
-    for message in kwargs["messages"]:
+    transport_messages = prompt_guard_evidence.for_transport(kwargs["messages"])
+    kwargs["messages"] = transport_messages
+    credential_messages: list[ProviderMessage] = []
+    for message in transport_messages:
         if "thinking_blocks" in message:
             from elspeth.web.composer.provider_thinking import native_thinking_blocks
 
@@ -551,7 +569,9 @@ async def _litellm_acompletion(
             # Scan complete native fields under their closed grammar before
             # applying generic control-content bounds to the other fields.
             native_thinking_blocks(message["thinking_blocks"])
-            credential_messages.append({key: value for key, value in message.items() if key != "thinking_blocks"})
+            other_fields = message.copy()
+            del other_fields["thinking_blocks"]
+            credential_messages.append(other_fields)
         else:
             credential_messages.append(message)
     if prepared_advisor_content is not None:
@@ -593,6 +613,7 @@ async def _litellm_acompletion(
         )
         if "api_key" in kwargs and kwargs["api_key"] is not None:
             require_bearer_token(kwargs["api_key"])
+        header_field: Literal["headers", "extra_headers"]
         for header_field in ("headers", "extra_headers"):
             if header_field in kwargs:
                 require_provider_headers(kwargs[header_field])
@@ -610,6 +631,7 @@ async def _litellm_acompletion(
             raise
     provider_custody.mark_sdk_entered()
     try:
+        configure_litellm_clients()
         return await litellm.acompletion(**kwargs)
     except Exception as exc:
         if not _provider_header_failure(exc):
@@ -651,8 +673,8 @@ class ProviderGateway:
 
     async def _call_llm(
         self,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]],
+        messages: list[ProviderMessage],
+        tools: list[FunctionTool],
         *,
         provider_custody: ProviderCallCustody | None = None,
         credential_state: CompositionState | None = None,
@@ -729,7 +751,7 @@ class ProviderGateway:
 
     async def _call_text_llm(
         self,
-        messages: list[dict[str, object]],
+        messages: list[ProviderMessage],
         *,
         provider_custody: ProviderCallCustody | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
@@ -838,7 +860,7 @@ class ProviderGateway:
     async def _call_llm_with_audit_body(
         self,
         messages: Sequence[ComposerMessage],
-        tools: Sequence[Mapping[str, Any]],
+        tools: Sequence[FunctionTool],
         *,
         timeout: float,
         recorder: BufferingRecorder | None,
@@ -851,14 +873,16 @@ class ProviderGateway:
         ``context_budget`` is the compose loop's decision for this request;
         it is ``None`` for every other caller.
         """
-        wire_tools = [dict(tool) for tool in tools]
+        wire_tools = [tool.copy() for tool in tools]
         if supports_anthropic_prompt_cache_markers(self._model):
             messages, tools_or_none = apply_anthropic_cache_markers(messages, wire_tools, mark_history_tail=True)
             wire_tools = tools_or_none if tools_or_none is not None else wire_tools
 
         projection = lower_for_provider(messages)
         wire_messages, evidence = projection.messages, projection.evidence
-        private_request: PrivateProviderContext | None = capture_provider_context(messages=wire_messages, tools=wire_tools or None)
+        private_request: PrivateProviderContext | None = capture_provider_context(
+            messages=wire_messages, tools=wire_tools or None, evidence=evidence
+        )
         transport_messages = evidence.for_transport(wire_messages)
 
         started_at = datetime.now(UTC)
@@ -909,6 +933,8 @@ class ProviderGateway:
                 raise _MalformedLLMResponseError(
                     "Reply stage requires text or a terminal recovery control",
                     provider_metadata=completion.provider_metadata,
+                    rejected_reply_calls=len(completion.tool_batch.calls),
+                    empty_reply=completion if not completion.tool_batch.calls else None,
                 )
             if not offer.names and (completion.tool_batch.calls or not (completion.message.content or "").strip()):
                 raise _MalformedLLMResponseError(
@@ -1062,7 +1088,7 @@ class ProviderGateway:
         """Call the diagnostics text model and record one redacted audit row."""
         projection = lower_for_provider(messages)
         wire_messages, evidence = projection.messages, projection.evidence
-        private_request: PrivateProviderContext | None = capture_provider_context(messages=wire_messages, tools=None)
+        private_request: PrivateProviderContext | None = capture_provider_context(messages=wire_messages, tools=None, evidence=evidence)
         started_at = datetime.now(UTC)
         started_ns = time.monotonic_ns()
         status: ComposerLLMCallStatus | None = None
@@ -1207,7 +1233,7 @@ class ProviderGateway:
     async def _call_llm_with_audit_legacy(
         self,
         messages: Sequence[ComposerMessage],
-        tools: Sequence[Mapping[str, Any]],
+        tools: Sequence[FunctionTool],
         *,
         timeout: float,
         recorder: BufferingRecorder | None,
@@ -1221,7 +1247,7 @@ class ProviderGateway:
     async def _call_llm_with_audit(
         self,
         messages: Sequence[ComposerMessage],
-        tools: list[dict[str, Any]],
+        tools: list[FunctionTool],
         *,
         timeout: float,
         recorder: BufferingRecorder | None,

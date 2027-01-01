@@ -233,7 +233,7 @@ async def test_auto_title_rejects_non_title_characters(monkeypatch, content: str
 @pytest.mark.parametrize(
     "content",
     [
-        "Fix AKIA1234567890ABCDEF Key Error",  # secret-scan: allow-this-line
+        "Fix AKIA" + "A2" * 8 + " Key Error",
     ],
     ids=["aws-access-key"],
 )
@@ -345,7 +345,7 @@ async def test_auto_title_outbound_call_redacts_fences_and_truncates(monkeypatch
     secret = "AKIA" + "A" * 16
     excerpt = _auto_title._build_auto_title_user_content(f"Use key {secret} to build a CSV pipeline. " + "x" * 5000)
     assert secret not in excerpt
-    assert "<redacted-sensitive:aws_access_key>" in excerpt
+    assert "<redacted-sensitive:aws_akia_access_key>" in excerpt
     await call_auto_title(
         service=service,
         user_message="Build a CSV pipeline. " + "x" * 5000,

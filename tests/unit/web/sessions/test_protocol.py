@@ -15,6 +15,7 @@ from elspeth.web.coordination.contracts import (
     SessionOperationFence,
     SessionOperationKind,
 )
+from elspeth.web.execution.schemas import CancelledData, ErrorData, FailedData
 from elspeth.web.sessions import protocol as session_protocol
 from elspeth.web.sessions.protocol import (
     LEGAL_RUN_TRANSITIONS,
@@ -37,6 +38,7 @@ from elspeth.web.sessions.protocol import (
     SessionRecord,
     SessionRunStatus,
 )
+from tests.fixtures.stored_run_events import completion, progress
 
 
 @pytest.mark.parametrize(
@@ -58,7 +60,7 @@ def test_run_event_record_rejects_malformed_audit_values(field: str, value: obje
         "sequence": 1,
         "timestamp": datetime.now(UTC),
         "event_type": "progress",
-        "data": {},
+        "data": progress(1).model_dump(mode="json"),
     }
     values[field] = value
 
@@ -67,21 +69,55 @@ def test_run_event_record_rejects_malformed_audit_values(field: str, value: obje
 
 
 def test_run_event_record_normalizes_time_and_detaches_nested_payload() -> None:
-    payload = {"nested": {"items": [1, 2]}}
+    payload = completion().model_dump(mode="json")
     record = RunEventRecord(
         id=uuid4(),
         run_id=uuid4(),
         sequence=1,
         timestamp=datetime.now(timezone(timedelta(hours=9))),
-        event_type="progress",
+        event_type="completed",
         data=payload,
     )
 
-    payload["nested"]["items"][0] = 9
+    payload["accounting"]["sources_cut_short"][0] = "changed"
     assert record.timestamp.tzinfo is UTC
-    assert record.data["nested"]["items"] == (1, 2)
+    assert record.data["accounting"]["sources_cut_short"] == ("first", "second")
     with pytest.raises(TypeError):
-        record.data["nested"]["items"][0] = 9  # type: ignore[index]
+        record.data["accounting"]["sources_cut_short"][0] = "changed"
+
+
+@pytest.mark.parametrize(
+    ("kind", "payload"),
+    [
+        ("progress", progress(1)),
+        ("cancelled", CancelledData(**progress(0).model_dump())),
+        ("failed", FailedData(detail="failure", node_id=None)),
+        ("error", ErrorData(message="bad row", node_id=None, row_id=None)),
+        ("completed", completion()),
+    ],
+)
+def test_run_event_storage_requires_every_field_the_writer_emits(kind, payload) -> None:
+    def admit(data):
+        return RunEventRecord(id=uuid4(), run_id=uuid4(), sequence=1, timestamp=datetime.now(UTC), event_type=kind, data=data)
+
+    fields = payload.model_dump(mode="json")
+    for key in fields:
+        with pytest.raises(AuditIntegrityError):
+            admit({k: v for k, v in fields.items() if k != key})
+    with pytest.raises(AuditIntegrityError):
+        admit({**fields, "unknown": 1})
+    if kind == "completed":
+        for key in fields["accounting"]:
+            with pytest.raises(AuditIntegrityError):
+                admit({**fields, "accounting": {k: v for k, v in fields["accounting"].items() if k != key}})
+    if kind in ("progress", "cancelled"):
+        with pytest.raises(AuditIntegrityError):
+            admit({**fields, "source_rows_processed": True})
+    neighbour = admit(fields)
+    assert neighbour.replay().data.model_dump(mode="json") == fields
+    if kind == "completed":
+        neighbour.replay().data.accounting.sources_cut_short.clear()
+        assert neighbour.replay().data.model_dump(mode="json") == fields
 
 
 def _session_context(
@@ -195,11 +231,6 @@ def test_session_operation_authority_exposes_context_as_sole_action_capability()
     # The fork transaction's reader set is CLOSED: staging derives every parent
     # fact through these methods and never through a raw connection, so an
     # addition here is a deliberate, reviewed widening rather than a drift.
-    # ``read_parent_blob_custody`` and ``read_parent_proposal_rebase_events``
-    # were added for exactly that reason — without them the fork path had to
-    # substitute a NARROWER rule than the ordinary-connection path (custody
-    # scoped to planned blobs; a proposal anchor held at its creation base),
-    # which is the asymmetry the multi-replica merge proved defective.
     assert transaction_surface == {
         "count_parent_proposal_terminal_events",
         "read_child_snapshot",
@@ -207,12 +238,16 @@ def test_session_operation_authority_exposes_context_as_sole_action_capability()
         "read_parent_message",
         "read_parent_proposal",
         "read_parent_proposal_creation_events",
-        "read_parent_proposal_rebase_events",
         "read_parent_ready_blobs",
         "read_parent_session",
         "read_parent_state",
         "require_parent_fork_receipt",
     }
+    from elspeth.web.coordination.repository import _ForkCreationTransaction
+
+    assert {
+        name for name, value in inspect.getmembers(_ForkCreationTransaction, inspect.isfunction) if not name.startswith("_")
+    } == transaction_surface
     assert isinstance(SessionForkCreationTransaction.__dict__["child_mutations"], property)
     assert isinstance(SessionForkCreationTransaction.__dict__["parent_receipt_mutations"], property)
     assert "execute" not in transaction_surface

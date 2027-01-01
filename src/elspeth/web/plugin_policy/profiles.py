@@ -609,23 +609,6 @@ class _LLMProfileResolver:
         executable, audit_safe = lower_llm_profile_options(
             alias, profile, safe_options, component_kind=self._component_kind, private_fields=LLM_PROFILE_PRIVATE_FIELDS
         )
-        # Web-authored multi-query LLM nodes cannot set the sequential retry
-        # budget themselves — ``pool_size`` and ``max_capacity_retry_seconds``
-        # are private profile options rejected by the node's public schema — yet
-        # the web execution-worker safety policy (``web_llm_retry_budget_policy_error``)
-        # requires a bounded budget whenever ``queries`` is present, or the
-        # lowered config's one-hour default would monopolise a worker. The
-        # operator-profile layer supplies the web-safe default so typed
-        # multi-query nodes stay both committable and run-safe.
-        if (
-            "queries" in executable
-            and executable["queries"] is not None
-            and ("pool_size" not in executable or executable["pool_size"] == 1)
-            and "max_capacity_retry_seconds" not in executable
-        ):
-            from elspeth.web.provider_config_policy import WEB_LLM_SEQUENTIAL_MULTI_QUERY_MAX_RETRY_SECONDS
-
-            executable["max_capacity_retry_seconds"] = WEB_LLM_SEQUENTIAL_MULTI_QUERY_MAX_RETRY_SECONDS
         return LoweredPluginConfig(
             executable_options=MappingProxyType(executable),
             audit_safe_options=MappingProxyType(audit_safe),
@@ -1626,7 +1609,7 @@ class OperatorProfileRegistry:
     ) -> PluginSummary:
         """Project list discovery through the same profile contract as schema discovery."""
         from elspeth.web.catalog.schema_parse import SchemaObject
-        from elspeth.web.catalog.schemas import ConfigFieldSummary
+        from elspeth.web.catalog.schemas import ConfigFieldSummary, PluginSummaryUpdate
 
         if plugin_id not in self._resolvers:
             return full_summary
@@ -1648,7 +1631,7 @@ class OperatorProfileRegistry:
                     default=field_schema.default,
                 )
             )
-        updates: dict[str, object] = {
+        updates: PluginSummaryUpdate = {
             "config_fields": config_fields,
             "composer_hints": public_schema.composer_hints,
             "secret_requirements": public_schema.secret_requirements,
@@ -1675,6 +1658,15 @@ class OperatorProfileRegistry:
                 "      format: csv\n"
                 "      schema: {mode: observed}\n"
                 "      on_validation_failure: discard"
+            )
+        elif (
+            type(resolver) is _LLMProfileResolver
+            and plugin_id.kind == "source"
+            and available_aliases
+            and full_summary.example_use is not None
+        ):
+            updates["example_use"] = full_summary.example_use.replace(
+                "profile: approved-generation", f"profile: {json.dumps(available_aliases[0])}"
             )
         elif type(resolver) is _TextractProfileResolver:
             example_alias = available_aliases[0] if available_aliases else "operator-approved-profile"

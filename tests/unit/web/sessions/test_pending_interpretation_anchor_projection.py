@@ -56,13 +56,12 @@ from elspeth.web.app import create_app
 from elspeth.web.composer.interpretation_surfacing import surface_pending_interpretation_reviews_for_state
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.tools._common import _options_with_default_prompt_template_review
-from elspeth.web.composer.tools.sessions import _handle_request_interpretation_review
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.composer_operation_authority import ComposerAsyncOperationAuthority
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.execution.protocol import StateAccessError
 from elspeth.web.execution.service import acquire_execute_lease, close_execute_lease_before_transfer
-from elspeth.web.interpretation_state import prompt_review_draft_from_options
+from elspeth.web.interpretation_state import PROMPT_SHIELD_USER_TERM, prompt_review_draft_from_options
 from elspeth.web.sessions.composer_operations import ComposerOperationRunning
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.inline_blob_preflight import InlinePreflightState, inline_blob_refs
@@ -76,7 +75,7 @@ from elspeth.web.sessions.models import (
     session_operation_fences_table,
     session_operation_receipts_table,
 )
-from elspeth.web.sessions.protocol import CompositionStateNotFoundError, CompositionStateRecord
+from elspeth.web.sessions.protocol import CompositionStateNotFoundError, CompositionStateRecord, StoredGraphIntegrityError
 from elspeth.web.sessions.schemas import SendMessageRequest
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.state_envelope import envelope_state_column
@@ -85,6 +84,7 @@ from tests.fixtures import composer_operation_store
 from tests.fixtures.identities import wire_test_pipeline_user_authority
 from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.prompt_review import reviewed_anchor_for
+from tests.helpers.tool_calls import handle_request_interpretation_review as _handle_request_interpretation_review
 from tests.unit.web.composer import test_blob_inline_tools as blob_tools
 from tests.unit.web.coordination.test_composer_operation_authority import admit
 from tests.unit.web.sessions.test_approved_file_prompt_keeps_guarantees import _save_state
@@ -302,49 +302,48 @@ async def test_no_tool_finalize_surfacing_entry_reaches_the_create_path_and_succ
     store: tuple[Any, ...], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The surfacing function the no-tool finalize calls, over the same state; RED on base with ANCHOR_MESSAGE."""
-    engine, repository, _authority, service, sid = store
+    engine, _repository, _authority, service, _sid = store
     saved, _wired, _draft, event = await _seed(store, tmp_path)
     states_before = _state_rows(engine)
+    [prompt] = _event_rows(engine)
+    assert prompt["id"] == str(event.id)
+    # Open the other card so the measured pass must reconcile both without writing.
+    await _surface(service, store, saved)
     events_before = _event_rows(engine)
-    calls: list[UUID] = []
-    original = service.create_pending_interpretation_event
-
-    async def counted(**kwargs: Any) -> Any:
-        calls.append(kwargs["composition_state_id"])
-        return await original(**kwargs)
-
-    monkeypatch.setattr(service, "create_pending_interpretation_event", counted)
-    context = _acquire(store)
-    try:
-        await surface_pending_interpretation_reviews_for_state(
-            state_from_record(saved),
-            sessions_service=service,
-            session_id=str(sid),
-            current_state_id=str(saved.id),
-            surface_origin=InterpretationSurfaceOrigin.COMPOSER_LLM,
-            model_identifier="test-model",
-            model_version="1",
-            provider="test-provider",
-            composer_skill_hash="a" * 64,
-            session_operation_context=context,
-        )
-    finally:
-        repository.release(context)
-
-    assert calls == [saved.id], "the surfacing entry reached create_pending_interpretation_event exactly once"
+    assert prompt in events_before
+    assert len(events_before) == 2
+    assert _pending_sites(events_before) == _expected_sites("classify")
+    calls = _count_creates(service, monkeypatch)
+    await _surface(service, store, saved)
+    assert sorted(calls) == [(*site, saved.id) for site in _expected_sites("classify")]
     assert _state_rows(engine) == states_before
     assert _event_rows(engine) == events_before
-    (pending,) = [row for row in _event_rows(engine) if row["choice"] == InterpretationChoice.PENDING.value]
-    assert pending["id"] == str(event.id)
 
 
-def _count_creates(service: SessionServiceImpl, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, UUID]]:
-    """Record the (node, state) of every ``create_pending_interpretation_event`` call, then run the real method."""
-    calls: list[tuple[str, UUID]] = []
+def _expected_sites(*nodes: str) -> list[tuple[str, str, str]]:
+    return sorted(
+        site
+        for node in nodes
+        for site in (
+            (node, InterpretationKind.LLM_PROMPT_TEMPLATE.value, f"llm_prompt_template:{node}"),
+            (node, InterpretationKind.PIPELINE_DECISION.value, PROMPT_SHIELD_USER_TERM),
+        )
+    )
+
+
+def _pending_sites(events: list[dict[str, Any]]) -> list[tuple[str, str, str]]:
+    return sorted(
+        (row["affected_node_id"], row["kind"], row["user_term"]) for row in events if row["choice"] == InterpretationChoice.PENDING.value
+    )
+
+
+def _count_creates(service: SessionServiceImpl, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, str, UUID]]:
+    """Record each review site and its state, then run the real method."""
+    calls: list[tuple[str, str, str, UUID]] = []
     original = service.create_pending_interpretation_event
 
     async def counted(**kwargs: Any) -> Any:
-        calls.append((kwargs["affected_node_id"], kwargs["composition_state_id"]))
+        calls.append((kwargs["affected_node_id"], kwargs["kind"].value, kwargs["user_term"], kwargs["composition_state_id"]))
         return await original(**kwargs)
 
     monkeypatch.setattr(service, "create_pending_interpretation_event", counted)
@@ -440,12 +439,14 @@ async def test_repeated_no_edit_surfacing_on_an_unchanged_state_succeeds_every_t
     await _surface(service, store, saved)
     first = list(calls)
     calls.clear()
-    assert sorted(first) == [("classify", saved.id), ("label", saved.id)], "both open-review sites reach the create path"
+    expected = _expected_sites("classify", "label")
+    assert sorted(first) == [(*site, saved.id) for site in expected]
     states_after_first = _state_rows(engine)
     events_after_first = _event_rows(engine)
-    pending = [(row["affected_node_id"], row["id"]) for row in events_after_first if row["choice"] == InterpretationChoice.PENDING.value]
-    assert sorted(node for node, _id in pending) == ["classify", "label"]
-    assert ("classify", str(event.id)) in pending
+    assert _pending_sites(events_after_first) == expected
+    assert len(events_after_first) == len(expected)
+    [original] = [row for row in events_after_first if row["id"] == str(event.id)]
+    assert (original["affected_node_id"], original["user_term"]) == ("classify", USER_TERM)
 
     before = await service.get_current_state(saved.session_id)
     assert before is not None and before.review_projection is not None
@@ -459,7 +460,7 @@ async def test_repeated_no_edit_surfacing_on_an_unchanged_state_succeeds_every_t
     await _surface(service, store, saved)
     assert sorted(calls) == sorted(first)
     assert _state_rows(engine) == states_after_first
-    assert _event_rows(engine) == events_after_first, "the repeat pass reconciles the same two cards"
+    assert _event_rows(engine) == events_after_first, "the repeat pass reconciles the same four cards"
 
 
 def _interfere_after_snapshot(
@@ -890,9 +891,23 @@ async def test_saved_state_entry_points_separate_absent_from_unreadable_checkpoi
 
         assert missing.status_code == 404, missing.text
         assert public(foreign) == public(missing)
-        assert owned.status_code == 500, owned.text
+        if entry == "revert":
+            assert public(owned) == (
+                409,
+                {
+                    "detail": {
+                        "error_type": "composition_state_unavailable",
+                        "detail": StoredGraphIntegrityError.public_detail,
+                        "state_id": str(target.id),
+                        "version": target.version,
+                        "revert_target": "empty",
+                    }
+                },
+            )
+        else:
+            assert owned.status_code == 500, owned.text
+            assert owned.json()["error_type"] == "audit_integrity_error"
         assert owned.headers["content-type"] == "application/json", owned.text
-        assert owned.json()["error_type"] == "audit_integrity_error"
         assert canary not in owned.text
         assert "source.plugin" not in owned.text
         if problem == "null_metadata":
@@ -1250,7 +1265,9 @@ async def test_fork_head_surfacing_opens_a_pending_card_for_every_open_prompt_re
         assert inline_blob_refs(InlinePreflightState.from_stored_state(child_head)), "precondition: the fork head's prompt is file-held"
         open_sites = {node.id for node in child_state.nodes if prompt_review_draft_from_options(node.options) is not None}
         assert open_sites == {"classify", "label"}, "precondition: both steps carry an open prompt review on the fork head"
-        assert _session_event_rows(engine, child_sid) == [], "precondition: a fork copies no interpretation events"
+        opened = _session_event_rows(engine, child_sid)
+        assert _pending_sites(opened) == _expected_sites(*open_sites), "the fork itself opens each card once"
+        assert not {row["id"] for row in opened} & {row["id"] for row in parent_events}, "a fork copies no interpretation events"
 
         if child_graph_review:
             await _app_commit_graph_review(app, child_sid, child_head)
@@ -1264,15 +1281,9 @@ async def test_fork_head_surfacing_opens_a_pending_card_for_every_open_prompt_re
             await _surface_on(app, child_sid, child_head)
 
         child_events = _session_event_rows(engine, child_sid)
-        pending_cards = [
-            row
-            for row in child_events
-            if row["kind"] == InterpretationKind.LLM_PROMPT_TEMPLATE.value and row["choice"] == InterpretationChoice.PENDING.value
-        ]
-        assert sorted(row["affected_node_id"] for row in pending_cards) == sorted(open_sites), (
-            "one pending card per open site, none duplicated"
-        )
-        assert all(row["composition_state_id"] == str(child_head.id) for row in pending_cards)
-        assert all(row["tool_call_id"].startswith("backend_auto_surface:") for row in pending_cards)
-        assert len(child_events) == len(pending_cards), "surfacing wrote nothing but the cards"
+        expected = _expected_sites(*open_sites)
+        assert _pending_sites(child_events) == expected, "one prompt and one shield decision per step, none duplicated"
+        assert len(child_events) == len(expected), "surfacing wrote nothing but the cards"
+        assert all(row["composition_state_id"] == str(child_head.id) for row in child_events)
+        assert all(row["tool_call_id"].startswith("backend_auto_surface:") for row in child_events)
         assert _session_event_rows(engine, parent_sid) == parent_events, "the parent's review history is untouched"

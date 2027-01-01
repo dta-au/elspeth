@@ -139,7 +139,7 @@ describe("ComposerWorkspace", () => {
     useSessionStore.setState({
       activeSessionId: null,
       compositionState: null,
-      earlierReleaseConversation: null,
+      inconsistentConversation: null,
     });
   });
 
@@ -147,7 +147,7 @@ describe("ComposerWorkspace", () => {
     const sessionId = "session-1";
     useSessionStore.setState({
       activeSessionId: sessionId,
-      earlierReleaseConversation: "This session was recorded by an earlier release.",
+      inconsistentConversation: "This session contains inconsistent records. Start a new session to continue.",
     });
     const fetchYaml = vi.spyOn(api, "fetchYaml").mockResolvedValue({ yaml: "sources: {}" });
     try {

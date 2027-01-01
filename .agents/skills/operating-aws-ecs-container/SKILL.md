@@ -33,7 +33,7 @@ Choose one mode before doing anything:
 - **Stop/resume**: change desired count without deleting infrastructure.
 - **Bootstrap/destroy environment**: out of scope unless the user explicitly
   asks. The Terraform package is tracked in `deploy/aws-ecs/terraform/`.
-  For an upgrade to 0.8.21, preserve both databases and use the
+  For an upgrade to 0.8.22, preserve both databases and use the
   [cold-install runbook](../../../docs/runbooks/aws-ecs-cold-install.md) with new stores.
 
 Do not merge branches merely to build or deploy. Build from the worktree and
@@ -211,7 +211,7 @@ For AWS capability changes, also run the applicable in-task checks:
 
 - `verify-s3`
 - `verify-bedrock` (required for full acceptance, but exits 1 before the
-  model call in 0.8.21; stop before provisioning for full acceptance)
+  model call in 0.8.22; stop before provisioning for full acceptance)
 - `verify-bedrock-guardrails`
 - `verify-operator-telemetry`
 
@@ -298,7 +298,7 @@ Discover-don't-remember still applies, but these are the traps that cost time.
   injects it as `ELSPETH_WEB__SESSION_DB_URL`/`LANDSCAPE_URL` via
   `<runtime-arn>:session_url::`); `…-database-schema` — **owns all tables**, used
   for DDL/init; `…-database-bootstrap` — master. Two Postgres DBs: `elspeth_session`
-  and `elspeth_landscape` (57 tables each in 0.8.21).
+  and `elspeth_landscape` (57 tables each in 0.8.22).
 
 - **STALE blocks deployment.** Preserve existing stores. For a fresh
   installation, provision the EFS directories, run `doctor aws-ecs --init-schema`

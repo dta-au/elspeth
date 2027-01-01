@@ -18,6 +18,8 @@ import pytest
 from sqlalchemy import func, select, update
 from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
 from tests.helpers.execution_custody import ExecutionTestCustody
+from tests.helpers.secret_audit import scoped_secret_service_without_secrets
+from tests.helpers.web_sources import upload_source
 from tests.testcontainer.web.test_cross_process_run_reconciliation_postgres import (
     _expire_dead_owner,
     _process,
@@ -69,6 +71,7 @@ def _execution(sessions, engine, session_url, landscape_url, data_dir, *, execut
                 payload_store_path=Path(data_dir) / "payloads",
             ),
             session_service=sessions,
+            secret_service=scoped_secret_service_without_secrets(engine),
             yaml_generator=yaml_generator,
             telemetry=telemetry,
             blob_service=blobs,
@@ -99,17 +102,15 @@ def _die_during_web_dispatch(session_url, landscape_url, data_dir, seam, connect
                 ensure_test_identity(conn, identity_id="alice")
                 grant_test_pipeline_user(conn, identity_id="alice")
             session = await sessions.create_session("alice", "durable CSV admission", "local")
-            source_path = root / "blobs" / str(session.id) / "input.csv"
+            source = await upload_source(engine, root, session.id, _ADMITTED_CSV.encode())
             output_path = root / "outputs" / str(session.id) / "result.csv"
-            source_path.parent.mkdir(parents=True)
             output_path.parent.mkdir(parents=True)
-            source_path.write_text(_ADMITTED_CSV)
             schema = {"mode": "fixed", "fields": ["value: str"]}
             state = CompositionState(
                 source=SourceSpec(
                     plugin="csv",
                     on_success="primary",
-                    options={"path": str(source_path), "schema": schema},
+                    options={"path": source.storage_path, "blob_ref": str(source.id), "schema": schema},
                     on_validation_failure="discard",
                 ),
                 nodes=(),
@@ -180,7 +181,7 @@ def _die_during_web_dispatch(session_url, landscape_url, data_dir, seam, connect
                     ).encode()
                 )
                 staged.replace(root / "dispatch-crash-proof.json")
-                connection.send((str(run_id), str(session.id), owner, str(source_path), str(output_path)))
+                connection.send((str(run_id), str(session.id), owner, source.storage_path, str(output_path)))
                 # Abrupt process death leaves neither executor cleanup nor lease
                 # release an opportunity to manufacture a terminal projection.
                 os._exit(75)
@@ -206,14 +207,15 @@ def _die_during_web_dispatch(session_url, landscape_url, data_dir, seam, connect
                 assert type(function) is MethodType
                 assert function.__self__ is execution
                 assert function.__func__ is ExecutionServiceImpl._run_pipeline
-                assert len(invocation.args) == 6
-                run_id, pipeline_yaml, shutdown_event, frozen, actor, provider = invocation.args
+                assert len(invocation.args) == 7
+                run_id, pipeline_yaml, shutdown_event, frozen, actor, provider, launch_secret_occurrence_id = invocation.args
                 assert type(run_id) is str and str(UUID(run_id)) == run_id
                 assert type(pipeline_yaml) is str and pipeline_yaml
                 assert type(shutdown_event) is threading.Event
                 assert shutdown_event is execution._shutdown_events[run_id]
                 assert type(frozen) is FrozenRunSettings
                 assert (actor, provider) == ("alice", "local")
+                assert launch_secret_occurrence_id is None  # The CSV pipeline resolves no secrets.
                 assert invocation.keywords == {"session_operation_lease": lease, "durable_admission": True}
                 obligation = lease.execution_obligation
                 assert obligation is not None and obligation.lease is lease

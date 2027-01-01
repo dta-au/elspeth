@@ -14,7 +14,7 @@ docs/composer/ux-redesign-2026-05/18a-phase-5b-backend.md §"Test shape"
 08. Per-term rate cap raises on the 4th call.
 09. Per-session-day rate cap raises on the 11th call.
 10. ``user_term`` containing AWS key raises ToolArgumentError, no DB write.
-11. ``llm_draft`` containing Bearer token raises ToolArgumentError.
+11. Ordinary ``Bearer`` prose in ``llm_draft`` remains valid.
 12. F-2: ``llm_draft`` containing ``{{system:override}}`` raises (no DB write).
 13. F-18: dual-registry invariant — every tool in exactly one registry,
     async-only in session-aware, sync-only elsewhere.
@@ -48,6 +48,7 @@ from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.composer.proposals import build_tool_proposal_summary
 from elspeth.web.composer.protocol import REQUEST_INTERPRETATION_REVIEW_KIND_VALUES, ToolArgumentError
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.state import (
     CompositionState,
     NodeSpec,
@@ -65,7 +66,6 @@ from elspeth.web.composer.tools import (
     _SESSION_AWARE_TOOL_HANDLERS,
     _check_interpretation_rate_limits,
     _detect_unresolved_interpretation_placeholders_typed,
-    _handle_request_interpretation_review,
     _utc_day_start,
     get_tool_definitions,
     is_session_aware_tool,
@@ -93,7 +93,9 @@ from elspeth.web.sessions.protocol import (
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
+from tests.helpers.call_arguments import stand_in_redacted
 from tests.helpers.prompt_review import reviewed_anchor_kwargs
+from tests.helpers.tool_calls import handle_request_interpretation_review as _handle_request_interpretation_review
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 # --------------------------------------------------------------------------- #
@@ -249,6 +251,7 @@ def _structured_llm_node(
                     "draft": "visually appealing",
                     "event_id": None,
                     "accepted_value": None,
+                    "accepted_artifact_hash": None,
                     "resolved_prompt_template_hash": None,
                 }
             ],
@@ -1153,7 +1156,7 @@ async def test_oversized_explicit_review_recovers_by_omitting_exact_staged_draft
     projected = arg_error_payload(caught.value, "request_interpretation_review")
     message = projected["error"]
     assert "8192" in message
-    assert "omit llm_draft to use the exact staged draft" in message
+    assert "omit llm_draft to use the exact staged draft (pass null if the schema requires the key)" in message
     assert draft not in str(projected)
     assert await service.list_interpretation_events(session_id, status="pending") == []
 
@@ -1455,6 +1458,11 @@ def test_01_tool_registered_in_get_tool_definitions() -> None:
     ]
     assert "Do not ask the user in assistant prose" in tool["description"]
     assert "review surface" in tool["description"]
+    assert "affected_node_id='source' for the default source or 'source:<name>' for a named source" in tool["description"]
+    assert "Check _kind before telling the user a card is waiting" in tool["description"]
+    assert "Prompt-template reviews are surfaced automatically by the backend; never request one through this tool." in tool["description"]
+    assert "The user will see your draft and resolve it in the review surface." in tool["description"]
+    assert "interpretation_review_suppressed_by_opt_out" in tool["description"]
 
 
 def test_pipeline_decision_tool_schema_advertises_public_vocabulary_through_supported_provider_adapters() -> None:
@@ -1728,7 +1736,7 @@ def test_05d_structured_pending_requirement_for_different_term_still_fails() -> 
         _assert_affected_component(state, "rate_node", InterpretationKind.VAGUE_TERM, "cool")
 
 
-def test_05e_legacy_structured_pending_requirement_without_kind_defaults_to_vague_term() -> None:
+def test_05e_structured_pending_requirement_without_kind_is_refused() -> None:
     node = _structured_llm_node()
     requirement = dict(node.options[INTERPRETATION_REQUIREMENTS_KEY][0])
     del requirement["kind"]
@@ -1736,7 +1744,8 @@ def test_05e_legacy_structured_pending_requirement_without_kind_defaults_to_vagu
     options[INTERPRETATION_REQUIREMENTS_KEY] = [requirement]
     state = _state_with(replace(node, options=options))
 
-    _assert_affected_component(state, "rate_node", InterpretationKind.VAGUE_TERM, "cool")
+    with pytest.raises(ToolArgumentError, match="well-formed interpretation"):
+        _assert_affected_component(state, "rate_node", InterpretationKind.VAGUE_TERM, "cool")
 
 
 def test_05f_structured_vague_term_without_parts_wiring_rejected() -> None:
@@ -2271,18 +2280,22 @@ def test_07_proposal_summary_text(kind: str) -> None:
     and ``affects=('interpretation',)``."""
     summary = build_tool_proposal_summary(
         tool_name="request_interpretation_review",
-        arguments={
-            "affected_node_id": "rate_node",
-            "kind": kind,
-            "user_term": "cool",
-            "llm_draft": "Visually appealing.",
-        },
-        redacted_arguments={
-            "affected_node_id": "rate_node",
-            "kind": kind,
-            "user_term": "cool",
-            "llm_draft": "Visually appealing.",
-        },
+        arguments=ReceivedToolArguments(
+            {
+                "affected_node_id": "rate_node",
+                "kind": kind,
+                "user_term": "cool",
+                "llm_draft": "Visually appealing.",
+            }
+        ),
+        redacted_arguments=stand_in_redacted(
+            {
+                "affected_node_id": "rate_node",
+                "kind": kind,
+                "user_term": "cool",
+                "llm_draft": "Visually appealing.",
+            }
+        ),
     )
     assert summary.summary == "Surface an interpretation draft for user review."
     assert "cool" not in summary.summary
@@ -2895,18 +2908,16 @@ async def test_15_per_session_day_rate_cap_resets_at_utc_midnight(service: Sessi
     for i in range(10):
         # Persist a composition_states row with an LLM node carrying the
         # iteration's placeholder so the writer's boundary check passes.
+        columns = _state_with(
+            _llm_node(
+                term=f"term_{i}",
+                prompt_template=f"Rate how {{{{interpretation:term_{i}}}}} this row is.",
+            )
+        ).to_dict()
         per_iter_state_record = await _save_composition_state_with_compose_authority(
             service,
             session_id,
-            CompositionStateData(
-                nodes=_state_with(
-                    _llm_node(
-                        term=f"term_{i}",
-                        prompt_template=f"Rate how {{{{interpretation:term_{i}}}}} this row is.",
-                    )
-                ).to_dict()["nodes"],
-                is_valid=True,
-            ),
+            CompositionStateData(nodes=columns["nodes"], metadata_=columns["metadata"], is_valid=True),
         )
         await service.create_pending_interpretation_event(
             session_id=session_id,
@@ -3216,30 +3227,34 @@ async def test_10_user_term_credential_pattern_raises_no_db_write(service: Sessi
 
 
 @pytest.mark.asyncio
-async def test_11_llm_draft_bearer_token_raises(service: SessionServiceImpl) -> None:
-    """Spec test 11: ``llm_draft`` containing a Bearer token raises."""
+async def test_11_llm_draft_bearer_prose_is_valid(service: SessionServiceImpl) -> None:
+    """Spec test 11: free-standing ``Bearer`` prose is not an Authorization header."""
     session_id = uuid4()
     state_id = await _seed_session(service, session_id)
     state = _state_with(_llm_node())
-    with pytest.raises(ToolArgumentError, match=r"credential|llm_draft"):
-        await _handle_request_interpretation_review(
-            arguments={
-                "affected_node_id": "rate_node",
-                "kind": "vague_term",
-                "user_term": "cool",
-                "llm_draft": "Use header Bearer abcdefghijklmnopqrstuvwxyz1234567890 to authenticate.",
-            },
-            state=state,
-            session_id=session_id,
-            composition_state_id=state_id,
-            tool_call_id="call_bearer",
-            now=_now(),
-            per_term_cap=3,
-            per_session_day_cap=10,
-            create_pending_interpretation_event=service.create_pending_interpretation_event,
-            list_interpretation_events=service.list_interpretation_events,
-            **_provenance_kwargs(),
-        )
+    draft = "Bearer authentication-requirements-overview"
+    result = await _handle_request_interpretation_review(
+        arguments={
+            "affected_node_id": "rate_node",
+            "kind": "vague_term",
+            "user_term": "cool",
+            "llm_draft": draft,
+        },
+        state=state,
+        session_id=session_id,
+        composition_state_id=state_id,
+        tool_call_id="call_bearer",
+        now=_now(),
+        per_term_cap=3,
+        per_session_day_cap=10,
+        create_pending_interpretation_event=service.create_pending_interpretation_event,
+        list_interpretation_events=service.list_interpretation_events,
+        **_provenance_kwargs(),
+    )
+    assert result.success is True
+    rows = await service.list_interpretation_events(session_id, status="pending")
+    assert len(rows) == 1
+    assert rows[0].llm_draft == draft
 
 
 # --------------------------------------------------------------------------- #

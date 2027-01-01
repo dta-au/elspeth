@@ -34,7 +34,7 @@ def test_current_cutover_and_verification_use_live_schema_epochs() -> None:
     assert "Unsupported stores remain unchanged" in current_cutover
     assert "explicitly new database target" in current_cutover
     assert "object-free, unstamped target" in current_cutover
-    assert "do not run any\n   historical reset procedure below" in current_procedure
+    assert "do not run any\n   historical reset procedure." in current_procedure
     assert "reset, deletion, and recreation instructions are not applicable" in current_cutover
     assert session_expectations == [str(SESSION_SCHEMA_EPOCH)]
     assert landscape_expectations == [str(SQLITE_SCHEMA_EPOCH)]
@@ -49,13 +49,16 @@ def test_replica_schema_cutover_belongs_to_0_8_1() -> None:
     release_0_8_1, release_0_8_0 = changelog.split("## 0.8.1 -", maxsplit=1)[1].split("## 0.8.0 -", maxsplit=1)
     release_0_8_0 = release_0_8_0.split("\n## ", maxsplit=1)[0]
 
-    assert "## Current Cutover: 0.8.21 candidate" in runbook
+    assert "## Current Cutover: 0.8.22 candidate" in runbook
+    assert "## Prior Cutover: 0.8.21 candidate (session epoch 85, Landscape epoch 57)" in runbook
     assert "## Prior Cutover: 0.8.15 candidate (session epoch 79, Landscape epoch 51)" in runbook
     assert "## Prior Cutover: 0.8.9 candidate (session epoch 78, Landscape epoch 50)" in runbook
     assert "## Prior Cutover: 0.8.6 candidate" in runbook
     assert "## Prior Cutover: 0.8.3 candidate (session epoch 72, Landscape epoch 49)" in runbook
     assert "## Prior Cutover: 0.8.1" in runbook
-    assert "install 0.8.1" in runbook
+    history = runbook.split("## Prior Cutover:", maxsplit=1)[1]
+    assert "```" not in history
+    assert "CHANGELOG.md#081---2026-09-10-replica-recovery-and-deployment-hardening" in history
     assert "`SESSION_SCHEMA_EPOCH` advances from 53\nto 71" in release_0_8_1
     assert "`SQLITE_SCHEMA_EPOCH` advances from 38 to 49" in release_0_8_1
     assert "then install 0.8.1" in release_0_8_1

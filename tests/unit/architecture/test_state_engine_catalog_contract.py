@@ -21,6 +21,7 @@ from jsonschema.exceptions import ValidationError
 from elspeth.contracts.enums import TerminalPath
 from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.plugins.infrastructure.discovery import discover_all_plugins
+from tests.helpers.child_environment import child_environment
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 V1_CATALOG_PATH = REPOSITORY_ROOT / "docs/architecture/state_engine/proof-catalog/v1/catalog.json"
@@ -461,7 +462,7 @@ def _genuine_sqlite_evidence(repository: Path) -> dict[str, Any]:
         f"--junitxml={junit_relative}",
         selector,
     ]
-    environment = os.environ.copy()
+    environment = child_environment()
     environment.update(
         {
             "PYTHONPATH": str(REPOSITORY_ROOT),
@@ -947,7 +948,7 @@ def _run_validator_fixture_profile(
         f"--junitxml={junit_relative}",
         selector,
     ]
-    environment = os.environ.copy()
+    environment = child_environment()
     environment.update(
         {
             "PYTHONPATH": str(REPOSITORY_ROOT),
@@ -1251,7 +1252,7 @@ def test_profile_reporter_emits_sqlite_runtime_observation_and_exact_junit_node(
     )
     profile_path = tmp_path / "profile.json"
     junit_path = tmp_path / "result.junit.xml"
-    environment = os.environ.copy()
+    environment = child_environment()
     environment.update(
         {
             "PYTHONPATH": str(REPOSITORY_ROOT),
@@ -1344,7 +1345,7 @@ def test_profile_reporter_emits_exact_outcomes_and_warning_provenance(
     )
     profile_path = tmp_path / "profile.json"
     junit_path = tmp_path / "result.junit.xml"
-    environment = os.environ.copy()
+    environment = child_environment()
     environment.update(
         {
             "PYTHONPATH": str(REPOSITORY_ROOT),

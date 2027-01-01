@@ -24,30 +24,35 @@ from typing import Any, Final, Literal, cast
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
-from pydantic import JsonValue
 from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import Engine
 
 from elspeth.contracts.composer_audit import SCHEMA_VIOLATION_MAX_LOC_DEPTH, SchemaViolation, SchemaViolationCode, ToolArgumentErrorCategory
 from elspeth.contracts.composer_effect_receipts import ComposerToolCall, ProposalAcceptance
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
+from elspeth.contracts.composer_provider_request import FrozenToolDefinition, ToolDefinition
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import deep_freeze, deep_thaw
 from elspeth.contracts.secrets import WebSecretResolver
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.web.catalog.policy_view import PolicyCatalogView
+from elspeth.web.composer.graph_recovery import component_name_clashes
 from elspeth.web.composer.inline_prompt_limit import inline_prompt_refusal_message, new_long_inline_prompt
 from elspeth.web.composer.protocol import REQUEST_INTERPRETATION_REVIEW_KIND_VALUES, ToolArgumentError
+from elspeth.web.composer.received_arguments import DispatchableArguments, ReceivedToolArguments, ReviewedPipelineArguments
 from elspeth.web.composer.state import (
     CompositionState,
     ValidationSummary,
 )
 from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.tools._common import (
+    _ECHO_OMITTED_HINT,
+    ECHO_OMITTED,
     ReviewedSourceAuthority,
     RuntimePreflight,
     ToolContext,
     ToolResult,
+    _applied_component_echo,
     _composition_canonical_interpretation_requirement_error,
     _failure_result,
     _saved_graph_rejection_result,
@@ -70,7 +75,7 @@ from elspeth.web.composer.tools._registry import (
     ASYNC_TOOL_EFFECTS,
     should_augment_with_plugin_schemas,
 )
-from elspeth.web.composer.tools.binding import BoundToolCall, ReceivedToolArguments
+from elspeth.web.composer.tools.binding import BoundToolCall
 from elspeth.web.composer.tools.declarations import EffectDomain, ToolDeclaration, ToolEffects
 from elspeth.web.composer.tools.discovery import _SESSION_AWARE_TOOL_NAMES
 from elspeth.web.composer.tools.generation import build_validation_guidance
@@ -80,8 +85,12 @@ from elspeth.web.composer.tools.sessions import (
     ADVISOR_TRIGGER_VALUES,
 )
 from elspeth.web.credential_guard import require_no_credential_material_for_tool
-from elspeth.web.interpretation_state import server_staged_review_preservation_error
+from elspeth.web.interpretation_state import server_staged_review_preservation_error, source_demand_refusal, with_prompt_shield_reviews
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from elspeth.web.plugin_policy.protection_routes import (
+    added_content_protection_shared_outputs,
+    authored_protection_route_message,
+)
 from elspeth.web.secrets.wiring_policy import SecretWiringPolicy
 from elspeth.web.sessions.protocol import SessionOperationAuthority
 
@@ -110,7 +119,7 @@ __all__ = [
 # ---------------------------------------------------------------------------
 
 
-def _validate_and_freeze_tool_definition(defn: dict[str, Any]) -> Mapping[str, Any]:
+def _validate_and_freeze_tool_definition(defn: ToolDefinition) -> FrozenToolDefinition:
     """Meta-validate ``defn["parameters"]`` against JSON Schema Draft 2020-12, then deep-freeze.
 
     Declared tools meta-validate their ``json_schema`` inside
@@ -130,25 +139,25 @@ def _validate_and_freeze_tool_definition(defn: dict[str, Any]) -> Mapping[str, A
     arrays the deep-freeze produces.
     """
     Draft202012Validator.check_schema(defn["parameters"])
-    frozen: Mapping[str, Any] = deep_freeze(defn)
-    return frozen
+    return FrozenToolDefinition(**defn)
 
 
-_REQUEST_ADVISOR_HINT_DEFINITION: Final[Mapping[str, Any]] = _validate_and_freeze_tool_definition(
+_REQUEST_ADVISOR_HINT_DEFINITION: Final = _validate_and_freeze_tool_definition(
     {
         "name": "request_advisor_hint",
         "description": (
             "ESCAPE HATCH — use cannot_complete as soon as missing or contradictory information, "
             "an unavailable capability, or an unreasonable requirement prevents a faithful result. "
             "Give your specific reason, evidence and attempted actions. Call it ALONE in its batch. "
-            "The advisor receives the actual request, graph and available evidence and returns "
-            "CONTINUE or CONTINUE_WITH_LIMITATION with a supported next action while useful work remains. "
+            "The advisor gets the request, graph and available evidence. On CONTINUE or CONTINUE_WITH_LIMITATION, "
+            "take the supported next action. "
             "Retain each scoped limitation for final review. STOP_CONFIRMED applies only when no remaining "
             "authorized useful action can proceed: explain the limit or ask the precise missing question without claiming completion. "
             "Unread available information is a discovery action, not evidence of impossibility. "
             "Proactive security/safety and red-listed-plugin triggers remain advice before set_pipeline. "
             "Security covers moderation, injection defence, secrets, PII/regulatory sinks and fetched content sent to LLMs. "
-            "Apply advice through your own verified mutation calls. Inspect status; errors do not confirm a stop. "
+            "Apply advice through verified mutations. Check status. Time or budget limits can prevent a decision, "
+            "and errors do not confirm a stop. "
             "Read validator output and do not repeat unsupported attempts. Independent END publication review still applies."
         ),
         "parameters": {
@@ -217,35 +226,24 @@ _REQUEST_ADVISOR_HINT_DEFINITION: Final[Mapping[str, Any]] = _validate_and_freez
 # The description below is normative documentation for the LLM (mirrored
 # in the composer skill markdown) and is reviewed by the audit panel as
 # part of the request_interpretation_review event row's provenance.
-_REQUEST_INTERPRETATION_REVIEW_DEFINITION: Final[Mapping[str, Any]] = _validate_and_freeze_tool_definition(
+_REQUEST_INTERPRETATION_REVIEW_DEFINITION: Final = _validate_and_freeze_tool_definition(
     {
         "name": "request_interpretation_review",
         "description": (
-            "Ask the user to review an LLM-authored assumption before it is "
-            "finalised into the pipeline. This session-aware, kind-tagged "
-            "review surface handles vague terms, invented source data, "
-            "pipeline-shaping decisions, model choices, and source data "
-            "contracts. Prompt-template reviews are surfaced automatically "
-            "by the backend; never request one through this tool. Use "
-            "affected_node_id='source' for "
-            "invented_source and source_data_contract; use the LLM node id "
-            "for vague_term and llm_model_choice; use the implementing node id for "
-            "pipeline_decision. Surface ONE assumption per call. The user "
-            "will see your draft and resolve it in the review surface. Do not ask "
-            "the user in assistant prose; this tool is the review surface. If "
-            "no composition state exists yet, stage the affected source or node "
-            "first, wait for that tool result, then call this tool. "
-            "Finish the requested topology and all independent authorized authoring first: "
-            "a terminal pending-review result hands this turn to the user and removes ordinary authoring tools. "
-            "Use this handoff when user review is the remaining blocker, after resolving non-review errors. "
-            "Do not call this merely because a concrete operator is present "
-            "(e.g., 'rate 1-10'), but do call it when you authored the scale "
-            "semantics, rubric, thresholds, category meaning, or subjective "
-            "criterion definition behind that operator. The backend's automatic "
-            "prompt-template review is not a substitute for an authored "
-            "rubric/definition review. "
-            "Do not call this for terms the user already defined in the "
-            "conversation. The result's `_kind` tells you what happened: "
+            "Request review of ONE LLM-authored assumption per call before it becomes final. "
+            "Prompt-template reviews are surfaced automatically by the backend; never request one through this tool. "
+            "For invented_source and source_data_contract set affected_node_id='source' for the default source "
+            "or 'source:<name>' for a named source. "
+            "Use the LLM node id for vague_term and llm_model_choice and the implementing node id for pipeline_decision. "
+            "The user will see your draft and resolve it in the review surface. Do not ask the user in assistant prose. "
+            "Without a composition state, stage the source or node and wait for its result first. "
+            "Finish the requested topology and all independent authorized edits. Resolve non-review errors first. "
+            "Use this only when review is the remaining blocker. A terminal pending review hands the turn to the user "
+            "and removes ordinary authoring tools. "
+            "Skip user-defined terms and concrete operators alone (e.g., 'rate 1-10'). "
+            "Request separate review for any scale semantics, rubric, thresholds, category meaning or subjective "
+            "criteria you defined, even with automatic prompt-template review. "
+            "Check _kind before telling the user a card is waiting. "
             "`interpretation_review_pending` means the card is staged — wait "
             "for the user, also in a session that opted out: there the web "
             "request identity and a missing prompt shield still wait; `interpretation_review_suppressed_by_opt_out` means "
@@ -277,9 +275,8 @@ _REQUEST_INTERPRETATION_REVIEW_DEFINITION: Final[Mapping[str, Any]] = _validate_
                     "type": "string",
                     "enum": list(REQUEST_INTERPRETATION_REVIEW_KIND_VALUES),
                     "description": (
-                        "Class of assumption being surfaced for review. source_data_contract asks the user to "
-                        "acknowledge the data contract for an uploaded/path-bound source the pipeline requires "
-                        "fields from: target 'source' or 'source:<name>', set user_term='source_data_contract', "
+                        "Assumption type. For source_data_contract, request acknowledgement of required fields "
+                        "on an uploaded or path-bound source. Target 'source' or 'source:<name>', set user_term='source_data_contract', "
                         "and OMIT llm_draft — the server computes the demanded field set from the graph."
                     ),
                 },
@@ -312,7 +309,7 @@ _REQUEST_INTERPRETATION_REVIEW_DEFINITION: Final[Mapping[str, Any]] = _validate_
 )
 
 
-def get_tool_definitions() -> list[dict[str, Any]]:
+def get_tool_definitions() -> list[ToolDefinition]:
     """Return JSON Schema tool definitions for the LLM.
 
     ``request_advisor_hint`` is always part of the LLM-visible list —
@@ -333,19 +330,19 @@ def get_tool_definitions() -> list[dict[str, Any]]:
     ``--check``, which regenerates the block from the same declaration
     registry (plus the two inline carve-outs) and fails on any difference.
     """
-    # Every entry on every call is freshly ``deep_thaw``ed from the deeply
+    # Every entry on every call is freshly thawed from the deeply
     # immutable module-level registry. This guarantees mutually-isolated
     # mutable copies — a caller modifying ``result[0]["parameters"]["required"]``
     # cannot taint the registry's source-of-truth, nor a subsequent call's
     # output (Python-engineer H1 review finding, 2026-05-23). The cost is
     # one deep-walk per emission; ``get_tool_definitions`` is called once per
     # compose turn, so the cost is negligible against correctness.
-    declared = [deep_thaw(defn) for name, defn in _TOOL_DEFS_BY_NAME.items() if name != "wire_secret_ref"]
+    declared = [defn.thawed() for name, defn in _TOOL_DEFS_BY_NAME.items() if name != "wire_secret_ref"]
     return [
         *declared,
-        deep_thaw(_REQUEST_ADVISOR_HINT_DEFINITION),
-        deep_thaw(_REQUEST_INTERPRETATION_REVIEW_DEFINITION),
-        deep_thaw(_TOOL_DEFS_BY_NAME["wire_secret_ref"]),
+        _REQUEST_ADVISOR_HINT_DEFINITION.thawed(),
+        _REQUEST_INTERPRETATION_REVIEW_DEFINITION.thawed(),
+        _TOOL_DEFS_BY_NAME["wire_secret_ref"].thawed(),
     ]
 
 
@@ -784,6 +781,7 @@ def _augment_with_validation_guidance(result: ToolResult, tool_name: str) -> Too
 def finalize_tool_result(
     result: ToolResult,
     *,
+    prior_state: CompositionState,
     tool_name: str,
     catalog: PolicyCatalogView,
     context: ToolContext,
@@ -795,6 +793,10 @@ def finalize_tool_result(
         if not isinstance(contract, MutationResponseContract):
             raise FrameworkBugError(f"Missing mutation response contract for {tool_name}")
         contract.admit(success=result.success, data=result.data)
+        if result.success:
+            from elspeth.web.composer.proposals import answer_changes
+
+            result = replace(result, draft_changes=answer_changes(prior_state, result.updated_state))
         result = _inject_prior_validation(result, prior_validation)
     result = _augment_with_plugin_schemas(result, tool_name, catalog, context)
     result = normalize_tool_result_validation(result, catalog)
@@ -811,11 +813,50 @@ def _enforce_composition_interpretation_gate(
     tool_name: str,
     effects: ToolEffects,
     prior_state: CompositionState,
+    catalog: PolicyCatalogView,
 ) -> ToolResult:
     """Reject a successful public state mutation before its result is published."""
     if not result.success:
         return result
     if EffectDomain.GRAPH in effects.domains:
+        # A repair may remove one of three owners and still leave two.
+        for clash in component_name_clashes(result.updated_state):
+            if clash.reason != "graph_namespace_collision":
+                continue
+            if (
+                (clash.source and clash.name not in prior_state.sources)
+                or (clash.node_type is not None and all(n.id != clash.name for n in prior_state.nodes))
+                or (clash.output and all(o.name != clash.name for o in prior_state.outputs))
+            ):
+                return _saved_graph_rejection_result(
+                    prior_state,
+                    f"{clash.sentence()} Choose a different name for the new part and update its routes and edges.",
+                    error_code="checkpoint_ineligible" if clash.node_type is None else "node_id_collides_with_source_or_sink",
+                    rejected_component=None,
+                )
+        # An edit answers for the shared routes it adds. A draft that already
+        # holds one stays editable step by step. Validation and run start
+        # refuse every shared route.
+        shared_routes = added_content_protection_shared_outputs(
+            prior_state,
+            result.updated_state,
+            snapshot=catalog.snapshot,
+            catalog=catalog,
+        )
+        if shared_routes:
+            protection_finding = shared_routes[0]
+            return _saved_graph_rejection_result(
+                prior_state,
+                authored_protection_route_message(protection_finding, catalog.snapshot),
+                error_code="content_protection_error_route_shares_output",
+                rejected_component=f"node:{protection_finding.node_name}",
+            )
+        if tool_name != "set_pipeline":
+            refusal = source_demand_refusal(result.updated_state, result.validation)
+            if refusal is not None:
+                return _saved_graph_rejection_result(
+                    prior_state, refusal, error_code="source_data_contract_analysis_limit_exceeded", rejected_component=None
+                )
         canonical_error = _composition_canonical_interpretation_requirement_error(
             result.updated_state,
             tool_name=tool_name,
@@ -856,24 +897,24 @@ class PreparedDiscovery:
 
 
 def prepare_cacheable_discovery(
-    tool_name: str, arguments: dict[str, JsonValue], state: CompositionState, catalog: PolicyCatalogView, admission: AdmissionCapture
+    tool_name: str, arguments: ReceivedToolArguments, state: CompositionState, catalog: PolicyCatalogView, admission: AdmissionCapture
 ) -> PreparedDiscovery:
     """Run the schema, credential and model checks even for a cache hit."""
     decl = _lookup_tool_declaration(tool_name, discovery_only=True)
     if decl is None or not decl.cacheable:
         raise FrameworkBugError("Only declared cacheable discovery can be prepared")
-    require_no_credential_material_for_tool(tool_name, arguments, surface="composer_tool_arguments", credential_state=state)
-    require_schema_valid_arguments(tool_name, arguments)
+    plain = arguments.to_wire()
+    require_no_credential_material_for_tool(tool_name, plain, surface="composer_tool_arguments", credential_state=state)
+    require_schema_valid_arguments(tool_name, plain)
     context = ToolContext(catalog=catalog, plugin_snapshot=catalog.snapshot)
-    received = ReceivedToolArguments(arguments)
-    bound = decl.binding.admit(tool_name, received, state, context, default_effects=decl.default_effects())
+    bound = decl.binding.admit(tool_name, arguments, state, context, default_effects=decl.default_effects())
     admission.record(bound, state, context.plugin_snapshot)
-    return PreparedDiscovery(bound, received, state, catalog, admission)
+    return PreparedDiscovery(bound, arguments, state, catalog, admission)
 
 
 def execute_tool(
     tool_name: str,
-    arguments: dict[str, Any],
+    arguments: DispatchableArguments,
     state: CompositionState,
     catalog: PolicyCatalogView,
     *,
@@ -907,7 +948,6 @@ def execute_tool(
     require_explicit_file_sink_policy: bool = False,
     mcp_root_authority: McpConfiguredRootAuthority | None = None,
     raise_schema_argument_errors: bool = False,
-    _interpretation_requirements_are_internal: bool = False,
     admission: AdmissionCapture,
     prepared_discovery: PreparedDiscovery | None = None,
 ) -> ToolResult:
@@ -930,6 +970,9 @@ def execute_tool(
     ``state.validate()``).
 
     Args:
+        arguments: The arguments to admit. Their type decides how the review
+            rows of a ``set_pipeline`` draft are read: as authored input, or
+            as the server's own when they are ``ReviewedPipelineArguments``.
         data_dir: Base data directory for S2 path allowlist enforcement.
             When provided, source options containing ``path`` or ``file``
             keys are restricted to ``{data_dir}/blobs/``.
@@ -992,11 +1035,13 @@ def execute_tool(
             on runnable candidates independently of path authority.
         raise_schema_argument_errors: Raise a typed refusal even when
             validate_arguments is set. Direct calls raise by default.
-        _interpretation_requirements_are_internal: Private server-owned
-            proposal revalidation seam. It is not a declared tool argument
-            and must remain false for public LLM/MCP dispatch.
     """
-    require_no_credential_material_for_tool(tool_name, arguments, surface="composer_tool_arguments", credential_state=state)
+    is_reviewed = type(arguments) is ReviewedPipelineArguments
+    if is_reviewed and tool_name != "set_pipeline":
+        raise FrameworkBugError("Reviewed pipeline arguments can only be dispatched to set_pipeline")
+    # The checks below read exact JSON containers, so they get one plain copy.
+    plain = arguments.to_wire()
+    require_no_credential_material_for_tool(tool_name, plain, surface="composer_tool_arguments", credential_state=state)
     if catalog.snapshot is not plugin_snapshot:
         raise ValueError("plugin_snapshot_catalog_mismatch")
 
@@ -1009,7 +1054,7 @@ def execute_tool(
 
         argument_error = _validate_tool_arguments(
             tool_name,
-            arguments,
+            plain,
             state,
             raise_on_error=raise_schema_argument_errors or not validate_arguments,
         )
@@ -1065,10 +1110,10 @@ def execute_tool(
             tool_arguments_hash=tool_arguments_hash,
             reviewed_source_authority=reviewed_source_authority,
             effect_origin=effect_origin if type(effect_origin) is ProposalAcceptance else None,
-            _interpretation_requirements_are_internal=_interpretation_requirements_are_internal,
+            _interpretation_requirements_are_internal=is_reviewed,
         )
 
-        received = ReceivedToolArguments(arguments)
+        received = arguments if isinstance(arguments, ReceivedToolArguments) else ReceivedToolArguments(arguments.value)
         if prepared_discovery is None:
             bound = decl.binding.admit(tool_name, received, state, context, default_effects=decl.default_effects())
             admission.record(bound, state, context.plugin_snapshot, baseline=context.baseline, baseline_kind=context.baseline_kind)
@@ -1087,11 +1132,29 @@ def execute_tool(
         if EffectDomain.BLOB_STORE in bound.effects.domains and callable(effect_origin):
             context = replace(context, effect_origin=effect_origin())
         result = bound.run(state, context)
+        if result.updated_state is not state and (not result.success or EffectDomain.GRAPH not in bound.effects.domains):
+            raise FrameworkBugError(f"{tool_name} changed the graph against its declared effects")
+        if (
+            result.updated_state is not state
+            and tool_name != "set_pipeline"
+            and (session_id is not None or not context.plugin_snapshot.is_trained_operator)
+        ):
+            reviewed = with_prompt_shield_reviews(result.updated_state, context.plugin_snapshot)
+            if reviewed is not result.updated_state:
+                result = replace(result, updated_state=reviewed, _validation_snapshot_hash=None)
+                if result.applied_component is not None:
+                    origins = tuple(result.applied_component["sources"]) if "sources" in result.applied_component else ()
+                    echo = _applied_component_echo(reviewed, result.affected_nodes, origins)
+                    if echo is None or echo == ECHO_OMITTED:
+                        result = replace(result, applied_component=None, post_call_hints=(*result.post_call_hints, _ECHO_OMITTED_HINT))
+                    else:
+                        result = replace(result, applied_component=echo)
         result = _enforce_composition_interpretation_gate(
             result,
             tool_name=tool_name,
             effects=bound.effects,
             prior_state=state,
+            catalog=catalog,
         )
 
         if session_id is not None and context.executing_proposal_id is None and result.success:
@@ -1107,6 +1170,7 @@ def execute_tool(
 
         return finalize_tool_result(
             result,
+            prior_state=state,
             tool_name=tool_name,
             catalog=catalog,
             context=context,
@@ -1123,7 +1187,7 @@ def execute_tool(
 
 def execute_discovery_tool_with_context(
     tool_name: str,
-    arguments: Mapping[str, Any],
+    arguments: ReceivedToolArguments,
     state: CompositionState,
     context: ToolContext,
     *,
@@ -1146,7 +1210,7 @@ def execute_discovery_tool_with_context(
             actual_type="mutation_or_unknown",
             code=ToolArgumentErrorCategory.DISCOVERY_ONLY.value,
         )
-    argument_error = _validate_tool_arguments(tool_name, arguments, state, raise_on_error=True)
+    argument_error = _validate_tool_arguments(tool_name, arguments.to_wire(), state, raise_on_error=True)
     assert argument_error is None
     if _requires_secret_context(tool_name) and (context.secret_service is None or context.user_id is None):
         admission.refuse()
@@ -1160,17 +1224,12 @@ def execute_discovery_tool_with_context(
             context.catalog,
         )
     prior_validation = context.current_validation or context.catalog.validate_composition_state(state).validation
-    # The closed-root schema admits dicts (including subclasses), not arbitrary mappings.
-    match arguments:
-        case dict() as raw:
-            received = ReceivedToolArguments(raw)
-        case _:
-            raise AssertionError("Discovery argument schema admitted a non-dict object.")
-    bound = decl.binding.admit(tool_name, received, state, context, default_effects=decl.default_effects())
+    bound = decl.binding.admit(tool_name, arguments, state, context, default_effects=decl.default_effects())
     admission.record(bound, state, context.plugin_snapshot, baseline=context.baseline, baseline_kind=context.baseline_kind)
     result = bound.run(state, context)
     return finalize_tool_result(
         result,
+        prior_state=state,
         tool_name=tool_name,
         catalog=context.catalog,
         context=context,

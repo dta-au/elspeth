@@ -46,7 +46,9 @@ from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
+from tests.helpers.secret_audit import scoped_secret_service_without_secrets
 from tests.helpers.session_fences import make_blob_read_context
+from tests.helpers.web_sources import graph_source, upload_source
 from tests.unit.web.execution.test_routes import _composition_state_record, _create_test_app
 
 execution_fixture = execution_custody.execution_fixture
@@ -111,18 +113,10 @@ class _Inventory:
 
 
 def _state(tmp_path: Path, session_id: UUID, *, name: str = "memo") -> CompositionState:
-    blobs_dir = tmp_path / "blobs" / str(session_id)
     outputs_dir = tmp_path / "outputs" / str(session_id)
-    blobs_dir.mkdir(parents=True, exist_ok=True)
     outputs_dir.mkdir(parents=True, exist_ok=True)
-    (blobs_dir / "input.csv").write_text("product\nhats\n", encoding="utf-8")
     return CompositionState(
-        source=SourceSpec(
-            plugin="csv",
-            on_success="rows",
-            options={"path": str(blobs_dir / "input.csv"), "schema": {"mode": "observed"}},
-            on_validation_failure="discard",
-        ),
+        source=SourceSpec(**graph_source()),
         nodes=(
             NodeSpec(
                 id="copy",
@@ -170,6 +164,7 @@ def _service(tmp_path: Path, custody: ExecutionTestCustody) -> ExecutionServiceI
                 shareable_link_signing_key=SecretBytes(b"\x00" * 32),
             ),
             session_service=cast(Any, _UnusedSessionService()),
+            secret_service=scoped_secret_service_without_secrets(),
             yaml_generator=composer_yaml_generator,
             telemetry=build_sessions_telemetry(),
             execution_lease_release_registry=custody.registry(custody.loop),
@@ -186,9 +181,9 @@ def _readiness(service: ExecutionServiceImpl, state: CompositionState) -> Readin
     )
 
 
-def _snapshot_without_csv(base: PluginAvailabilitySnapshot) -> PluginAvailabilitySnapshot:
-    """A second principal's availability: same policy, csv source not available."""
-    available = frozenset(plugin_id for plugin_id in base.available if not (plugin_id.kind == "source" and plugin_id.name == "csv"))
+def _snapshot_without_source(base: PluginAvailabilitySnapshot) -> PluginAvailabilitySnapshot:
+    """A second principal's availability with the draft's source unavailable."""
+    available = frozenset(plugin_id for plugin_id in base.available if not (plugin_id.kind == "source" and plugin_id.name == "aws_s3"))
     assert available != base.available
     return PluginAvailabilitySnapshot.create(
         policy_hash=base.policy_hash,
@@ -349,7 +344,7 @@ async def test_different_user_is_computed_separately_and_sees_its_own_availabili
     service = _service(tmp_path, execution_fixture)
     try:
         base = service._plugin_snapshot_for_user("alice", operation="test")
-        bob_snapshot = _snapshot_without_csv(base)
+        bob_snapshot = _snapshot_without_source(base)
         monkeypatch.setattr(service, "_plugin_snapshot_factory", lambda user_id: bob_snapshot if user_id == "bob" else base)
         spy = inner_spy(service)
         state = _state(tmp_path, session_id)
@@ -361,7 +356,7 @@ async def test_different_user_is_computed_separately_and_sees_its_own_availabili
 
     assert spy.call_count == 2  # alice, bob; alice_again is a hit
     assert alice.is_valid is True
-    assert bob.is_valid is False  # csv is not available to bob: never alice's verdict
+    assert bob.is_valid is False  # The source is unavailable to Bob.
     assert alice_again == alice
 
 
@@ -420,7 +415,7 @@ async def test_changed_availability_for_same_user_and_state_recomputes(
     service = _service(tmp_path, execution_fixture)
     try:
         base = service._plugin_snapshot_for_user("alice", operation="test")
-        rotated = _snapshot_without_csv(base)
+        rotated = _snapshot_without_source(base)
         current = {"snapshot": base}
         monkeypatch.setattr(service, "_plugin_snapshot_factory", lambda _user_id: current["snapshot"])
         spy = inner_spy(service)
@@ -448,13 +443,11 @@ async def test_secret_inventory_change_recomputes(
     service = _service(tmp_path, execution_fixture)
     inventory: list[SecretInventoryItem] = []
 
-    class _Secrets:
-        def list_refs(self, user_id: str) -> list[SecretInventoryItem]:
-            del user_id
-            return list(inventory)
+    def list_refs(user_id: str) -> list[SecretInventoryItem]:
+        return list(inventory)
 
     try:
-        monkeypatch.setattr(service, "_secret_service", _Secrets())
+        monkeypatch.setattr(service._secret_service, "list_refs", list_refs)
         spy = inner_spy(service)
         state = _state(tmp_path, session_id)
         await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)
@@ -835,11 +828,13 @@ class _SourceBlobService(_BlobRows):
 
 def _blob_backed_state(tmp_path: Path, session_id: UUID, record: BlobRecord) -> CompositionState:
     state = _state(tmp_path, session_id)
-    source = state.sources["source"]
-    return replace(
-        state,
-        sources={"source": replace(source, options={**dict(source.options), "blob_ref": str(record.id), "path": record.storage_path})},
+    source = SourceSpec(
+        plugin="csv",
+        on_success="rows",
+        options={"schema": {"mode": "observed"}, "blob_ref": str(record.id), "path": record.storage_path},
+        on_validation_failure="discard",
     )
+    return state.with_source(source)
 
 
 @pytest.mark.asyncio
@@ -854,12 +849,8 @@ async def test_service_memo_rechecks_the_source_blob_row_it_consulted(
     session_id = uuid4()
     context = make_blob_read_context(session_id)
     content = b"product\nhats\n"
-    csv_path = tmp_path / "blobs" / str(session_id) / "input.csv"
-    record = replace(
-        _blob(session_id, content_hash=hashlib.sha256(content).hexdigest()),
-        storage_path=str(csv_path),
-        size_bytes=len(content),
-    )
+    owner = execution_fixture.observe_authority(session_id)
+    record = await upload_source(owner.authority._engine, tmp_path, session_id, content)
     blobs = _SourceBlobService(record, content)
     service = _service(tmp_path, execution_fixture)
     try:

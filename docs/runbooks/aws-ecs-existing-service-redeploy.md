@@ -2,7 +2,9 @@
 
 Build, scan, and deploy one immutable ELSPETH image to an existing
 ECS/Fargate service. This is the everyday image/config replacement path. It
-does not create or destroy AWS infrastructure.
+does not create or destroy AWS infrastructure. Use it only within the same
+release. For a new release, leave the existing service and stores together
+and install separately with empty stores.
 
 For the release-specific fresh-store provisioning and teardown program, use
 [Full disposable AWS ECS acceptance environment](aws-ecs-deployment.md).
@@ -39,7 +41,7 @@ still exists. Otherwise keep traffic drained and repair forward.
   for an explicitly approved fresh database reported as `MISSING`; `STALE` is
   a stop.
 
-For an upgrade to 0.8.21, stop and leave both databases unchanged. Use a
+For an upgrade to 0.8.22, stop and leave both databases unchanged. Use a
 [fresh deployment with new databases](aws-ecs-cold-install.md). The
 [identity workflow cutover handoff](identity-workflow-cutover.md) describes how
 to export the people from the old store and admit them again in the new one.
@@ -71,7 +73,7 @@ Do not delete or rewrite other profiles.
 ## 1. Capture the live deployment
 
 ```bash
-WORK=$(mktemp -d -p /tmp elspeth-ecs-redeploy.XXXXXX)
+WORK=$(mktemp -d -p "${TMPDIR:?export a private working directory}" elspeth-ecs-redeploy.XXXXXX)
 chmod 700 "$WORK"
 trap 'rm -rf -- "$WORK"' EXIT HUP INT TERM
 
@@ -543,7 +545,7 @@ RUNNING_DIGEST=$(aws ecs describe-tasks \
   | jq -er --arg name "$WEB_CONTAINER_NAME" '
       .tasks[0].containers[] | select(.name == $name) | .imageDigest
     ')
-test "$RUNNING_DIGEST" = "$SCAN_DIGEST"
+[[ "$RUNNING_DIGEST" == "$SCAN_DIGEST" || "$RUNNING_DIGEST" == "$IMAGE_DIGEST" ]]
 
 aws elbv2 describe-target-health \
   --target-group-arn "$TARGET_GROUP_ARN" \

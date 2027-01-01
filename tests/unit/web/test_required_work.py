@@ -285,7 +285,7 @@ def test_every_closed_category_pair_in_both_arrival_orders(authority, left, righ
 
     from sqlalchemy.exc import SQLAlchemyError
 
-    from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
+    from elspeth.web.interpretation_state import InconsistentSessionDataError
     from elspeth.web.sessions.composer_operations import COMPOSER_CANCEL_REQUESTED, COMPOSER_DEADLINE, COMPOSER_SHUTDOWN
 
     errors = (
@@ -302,7 +302,7 @@ def test_every_closed_category_pair_in_both_arrival_orders(authority, left, righ
         # A stored-data refusal is public (category 90) and ranks below every
         # integrity, storage and settlement failure. Its tie with HTTPException
         # at 90 is broken by public ordinal, which HTTPException wins.
-        EarlierReleaseStoredDataError(),
+        InconsistentSessionDataError(),
         ValueError("private"),
     )
     sources = (

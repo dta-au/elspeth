@@ -235,3 +235,151 @@ class TestValueTransformInputTypeFromAnObservedSourceAgreement:
 
     def test_both_accept_a_csv_field_the_source_does_not_guarantee(self, tmp_path: Path) -> None:
         _assert_both_accept(_pipeline(tmp_path, [_typed_total("raw", "row['name']")], source_schema=_OBSERVED, csv_source=True))
+
+
+def _union_pipeline(
+    tmp_path: Path,
+    steps: list[dict[str, Any]],
+    *,
+    fork_input: str,
+    read: str,
+    behind_queue: bool = False,
+    source_options: dict[str, Any] | None = None,
+    sibling_expression: str = "1",
+) -> str:
+    """source(s) -> ``steps`` -> fork -> (``calc`` | ``sibling``) -> union coalesce -> sink; both branches compute ``total``.
+
+    ``calc`` declares nothing and copies the field ``read``, so the type of its
+    ``total`` is the type of that field. With ``behind_queue`` two typed
+    sources feed the queue ``raw``.
+    """
+    names = ("left", "right") if behind_queue else ("rows",)
+    sources = {name: _source(tmp_path, name, "raw", _TYPED_SOURCE) for name in names}
+    if source_options is not None:
+        [source] = sources.values()
+        source["options"] = {**source["options"], **source_options}
+    document: dict[str, Any] = {
+        "sources": sources,
+        "gates": [
+            {
+                "name": "split",
+                "input": fork_input,
+                "condition": "True",
+                "routes": {"true": "fork", "false": "out"},
+                "fork_to": ["path_a", "path_b"],
+                "on_error": "discard",
+            }
+        ],
+        "transforms": [
+            *steps,
+            {**_untyped_value_transform("path_a", "out_a", "total", f"row['{read}']"), "name": "calc"},
+            {**_untyped_value_transform("path_b", "out_b", "total", sibling_expression), "name": "sibling"},
+        ],
+        "coalesce": [
+            {
+                "name": "merged",
+                "branches": {"path_a": "out_a", "path_b": "out_b"},
+                "policy": "require_all",
+                "merge": "union",
+                "on_success": "out",
+            }
+        ],
+        "sinks": {"out": _sink(tmp_path)},
+    }
+    if behind_queue:
+        document["queues"] = {"raw": {}}
+    return _dump(document)
+
+
+def _type_coerce(input_connection: str, on_success: str, field: str, to: str, schema: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "name": "coerce",
+        "plugin": "type_coerce",
+        "input": input_connection,
+        "on_success": on_success,
+        "on_error": "discard",
+        "options": {"schema": schema, "conversions": [{"field": field, "to": to}]},
+    }
+
+
+_UNION_REFUSAL = "receives incompatible types for field 'total' in union merge"
+
+
+class TestValueTransformInputTypeTheComposerWalkCannotResolveAgreement:
+    """A field whose type the composer's walk stops short of is not a field nobody typed.
+
+    At a union coalesce ``any`` is a type of its own: a branch that computes
+    ``total`` from an untyped field conflicts with a branch that computes an
+    ``int``. The runtime resolves the type through a queue and through steps
+    the composer's walk does not follow; there the composer has to abstain. If
+    it took the field for untyped instead, it would refuse a pipeline that
+    builds and merges an ``int`` with an ``int``.
+    """
+
+    @pytest.mark.parametrize(
+        ("steps", "read", "behind_queue"),
+        [
+            pytest.param([], "amount", True, id="behind-a-queue"),
+            pytest.param([_passthrough("mid", "raw", "ready", _OBSERVED)], "amount", True, id="behind-a-queue-and-a-pass-through"),
+            pytest.param(
+                [_untyped_value_transform("raw", "ready", "tag", "row['amount']")],
+                "tag",
+                True,
+                id="computed-by-a-value-transform-behind-a-queue",
+            ),
+            pytest.param(
+                [_type_coerce("raw", "ready", "name", "str", {"mode": "flexible", "fields": ["name: str"]})],
+                "amount",
+                False,
+                id="behind-a-step-that-declares-another-field",
+            ),
+            pytest.param(
+                [_rename("raw", "ready", {"amount": "amount"}, select_only=True)], "amount", False, id="behind-a-mapper-that-selects-it"
+            ),
+        ],
+    )
+    def test_both_accept_an_int_merged_with_an_int(
+        self, steps: list[dict[str, Any]], read: str, behind_queue: bool, tmp_path: Path
+    ) -> None:
+        _assert_both_accept(_union_pipeline(tmp_path, steps, fork_input="ready" if steps else "raw", read=read, behind_queue=behind_queue))
+
+    def test_both_refuse_a_str_merged_with_an_int_where_the_walk_resolves_the_type(self, tmp_path: Path) -> None:
+        """Control: the same union is refused when the ``str`` field is in the composer's reach."""
+        pipeline_yaml = _union_pipeline(tmp_path, [], fork_input="raw", read="name")
+
+        runtime = _runtime_refusal(pipeline_yaml)
+        assert runtime is not None and _UNION_REFUSAL in runtime
+        [error] = _composer(pipeline_yaml).errors
+        assert (error.component, error.error_code) == ("node:merged", "coalesce_union_type_incompatible")
+        assert _UNION_REFUSAL in error.message
+
+    @pytest.mark.parametrize("broken", ["source", "step"])
+    def test_a_plugin_that_cannot_be_configured_is_not_reported_as_a_type_conflict(self, broken: str, tmp_path: Path) -> None:
+        """The runtime names the wrong option; a conflict at the coalesce would send the author to the wrong node."""
+        if broken == "source":
+            steps: list[dict[str, Any]] = []
+            source_options = {"schema": {"mode": "observed", "guaranteed_fields": ["amount"]}, "unknown_option": 1}
+        else:
+            steps = [_type_coerce("raw", "ready", "amount", "money", _OBSERVED)]
+            source_options = None
+        pipeline_yaml = _union_pipeline(
+            tmp_path, steps, fork_input="ready" if steps else "raw", read="amount", source_options=source_options
+        )
+
+        runtime = _runtime_refusal(pipeline_yaml)
+        assert runtime is not None and _UNION_REFUSAL not in runtime
+        assert ("unknown_option" if broken == "source" else "conversions[0].to") in runtime
+        assert "coalesce_union_type_incompatible" not in [entry.error_code for entry in _composer(pipeline_yaml).errors]
+
+    def test_only_the_wrong_declaration_is_reported_not_a_conflict_that_follows_from_it(self, tmp_path: Path) -> None:
+        """``first`` declares ``tag: int`` and computes ``str``; what reads ``tag`` has no provable type until that is fixed."""
+        first = _untyped_value_transform("raw", "ready", "tag", "row['name']")
+        first["options"]["schema"] = {"mode": "flexible", "fields": ["tag: int"]}
+        pipeline_yaml = _union_pipeline(tmp_path, [first], fork_input="ready", read="tag", sibling_expression="'x'")
+
+        refusal = "target 'tag' declares int, but its expression computes str"
+        runtime = _runtime_refusal(pipeline_yaml)
+        assert runtime is not None and refusal in runtime
+        [error] = _composer(pipeline_yaml).errors
+        assert (error.component, error.error_code) == ("node:first", "value_transform_result_type_incompatible")
+        assert refusal in error.message

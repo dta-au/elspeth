@@ -127,7 +127,10 @@ def test_interaction_skill_scopes_review_calls_to_surfaces_that_offer_the_tool()
 
     assert interaction.startswith("# Pipeline Composer Interaction Policy")
     assert "A rule that names a tool your palette does not offer does not apply to you as written." in interaction
-    assert "there is no call to make and nothing to look for" in interaction
+    assert (
+        "Where it says to call `request_interpretation_review` and you have no such tool, the rows you staged "
+        "ride in the proposal. Acceptance raises their cards. There is no call to make and nothing to look for."
+    ) in interaction
     assert "then surface it where your palette offers the review tool" in interaction
     assert "Surface every staged assumption with `request_interpretation_review` (where your palette offers it)" in interaction
     assert 'every "YOU" in the matrix\'s "Review surfaced by" column, applies where your palette offers that tool' in interaction
@@ -317,7 +320,7 @@ def test_gate_capability_requires_a_node_level_error_choice_and_explains_discard
     assert "requires node-level `on_error`" in gate_section
     assert "unknown route" in gate_section and "neither a boolean nor text" in gate_section
     assert "null" in gate_section and "a number" in gate_section and "a list" in gate_section
-    assert "eligible enclosing closer" in gate_section
+    assert "In a group, name the step that closes it to count the row as lost" in " ".join(gate_section.split())
     assert "send those rows to no output" in gate_section and "Ask the user" in gate_section
     assert "fail-fast" not in gate_section
 

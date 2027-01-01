@@ -40,6 +40,16 @@ function stateWithTitle(eventId: string): CompositionState {
 }
 
 describe("ApprovalsTable", () => {
+  it("shows the title of a spaced term at its own event", () => {
+    const state = stateWithTitle(event.id);
+    const answer = { ...event, kind: "vague_term" as const, user_term: "tone" };
+    state.nodes[0].options.interpretation_requirements = [
+      { kind: answer.kind, event_id: answer.id, user_term: " tone ", display_title: "How to address the reader" },
+    ];
+    render(<ApprovalsTable rows={approvalRows([answer], state)} />);
+    expect(screen.getByRole("rowheader")).toHaveTextContent(/^How to address the reader for summarize_page/);
+  });
+
   it.each([
     "aws_bedrock_prompt_shield",
     "aws_bedrock_content_safety",

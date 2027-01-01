@@ -26,7 +26,7 @@ from elspeth.contracts.diversion import OutputRefusalKind, SinkWriteResult
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.header_modes import HeaderMode, parse_header_mode
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
-from elspeth.contracts.sink import SinkWriteTarget
+from elspeth.contracts.sink import SinkWriteTarget, validate_csv_headers
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
     ResolvedSinkEffectMode,
@@ -62,6 +62,7 @@ from elspeth.plugins.infrastructure.display_headers import (
 )
 from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
+from elspeth.plugins.sinks._csv_cells import CSVCellError, csv_cell
 from elspeth.plugins.sinks._diversion_attribution import DiversionAttribution, build_diversion_attribution
 from elspeth.plugins.sinks._remote_object_effects import (
     RemoteObjectCollisionError,
@@ -198,6 +199,8 @@ class AWSS3SinkConfig(DataPluginConfig):
 
     @model_validator(mode="after")
     def _validate_csv_only_options(self) -> Self:
+        if self.format == "csv":
+            validate_csv_headers(self.schema_config, self.headers_mapping)
         if self.format != "csv" and self.csv_options != CSVWriteOptions():
             raise ValueError("csv_options is only supported for CSV format")
         return self
@@ -513,6 +516,12 @@ def _csv_scalar_text(value: Any) -> str:
         if conversion_failed:
             raise S3RecordSerializationError from None
         return rendered
+    try:
+        cell = csv_cell(value)
+    except CSVCellError:
+        raise S3RecordSerializationError from None
+    if type(cell) is str:
+        return cell
     raise S3RecordSerializationError
 
 
@@ -738,7 +747,7 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
     name = "aws_s3"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:31ea0249d1bf4a59"
+    source_file_hash: str | None = "sha256:7ab81bc7b91ea675"
     config_model = AWSS3SinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.HTTP

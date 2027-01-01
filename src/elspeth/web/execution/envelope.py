@@ -17,9 +17,10 @@ from dataclasses import dataclass
 from enum import StrEnum
 from importlib.metadata import distributions
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
+import structlog
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
 from elspeth.contracts.aws_s3 import S3ProfiledAuditIdentities
@@ -31,8 +32,10 @@ from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence
 from elspeth.contracts.secrets import (
     AdmittedSecretSite,
     AdmittedSecretSites,
+    FingerprintKeyMissingError,
     ResolvedSecret,
     ScopedSecretResolverContract,
+    SecretDecryptionError,
     SecretInventoryItem,
     SecretScope,
     WebSecretResolver,
@@ -50,6 +53,9 @@ from elspeth.plugins.sources.blob_rows import BlobRowsEntry
 from elspeth.web.execution.protocol import FrozenRunSettings
 from elspeth.web.execution.retained_inputs import RetainedInputUnavailable, RetainedRunInput, verify_retained_input
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
+
+if TYPE_CHECKING:
+    from elspeth.core.security.secret_audit import SecretAccessRecorder
 
 
 class EnvelopeRecoveryReason(StrEnum):
@@ -266,6 +272,11 @@ class PinnedSecretResolver(ScopedSecretResolverContract):
             return []
         return [SecretInventoryItem(ref.name, ref.scope, True) for ref, _ in self._values]
 
+    def declares_ref(self, user_id: str, name: str, scope: SecretScope | None) -> bool:
+        if user_id != self._user_id:
+            return False
+        return any(ref.name == name and ref.requested_scope == scope for ref, _ in self._values)
+
     def has_ref(self, user_id: str, name: str) -> bool:
         return self.resolve(user_id, name) is not None
 
@@ -304,6 +315,10 @@ class _RecordingResolver(ScopedSecretResolverContract):
 
     def list_refs(self, user_id: str) -> list[SecretInventoryItem]:
         return [] if self._resolver is None else self._resolver.list_refs(user_id)
+
+    def declares_ref(self, user_id: str, name: str, scope: SecretScope | None) -> bool:
+        resolver = self._resolver
+        return isinstance(resolver, ScopedSecretResolverContract) and resolver.declares_ref(user_id, name, scope)
 
     def has_ref(self, user_id: str, name: str) -> bool:
         return self.resolve(user_id, name) is not None
@@ -363,6 +378,7 @@ def capture_execution_envelope(
     implementation_fingerprint: str,
     deployment_generation: str,
     secret_wiring_hash: str,
+    secret_recorder: SecretAccessRecorder,
     retained_inputs: tuple[RetainedRunInput, ...] = (),
     openrouter_catalog_sha256: str | None = None,
     openrouter_catalog_source: Literal["live", "bundled"] | None = None,
@@ -401,7 +417,7 @@ def capture_execution_envelope(
         try:
             # The resolved copy is deliberately discarded; only version metadata
             # crosses the durable boundary. No YAML expansion runs during capture.
-            resolve_secret_refs(executable, recording, user_id or "", sites=sites)
+            resolve_secret_refs(executable, recording, user_id or "", sites=sites, recorder=secret_recorder)
         except SecretResolutionError:
             raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.SECRET_VERSION_UNAVAILABLE) from None
         except AdmittedSecretSiteMismatch:
@@ -465,6 +481,7 @@ def restore_execution_envelope(
     implementation_fingerprint: str,
     deployment_generation: str,
     secret_wiring_hash: str,
+    secret_recorder: SecretAccessRecorder,
     configured_profiles: frozenset[tuple[PluginId, str]] = frozenset(),
     blob_verifier: Callable[[RetainedBlobInput], None] | None = None,
 ) -> RestoredExecutionEnvelope:
@@ -523,19 +540,53 @@ def restore_execution_envelope(
     for reference in payload.secret_versions:
         if resolver is None or user_id is None:
             raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.SECRET_VERSION_UNAVAILABLE)
-        if isinstance(resolver, ScopedSecretResolverContract):
-            value = resolver.resolve_scoped(user_id, reference.name, reference.scope)
-        else:
-            value = resolver.resolve(user_id, reference.name)
+        from elspeth.contracts.audit import SecretDeclaration
+
+        attempt = secret_recorder.begin(SecretDeclaration(env_var_name=reference.name, source=None, principal_id=user_id))
+        try:
+            if isinstance(resolver, ScopedSecretResolverContract):
+                value = resolver.resolve_scoped(user_id, reference.name, reference.scope)
+            else:
+                value = resolver.resolve(user_id, reference.name)
+        except FingerprintKeyMissingError:
+            attempt.failure("invalid_response", source=None)
+            structlog.get_logger(__name__).error(
+                "secret_fingerprint_key_missing",
+                occurrence_kind=secret_recorder.activity.occurrence_kind,
+                principal_id=user_id,
+            )
+            raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.SECRET_VERSION_UNAVAILABLE) from None
+        except SecretDecryptionError:
+            attempt.failure("invalid_response", source=None)
+            structlog.get_logger(__name__).error(
+                "secret_decryption_failed",
+                occurrence_kind=secret_recorder.activity.occurrence_kind,
+                principal_id=user_id,
+            )
+            raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.SECRET_VERSION_UNAVAILABLE) from None
+        except Exception:
+            attempt.failure("invalid_response", source=None)
+            raise
         if value is None:
+            attempt.failure("not_found", source=None)
             raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.SECRET_VERSION_UNAVAILABLE)
+        if value.scope == "org":
+            attempt.failure("invalid_response", source=None)
+            raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.SECRET_VERSION_UNAVAILABLE)
+        attempt.success(source="user" if value.scope == "user" else "env", fingerprint=value.fingerprint)
         if (value.name, value.scope, value.fingerprint) != (reference.name, reference.scope, reference.fingerprint):
             raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.SECRET_VERSION_CHANGED)
         pinned.append((reference, value))
     pinned_resolver = PinnedSecretResolver(user_id, tuple(pinned))
     try:
         if payload.admitted_secret_sites is not None:
-            resolve_secret_refs(payload.executable_config, pinned_resolver, user_id or "", sites=payload.admitted_secret_sites)
+            resolve_secret_refs(
+                payload.executable_config,
+                pinned_resolver,
+                user_id or "",
+                sites=payload.admitted_secret_sites,
+                recorder=secret_recorder,
+            )
     except (SecretResolutionError, AdmittedSecretSiteMismatch):
         raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.INVALID_ENVELOPE) from None
     return RestoredExecutionEnvelope(

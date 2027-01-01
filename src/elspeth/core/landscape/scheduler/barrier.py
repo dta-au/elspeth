@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 from sqlalchemy import bindparam, func, select, update
 from sqlalchemy.engine import Connection, RowMapping
@@ -345,7 +345,7 @@ class BarrierJournalRepository:
                     .order_by(
                         token_work_items_table.c.ingest_sequence,
                         token_work_items_table.c.step_index,
-                        token_work_items_table.c.work_item_id,
+                        token_work_items_table.c.creation_seq,
                     )
                 )
                 .mappings()
@@ -500,9 +500,8 @@ class BarrierJournalRepository:
                     emission=emission,
                     emission_context=emission_context,
                     database_now=database_now,
-                    claim_order_at=database_now - timedelta(microseconds=len(emitted_ready) - emission_index - 1),
                 )
-                for emission_index, emission in enumerate(emitted_ready)
+                for emission in emitted_ready
             ]
             insert_work_items(conn, values=[values for values, _event in (*pending, *ready)], operation="barrier-completion emissions")
             self._payloads.publish_batch_on(
@@ -542,7 +541,7 @@ class BarrierJournalRepository:
         consumed_set = frozenset(consumed)
         candidate_rows = sorted(
             (row for token_id in consumed_set for row in blocked_by_token[token_id]),
-            key=lambda row: (row["token_id"], row["work_item_id"]),
+            key=lambda row: (row["ingest_sequence"], row["step_index"], row["creation_seq"]),
         )
         if not candidate_rows:
             return 0
@@ -718,7 +717,6 @@ class BarrierJournalRepository:
         emission: BarrierEmission,
         emission_context: PendingParkContext,
         database_now: datetime,
-        claim_order_at: datetime,
     ) -> tuple[dict[str, object], SchedulerEventRecord]:
         """INSERT a READY continuation emitted by a barrier completion."""
         if emission.row_id is None or emission.step_index is None or emission.ingest_sequence is None:
@@ -758,7 +756,6 @@ class BarrierJournalRepository:
             row_union_name=emission.row_union_name,
             collector_name=emission.collector_name,
         )
-        values["created_at"] = claim_order_at
         event = SchedulerEventRecord(
             event_type=SchedulerEventType.ENQUEUE,
             run_id=run_id,
@@ -1056,7 +1053,7 @@ class BarrierJournalRepository:
         The dual-use BLOCKED partition (D1) lives in the shared
         ``blocked_barrier_hold_clause`` predicate — see its docstring.
 
-        Iteration order is ``(barrier_key, ingest_sequence, work_item_id)``
+        Iteration order is ``(barrier_key, ingest_sequence, step_index, creation_seq)``
         for determinism only; buffer ORDER at restore comes from
         ``batch_members.ordinal``, not from this verb. Read-only: no
         scheduler_event is recorded.
@@ -1070,7 +1067,8 @@ class BarrierJournalRepository:
                     .order_by(
                         token_work_items_table.c.barrier_key,
                         token_work_items_table.c.ingest_sequence,
-                        token_work_items_table.c.work_item_id,
+                        token_work_items_table.c.step_index,
+                        token_work_items_table.c.creation_seq,
                     )
                 )
                 .mappings()
@@ -1116,7 +1114,8 @@ class BarrierJournalRepository:
                     .order_by(
                         token_work_items_table.c.barrier_key,
                         token_work_items_table.c.ingest_sequence,
-                        token_work_items_table.c.work_item_id,
+                        token_work_items_table.c.step_index,
+                        token_work_items_table.c.creation_seq,
                     )
                 )
                 .mappings()

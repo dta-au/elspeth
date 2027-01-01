@@ -18,11 +18,11 @@ from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.engine.batch_adapter import ExceptionResult
 from elspeth.plugins.infrastructure.batching.ports import CollectorOutputPort
-from elspeth.plugins.infrastructure.clients.llm import RateLimitError
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.transforms.llm.providers.azure import AzureOpenAIConfig
 from elspeth.plugins.transforms.llm.transform import LLMTransform
 from elspeth.testing import make_pipeline_row
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.factories import make_context
 from tests.fixtures.landscape import make_factory
 from tests.fixtures.mock_audit import mock_audit_authority
@@ -189,6 +189,8 @@ class _RecordCallSpy:
 
 class _FakeAuditWriter:
     """Minimal PluginAuditWriter fake for audited LLM client tests."""
+
+    begin_call = begin_recording
 
     def __init__(self) -> None:
         self.record_call = _RecordCallSpy()
@@ -685,36 +687,32 @@ class TestLLMTransformAzurePipelining:
         assert "API Error" not in result.reason["error"]
         assert result.retryable is False
 
-    def test_rate_limit_error_propagates_for_engine_retry(
+    def test_a_rate_limit_is_tried_again_until_the_limit(
         self,
         ctx: PluginContext,
-        transform: LLMTransform,
+        audit_writer: _FakeAuditWriter,
         collector: CollectorOutputPort,
         chaosllm_server,
     ) -> None:
-        """Rate limit errors propagate as exceptions for engine retry.
-
-        Retryable errors (RateLimitError, NetworkError, ServerError) are re-raised
-        rather than converted to TransformResult.error(). This allows the engine's
-        RetryManager to handle retries with proper backoff.
-
-        BatchTransformMixin wraps such exceptions in ExceptionResult for
-        propagation through the async pattern. In production, TransformExecutor
-        would re-raise this exception so RetryManager can act on it.
-        """
-        with chaosllm_azure_openai_client(chaosllm_server, side_effect=Exception("Rate limit exceeded 429")):
-            transform.accept(make_pipeline_row({"text": "hello"}), ctx)
-            transform.flush_batch_processing(timeout=10.0)
+        """The step itself waits for the service, and the row keeps only the audit-safe text."""
+        transform = LLMTransform(_make_azure_config(prompt_template="Analyze: {{ row.text }}", max_capacity_retry_seconds=1))
+        transform.on_start(make_context(**mock_audit_authority("test"), run_id="test", landscape=audit_writer))
+        transform.connect_output(collector, max_pending=10)
+        try:
+            with chaosllm_azure_openai_client(chaosllm_server, side_effect=Exception("Rate limit exceeded 429")):
+                transform.accept(make_pipeline_row({"text": "hello"}), ctx)
+                transform.flush_batch_processing(timeout=10.0)
+        finally:
+            transform.close()
 
         assert len(collector.results) == 1
         _, result, _state_id = collector.results[0]
-
-        # Exception propagates via ExceptionResult wrapper (not TransformResult)
-        # This allows the engine's RetryManager to retry the operation
-        assert isinstance(result, ExceptionResult)
-        assert isinstance(result.exception, RateLimitError)
-        assert str(result.exception) == "LLM provider request failed"
-        assert "429" in str(result.exception.__cause__)
+        assert isinstance(result, TransformResult)
+        assert result.status == "error" and result.retryable is False
+        assert result.reason is not None
+        assert result.reason["reason"] == "retry_timeout"
+        assert result.reason["error_type"] == "RateLimitError"
+        assert result.reason["error"] == "LLM provider request failed"
 
     def test_missing_state_id_propagates_exception(
         self, audit_writer: _FakeAuditWriter, transform: LLMTransform, collector: CollectorOutputPort
@@ -911,21 +909,47 @@ class TestLLMTransformAzurePipelining:
         self, ctx: PluginContext, transform: LLMTransform, collector: CollectorOutputPort
     ) -> None:
         """AzureOpenAI client is created with correct credentials."""
-        with patch("openai.AzureOpenAI") as mock_azure_class:
+        import httpx
+        from openai import DEFAULT_TIMEOUT
+
+        from elspeth.plugins.infrastructure.clients.deadline import GuardedClient, deadline_bound_client
+
+        paths: list[str] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            paths.append(request.url.path)
+            status = 200 if request.url.path == "/final" else int(request.url.path.removeprefix("/"))
+            return httpx.Response(status, headers={"location": "/final"})
+
+        client = deadline_bound_client(
+            timeout=DEFAULT_TIMEOUT,
+            follow_redirects=False,
+            transport=httpx.MockTransport(respond),
+            scoped=False,
+        )
+        with (
+            patch("elspeth.plugins.transforms.llm.providers.azure.deadline_bound_client", return_value=client) as client_factory,
+            patch("openai.AzureOpenAI") as mock_azure_class,
+        ):
             azure_client = _make_azure_sdk_client(_make_azure_sdk_response())
             mock_azure_class.return_value = azure_client
 
             transform.accept(make_pipeline_row({"text": "hello"}), ctx)
             transform.flush_batch_processing(timeout=10.0)
 
-            from openai import DEFAULT_TIMEOUT
-
-            from elspeth.plugins.infrastructure.clients.deadline import GuardedClient
-
             http_client = mock_azure_class.call_args.kwargs["http_client"]
             assert isinstance(http_client, GuardedClient)
             assert http_client.timeout == DEFAULT_TIMEOUT
-            assert http_client.follow_redirects
+            assert not http_client.follow_redirects
+            assert client_factory.call_count == 1
+            assert client_factory.call_args.kwargs["timeout"] == DEFAULT_TIMEOUT
+            assert client_factory.call_args.kwargs["follow_redirects"] is False
+            assert client_factory.call_args.kwargs["scoped"] is False
+            for status in (301, 307, 308):
+                before = len(paths)
+                assert http_client.get(f"https://configured.example/{status}").status_code == status
+                assert len(paths) == before + 1
+            assert http_client.get("https://configured.example/final").status_code == 200
             mock_azure_class.assert_called_once_with(
                 http_client=http_client,
                 azure_endpoint="https://my-resource.openai.azure.com",
@@ -933,6 +957,7 @@ class TestLLMTransformAzurePipelining:
                 api_version="2024-10-21",
                 max_retries=0,
             )
+        client.close()
 
 
 class TestLLMTransformAzureIntegration:

@@ -14,6 +14,7 @@ from mcp.server import Server
 from mcp.types import CallToolRequest, CallToolRequestParams, CallToolResult, TextContent
 
 from elspeth.composer_mcp import server as composer
+from elspeth.composer_mcp import session
 from elspeth.composer_mcp.audit import events_sidecar_path, recovery_sidecar_path, verify_events_sidecar_integrity
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.composer.source_demand import (
@@ -118,8 +119,15 @@ def _assert_refused(result: CallToolResult, session_id: str = _DAMAGED) -> None:
     }
 
 
+async def _load_for_late_damage(server: Server) -> None:
+    # Simulate damage that only becomes visible after admission. Restore the
+    # real reader before any operation on the working copy.
+    with patch.object(session, "refuse_unregistered_stored_decision_reviews"):
+        await _ok(server, "load_session", session_id=_DAMAGED)
+
+
 async def _find_damage(server: Server) -> None:
-    await _ok(server, "load_session", session_id=_DAMAGED)
+    await _load_for_late_damage(server)
     found = await _call(server, "patch_node_options", node_id="n1", patch={"interpretation_requirements": _ROWS})
     _assert_refused(found)
 
@@ -128,6 +136,45 @@ def _rows(scratch: Path, session_id: str) -> list[dict[str, Any]]:
     path = events_sidecar_path(scratch, session_id)
     verify_events_sidecar_integrity(path)
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+_DECISION = {
+    "id": "i",
+    "kind": "pipeline_decision",
+    "user_term": "drop_raw_html_fields",
+    "status": "pending",
+    "draft": "Drop the raw HTML fields.",
+    "event_id": None,
+    "accepted_value": None,
+    "accepted_artifact_hash": None,
+    "resolved_prompt_template_hash": None,
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "damage",
+    ["junk", ["junk"], _ROWS, [_DECISION | {"user_term": 5}], [_DECISION | {"user_term": "unregistered"}]],
+    ids=["not-rows", "not-mapping", "missing-fields", "wrong-type", "unknown-term"],
+)
+async def test_review_damage_refuses_checkout_before_replacing_healthy_work(tmp_path: Path, damage: object) -> None:
+    damaged, healthy = _write_sessions(tmp_path, damage)
+    stored = damaged.read_bytes()
+    healthy.write_text(json.dumps(_stored([_DECISION])), encoding="utf-8")
+    server = _server(tmp_path)
+    await _ok(server, "load_session", session_id=_HEALTHY)
+    await _ok(server, "set_metadata", patch={"name": "unsaved edit"})
+    for name in ("load_session", "delete_session"):
+        _assert_refused(await _call(server, name, session_id=_DAMAGED))
+    assert damaged.read_bytes() == stored
+    assert [(row["tool_name"], row["status"]) for row in _rows(tmp_path, _DAMAGED)] == [
+        ("load_session", "failed"),
+        ("delete_session", "failed"),
+    ]
+    listed = await _ok(server, "list_sessions")
+    assert {row["session_id"] for row in listed["data"]["sessions"]} == {_DAMAGED, _HEALTHY}
+    await _ok(server, "save_session", session_id=_HEALTHY)
+    assert json.loads(healthy.read_text(encoding="utf-8"))["metadata"]["name"] == "unsaved edit"
 
 
 @pytest.mark.asyncio
@@ -239,6 +286,8 @@ async def test_damaged_acknowledgement_found_by_preview_blocks_only_its_session(
                         "draft": card,
                         "accepted_value": card,
                         "accepted_artifact_hash": source_data_contract_artifact_hash(("a",)),
+                        "resolved_prompt_template_hash": None,
+                        "settled_by_opt_out": False,
                         "event_id": "event",
                     }
                 ],
@@ -336,7 +385,7 @@ def _assert_unsaved_work_refused(result: CallToolResult) -> None:
 async def test_damage_left_as_unsaved_work_blocks_only_that_work(tmp_path: Path, way_on: str) -> None:
     damaged, _healthy = _write_sessions(tmp_path)
     server = _server(tmp_path)
-    await _ok(server, "load_session", session_id=_DAMAGED)
+    await _load_for_late_damage(server)
     # Deleting the current session leaves its composition as unsaved work.
     await _ok(server, "delete_session", session_id=_DAMAGED)
     assert not damaged.exists()
@@ -411,7 +460,7 @@ async def test_damage_that_cannot_be_recorded_stops_the_server(tmp_path: Path, e
     server = composer.create_server(
         create_catalog_service(), tmp_path, runtime_preflight=None, runtime_preflight_settings_hash=None, recorder=recorder
     )
-    await _ok(server, "load_session", session_id=_DAMAGED)
+    await _load_for_late_damage(server)
     with patch.object(composer.JsonlEventRecorder, "record", side_effect=OSError("private recorder diagnostic")):
         failed = await _call(server, "patch_node_options", node_id="n1", patch={"interpretation_requirements": _ROWS})
     assert failed.isError and _text(failed) == _SERVER_STOP
@@ -452,7 +501,7 @@ async def test_waiting_preview_of_the_damaged_session_is_refused(tmp_path: Path)
     _write_sessions(tmp_path)
     preflight = _HeldPreflight()
     server = preflight.server(tmp_path)
-    await _ok(server, "load_session", session_id=_DAMAGED)
+    await _load_for_late_damage(server)
     preview = asyncio.create_task(_call(server, "preview_pipeline"))
     await asyncio.wait_for(preflight.started.wait(), timeout=30)
     found = await _call(server, "patch_node_options", node_id="n1", patch={"interpretation_requirements": _ROWS})
@@ -484,7 +533,7 @@ async def test_waiting_preview_of_a_healthy_session_survives_damage_elsewhere(tm
 @pytest.mark.parametrize("unsaved", [False, True], ids=["saved", "unsaved"])
 async def test_preview_damage_is_attributed_to_the_session_it_started_in(tmp_path: Path, unsaved: bool) -> None:
     """A preview can report damage after another session became the working one."""
-    _write_sessions(tmp_path)
+    _write_sessions(tmp_path, None)
     preflight = _HeldPreflight(_session_damage())
     server = preflight.server(tmp_path)
     if not unsaved:
@@ -591,7 +640,7 @@ async def test_event_file_that_refuses_a_record_blocks_only_its_session(tmp_path
 
 @pytest.mark.asyncio
 async def test_a_store_that_takes_no_record_stops_the_server_without_naming_a_path(tmp_path: Path) -> None:
-    _write_sessions(tmp_path)
+    _write_sessions(tmp_path, None)
     server = _server(tmp_path)
     await _ok(server, "load_session", session_id=_DAMAGED)
     events_sidecar_path(tmp_path, _DAMAGED).unlink()

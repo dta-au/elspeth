@@ -78,6 +78,10 @@ class ServerSecretStore:
             return False
         return name in self._allowlist and _env_secret_value(name) is not None and _fingerprint_key_available()
 
+    def declares_secret(self, name: str) -> bool:
+        """Whether the deployment allowlist declares this exact server ref."""
+        return not _is_reserved(name) and name in self._allowlist
+
     def get_secret(self, name: str) -> tuple[str, SecretRef]:
         """Resolve an allowlisted env var.
 

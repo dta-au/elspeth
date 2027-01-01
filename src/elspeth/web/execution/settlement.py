@@ -58,6 +58,9 @@ class RecoveryDeferralCause(StrEnum):
     """Why a recovery pass left a run undecided for the next one. Logged only; never stored."""
 
     AUDIT_STORE_UNANSWERED = "audit_store_unanswered"
+    SESSION_STORE_UNANSWERED = "session_store_unanswered"
+    POOL_UNANSWERED = "pool_unanswered"
+    STORE_WRITE_REFUSED = "store_write_refused"
     # The run's kept input, its output or the payload folder could not be read at this moment.
     FILE_STORE_UNANSWERED = "file_store_unanswered"
     # The pass lost its session lease while it worked on the run.
@@ -292,9 +295,6 @@ _RECOVERY_DECISIONS: Mapping[DriftCause, RecoverySettlement | RecoveryWait] = Ma
         ResumeRefusalCause.CHECKPOINT_MISSING: PROGRESS_UNUSABLE,
         ResumeRefusalCause.CHECKPOINT_FORMAT_MISSING: PROGRESS_UNUSABLE,
         ResumeRefusalCause.GROUP_UNSATISFIABLE: PROGRESS_UNUSABLE,
-        # A call that may have changed something outside must not be repeated
-        # unasked, and its outcome is not known.
-        ResumeRefusalCause.UNCERTAIN_REMOTE_EFFECT: RecoveryWait.FOR_THE_USER,
         ResumeRefusalCause.LEADER_LIVE: RecoveryWait.FOR_THE_RUNS_OWN_STATE,
         ResumeRefusalCause.RUN_NOT_FOUND: RecoveryWait.FOR_THE_RUNS_OWN_STATE,
         ResumeRefusalCause.RUN_TERMINAL: RecoveryWait.FOR_THE_RUNS_OWN_STATE,

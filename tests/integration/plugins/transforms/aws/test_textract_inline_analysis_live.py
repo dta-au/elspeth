@@ -23,6 +23,7 @@ from typing import Any, get_args
 
 import pytest
 from scripts.state_engine_assessment_lib.selectors import AWS_RESOURCES, COMMON_LIVE_RESOURCES
+from tests.fixtures.call_dispatch import begin_recording
 
 from elspeth.contracts.binary_documents import BinaryDocumentFormat
 from elspeth.core.config import _expand_env_vars
@@ -113,6 +114,8 @@ class _LiveLandscapeRecorder:
     def allocate_call_index(self, state_id: str) -> int:
         del state_id
         return len(self.calls)
+
+    begin_call = begin_recording
 
     def record_call(self, **kwargs: Any) -> SimpleNamespace:
         self.calls.append(kwargs)

@@ -39,7 +39,15 @@ from sqlalchemy.pool import StaticPool
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, ToolArgumentErrorCategory
 from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus, ToolContractDialect
-from elspeth.contracts.composer_messages import ComposerMessage, ToolResultMessage, UserMessage, lower_for_provider
+from elspeth.contracts.composer_messages import (
+    AssistantMessage,
+    ComposerMessage,
+    SystemMessage,
+    ToolCallRecord,
+    ToolResultMessage,
+    UserMessage,
+    lower_for_provider,
+)
 from elspeth.contracts.composer_planner_audit import (
     ComposerPlannerAttemptLedTo,
     ComposerPlannerAttemptOutcome,
@@ -48,6 +56,8 @@ from elspeth.contracts.composer_planner_audit import (
     ComposerPlannerInformationClass,
 )
 from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
+from elspeth.contracts.configured_address import CONFIGURED_ADDRESS_ERROR
+from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.prompt_guard import (
@@ -100,6 +110,7 @@ from elspeth.web.composer.planner_authoring_aids import build_planner_authoring_
 from elspeth.web.composer.prompt_guard import PromptGuardMount, PromptGuardRefused
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.provider_quota import ProviderInvocationOwner
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.state import (
     CoalesceUnionTypeDetail,
     CompositionState,
@@ -114,7 +125,7 @@ from elspeth.web.composer.state import (
 from elspeth.web.composer.tool_offer import ToolOffer
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
 from elspeth.web.composer.tools.generation import explain_validation_code
-from elspeth.web.composer.tools.schema_contract import canonical_set_pipeline_schema
+from elspeth.web.composer.tools.schema_contract import canonical_set_pipeline_schema, canonical_set_pipeline_validator
 from elspeth.web.composer.tools.sessions import build_set_pipeline_candidate, canonicalize_authored_node_review_requirements
 from elspeth.web.composer.visible_tool_event import visible_response_gap
 from elspeth.web.config import WebSettings
@@ -169,6 +180,7 @@ from tests.helpers.prompt_guard_clients import SingleCallPromptGuardClient
 from tests.helpers.session_fences import fenced_operation_context
 from tests.helpers.stage_entry import require_stage_entry
 from tests.helpers.tool_calls import admit_stand_in
+from tests.helpers.web_sources import graph_source, upload_source
 from tests.unit.web.composer._hint_selection import one_hint
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
@@ -426,6 +438,10 @@ _GET_PLUGIN_SCHEMA_SHARED_FIELDS_WITHIN_HEADROOM_BYTES = 76
 # With only the description varied, both scaffolds measured at 145,079 vs 144,897 bytes.
 # Charge only the additional 106 bytes measured at 145,079 vs 144,973 with the shared-field rewrite.
 _GET_PLUGIN_SCHEMA_RESULT_SHAPES_CANONICAL_BYTES = 182 - _GET_PLUGIN_SCHEMA_SHARED_FIELDS_WITHIN_HEADROOM_BYTES
+# Teach the planner where to find the grammar for result_checks as well as gate and
+# value_transform expressions. Both catalogs measured 146,299 -> 146,383 bytes
+# (+66 in tools, +18 in the prompt). Keep the existing 10 bytes of headroom.
+_EXPRESSION_REFERENCE_CANONICAL_BYTES = 84
 _FIXED_SCAFFOLDING_MAX_CANONICAL_BYTES = (
     int(_FIXED_SCAFFOLDING_BASELINE_BYTES * 1.10)
     + _POWER_AUTOMATE_CATALOG_CANONICAL_BYTES
@@ -457,6 +473,7 @@ _FIXED_SCAFFOLDING_MAX_CANONICAL_BYTES = (
     + _GET_PIPELINE_STATE_DOCUMENT_REFUSAL_CANONICAL_BYTES
     + _GET_PIPELINE_STATE_VALIDATION_SUMMARY_CANONICAL_BYTES
     + _GET_PLUGIN_SCHEMA_RESULT_SHAPES_CANONICAL_BYTES
+    + _EXPRESSION_REFERENCE_CANONICAL_BYTES
 )
 
 
@@ -759,15 +776,7 @@ _ALL_PROVIDER_DISCLOSURE_CANARIES = (
 
 def _pipeline(data_dir: Path, *, session_id: str = _TEST_SESSION_ID) -> dict[str, Any]:
     return {
-        "source": {
-            "plugin": "csv",
-            "on_success": "rows",
-            "options": {
-                "path": str(data_dir / "blobs" / session_id / "input.csv"),
-                "schema": {"mode": "observed"},
-            },
-            "on_validation_failure": "discard",
-        },
+        "source": graph_source(),
         "nodes": [],
         "edges": [],
         "outputs": [
@@ -817,7 +826,7 @@ def _pipeline_with_bogus_source_option(data_dir: Path) -> dict[str, Any]:
     ``rejected_mutation`` component — the exact failure class observed on the
     AWS acceptance runs (ticket elspeth-5904b1683a, F14).
     """
-    pipeline = _pipeline(data_dir)
+    pipeline = _inline_pipeline(data_dir)
     pipeline["source"]["options"]["bogus_option"] = True
     return pipeline
 
@@ -828,16 +837,10 @@ def _pipeline_with_short_form_llm_review(data_dir: Path) -> dict[str, Any]:
     The composer skill instructs the planner to stage a ``pipeline_decision``
     review as ``{kind, user_term, draft}`` (no server-owned ``id`` / ``status``).
     """
+    source = graph_source()
+    source["options"]["schema"] = {"mode": "flexible", "fields": ["text: str"]}
     return {
-        "source": {
-            "plugin": "csv",
-            "on_success": "rows",
-            "options": {
-                "path": str(data_dir / "blobs" / _TEST_SESSION_ID / "input.csv"),
-                "schema": {"mode": "flexible", "fields": ["text: str"]},
-            },
-            "on_validation_failure": "discard",
-        },
+        "source": source,
         "nodes": [
             {
                 "id": "summarise",
@@ -1048,8 +1051,12 @@ async def _plan(
         raise AssertionError("Caller-owned operation context requires its exact provider engine")
     provider_engine = custody.session_engine
     if provider_engine is None:
-        provider_engine = create_session_engine("sqlite:///:memory:", poolclass=StaticPool, connect_args={"check_same_thread": False})
+        # Parallel discovery calls and upload resolution need independent
+        # transactions in the same session store.
+        provider_engine = create_session_engine(f"sqlite:///{tmp_path / (uuid4().hex + '.sqlite3')}")
         initialize_session_schema(provider_engine)
+        if custody_config is None:
+            custody = replace(custody, session_engine=provider_engine)
     authority = custody.session_operation_authority or SQLiteLocalSessionOperationAuthority(provider_engine)
     with provider_engine.begin() as connection:
         ensure_test_identity(connection, identity_id=origin.user_id)
@@ -1191,9 +1198,77 @@ def test_planner_palette_is_pinned_read_only_and_terminal_schema_is_exact() -> N
     assert '"base"' not in serialized
 
 
+@pytest.mark.parametrize(
+    ("aids", "expected_aids"),
+    [
+        ((), {}),
+        (("model.catalog",), {"model_catalog": "authoring_aids"}),
+        (("expression.grammar",), {"expression_grammar": "authoring_aids"}),
+        (("model.catalog", "expression.grammar"), {"model_catalog": "authoring_aids", "expression_grammar": "authoring_aids"}),
+    ],
+    ids=["neither", "catalog", "grammar", "both"],
+)
+def test_planner_information_provider_payload(aids: tuple[str, ...], expected_aids: dict[str, str]) -> None:
+    manifest = pipeline_planner.PlannerInformationManifest(supplied=frozenset({"pipeline.current", "catalog.selection", *aids}))
+    unresolved = [f"plugin.schema:transform/{name}" for name in ("a", "b", "c", "d", "e", "f", "g", "h")]
+    payload = manifest.provider_payload(
+        discoverable_classes=("plugin.schema", "plugin.assistance"),
+        unresolved_keys=frozenset(reversed(unresolved)),
+    )
+    expected = {
+        "supplied": {"pipeline_state": "current_projection", "plugin_selection": "policy_snapshot", **expected_aids},
+        "discoverable_classes": ["plugin.schema", "plugin.assistance"],
+        "unresolved": unresolved,
+        "discovery_usage": (
+            "Batch independent discovery calls. For pages of one blob, follow returned next_offset_chars "
+            "with expected_content_hash sequentially; never guess later offsets."
+        ),
+    }
+    assert payload == expected
+    assert json.dumps(payload) == json.dumps(expected)
+
+
+def test_terminal_call_not_alone_feedback_exact_json() -> None:
+    feedback = pipeline_planner._terminal_call_not_alone_feedback()
+    assert json.dumps(feedback) == (
+        '{"success": false, "error_code": "terminal_call_not_alone", "message": "emit_pipeline_proposal must be the only tool call '
+        'in its turn. No call in that turn was executed. Finish discovery in earlier turns, then call emit_pipeline_proposal alone."}'
+    )
+    assert canonical_json(feedback) == (
+        '{"error_code":"terminal_call_not_alone","message":"emit_pipeline_proposal must be the only tool call in its turn. '
+        'No call in that turn was executed. Finish discovery in earlier turns, then call emit_pipeline_proposal alone.","success":false}'
+    )
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        ({"provider": "example/", "limit": 2}, ('model.catalog.list:["example/",2]', 'model.catalog.complete:"example/"')),
+        ({"provider": "example/", "limit": 1}, ('model.catalog.list:["example/",1]',)),
+        ({}, ("model.catalog.summary",)),
+        ({"provider": "openrouter/"}, ('model.catalog.list:["openrouter",50]', 'model.catalog.complete:"openrouter"')),
+    ],
+    ids=["complete", "truncated", "omitted-provider", "openrouter"],
+)
+def test_resolved_model_discovery_information_keys(
+    arguments: dict[str, object], expected: tuple[str, ...], tool_context: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from elspeth.web.composer.tools import generation
+    from tests.unit.web.composer.test_admitted_arguments import _bind
+
+    monkeypatch.setattr(generation, "read_litellm_model_list", lambda: ["example/a", "example/b", "openrouter/example/c"])
+    monkeypatch.setattr(generation, "get_catalog_values", lambda _catalog: frozenset({"example/c"}))
+    result = call_declared_tool("list_models", arguments, _empty_state(), tool_context)
+    assert result.success
+    admitted = admit_discovery_result("list_models", result)
+    projection = _bind("list_models", arguments).admitted_arguments
+    assert projection is not None
+    assert pipeline_planner._resolved_discovery_information_keys("list_models", projection, admitted) == expected
+
+
 def test_whole_attachment_discovery_is_audited_as_blob_content() -> None:
     arguments = {"blob_id": "00000000-0000-4000-8000-000000000001"}
-    call = pipeline_planner._ParsedToolCall("attachment", "read_attachment", canonical_json(arguments), arguments)
+    call = pipeline_planner._ParsedToolCall("attachment", "read_attachment", canonical_json(arguments), ReceivedToolArguments(arguments))
     keys = pipeline_planner.planner_discovery_information_keys(call)
     assert keys == ('blob.attachment:["00000000-0000-4000-8000-000000000001",null]',)
     assert pipeline_planner._planner_information_classes(keys) == (ComposerPlannerInformationClass.BLOB_CONTENT,)
@@ -1358,6 +1433,16 @@ async def test_happy_path_returns_proposal_and_audits_exact_marked_wire_payload(
     assert attempt.led_to is ComposerPlannerAttemptLedTo.DONE
 
 
+def test_value_free_shape_canonical_text() -> None:
+    value = [None, True, 1, 1.5, "text", object(), {}, [], {"a": 1, "b": False}, {"b": False, "a": 1}]
+    assert canonical_json(pipeline_planner._value_free_shape(value)) == (
+        '{"children":["null","boolean","integer","number","string","unknown",'
+        '{"children":[],"kind":"object","size":0},{"children":[],"kind":"array","size":0},'
+        '{"children":["boolean","integer"],"kind":"object","size":2},'
+        '{"children":["boolean","integer"],"kind":"object","size":2}],"kind":"array","size":10}'
+    )
+
+
 @pytest.mark.asyncio
 async def test_candidate_shape_hash_ignores_authored_scalar_values(
     tmp_path: Path,
@@ -1441,6 +1526,35 @@ def test_candidate_shape_hash_is_identity_blind_not_structure_preserving(tmp_pat
     assert mutated(lambda c: c["nodes"][1].__setitem__("node_type", "gate")) != baseline
     assert mutated(lambda c: c["nodes"][0].pop("on_success")) != baseline
     assert mutated(lambda c: c["nodes"].append({"id": "x", "node_type": "transform", "plugin": "llm"})) != baseline
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["omitted", "covered", "image", "combined", "unavailable"])
+async def test_proposal_candidate_surfaces_omitted_shield_without_adding_a_step(
+    tmp_path: Path, tool_context: ToolContext, case: str
+) -> None:
+    from elspeth.web.interpretation_state import PROMPT_SHIELD_USER_TERM, interpretation_sites
+    from tests.unit.web.composer.test_optional_shield_cards import _add_shield_and_picture, _cards
+
+    pipeline = _pipeline_with_short_form_llm_review(tmp_path)
+    del pipeline["nodes"][0]["options"]["interpretation_requirements"]
+    _add_shield_and_picture(pipeline, shield=case in ("covered", "image"), image=case in ("image", "combined"))
+    policy = None
+    if case == "unavailable":
+        catalog = create_catalog_service()
+        snapshot = replace(PluginAvailabilitySnapshot.for_trained_operator(catalog), selected=())
+        policy = (PolicyCatalogView.for_trained_operator(catalog, snapshot), snapshot)
+    completion = _ScriptedCompletion(_response(("emit_pipeline_proposal", {"pipeline": pipeline})))
+    proposal = await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, policy_override=policy)
+    state = proposal.candidate_state
+    assert state is not None
+    assert [node.plugin for node in state.nodes] == [node["plugin"] for node in pipeline["nodes"]]
+    expected = [] if case == "covered" else ["summarise"]
+    assert [site.component_id for site in interpretation_sites(state) if site.user_term == PROMPT_SHIELD_USER_TERM] == expected
+    assert len(_cards(state)) == len(expected)
+    if case == "unavailable":
+        assert "You can go on." in _cards(state)[0]
+    assert len(completion.requests) == 1
 
 
 @pytest.mark.asyncio
@@ -1573,7 +1687,7 @@ def test_state_aware_canonicalization_uses_trusted_existing_source_and_node_ids(
         "outputs": [],
     }
 
-    canonical = canonicalize_authored_node_review_requirements(pipeline, current_state=current)
+    canonical = canonicalize_authored_node_review_requirements(ReceivedToolArguments(pipeline), current_state=current)
 
     source = canonical["sources"]["orders"]["options"][INTERPRETATION_REQUIREMENTS_KEY][0]
     node = canonical["nodes"][0]["options"][INTERPRETATION_REQUIREMENTS_KEY][0]
@@ -1658,6 +1772,67 @@ async def test_unguarded_candidate_error_becomes_typed_planner_failure(
     assert caught.value.code == "candidate_construction_error"
     assert "KeyError" in str(caught.value)
     assert "status" in str(caught.value)
+
+
+def test_planner_recovery_record_keys() -> None:
+    from elspeth.web.composer.graph_recovery import GraphRecoveryContext, GraphRecoveryPark
+    from elspeth.web.composer.recovery_controls import recovery_context_message
+
+    context = GraphRecoveryContext(
+        turn_start_state_id=None,
+        turn_start_version=0,
+        current_state_id="current",
+        current_version=2,
+        parked_graphs=(GraphRecoveryPark(park_id="park", state_id="saved", version=1),),
+    )
+    recovery = json.loads(recovery_context_message(context))
+    (park,) = recovery["parked_graphs"]
+    for row, record in ((recovery, pipeline_planner._GraphRecoveryRecord), (park, pipeline_planner._ParkedGraphRecord)):
+        assert resolve_payload_schema_key_sets(record) == (row.keys(), frozenset())
+
+
+def test_planner_retained_history_keys() -> None:
+    from elspeth.web.composer.protocol import RetainedOperationContext, retained_operation_context_message
+
+    context = RetainedOperationContext(session_id=UUID(_TEST_SESSION_ID), actor_user_id="planner-user", availability="available")
+    supplied = json.loads(retained_operation_context_message(context))
+    absent = json.loads(retained_operation_context_message(None))
+    assert supplied.keys() == absent.keys() == {"retained_operation_history"}
+    required, optional = resolve_payload_schema_key_sets(pipeline_planner._RetainedOperationHistory)
+    assert supplied["retained_operation_history"].keys() == required | optional
+    assert absent["retained_operation_history"].keys() == required
+
+
+def test_planner_transport_preserves_manifest_and_size() -> None:
+    from elspeth.web.composer.capability_skill import build_planner_capability_manifest
+    from elspeth.web.composer.prompt_guard_rendering import json_content_parts
+
+    result = json.dumps({"success": True, "data": []})
+    projection = lower_for_provider(
+        [
+            SystemMessage(load_pipeline_capability_core(), cache_control=True),
+            UserMessage(_origin().content),
+            AssistantMessage(None, (ToolCallRecord("call-1", "list_sources", "{}"),)),
+            ToolResultMessage(
+                "call-1",
+                result,
+                json_content_parts(result),
+                ToolResultOrigin("list_sources", ToolResultVariant.COMPLETED),
+                cache_control=True,
+            ),
+        ]
+    )
+    marked_messages = json.loads(canonical_json(projection.messages))
+    tools = planner_tool_definitions(dialect=ToolContractDialect.NONE)
+    schema = canonical_set_pipeline_schema()
+    manifest = build_planner_capability_manifest(messages=marked_messages, tools=tools, canonical_schema=schema)
+    size = pipeline_planner._planner_request_size(marked_messages, tools)
+    original_messages = tuple(marked_messages)
+    transport_messages = projection.evidence.for_transport(marked_messages)
+    assert [row["role"] for row in transport_messages] == ["system", "user", "assistant", "tool"]
+    assert all(sent is marked for sent, marked in zip(transport_messages, original_messages, strict=True))
+    assert build_planner_capability_manifest(messages=transport_messages, tools=tools, canonical_schema=schema) == manifest
+    assert pipeline_planner._planner_request_size(transport_messages, tools) == size
 
 
 @pytest.mark.asyncio
@@ -2125,7 +2300,7 @@ async def test_initial_request_declares_supplied_information_and_keeps_discovery
     # messages[2] is the mixed request; the separate catalog reference is [1].
     reference = json.loads(request["messages"][1]["content"])
     payload = json.loads(request["messages"][2]["content"])
-    assert "reply in plain text" in payload["instruction"]
+    assert "Or explain, ask or decline in plain text." in payload["instruction"]
     # Literal model identifiers are discovered through list_models, regardless
     # of SDK inventory size. The initial brief supplies aliases and grammar.
     supplied = {
@@ -2364,9 +2539,14 @@ def test_pipeline_information_semantic_dominance_is_directional() -> None:
 
     empty = planner_module.PlannerInformationManifest(supplied=frozenset())
     source_call = planner_module._ParsedToolCall(
-        call_id="source", name="get_pipeline_state", arguments={"component": "source"}, raw_arguments='{"component":"source"}'
+        call_id="source",
+        name="get_pipeline_state",
+        arguments=ReceivedToolArguments({"component": "source"}),
+        raw_arguments='{"component":"source"}',
     )
-    full_call = planner_module._ParsedToolCall(call_id="full", name="get_pipeline_state", arguments={}, raw_arguments="{}")
+    full_call = planner_module._ParsedToolCall(
+        call_id="full", name="get_pipeline_state", arguments=ReceivedToolArguments({}), raw_arguments="{}"
+    )
     source_only = empty.with_result(planner_module.planner_discovery_information_keys(source_call), available=True)
     assert source_only.covers("pipeline.source")
     assert not source_only.covers("pipeline.full")
@@ -2385,18 +2565,22 @@ def test_blob_discovery_information_is_operation_specific_and_order_sensitive() 
         unresolved_classes=(),
     )
     blob_id = "00000000-0000-4000-8000-000000000001"
-    list_session = planner_module._ParsedToolCall(call_id="session", name="list_blobs", arguments={}, raw_arguments="{}")
-    list_composer = planner_module._ParsedToolCall(call_id="composer", name="list_composer_blobs", arguments={}, raw_arguments="{}")
+    list_session = planner_module._ParsedToolCall(
+        call_id="session", name="list_blobs", arguments=ReceivedToolArguments({}), raw_arguments="{}"
+    )
+    list_composer = planner_module._ParsedToolCall(
+        call_id="composer", name="list_composer_blobs", arguments=ReceivedToolArguments({}), raw_arguments="{}"
+    )
     get_metadata = planner_module._ParsedToolCall(
         call_id="metadata",
         name="get_blob_metadata",
-        arguments={"blob_id": blob_id},
+        arguments=ReceivedToolArguments({"blob_id": blob_id}),
         raw_arguments=canonical_json({"blob_id": blob_id}),
     )
     inspect = planner_module._ParsedToolCall(
         call_id="inspect",
         name="inspect_source",
-        arguments={"blob_id": blob_id},
+        arguments=ReceivedToolArguments({"blob_id": blob_id}),
         raw_arguments=canonical_json({"blob_id": blob_id}),
     )
 
@@ -2457,20 +2641,14 @@ def test_contract_comparison_rejects_hint_for_unoffered_tool() -> None:
 
 
 def _generic_document_abstract_pipeline(data_dir: Path) -> dict[str, Any]:
+    source = graph_source("documents", key="documents.csv")
+    source["options"]["schema"] = {
+        "mode": "flexible",
+        "fields": ["document_uri: str"],
+        "guaranteed_fields": ["document_uri"],
+    }
     return {
-        "source": {
-            "plugin": "csv",
-            "on_success": "documents",
-            "options": {
-                "path": str(data_dir / "blobs" / _TEST_SESSION_ID / "documents.csv"),
-                "schema": {
-                    "mode": "flexible",
-                    "fields": ["document_uri: str"],
-                    "guaranteed_fields": ["document_uri"],
-                },
-            },
-            "on_validation_failure": "discard",
-        },
+        "source": source,
         "nodes": [
             {
                 "id": "fetch_document",
@@ -2693,7 +2871,7 @@ def test_schema_tool_description_lists_the_owned_promised_fields() -> None:
     from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_PROMISED_FIELDS
 
     name, arguments = _schema_read("source", "csv")
-    call = _ParsedToolCall("read", name, canonical_json(arguments), arguments)
+    call = _ParsedToolCall("read", name, canonical_json(arguments), ReceivedToolArguments(arguments))
     tools = planner_tool_definitions(dialect=ToolContractDialect.NONE)
     description = next(tool["function"]["description"] for tool in tools if tool["function"]["name"] == name)
     state = _empty_state()
@@ -2951,7 +3129,7 @@ def test_noncanonical_schema_serializer_raises_framework_bug() -> None:
         call_id="call-noncanonical",
         name="get_plugin_schema",
         raw_arguments='{"plugin_type":"transform","name":"noncanonical_transform"}',
-        arguments={"plugin_type": "transform", "name": "noncanonical_transform"},
+        arguments=ReceivedToolArguments({"plugin_type": "transform", "name": "noncanonical_transform"}),
     )
 
     with pytest.raises(FrameworkBugError):
@@ -2968,7 +3146,7 @@ def test_admitted_schema_projection_ignores_original_payload() -> None:
     state = _empty_state()
     schema = create_catalog_service().get_schema("source", "csv")
     result = ToolResult(success=True, updated_state=state, validation=state.validate(), affected_nodes=(), data=schema)
-    call = _ParsedToolCall(call_id="schema", name="get_plugin_schema", raw_arguments="{}", arguments={})
+    call = _ParsedToolCall(call_id="schema", name="get_plugin_schema", raw_arguments="{}", arguments=ReceivedToolArguments({}))
     expected = _serialize_provider_discovery_result(call=call, result=result)
     admitted = AdmittedDiscoveryResult(
         replace(result, data={"private": "NEVER_READ"}), PLUGIN_SCHEMA_RESPONSE_CONTRACT.admit(schema), PLUGIN_SCHEMA_RESPONSE_CONTRACT
@@ -2993,7 +3171,9 @@ def test_admitted_state_projection_ignores_original_payload(
     arguments = {} if component is None else {"component": component}
     result = call_declared_tool("get_pipeline_state", arguments, state, tool_context)
     assert result.success, [entry.error_code for entry in result.validation.errors]
-    call = _ParsedToolCall(call_id="state", name="get_pipeline_state", raw_arguments=json.dumps(arguments), arguments=arguments)
+    call = _ParsedToolCall(
+        call_id="state", name="get_pipeline_state", raw_arguments=json.dumps(arguments), arguments=ReceivedToolArguments(arguments)
+    )
     expected = _serialize_provider_discovery_result(
         call=call,
         result=result,
@@ -3919,6 +4099,9 @@ async def test_profile_rejection_keeps_diagnosis_through_feedback_and_attempt_au
     """An authored profile rejection keeps the policy code, not raw prose."""
     view, snapshot = _web_authored_policy_pair()
     candidate = _pipeline(tmp_path)
+    engine, origin = await _session_context()
+    blob = await upload_source(engine, tmp_path, origin.session_id, b"name\nAda\n")
+    candidate["source"].update(plugin="csv", blob_id=str(blob.id), options={"schema": {"mode": "observed"}})
     candidate["nodes"] = [
         {
             "id": "assess",
@@ -3948,6 +4131,8 @@ async def test_profile_rejection_keeps_diagnosis_through_feedback_and_attempt_au
             tool_context=tool_context,
             completion=completion,
             recorder=recorder,
+            originating_message=origin,
+            custody_config=replace(_custody(tmp_path), session_engine=engine),
             policy_override=(view, snapshot),
             repair_budget=1,
             model_overrides={"escape_hatch_model": None},
@@ -4000,10 +4185,14 @@ async def test_planner_repairs_new_required_control_gaps_without_rewriting_candi
 
     view, snapshot = _guardrail_profile_view(tmp_path)
     raw = _bare_llm_candidate()
-    del raw["source"]["inline_blob"]
-    raw["source"]["options"]["path"] = _pipeline(tmp_path)["source"]["options"]["path"]
+    engine, origin = await _session_context()
+    inline = raw["source"].pop("inline_blob")
+    blob = await upload_source(engine, tmp_path, origin.session_id, inline["content"].encode(), filename=inline["filename"])
+    raw["source"]["blob_id"] = str(blob.id)
     covered = _with_authored_controls(raw, llm_id="assess_ticket")
-    before = _stored_pipeline_state(raw, sources={"source": raw["source"]}, version=1) if case == "unrelated" else _empty_state()
+    saved = deepcopy(raw["source"])
+    saved["options"].update(path=blob.storage_path, blob_ref=saved.pop("blob_id"))
+    before = _stored_pipeline_state(raw, sources={"source": saved}, version=1) if case == "unrelated" else _empty_state()
     initial_node_ids = {node.id for node in before.nodes}
     if case == "unrelated":
         expected = deepcopy(raw)
@@ -4023,6 +4212,8 @@ async def test_planner_repairs_new_required_control_gaps_without_rewriting_candi
         completion=completion,
         current_state=before,
         recorder=recorder,
+        originating_message=origin,
+        custody_config=replace(_custody(tmp_path), session_engine=engine),
         policy_override=(view, snapshot),
         candidate_finalizer=_required_controls_candidate_finalizer(policy_catalog=view, plugin_snapshot=snapshot),
     )
@@ -4070,8 +4261,10 @@ async def test_escape_hatch_receives_the_typed_refusal_and_every_aid_it_names(
 
     view, snapshot = _guardrail_profile_view(tmp_path)
     raw = _bare_llm_candidate()
-    del raw["source"]["inline_blob"]
-    raw["source"]["options"]["path"] = _pipeline(tmp_path)["source"]["options"]["path"]
+    engine, origin = await _session_context()
+    inline = raw["source"].pop("inline_blob")
+    blob = await upload_source(engine, tmp_path, origin.session_id, inline["content"].encode(), filename=inline["filename"])
+    raw["source"]["blob_id"] = str(blob.id)
     covered = _with_authored_controls(raw, llm_id="assess_ticket")
     completion = _ScriptedCompletion(
         _response_with_call_id("refused-proposal", "emit_pipeline_proposal", {"pipeline": raw}),
@@ -4084,6 +4277,8 @@ async def test_escape_hatch_receives_the_typed_refusal_and_every_aid_it_names(
         completion=completion,
         current_state=_empty_state(),
         repair_budget=0,
+        originating_message=origin,
+        custody_config=replace(_custody(tmp_path), session_engine=engine),
         policy_override=(view, snapshot),
         candidate_finalizer=_required_controls_candidate_finalizer(policy_catalog=view, plugin_snapshot=snapshot),
         model_overrides={
@@ -4745,6 +4940,25 @@ def test_structural_schema_feedback_never_echoes_authored_keys_or_values(tmp_pat
     assert "PRIVATE_REJECTED_VALUE" not in encoded
 
 
+def test_required_schema_errors_name_their_fields_in_plain_json_containers() -> None:
+    validator = canonical_set_pipeline_validator()
+    assert json.loads(json.dumps(validator.schema)) == validator.schema
+
+    errors = [error for error in validator.iter_errors({"nodes": [{}]}) if error.validator == "required"]
+
+    assert {tuple(error.absolute_path) for error in errors} == {(), ("nodes", 0)}
+    assert all(type(error.validator_value) is list and type(error.instance) is dict for error in errors)
+    violations, withheld = pipeline_planner._structural_schema_violations(errors)
+    assert [violation["path"] for violation in violations] == [
+        "nodes/index/id",
+        "nodes/index/node_type",
+        "nodes/index/input",
+        "edges",
+        "outputs",
+    ]
+    assert withheld == 0
+
+
 def test_required_schema_feedback_deduplicates_missing_names_and_counts_omissions(tmp_path: Path) -> None:
     from jsonschema import Draft202012Validator
 
@@ -5132,6 +5346,23 @@ async def test_exhausted_provider_error_is_wrapped_class_only_after_audit(
     assert raw_canary not in str(caught.value)
     assert raw_canary not in canonical_json([call.to_dict() for call in recorder.llm_calls])
     assert recorder.llm_calls[0].error_class == "APIError"
+
+
+@pytest.mark.asyncio
+async def test_redirect_provider_error_reaches_the_planner_error(tmp_path: Path, tool_context: ToolContext) -> None:
+    raw_canary = "RAW_PROVIDER_REDIRECT_CANARY"
+    failure = LiteLLMAPIError(
+        status_code=307,
+        message=raw_canary,
+        llm_provider="test-provider",
+        model="anthropic/claude-planner",
+    )
+
+    with pytest.raises(PipelinePlannerError) as caught:
+        await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=_ScriptedCompletion(failure))
+
+    assert str(caught.value) == f"planner provider call failed ({CONFIGURED_ADDRESS_ERROR})"
+    assert raw_canary not in str(caught.value)
 
 
 @pytest.mark.asyncio
@@ -5980,6 +6211,28 @@ async def test_admitted_discovery_credits_default_once_and_retains_both_attempts
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("since_start", [1, "true"])
+async def test_since_start_requires_boolean_true(tmp_path: Path, tool_context: ToolContext, since_start: int | str) -> None:
+    arguments = {"since_start": since_start}
+    assert pipeline_planner._tool_information_keys("get_pipeline_state", ReceivedToolArguments(arguments)) == ("pipeline.full",)
+
+    initial = _empty_state()
+    completion = _ScriptedCompletion(
+        _response(("get_pipeline_state", arguments)),
+        _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
+    )
+    with patch.object(pipeline_planner.AdmissionCapture, "for_call", wraps=pipeline_planner.AdmissionCapture.for_call) as capture:
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            current_state=replace(initial, version=2),
+            turn_evidence_initial_state=initial,
+        )
+    assert [call.kwargs["baseline"] for call in capture.call_args_list if call.args[0] == "get_pipeline_state"] == [None]
+
+
+@pytest.mark.asyncio
 async def test_discovery_admission_scopes_preview_and_comparison_independently(tmp_path: Path, tool_context: ToolContext) -> None:
     from elspeth.web.composer.pipeline_proposal import composition_content_hash
 
@@ -6700,10 +6953,10 @@ async def test_real_inline_custody_returns_only_blob_id_and_ready_row(
         ),
     )
 
-    public = proposal.proposal.to_dict()
+    public = deep_thaw(proposal.proposal.pipeline)
     assert "inline_blob" not in canonical_json(public)
     assert raw_content not in canonical_json(public)
-    blob_id = public["pipeline"]["source"]["blob_id"]
+    blob_id = public["source"]["blob_id"]
     with engine.begin() as conn:
         row = conn.execute(select(blobs_table).where(blobs_table.c.id == blob_id)).mappings().one()
         assert conn.execute(select(func.count()).select_from(composition_proposals_table)).scalar_one() == 0
@@ -6748,7 +7001,7 @@ async def test_inline_custody_provenance_uses_terminal_audited_model_returned_or
         ),
     )
 
-    blob_id = proposal.proposal.to_dict()["pipeline"]["source"]["blob_id"]
+    blob_id = deep_thaw(proposal.proposal.pipeline)["source"]["blob_id"]
     with engine.begin() as conn:
         row = conn.execute(select(blobs_table).where(blobs_table.c.id == blob_id)).mappings().one()
 
@@ -7775,10 +8028,10 @@ async def test_blob_content_discovery_buffers_admitted_result_and_redacts_persis
         originating_message=origin,
         custody_config=custody,
     )
-    blob_id = proposal.proposal.to_dict()["pipeline"]["source"]["blob_id"]
+    blob_id = deep_thaw(proposal.proposal.pipeline)["source"]["blob_id"]
     second = _ScriptedCompletion(
         _response_with_call_id("read-content", "get_blob_content", {"blob_id": blob_id}),
-        _response_with_call_id("reuse-source", "emit_pipeline_proposal", {"pipeline": proposal.proposal.to_dict()["pipeline"]}),
+        _response_with_call_id("reuse-source", "emit_pipeline_proposal", {"pipeline": deep_thaw(proposal.proposal.pipeline)}),
     )
     recorder = BufferingRecorder()
     await _plan(
@@ -8228,7 +8481,7 @@ async def test_escape_hatch_provider_identity_reaches_inline_custody(
         },
     )
 
-    blob_id = proposal.proposal.to_dict()["pipeline"]["source"]["blob_id"]
+    blob_id = deep_thaw(proposal.proposal.pipeline)["source"]["blob_id"]
     with engine.begin() as conn:
         row = conn.execute(select(blobs_table).where(blobs_table.c.id == blob_id)).mappings().one()
 
@@ -9202,7 +9455,7 @@ async def test_repair_only_attaches_an_unread_plugin_contract(tmp_path: Path, to
 @pytest.mark.asyncio
 async def test_repair_does_not_reattach_a_contract_from_an_earlier_repair(tmp_path: Path, tool_context: ToolContext) -> None:
     first = _pipeline_with_bogus_source_option(tmp_path)
-    second = _pipeline(tmp_path)
+    second = _inline_pipeline(tmp_path)
     second["source"]["options"]["another_bogus_option"] = True
     completion = _ScriptedCompletion(
         _response_with_call_id("first-rejection", "emit_pipeline_proposal", {"pipeline": first}),
@@ -9329,7 +9582,7 @@ def _bad_source(blobs: Path, **overrides: Any) -> dict[str, Any]:
     return {
         "plugin": "csv",
         "on_success": "clean",
-        "options": {"path": str(blobs / "in.csv"), **overrides},
+        "options": overrides,
         "on_validation_failure": "discard",
     }
 
@@ -10140,7 +10393,7 @@ async def test_plain_text_exit_preserves_model_text_and_terminal_audit(
     assert excinfo.value.decline_text == body
     assert len(completion.requests) == 1
     payload = json.loads(completion.requests[0]["messages"][2]["content"])
-    assert "reply in plain text" in payload["instruction"]
+    assert "Or explain, ask or decline in plain text." in payload["instruction"]
     # Same disposition shape as a hatch-turn decline, with the honest origin.
     attempt = recorder.planner_attempts[-1]
     assert attempt.phase is ComposerPlannerAttemptPhase.PROSE
@@ -11288,6 +11541,52 @@ async def test_planner_summary_on_exhaustion_carries_the_full_code_history(
     assert all(entry["codes"] for entry in summary["rejection_history"])
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["repair", "exhaust", "hatch", "hatch_only"])
+async def test_mixed_terminal_rejection_survives_each_exit(tmp_path: Path, tool_context: ToolContext, path: str) -> None:
+    from structlog.testing import capture_logs
+
+    mixed = _response(("list_sources", {}), ("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)}))
+    valid = _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)}))
+    invalid = _response(("emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)}))
+    replies = {
+        "repair": [mixed, valid],
+        "exhaust": [invalid, mixed],
+        "hatch": [mixed, mixed, mixed],
+        "hatch_only": [invalid, invalid, mixed],
+    }[path]
+    recorder = BufferingRecorder()
+    hatch = path.startswith("hatch")
+    completion = _ScriptedCompletion(*replies)
+    with capture_logs() as logs:
+        plan = _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            recorder=recorder,
+            repair_budget=1,
+            model_overrides={"escape_hatch_model": "openrouter/advisor-under-test", "escape_hatch_provider": "openrouter"}
+            if hatch
+            else {"escape_hatch_model": None},
+        )
+        if path == "repair":
+            assert deep_thaw((await plan).proposal.pipeline) == _pipeline(tmp_path)
+        else:
+            with pytest.raises(PipelinePlannerError) as caught:
+                await plan
+            assert caught.value.code == "repair_exhausted"
+            assert caught.value.detail_codes == ("terminal_call_not_alone",)
+
+    (summary,) = [entry for entry in logs if entry["event"] == "composer.planner_summary"]
+    history = {entry["attempt"]: entry["codes"] for entry in summary["rejection_history"]}
+    for attempt, reply in zip(recorder.planner_attempts, replies, strict=True):
+        if reply is mixed:
+            assert attempt.rejection_codes == ("terminal_call_not_alone",)
+            assert history[attempt.ordinal] == ["terminal_call_not_alone"]
+        else:
+            assert "terminal_call_not_alone" not in attempt.rejection_codes
+
+
 # ── Provider-owned routing semantics (retired ST-02 heuristic scenarios) ──
 
 
@@ -12140,7 +12439,7 @@ def test_discovery_argument_rejection_uses_owned_snapshot() -> None:
         error.argument = "PRIVATE_MUTATED_ARGUMENT"
     response.to_wire()["private"] = "PRIVATE_DATA"
     encoded = _serialize_provider_discovery_result(
-        call=_ParsedToolCall(call_id="arg-error", name="get_plugin_schema", raw_arguments="{}", arguments={}),
+        call=_ParsedToolCall(call_id="arg-error", name="get_plugin_schema", raw_arguments="{}", arguments=ReceivedToolArguments({})),
         result=response,
     )
     assert json.loads(encoded) == expected

@@ -26,7 +26,9 @@ from openai import RateLimitError as OpenAIRateLimitError
 from pydantic import ValidationError
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
+from elspeth.contracts.configured_address import CONFIGURED_ADDRESS_ERROR, configured_address_response
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.generation import EXHAUSTED_CREDIT_CODES
 from elspeth.contracts.provider_rejection import SafeRequestRejection
 from elspeth.web.composer.llm_response_parsing import build_llm_call_record
 from elspeth.web.composer.provider_errors import (
@@ -37,6 +39,7 @@ from elspeth.web.composer.provider_errors import (
     _provider_error_disposition,
     classify_provider_failure,
     observe_rate_limit,
+    public_provider_error_class,
     refusal_cost_source,
     request_size_rejection,
 )
@@ -45,6 +48,75 @@ from elspeth.web.composer.provider_retry import retry_delay_seconds
 _SECRET = "UPSTREAM-RESPONSE-BODY-SECRET"
 _PROVIDER = "test-provider"
 _MODEL = "test/model"
+
+
+@pytest.mark.parametrize("status_code", [301, 302, 303, 307, 308])
+def test_configured_address_response_is_a_non_retryable_composer_error(status_code: int) -> None:
+    response = httpx.Response(status_code, request=httpx.Request("POST", "https://configured.example/v1"))
+    failure = APIStatusError(_SECRET, response=response, body=None)
+
+    classified = classify_provider_failure(failure)
+
+    assert classified is not None
+    assert classified.retryable is False
+    assert public_provider_error_class(failure) == CONFIGURED_ADDRESS_ERROR
+    assert f"LLM unavailable ({public_provider_error_class(failure)})" == f"LLM unavailable ({CONFIGURED_ADDRESS_ERROR})"
+
+
+@pytest.mark.parametrize("status_code", [301, 302, 303, 307, 308])
+def test_openai_route_keeps_configured_address_status_after_litellm_mapping(status_code: int) -> None:
+    sends = 0
+
+    async def mapped_failure() -> OpenAIError:
+        nonlocal sends
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            nonlocal sends
+            sends += 1
+            return httpx.Response(status_code, request=request, headers={"location": "https://other.example/final"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond), follow_redirects=False) as http_client:
+            client = AsyncOpenAI(
+                api_key="invented-key",
+                base_url="https://configured.example/v1",
+                http_client=http_client,
+                max_retries=0,
+            )
+            with pytest.raises(OpenAIError) as caught:
+                await litellm.acompletion(
+                    model="openai/test-model",
+                    messages=[{"role": "user", "content": "hello"}],
+                    api_key="invented-key",
+                    client=client,
+                    num_retries=0,
+                    max_retries=0,
+                )
+            return caught.value
+
+    mapped = asyncio.run(mapped_failure())
+    assert sends == 1
+    assert mapped.__dict__.get("status_code") == status_code
+    assert configured_address_response(mapped)
+    assert public_provider_error_class(mapped) == CONFIGURED_ADDRESS_ERROR
+    classified = classify_provider_failure(mapped)
+    assert classified is not None and classified.retryable is False
+
+
+def test_configured_address_response_honours_suppressed_context_and_explicit_cause() -> None:
+    request = httpx.Request("POST", "https://configured.example/v1")
+    redirect = httpx.HTTPStatusError("external text", request=request, response=httpx.Response(307, request=request))
+
+    suppressed = RuntimeError("owned failure")
+    suppressed.__context__ = redirect
+    suppressed.__suppress_context__ = True
+    assert not configured_address_response(suppressed)
+
+    unsuppressed = RuntimeError("owned failure")
+    unsuppressed.__context__ = redirect
+    assert configured_address_response(unsuppressed)
+
+    suppressed.__cause__ = redirect
+    assert configured_address_response(suppressed)
 
 
 def test_ambiguous_failures_are_not_proof_of_a_free_attempt() -> None:
@@ -324,6 +396,18 @@ def test_openai_chain_with_non_413_wrapper_keeps_rate_limit_policy() -> None:
 
 
 @pytest.mark.parametrize(("status", "reason"), [(413, "request_too_large"), (400, None)])
+def test_litellm_bad_request_without_a_chain_uses_its_own_status(status: int, reason: str | None) -> None:
+    mapped: APIStatusError = BadRequestError(_SECRET, model=_MODEL, llm_provider=_PROVIDER)
+    mapped.status_code = status
+    assert mapped.__context__ is None and mapped.__cause__ is None
+
+    result = classify_provider_failure(mapped)
+    assert result is not None and result.kind == "bad_request"
+    assert result.request_rejection is not None
+    assert result.request_rejection.reason_code == reason
+
+
+@pytest.mark.parametrize(("status", "reason"), [(413, "request_too_large"), (400, None)])
 def test_direct_claude_provider_chain_uses_its_typed_status(status: int, reason: str | None) -> None:
     request = httpx.Request("POST", "https://example.invalid")
     response = httpx.Response(status, request=request)
@@ -552,10 +636,11 @@ def test_rate_limit_budget_uses_exact_typed_evidence() -> None:
     assert no_type is not None and no_type.retryable
 
 
-def test_structured_insufficient_quota_code_stops_retry_without_message_matching() -> None:
-    """A directly raised SDK 429 with the structured quota code is not retried."""
+@pytest.mark.parametrize("code", sorted(EXHAUSTED_CREDIT_CODES))
+def test_structured_insufficient_quota_code_stops_retry_without_message_matching(code: str) -> None:
+    """A directly raised SDK 429 with a structured code for used-up credit is not retried."""
     response = httpx.Response(429, request=httpx.Request("POST", "https://example.invalid"))
-    exhausted = classify_provider_failure(OpenAIRateLimitError(_SECRET, response=response, body={"code": "insufficient_quota"}))
+    exhausted = classify_provider_failure(OpenAIRateLimitError(_SECRET, response=response, body={"code": code}))
     near_miss = classify_provider_failure(OpenAIRateLimitError(_SECRET, response=response, body={"code": "quota_nearly_full"}))
     assert exhausted is not None and not exhausted.retryable
     assert near_miss is not None and near_miss.retryable

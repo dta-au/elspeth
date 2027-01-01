@@ -50,6 +50,7 @@ from elspeth.web.composer._compose_loop_carriers import _AdmittedLLMCompletion
 from elspeth.web.composer.advisor_audit import persist_advisor_checkpoint_pass
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner, AdvisorCheckpointVerdict
 from elspeth.web.composer.audit import BufferingRecorder
+from elspeth.web.composer.call_arguments import RedactedToolArguments
 from elspeth.web.composer.composition_completion import _MAX_REPAIR_TURNS, _compose_preflight_repair_message
 from elspeth.web.composer.planning_application import (
     _freeform_planner_conversation_context,
@@ -71,6 +72,8 @@ from elspeth.web.composer.protocol import (
 )
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.provider_quota import ProviderInvocationFamily, ProviderInvocationOwner
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
+from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
 from elspeth.web.composer.state import (
     CompositionState,
@@ -130,6 +133,7 @@ from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
 from tests.fixtures.required_executor import assert_owned_executor_fixture_settled
 from tests.helpers.advisor_review import parse_advisor_publication_review
+from tests.helpers.call_arguments import stand_in_redacted
 from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.litellm_dispatch import Failure, Route, provider_failure
 from tests.helpers.prompt_guard_clients import SingleCallPromptGuardClient, request_from_call
@@ -138,6 +142,7 @@ from tests.helpers.session_fences import fenced_operation_context
 from tests.helpers.stage_entry import require_mock_calls
 from tests.helpers.tool_calls import admit_stand_in
 from tests.helpers.tool_calls import execute_tool as _strict_execute_tool
+from tests.helpers.web_sources import graph_source
 from tests.unit.web.composer._advisor_request_builders import advisor_request
 from tests.unit.web.composer._helpers import (
     FakeChoice,
@@ -815,12 +820,11 @@ async def test_guard_refusal_retains_committed_effect_integrity(
             origin=UserRequest(),
         )
     blob_id = str(upload.id)
-    with engine.connect() as connection:
-        source_path = connection.execute(select(blobs_table.c.storage_path).where(blobs_table.c.id == blob_id)).scalar_one()
     source_arguments = {
         "plugin": "csv",
         "on_success": "rows",
-        "options": {"path": source_path, "schema": {"mode": "observed"}},
+        "blob_id": blob_id,
+        "options": {"schema": {"mode": "observed"}},
         "on_validation_failure": "discard",
     }
     pipeline = {
@@ -1137,9 +1141,11 @@ def test_effect_resolution_and_summaries_never_write_seeded_blob_storage(tmp_pat
         ("set_pipeline", pipeline_arguments),
     ):
         owned = deep_freeze(arguments)
-        assert tool_registry.resolve_tool_effects(name, owned).domains
-        summary = build_tool_proposal_summary(tool_name=name, arguments=owned, redacted_arguments={"blob_id": "safe-file"})
-        assert "SECRET_SENTINEL_RAW" not in repr(summary)
+        assert tool_registry.resolve_tool_effects(name, ReceivedToolArguments(owned)).domains
+        summary = build_tool_proposal_summary(
+            tool_name=name, arguments=ReceivedToolArguments(owned), redacted_arguments=stand_in_redacted({"blob_id": "safe-file"})
+        )
+        assert "SECRET_SENTINEL_RAW" not in repr((summary, summary.redacted_arguments.value))
     run.assert_not_called()
     with engine.connect() as conn:
         assert conn.execute(select(blobs_table)).all() == rows_before
@@ -1639,6 +1645,12 @@ class TestComposerSingleToolCall:
         sessions_service = composer_service_with_real_sessions._sessions_service
         assert sessions_service is not None
         session_uuid = UUID(result_session_id)
+        arguments = {
+            "source": {"plugin": "csv", "on_success": "main", "on_validation_failure": "discard", "options": {}},
+            "nodes": [],
+            "edges": [],
+            "outputs": [{"sink_name": "main", "plugin": "json", "options": {}, "on_write_failure": "discard"}],
+        }
 
         proposal = await sessions_service.create_composition_proposal(
             session_id=session_uuid,
@@ -1647,8 +1659,8 @@ class TestComposerSingleToolCall:
             summary="Replace the pipeline.",
             rationale="Composer proposed a pipeline update.",
             affects=["graph"],
-            arguments_json={"source": {"plugin": "csv", "options": {}}},
-            arguments_redacted_json={"source": {"plugin": "csv", "options": {}}},
+            arguments_json=arguments,
+            arguments_redacted_json=RedactedToolArguments.of_call("set_pipeline", arguments, telemetry=NoopRedactionTelemetry()).to_wire(),
             base_state_id=None,
             actor="assistant",
             composer_model_identifier=" openai/gpt-5-mini ",
@@ -2085,15 +2097,7 @@ class TestComposerSingleToolCall:
                 {
                     "id": "call_1",
                     "name": "set_source",
-                    "arguments": {
-                        "plugin": "csv",
-                        "on_success": "t1",
-                        "options": {
-                            "path": f"/data/blobs/{session_id}/data.csv",
-                            "schema": {"mode": "observed"},
-                        },
-                        "on_validation_failure": "quarantine",
-                    },
+                    "arguments": {**graph_source("t1"), "on_validation_failure": "quarantine"},
                 }
             ],
         )
@@ -2110,7 +2114,7 @@ class TestComposerSingleToolCall:
 
         _assert_checkpoint_reply(result, "I've set up a CSV source.", count=1, changed=True)
         assert result.state.sources["source"] is not None
-        assert result.state.sources["source"].plugin == "csv"
+        assert result.state.sources["source"].plugin == "aws_s3"
         assert result.state.version == 2
 
     @pytest.mark.asyncio
@@ -2339,15 +2343,7 @@ class TestComposerMultiTurnToolCalls:
                 {
                     "id": "call_1",
                     "name": "set_source",
-                    "arguments": {
-                        "plugin": "csv",
-                        "on_success": "t1",
-                        "options": {
-                            "path": f"/data/blobs/{session_id}/input.csv",
-                            "schema": {"mode": "observed"},
-                        },
-                        "on_validation_failure": "quarantine",
-                    },
+                    "arguments": {**graph_source("t1"), "on_validation_failure": "quarantine"},
                 }
             ],
         )
@@ -4563,15 +4559,7 @@ class TestComposerMultipleToolCallsPerTurn:
                 {
                     "id": "call_1",
                     "name": "set_source",
-                    "arguments": {
-                        "plugin": "csv",
-                        "on_success": "t1",
-                        "options": {
-                            "path": f"/data/blobs/{session_id}/input.csv",
-                            "schema": {"mode": "observed"},
-                        },
-                        "on_validation_failure": "quarantine",
-                    },
+                    "arguments": {**graph_source("t1"), "on_validation_failure": "quarantine"},
                 },
                 {
                     "id": "call_2",
@@ -4761,12 +4749,7 @@ class TestDiscoveryCache:
                         {
                             "id": "mutation",
                             "name": "set_source",
-                            "arguments": {
-                                "plugin": "csv",
-                                "on_success": "out",
-                                "options": {"path": f"/data/blobs/{session_id}/input.csv", "schema": {"mode": "observed"}},
-                                "on_validation_failure": "quarantine",
-                            },
+                            "arguments": {**graph_source("out"), "on_validation_failure": "quarantine"},
                         }
                     ]
                 ),
@@ -4850,15 +4833,7 @@ class TestDiscoveryCache:
                 {
                     "id": "c2",
                     "name": "set_source",
-                    "arguments": {
-                        "plugin": "csv",
-                        "on_success": "out",
-                        "options": {
-                            "path": f"/data/blobs/{session_id}/input.csv",
-                            "schema": {"mode": "observed"},
-                        },
-                        "on_validation_failure": "quarantine",
-                    },
+                    "arguments": {**graph_source("out"), "on_validation_failure": "quarantine"},
                 }
             ],
         )
@@ -5784,15 +5759,7 @@ class TestPartialStatePreservation:
                 {
                     "id": "c1",
                     "name": "set_source",
-                    "arguments": {
-                        "plugin": "csv",
-                        "on_success": "t1",
-                        "options": {
-                            "path": f"/data/blobs/{session_id}/input.csv",
-                            "schema": {"mode": "observed"},
-                        },
-                        "on_validation_failure": "quarantine",
-                    },
+                    "arguments": {**graph_source("t1"), "on_validation_failure": "quarantine"},
                 }
             ],
         )
@@ -5814,7 +5781,7 @@ class TestPartialStatePreservation:
 
             assert exc_info.value.partial_state is not None
             assert exc_info.value.partial_state.sources["source"] is not None
-            assert exc_info.value.partial_state.sources["source"].plugin == "csv"
+            assert exc_info.value.partial_state.sources["source"].plugin == "aws_s3"
             assert exc_info.value.partial_state.version == 2
 
     @pytest.mark.asyncio
@@ -10123,7 +10090,7 @@ class TestAttemptProofRepair:
                 "code": f"fake_blocker_{i}",
                 "message": f"fake message {i}",
                 "suggested_repair": f"fake repair {i}",
-                "evidence_locator": {"path": f"$.blocker[{i}]"},
+                "evidence_locator": {"source": "blob"},
             }
             for i in range(5)
         ]
@@ -10546,13 +10513,13 @@ class TestComposeLoopForcedRepair:
         authority = await self.service._require_sessions_service().get_authoritative_pipeline_proposal(
             session_id=UUID(self.session_id), proposal_id=result.pipeline_commit_intent.proposal_id
         )
-        proposal = authority.proposal.to_dict()
-        assert proposal["draft_hash"] == result.pipeline_commit_intent.draft_hash
-        assert proposal["pipeline"]["source"]["blob_id"] == event_blob_id
-        assert {node["id"] for node in proposal["pipeline"]["nodes"]} == {"gate_signup", "gate_upgrade"}
-        assert {output["sink_name"] for output in proposal["pipeline"]["outputs"]} == {"signups", "upgrades", "other"}
-        assert all(node["node_type"] == "gate" for node in proposal["pipeline"]["nodes"])
-        assert "from_json" not in json.dumps(proposal["pipeline"])
+        assert authority.proposal.draft_hash == result.pipeline_commit_intent.draft_hash
+        pipeline = deep_thaw(authority.proposal.pipeline)
+        assert pipeline["source"]["blob_id"] == event_blob_id
+        assert {node["id"] for node in pipeline["nodes"]} == {"gate_signup", "gate_upgrade"}
+        assert {output["sink_name"] for output in pipeline["outputs"]} == {"signups", "upgrades", "other"}
+        assert all(node["node_type"] == "gate" for node in pipeline["nodes"])
+        assert "from_json" not in json.dumps(pipeline)
         assert result.runtime_preflight is not None and result.runtime_preflight.is_valid is True
         assert await self.service._require_sessions_service().get_current_state(UUID(self.session_id)) is None
 

@@ -13,13 +13,14 @@ from pydantic import ValidationError
 from elspeth.contracts import CallStatus, CallType
 from elspeth.contracts.audit import Call
 from elspeth.contracts.call_mode import ReplaySSRFRequest
-from elspeth.contracts.enums import RunMode
+from elspeth.contracts.enums import CallEffect, RunMode
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.results import TransformResult
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.transforms.web_scrape import WebScrapeConfig, WebScrapeTransform
 from elspeth.plugins.transforms.web_scrape_pagination import PaginationConfig
 from elspeth.testing import make_pipeline_row
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.mock_audit import mock_item_audit_authority
 
 _IP = "104.18.27.120"
@@ -32,9 +33,13 @@ class _Recorder:
     def allocate_call_index(self, *_args: Any, **_kwargs: Any) -> int:
         return self.count
 
+    begin_call = begin_recording
+
     def record_call(self, *_args: Any, **_kwargs: Any) -> Call:
         self.count += 1
         return Call(
+            effect_class=CallEffect.READS,
+            settled_at=datetime.now(UTC),
             call_id=f"call-{self.count}",
             call_index=self.count - 1,
             call_type=CallType.HTTP,

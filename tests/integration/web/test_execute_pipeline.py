@@ -29,6 +29,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select
 
 from tests.fixtures.identities import wire_test_pipeline_user_authority
+from tests.helpers.web_sources import upload_source
 from tests.integration.web.conftest import _save_composition_state_with_compose_authority
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
@@ -126,10 +127,7 @@ class TestEndToEndPipelineExecution:
             session_id = resp.json()["id"]  # SessionResponse.id, NOT session_id
 
             # 2. Save composition state programmatically
-            session_blob_dir = work_dir / "blobs" / session_id
-            session_blob_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy(work_dir / "blobs" / "input.csv", session_blob_dir / "input.csv")
-            csv_path = str(session_blob_dir / "input.csv")
+            upload = await upload_source(app.state.session_engine, work_dir, session_id, (work_dir / "blobs" / "input.csv").read_bytes())
             output_path = str(work_dir / "outputs" / session_id / "result.csv")
 
             state = CompositionState(
@@ -137,7 +135,8 @@ class TestEndToEndPipelineExecution:
                     plugin="csv",
                     on_success="primary",
                     options={
-                        "path": csv_path,
+                        "path": upload.storage_path,
+                        "blob_ref": str(upload.id),
                         "schema": {
                             "mode": "fixed",
                             "fields": ["id: int", "name: str", "value: int"],
@@ -326,10 +325,7 @@ class TestGateRoutedPipelineExecution:
             session_id = resp.json()["id"]
 
             # Scope the source and sink fixtures to the newly created session.
-            gate_csv = work_dir / "blobs" / session_id / "input.csv"
-            gate_csv.parent.mkdir(parents=True, exist_ok=True)
-            gate_csv.write_text(GATE_ROUTED_CSV_CONTENT)
-            csv_path = str(gate_csv)
+            upload = await upload_source(app.state.session_engine, work_dir, session_id, GATE_ROUTED_CSV_CONTENT.encode())
             high_path = str(work_dir / "outputs" / session_id / "high.csv")
             low_path = str(work_dir / "outputs" / session_id / "low.csv")
             row_schema = {
@@ -341,7 +337,7 @@ class TestGateRoutedPipelineExecution:
                 source=SourceSpec(
                     plugin="csv",
                     on_success="csv_in_out",
-                    options={"path": csv_path, "schema": row_schema},
+                    options={"path": upload.storage_path, "blob_ref": str(upload.id), "schema": row_schema},
                     on_validation_failure="discard",
                 ),
                 nodes=(
@@ -746,14 +742,14 @@ async def test_execute_fails_closed_for_uncovered_llm_source(
 
     assert response.status_code == 422
     detail = response.json()["detail"]
-    assert detail["kind"] == "pipeline_validation_failure"
+    assert detail["error_type"] == "pipeline_validation_failure"
     assert detail["errors"][0]["error_code"] == "required_control_coverage"
     assert detail["errors"][0]["component_id"] == "source"
     assert detail["errors"][0]["component_type"] == "source"
     assert "run_id" not in response.json()
     assert base_url_response.status_code == 422
     base_url_detail = base_url_response.json()["detail"]
-    assert base_url_detail["kind"] == "pipeline_validation_failure"
+    assert base_url_detail["error_type"] == "pipeline_validation_failure"
     assert base_url_detail["errors"][0]["error_code"] == "llm_base_url_not_allowed"
     assert base_url_detail["errors"][0]["component_id"] == "source:briefing"
     assert base_url_detail["errors"][0]["component_type"] == "source"

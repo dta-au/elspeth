@@ -345,7 +345,7 @@ class LineExplode(BaseTransform, TimeBoundedCall):
     declares_all_new_fields = True
     determinism = Determinism.DETERMINISTIC
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:883188f724f5b6a8"
+    source_file_hash: str | None = "sha256:7d7dc254869c7802"
     config_model = LineExplodeConfig
     usage_when_to_use: str = (
         "Use to split one newline-framed text field into rows while preserving the rest of the input "
@@ -454,7 +454,7 @@ class LineExplode(BaseTransform, TimeBoundedCall):
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(
-                        "If you need to split on a non-newline delimiter, use field_mapper + value_transform first to insert newlines.",
+                        "For a different delimiter, prepare the source text with one item per line before using line_explode.",
                         requires_tools=frozenset(),
                     ),
                 ),

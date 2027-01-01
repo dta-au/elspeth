@@ -1,13 +1,7 @@
-"""Stored review shapes an earlier release wrote and this release refuses.
+"""Inconsistent stored review data for exercising session-local refusals.
 
-An earlier release inserted a deployment-required control into the graph and
-stored, on the inserted node, a pending ``pipeline_decision`` review whose
-user term this release does not register. No current writer stores that
-shape. Every reader that meets it in stored data refuses the session as
-recorded by an earlier release (``UnregisteredStoredDecisionReviewError``).
-
-The literals below are copied verbatim from what that release wrote; tests
-build stored states and event rows from them and must not reshape them.
+The decision term is unregistered. All readers must refuse the affected
+session. Keep the stored state and corresponding event literals identical.
 """
 
 from __future__ import annotations
@@ -18,12 +12,11 @@ from typing import Any
 EARLIER_RELEASE_USER_TERM = "required_control_auto_wired"
 EARLIER_RELEASE_NODE_ID = "prompt_shield_auto_1"
 EARLIER_RELEASE_PUBLIC_DETAIL = {
-    "code": "session_conversation_earlier_release",
-    "message": "This session was recorded by an earlier release. Start a new session to continue in this release.",
+    "code": "session_conversation_inconsistent",
+    "message": "This session contains inconsistent records. Start a new session to continue.",
 }
 
-# The stored row, exactly as the earlier release wrote it on an inserted
-# prompt_shield control.
+# An unregistered decision on a prompt_shield step.
 _EARLIER_RELEASE_PROMPT_SHIELD_ROW: dict[str, Any] = {
     "accepted_artifact_hash": None,
     "accepted_value": None,
@@ -41,8 +34,7 @@ _EARLIER_RELEASE_PROMPT_SHIELD_ROW: dict[str, Any] = {
     "user_term": "required_control_auto_wired",
 }
 
-# The whole stored state the earlier release wrote around that row: an LLM
-# step whose input and output paths carry the two inserted controls.
+# The complete stored state surrounding the inconsistent decision.
 _EARLIER_RELEASE_STATE: dict[str, Any] = {
     "edges": [],
     "metadata": {"description": "", "name": "review"},

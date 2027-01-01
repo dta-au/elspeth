@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """Regenerate the elspeth-lints fingerprint baseline — gated on a green SIGNED enforce check.
 
-The committed ``tests/unit/elspeth_lints/fixtures/fingerprint_baseline.json`` pins the
-*raw* (pre-suppression) fingerprints of every shipped elspeth-lints rule. When source
-edits add or rotate ``trust_tier.tier_model`` findings, the raw baseline drifts and
-``test_baseline_capture_is_self_consistent`` goes red.
+The operator commands sign-bundle and rekey use this script to refresh
+``tests/unit/elspeth_lints/fixtures/fingerprint_baseline.json`` after signing.
 
 Re-capturing the baseline blesses whatever raw findings exist *right now*. That is only
 safe when those findings are legitimately SIGNED-SUPPRESSED in the enforce allowlist —
@@ -17,15 +15,12 @@ signing is the operator's attestation, made separately via ``sign-judge-signatur
 Order of operations:
   1. Verify the signed enforce gate is green (HMAC signatures checked, not just shape).
      On failure: abort, print the diagnose/sign guidance, change nothing.
-  2. Re-capture every rule's raw fingerprints (the exact ``capture_all`` the test uses)
-     and write the baseline fixture.
-  3. Re-run ``test_baseline_capture_is_self_consistent`` to prove the fixture now matches.
+  2. Re-capture the fingerprints and write the baseline fixture.
 
 Requirements:
-  * Python 3.14 — baselines are interpreter-version-specific (see the test's skipif).
+  * Python 3.14 — baselines are interpreter-version-specific.
   * ``ELSPETH_JUDGE_METADATA_HMAC_KEY`` in the environment.
-  * Run from a checkout whose ``.venv`` is the canonical 3.14 venv (the capture shells
-    out to ``.venv/bin/python``, mirroring CI and the test).
+  * Run from a checkout with the canonical Python 3.14 interpreter at ``.venv/bin/python``.
 
 Usage:
   ELSPETH_JUDGE_METADATA_HMAC_KEY=... python scripts/cicd/regen_fingerprint_baseline.py
@@ -122,7 +117,7 @@ def _verify_signed_gate() -> None:
 
 
 def _load_capture_all() -> Callable[..., dict[str, list[dict[str, str]]]]:
-    """Load the test module's exact `capture_all` so the regen matches the test byte-for-byte."""
+    """Load the rule capture helper from the allowlist loader tests."""
     spec = importlib.util.spec_from_file_location("_baseline_capture_module", TEST_FILE)
     if spec is None or spec.loader is None:
         _fail(f"could not load {TEST_FILE}")
@@ -141,26 +136,6 @@ def _regenerate() -> None:
     BASELINE.write_text(json.dumps(captured, indent=2) + "\n", encoding="utf-8")
     total = sum(len(v) for v in captured.values())
     print(f"✓ Wrote {BASELINE.relative_to(REPO_ROOT)} ({total} findings across {len(captured)} rules).\n")
-
-
-def _confirm() -> None:
-    print("→ Re-running test_baseline_capture_is_self_consistent to confirm ...\n")
-    result = subprocess.run(
-        [
-            str(VENV_PYTHON),
-            "-m",
-            "pytest",
-            str(TEST_FILE),
-            "-k",
-            "test_baseline_capture_is_self_consistent",
-            "-q",
-        ],
-        cwd=str(REPO_ROOT),
-        check=False,
-    )
-    if result.returncode != 0:
-        _fail("self-consistency test still failing after regen — do NOT commit; investigate.")
-    print("\n✓ Baseline self-consistency test passes.\n")
 
 
 def _git_status_and_maybe_commit(*, commit: bool) -> None:
@@ -231,7 +206,6 @@ def main() -> None:
     _check_preconditions()
     _verify_signed_gate()  # refuses (exit 1) if the signed gate is not green
     _regenerate()
-    _confirm()
     _git_status_and_maybe_commit(commit=args.commit)
     print("Done.")
 

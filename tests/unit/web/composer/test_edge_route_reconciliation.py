@@ -233,14 +233,16 @@ class TestSinkEdgeMirrorAtomicity:
         assert len(conflicts) == 1
         assert "e1" in conflicts[0].message
 
-    def test_remove_edge_on_legacy_duplicate_state_keeps_live_mirror(self) -> None:
-        """A persisted state may carry semantic duplicates from before the
-        admission rule. Removing one duplicate must not clear a route that a
-        surviving edge still expresses."""
+    def test_remove_duplicate_drawn_before_output_keeps_live_mirror(self) -> None:
+        """Both edges can be drawn while their destination is still unresolved."""
         catalog = _mock_catalog()
-        state = self._base()
-        r1 = execute_tool("upsert_edge", _edge_args("e1", "t1", "err_a", "on_error"), state, catalog)
-        duplicated = r1.updated_state.with_edge(EdgeSpec(id="e2", from_node="t1", to_node="err_a", edge_type="on_error", label=None))
+        duplicated = _state_with(
+            ("upsert_node", dict(_transform_args("t1"), on_error="err_a")),
+            ("upsert_edge", _edge_args("e1", "t1", "err_a", "on_error")),
+            ("upsert_edge", _edge_args("e2", "t1", "err_a", "on_error")),
+            ("set_output", _output_args("err_a")),
+        )
+        assert "edge_route_conflict" in _error_codes(duplicated)
 
         removed = execute_tool("remove_edge", {"id": "e1"}, duplicated, catalog)
         assert removed.success is True
@@ -909,7 +911,7 @@ def test_graph_late_review_refusal_preserves_private_changes_and_saved_review_an
 
 
 @pytest.mark.parametrize("source_name", ["source", "lookups"])
-def test_graph_remove_source_sink_edge_clears_only_its_named_mirror(source_name: str) -> None:
+def test_graph_remove_source_sink_edge_keeps_its_required_route(source_name: str) -> None:
     state, context = rejection_fixtures._saved_state(), rejection_fixtures._context()
     source = state.sources["source"]
     state = replace(state, sources={source_name: source, "unrelated": replace(source, on_success="unrelated_rows")})
@@ -917,17 +919,23 @@ def test_graph_remove_source_sink_edge_clears_only_its_named_mirror(source_name:
     assert routed.success and routed.updated_state.sources[source_name].on_success == "main"
     result = call_declared_tool("remove_edge", {"id": "source-route"}, routed.updated_state, context)
     assert result.success and result.updated_state.version > routed.updated_state.version
-    assert result.updated_state.sources[source_name].on_success == "discard"
+    assert result.updated_state.sources[source_name].on_success == "main"
     assert result.updated_state.sources["unrelated"] == state.sources["unrelated"]
     assert all(edge.id != "source-route" for edge in result.updated_state.edges)
 
 
 @pytest.mark.parametrize("surface", ["handler", "dispatch"])
 @pytest.mark.parametrize("producer", ["before", "not_yet_authored"])
-def test_graph_advisory_and_unresolved_edges_still_succeed_without_scalar_rewrite(surface: GraphSurface, producer: str) -> None:
+def test_graph_advisory_edges_require_a_producer_but_can_await_a_consumer(surface: GraphSurface, producer: str) -> None:
     state, context = rejection_fixtures._saved_state(), rejection_fixtures._context()
     before = state.to_dict()
     result = _invoke_graph(surface, "upsert_edge", _edge_args("advisory", producer, "future_node", "on_success"), state, context)
+    if producer == "not_yet_authored":
+        assert not result.success and result.updated_state == state and state.to_dict() == before
+        error = result.validation.errors[0]
+        assert error.error_code == "edge_unknown_node"
+        assert producer in error.message and "before" in error.message
+        return
     assert result.success and result.updated_state.version > state.version
     assert result.updated_state.nodes == state.nodes and result.updated_state.sources == state.sources
     assert _edge(result.updated_state, "advisory").from_node == producer

@@ -10,6 +10,7 @@ import pytest
 
 from elspeth.contracts import CallStatus, CallType
 from elspeth.contracts.audit import Call
+from elspeth.contracts.enums import CallEffect
 from elspeth.plugins.transforms.blob_fetch import BlobFetch
 from elspeth.plugins.transforms.web_scrape import WebScrapeTransform
 from elspeth.testing import make_pipeline_row
@@ -38,6 +39,8 @@ def _context():
     ctx.rate_limit_registry = _Limiters()
     ctx.landscape.allocate_call_index.return_value = 0
     ctx.landscape.record_call.return_value = Call(
+        effect_class=CallEffect.READS,
+        settled_at=datetime.now(UTC),
         call_id="boundary-call",
         call_index=0,
         call_type=CallType.HTTP,

@@ -5,7 +5,7 @@ text. YAML and the Web Composer feed the same plugin contracts, graph validator,
 runtime, and Landscape audit trail. You do not need Composer or an LLM provider
 to run a pipeline made entirely from local data plugins.
 
-This guide describes the 0.8.21 YAML interface. It assumes ELSPETH is already
+This guide describes the 0.8.22 YAML interface. It assumes ELSPETH is already
 installed in an activated environment; check with `elspeth --version`. For
 source installation, see [Your First Pipeline](your-first-pipeline.md#step-1-install-elspeth).
 Use an approved checkout or installed version that supports the features you
@@ -253,7 +253,7 @@ the example links contain complete settings files and prerequisite notes.
 
 | Job | Plugin choices | Configuration starting point |
 | --- | --- | --- |
-| Local row input | Sources `csv`, `json`, `text`; `null` emits no rows | `path`, `schema`, `on_validation_failure`; JSONL uses `json` with `format: jsonl`. [Threshold example](../../examples/threshold_gate/README.md). |
+| Local row input | Sources `csv`, `json`, `text`; `null` emits no rows | `path`, `schema`, `on_validation_failure`; JSONL uses `json` with `format: jsonl`. A repeated key in one object rejects that line in JSONL and stops the read in a JSON document. [Threshold example](../../examples/threshold_gate/README.md). |
 | Managed file input | Source `blob_rows`; transforms `blob_fetch`, `blob_csv_expand`, `blob_json_expand`, `blob_text_expand` | Managed blob references, payload store, and parser options. [Blob examples](../../examples/blob_transforms/README.md). |
 | Cloud/business input | Sources `aws_s3`, `azure_blob`, `dataverse`, `power_automate` | Object/table/flow identity, credentials, schema, and bounded transfer controls. [S3 contract](../reference/configuration.md#available-source-plugins), [Power Automate](../../examples/power_automate/README.md). |
 | Rename, calculate, normalize | Transforms `field_mapper`, `value_transform`, `type_coerce`, `truncate`, `passthrough` | `mapping`/`select_only`, `operations`, `conversions`, or `fields`. [Reference enrichment and calculations](../../examples/reference_join/README.md). |
@@ -265,6 +265,11 @@ the example links contain complete settings files and prerequisite notes.
 | Batch statistics/comparison | `batch_stats`, `batch_rank`, `batch_classifier_metrics`, `batch_data_quality_report`, `batch_distribution_profile`, `batch_drift_compare`, `batch_effect_size`, `batch_experiment_compare`, `batch_outlier_annotator`, `batch_paired_preference`, `batch_threshold_summary`, `batch_top_k` | Put batch-aware plugins in `aggregations` or a bound `collector`, then select value/group/variant fields. [Statistics examples](../../examples/statistical_batch_plugins/README.md). |
 | Reports and local output | Batch transform `report_assemble`; sinks `csv`, `json`, `text`, `document` | File path, schema, collision policy; text/document select one string field. `text` writes LF-delimited records; `document` writes one whole field value. The Web Composer refuses `report_assemble` feeding a `text` sink directly; add `line_explode` between them. [Report assembly](../../examples/report_assemble/README.md). |
 | Database, cloud, or integration output | Sinks `database`, `aws_s3`, `azure_blob`, `dataverse`, `power_automate` | Table/object/flow identity and credentials. Check the plugin's execution and resume contracts. [Database sink](../../examples/database_sink/README.md), [Power Automate](../../examples/power_automate/README.md). |
+
+The four content-control transforms check long text in overlapping parts of at
+most 10,000 characters, with a 1,000-character overlap. Every part must pass.
+A passage of up to 1,000 characters is always whole in at least one part; a
+longer passage can be divided between parts.
 
 For a small mapping node, this fragment consumes `selected_in` and sends a
 record containing only `transaction_id` and `amount` to an existing `output` sink:
@@ -455,6 +460,10 @@ the same forked source row, not unrelated rows with equal business keys.
 | `merge: union` | Combine fields; choose `union_collision_policy: last_wins`, `first_wins`, or `fail`. The default is `last_wins` in declared branch order. |
 | `merge: select` + `select_branch` | Use the named branch's row. |
 
+Only merges that wait for every branch (`require_all` or a full `quorum`)
+can take a second worker. With `first`, a smaller `quorum` or `best_effort`
+with a timeout, the result can depend on which branch arrives first.
+
 Branch arrival policy and union field-collision policy are separate decisions.
 If both branches carry `id` or `amount`, `union_collision_policy: fail` rejects
 that overlap even when the values agree. Use `nested` when both full rows are
@@ -535,6 +544,12 @@ the aggregation's `on_error` policy with its original values.
 An aggregation's `group_by` plugin option groups within each flushed batch;
 it does not turn a count window into a complete business-object group. See
 [batch aggregation](../../examples/batch_aggregation/settings.yaml).
+
+Use one worker for count triggers, conditions that read `batch_count`,
+any aggregation or collector fed by a split, and aggregations that receive
+the output of another aggregation. This includes groups
+that close at the end of the input. Unsplit rows can still be grouped
+at the end of the input with [another worker](user-manual.md#adding-a-worker).
 
 ### Scopes and collectors: finish one parent's expansion
 
@@ -634,7 +649,7 @@ sinks:
 | --- | --- | --- |
 | Source `options.on_validation_failure` | Input cannot satisfy the source schema | Named quarantine sink, or `discard`. |
 | Transform `on_error` | A row cannot be processed | Named sink, or `discard`; inside a bound region the appropriate closer can also be a valid structural destination. |
-| Gate `on_error` | The condition fails on a row or returns no matching route | Required sink name or `discard`. Invalid syntax is refused before the run. |
+| Gate `on_error` | The condition fails on a row or returns no matching route | Required. Name a sink, use `discard`, or name the eligible closer of the enclosing region. Invalid syntax is refused before the run. |
 | Aggregation `on_error` | A batch flush fails | Named sink or `discard`, applied to every original batch input row. |
 | Sink `on_write_failure` | A row does not fit the sink's schema, lacks a field it requires, or cannot be written; the other rows are written and the run goes on | `discard`, or a failsink backed by `csv` or `json`. Other sink plugins are not eligible failsinks. |
 
@@ -668,9 +683,9 @@ retry:
 ```
 
 Retries apply to retryable failures, not arbitrary bad rows or plugin bugs.
-LLM plugins also have capacity retry controls such as
-`max_capacity_retry_seconds`; choose them alongside model timeouts and service
-rate limits. External calls can be repeated during retry or recovery. See
+On an LLM transform with an explicit provider, set `max_capacity_retry_seconds`
+to 1 through 3600 seconds (default 3600). Choose the wait alongside model
+timeouts and service rate limits. External calls can be repeated during retry or recovery. See
 [Retry Settings](../reference/configuration.md#retry-settings) and
 [Data Trust and Error Handling](data-trust-and-error-handling.md).
 
@@ -700,7 +715,7 @@ transforms:
       prompt_template: "Summarize this text: {{ row.text }}"
       response_field: summary
       max_tokens: 200
-      max_capacity_retry_seconds: 30
+      max_capacity_retry_seconds: 3600
 ```
 
 The model is an example binding; confirm availability and options with your
@@ -818,7 +833,8 @@ elspeth resume <RUN_ID> --settings settings.yaml --database runs/audit.db --exec
 ```
 
 There is no `resume --dry-run` flag: omitting `--execute` performs the check.
-Ordinary streaming recovery refuses while unread source rows may remain.
+Each source must be recorded as `exhausted` or `cut_short`. Resume can
+finish the rows already read but cannot read past an early stop.
 Before starting a finite, single-source `csv` or `json` live pipeline, you can
 set source `options.snapshot_for_resume: true` to retain its validated emissions
 before downstream work. This has capture-time and memory costs and a 64 MiB
@@ -828,8 +844,8 @@ must finish sealing before it can support recovery.
 Resume also checks topology, retained bytes, source lifecycle, and sink-effect
 safety. It does not replay rows already terminally routed to an error sink.
 Do not modify a failed run's settings to bypass a refusal. See
-[Resume Failed Run](../runbooks/resume-failed-run.md) for the supported boundaries,
-including non-GET web requests and uncertain external writes.
+[Resume Failed Run](../runbooks/resume-failed-run.md) for how resume repeats
+unfinished web queries and handles uncertain external writes.
 
 ## Fix common authoring errors
 

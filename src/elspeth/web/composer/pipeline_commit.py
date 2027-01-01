@@ -7,9 +7,9 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Any, Literal, TypedDict, cast
+from typing import Literal, TypedDict, cast
 from uuid import UUID
 
 from pydantic import JsonValue
@@ -37,16 +37,17 @@ from elspeth.web.composer.authority_hashing import (
     project_composer_authority_payload,
     restore_composer_authority_payload,
 )
-from elspeth.web.composer.bounded_json import JsonBoundaryError, bounded_json_loads
+from elspeth.web.composer.bounded_json import bounded_json_loads
+from elspeth.web.composer.call_arguments import CustodySafeArguments
 from elspeth.web.composer.pipeline_proposal import (
     AbsentBase,
     PresentBase,
     composition_content_hash,
     is_owned_composition_state_authority,
-    owned_composition_state_execution_arguments_from_restored,
     restore_owned_composition_state_authority,
 )
 from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.received_arguments import ReviewedPipelineArguments
 from elspeth.web.composer.redaction import semantic_redacted_pipeline_arguments_hash
 from elspeth.web.composer.required_controls import required_control_refusal
 from elspeth.web.composer.reviewed_source_authority import (
@@ -59,7 +60,7 @@ from elspeth.web.composer.tool_error_payloads import arg_error_payload
 from elspeth.web.composer.tools._common import RuntimePreflight, ToolContext, ToolResult
 from elspeth.web.composer.tools._dispatch import execute_tool
 from elspeth.web.composer.tools.sessions import build_set_pipeline_candidate
-from elspeth.web.interpretation_state import refuse_unregistered_stored_decision_pipeline
+from elspeth.web.interpretation_state import ProposalReviews, refuse_unregistered_stored_decision_pipeline
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.secrets.wiring_policy import SecretWiringPolicy
 from elspeth.web.sessions.protocol import AuthoritativePipelineProposal, PipelineDispatchRecovery, SessionOperationAuthority
@@ -77,18 +78,18 @@ def _reject_duplicate_json_object_keys(pairs: list[tuple[str, object]]) -> dict[
 
 
 def _validate_exact_canonical_json(payload: str) -> dict[str, JsonValue]:
-    # Persisted canonical text is re-read from audit storage: decode it under
-    # the shared JSON bounds so a deep or oversized payload is a typed
-    # AuditIntegrityError rather than a raw RecursionError escaping the
-    # integrity boundary (elspeth-b944d2324a, forensic audit G14).
+    # Every reader refusal of our persisted canonical text is an audit integrity error.
     try:
         restored = bounded_json_loads(
             payload,
             label="persisted pipeline dispatch canonical payload",
             object_pairs_hook=_reject_duplicate_json_object_keys,
+            canonical_numbers=True,
         )
-    except JsonBoundaryError as exc:
-        raise AuditIntegrityError("persisted pipeline dispatch canonical payload exceeds the JSON resource bounds") from exc
+    except ValueError as exc:
+        raise AuditIntegrityError(
+            "Persisted pipeline dispatch payload cannot be read under the JSON resource bounds and canonical number rules."
+        ) from exc
     if type(restored) is not dict:
         raise AuditIntegrityError("persisted pipeline dispatch canonical payload must be a JSON object")
     if primitive_canonical_json(restored) != payload:
@@ -100,8 +101,8 @@ def _validate_pipeline_authority_binding(
     *,
     arguments_canonical: str,
     arguments_hash: str,
-    authority_arguments_canonical: object,
-    authority_arguments_hash: object,
+    authority_arguments_canonical: str | None,
+    authority_arguments_hash: str | None,
 ) -> tuple[str, dict[str, JsonValue]]:
     _validate_exact_canonical_json(arguments_canonical)
     if hashlib.sha256(arguments_canonical.encode("utf-8")).hexdigest() != arguments_hash:
@@ -218,7 +219,7 @@ class PipelineDispatchAuditBinding:
         test_ref="tests/unit/web/composer/test_row_union_authority_hashing.py::test_persisted_set_pipeline_binding_rejects_recomputed_authority_member_tampering",
         test_fingerprint="fbc853564ee7b848aca899183ec179fa4417dbdf1dac7309cde36afada3a7ab6",
     )
-    def from_persisted_envelope(cls, envelope: Mapping[str, Any]) -> PipelineDispatchAuditBinding:
+    def from_persisted_envelope(cls, envelope: StoredToolInvocationEnvelope) -> PipelineDispatchAuditBinding:
         """Restore the binding from the exact redacted envelope written to chat audit."""
         return cls.from_stored_invocation(StoredToolInvocation.from_envelope(envelope))
 
@@ -524,24 +525,23 @@ async def prepare_pipeline_proposal_commit(
     # is built, so the proposal is neither committed nor rejected as a
     # validation failure. (A head holding one is refused by the dispatched
     # tool's preservation guard.)
-    refuse_unregistered_stored_decision_pipeline(pipeline_arguments)
+    # The check admits every part of the pipeline that it reads.
+    refuse_unregistered_stored_decision_pipeline(cast(ProposalReviews, pipeline_arguments))
     owned_state_authority = is_owned_composition_state_authority(pipeline_arguments)
     proposed_state: CompositionState | None = None
-    execution_arguments: Mapping[str, Any]
     if owned_state_authority:
         proposed_state = restore_owned_composition_state_authority(
             pipeline_arguments,
             version=current_state.version + 1,
         )
-        execution_arguments = owned_composition_state_execution_arguments_from_restored(proposed_state)
         proposed_content_hash = composition_content_hash(proposed_state)
     else:
-        execution_arguments = pipeline_arguments
         proposed_content_hash = None
+    reviewed_arguments = ReviewedPipelineArguments.of_stored_proposal(authority, restored=proposed_state)
 
     deadline = asyncio.get_running_loop().time() + float(config.timeout_seconds)
 
-    async def bounded(func: Any, *args: Any, **kwargs: Any) -> Any:
+    async def bounded[**P, T](func: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
         remaining = deadline - asyncio.get_running_loop().time()
         if remaining <= 0:
             raise PipelineCommitError("pipeline commit preparation timed out", code="TIMEOUT")
@@ -597,7 +597,7 @@ async def prepare_pipeline_proposal_commit(
     try:
         candidate = await bounded(
             build_set_pipeline_candidate,
-            execution_arguments,
+            reviewed_arguments.to_wire(),
             current_state,
             context,
             admission=prepared,
@@ -656,7 +656,7 @@ async def prepare_pipeline_proposal_commit(
     audit = begin_dispatch(
         authority.row.tool_call_id,
         "set_pipeline",
-        pipeline_arguments,
+        CustodySafeArguments.of_stored_proposal(authority),
         version_before=current_state.version,
         actor=actor,
         admission=execution,
@@ -664,41 +664,37 @@ async def prepare_pipeline_proposal_commit(
     before_count = len(recorder.invocations)
 
     async def execute_exact() -> ToolResult:
-        return cast(
-            ToolResult,
-            await bounded(
-                execute_tool,
-                "set_pipeline",
-                execution_arguments,
-                current_state,
-                policy_catalog,
-                admission=execution,
-                plugin_snapshot=plugin_snapshot,
-                data_dir=config.data_dir,
-                require_explicit_file_sink_policy=True,
-                session_engine=config.session_engine,
-                session_operation_context=config.session_operation_context,
-                session_operation_authority=config.session_operation_authority,
-                session_id=str(authority.row.session_id),
-                secret_service=config.secret_service,
-                secret_wiring_policy=config.secret_wiring_policy,
-                user_id=config.user_id,
-                baseline=current_state,
-                baseline_kind="request_start",
-                prior_validation=prior_validation,
-                runtime_preflight=config.runtime_preflight,
-                max_blob_storage_per_session_bytes=config.max_blob_storage_per_session_bytes,
-                user_message_id=str(authority.row.user_message_id) if authority.row.user_message_id is not None else None,
-                user_message_content=config.user_message_content,
-                composer_model_identifier=authority.row.composer_model_identifier,
-                composer_model_version=authority.row.composer_model_version,
-                composer_provider=authority.row.composer_provider,
-                composer_skill_hash=authority.row.composer_skill_hash,
-                tool_arguments_hash=authority.row.tool_arguments_hash,
-                reviewed_source_authority=context.reviewed_source_authority,
-                raise_schema_argument_errors=True,
-                _interpretation_requirements_are_internal=True,
-            ),
+        return await bounded(
+            execute_tool,
+            "set_pipeline",
+            reviewed_arguments,
+            current_state,
+            policy_catalog,
+            admission=execution,
+            plugin_snapshot=plugin_snapshot,
+            data_dir=config.data_dir,
+            require_explicit_file_sink_policy=True,
+            session_engine=config.session_engine,
+            session_operation_context=config.session_operation_context,
+            session_operation_authority=config.session_operation_authority,
+            session_id=str(authority.row.session_id),
+            secret_service=config.secret_service,
+            secret_wiring_policy=config.secret_wiring_policy,
+            user_id=config.user_id,
+            baseline=current_state,
+            baseline_kind="request_start",
+            prior_validation=prior_validation,
+            runtime_preflight=config.runtime_preflight,
+            max_blob_storage_per_session_bytes=config.max_blob_storage_per_session_bytes,
+            user_message_id=str(authority.row.user_message_id) if authority.row.user_message_id is not None else None,
+            user_message_content=config.user_message_content,
+            composer_model_identifier=authority.row.composer_model_identifier,
+            composer_model_version=authority.row.composer_model_version,
+            composer_provider=authority.row.composer_provider,
+            composer_skill_hash=authority.row.composer_skill_hash,
+            tool_arguments_hash=authority.row.tool_arguments_hash,
+            reviewed_source_authority=context.reviewed_source_authority,
+            raise_schema_argument_errors=True,
         )
 
     try:

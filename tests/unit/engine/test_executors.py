@@ -1232,7 +1232,7 @@ class TestTransformExecutor:
             stop_cause=None,
         )
         transform = _make_transform()
-        secret = "sk-" + ("a" * 32)
+        secret = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
         transform.process.side_effect = RuntimeError(f"Authorization: Bearer {secret}")
         token = _make_token()
         ctx = make_context()
@@ -2423,7 +2423,7 @@ class TestRecordTransformErrorWithRouting:
         ctx = make_context(token=token)
         ctx.landscape = factory.execution
         raw_secret = "https://blob.example/path?sig=ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
-        api_key = "FAKE_TOKEN_PLACEHOLDER"
+        api_key = "ghp_" + "a" * 36
 
         record_transform_error_with_routing(
             decision_kind=PendingDecisionKind.TRANSFORM_ERROR,

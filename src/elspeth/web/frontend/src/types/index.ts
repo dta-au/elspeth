@@ -110,6 +110,8 @@ export interface ToolCall {
    * argument error or a crash.
    */
   outcome?: "applied" | "rejected" | "failed" | "cancelled" | "completed";
+  /** The listing could not read this call's stored result. */
+  result_unavailable?: true;
   /** Composition-state version this call created; only with outcome "applied". */
   applied_state_version?: number | null;
   /** Public repair guidance authored by the server; excludes session data. */
@@ -263,7 +265,13 @@ export type CompositionValidationError = Readonly<{
   component: string | null;
 }>;
 
+export interface DeclaredOrder {
+  sources: string[];
+  branches: Record<string, string[]>;
+}
+
 export interface CompositionState {
+  declared_order: DeclaredOrder;
   id: string;
   session_id: string;
   version: number;
@@ -298,6 +306,7 @@ export interface CompositionStateVersion {
   created_at: string;
   node_count?: number;
   is_milestone?: boolean;
+  is_unfinished?: boolean;
   sources?: Record<string, SourceSpec>;
   nodes?: NodeSpec[];
   edges?: EdgeSpec[];
@@ -312,8 +321,9 @@ export interface UnavailableCompositionVersion {
   session_id: string;
   version: number;
   created_at: string;
-  error_type: "composition_state_unavailable" | "session_conversation_earlier_release";
+  error_type: "composition_state_unavailable";
   is_milestone?: never;
+  is_unfinished?: never;
 }
 
 export type CompositionHistoryEntry = CompositionStateVersion | UnavailableCompositionVersion;
@@ -342,6 +352,7 @@ export interface ComposerPreferences {
 }
 
 export interface CompositionProposal {
+  declared_order: DeclaredOrder;
   id: string;
   session_id: string;
   tool_call_id: string;
@@ -848,6 +859,7 @@ export interface RunAccountingCorruption {
  * Landscape accounting projection yet.
  */
 export interface Run {
+  resume_notice?: string | null;
   id: string;
   session_id: string;
   status: RunStatus;
@@ -906,6 +918,18 @@ export interface RunWaitingFrame {
   run_id: string;
   event_type: "waiting";
   since: string | null;
+}
+
+export type ModelWait =
+  | { kind: "key_refused"; since: string; until: string | null; step: string | null; key_entry: string | null }
+  | { kind: "no_credit"; since: string; until: string | null; step: string | null }
+  | { kind: "service_away" | "one_request"; since: string; until: string }
+  | { kind: "startup"; since: string; until: null };
+
+export interface ModelWaitFrame {
+  run_id: string;
+  event_type: "model_wait";
+  wait: ModelWait | null;
 }
 
 export interface RunEventProgress {
@@ -988,6 +1012,7 @@ export interface RunDiagnosticLineageFrame {
 export interface RunDiagnosticToken {
   token_id: string;
   row_id: string;
+  source_node_id: string;
   row_index: number | null;
   lineage: RunDiagnosticLineageFrame[];
   join_group_id: string | null;
@@ -1259,8 +1284,8 @@ export interface ApiError {
   error_type?: string;
   /** The controls a `proposal_required_controls_changed` refusal names; decoded exactly or rejected. */
   missing_controls?: MissingRequiredControl[];
-  /** Message from the typed 409 refusing an earlier-release conversation. */
-  earlier_release_conversation?: string;
+  /** Message from the typed 409 refusing an inconsistent conversation. */
+  inconsistent_conversation?: string;
   /** Scalar identity of an unreadable graph; never a replacement empty graph. */
   unavailable_state_head?: {
     state_id: string;
@@ -1328,7 +1353,8 @@ export interface ApiError {
 }
 
 export interface StorageQuotaRefusal {
-  scope: "identity" | "container";
+  needed?: string | number;
+  scope: "identity" | "container" | "session";
   limit: string | number;
   cap: string | number | null;
   ceiling: string | number | null;

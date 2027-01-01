@@ -262,44 +262,6 @@ def test_only_reviewed_events_and_reusable_workflows_start_jobs() -> None:
     _assert_triggers(_workflows())
 
 
-def test_at_most_twelve_long_jobs_can_overlap_in_ci() -> None:
-    workflows = _workflows()
-    jobs = {**workflows["ci.yaml"]["jobs"], "landscape-proof": workflows["landscape-long-run.yml"]["jobs"]["proof"]}
-    slots = {
-        name: job["strategy"]["max-parallel"] if "strategy" in job else 1 for name, job in jobs.items() if job["timeout-minutes"] >= 60
-    }
-    assert "test" in jobs["integration-shard"]["needs"] and "test" in jobs["timing-sensitive"]["needs"]
-    assert "static-analysis" in jobs["gateway"]["needs"]
-    tests = max(slots.pop("test"), slots.pop("integration-shard") + slots.pop("timing-sensitive"))
-    analysis = max(slots.pop("static-analysis"), slots.pop("gateway"))
-    assert tests + analysis + sum(slots.values()) <= 12
-
-
-def test_ci_job_order_names_and_time_limits() -> None:
-    jobs = _workflows()["ci.yaml"]["jobs"]
-    assert [(key, job["name"], job.get("timeout-minutes")) for key, job in jobs.items()] == [
-        ("release-gate", "Release CI gate", 10),
-        ("static-analysis", "Static analysis", 60),
-        ("supply-chain-audit", "Dependency and License Audit", 40),
-        ("test", "Test (Python ${{ matrix.python-version }}, shard ${{ matrix.shard }})", 350),
-        ("timing-sensitive", "Timing-sensitive tests (Python ${{ matrix.python-version }})", 350),
-        ("landscape-proof", "Landscape long-run proofs", None),
-        ("coverage", "Combined coverage", 40),
-        ("integration-shard", "Integration (shard ${{ matrix.part }})", 350),
-        ("integration", "Integration Tests", 10),
-        ("testcontainer-shard", "PostgreSQL (shard ${{ matrix.shard }})", 350),
-        ("testcontainer", "Testcontainer (PostgreSQL contention proofs)", 40),
-        ("host-runner-unit", "Host-runner unit (docker CLI, non-root filesystem)", 30),
-        ("state-engine-validation", "State-engine catalog and selector validation", 30),
-        ("azure-container-apps-bicep", "Azure Container Apps Bicep bundle", 30),
-        ("gateway", "Gateway (locked tests and image)", 60),
-        ("e2e-frontend", "Frontend E2E (Playwright)", 90),
-        ("frontend-unit", "Frontend unit (vitest + typecheck)", 40),
-        ("lean-install", "Isolated lean profile install", 40),
-        ("ci-success", "CI Success", 10),
-    ]
-
-
 def test_all_manual_paths_reject_nondefault_or_unprotected_refs_before_runner_allocation() -> None:
     _assert_manual_admission(_workflows())
 

@@ -1,5 +1,6 @@
-import { canonicalUuid, operationKind, validateComposerRecoveryBody, decodeComposerOperationAck, decodeComposerOperationSnapshot, decodeComposerOperationFailurePage } from "./composerOperationDecoder";
+import { canonicalUuid, operationKind, validateComposerRecoveryBody, decodeComposerOperationAck, decodeComposerOperationSnapshot, decodeComposerOperationFailurePage, decodeCompositionProposal } from "./composerOperationDecoder";
 import { keyedRunId } from "@/utils/executionKeys";
+import { formatBytes } from "@/utils/bytes";
 import { authFetch, currentAuthGeneration, getPageToken, isCurrentAuthGeneration, responseOwnsCredential } from "./authSession";
 import { BLOB_LIST_MAX_FILES, BLOB_LIST_PAGE_SIZE, BlobListTruncatedError } from "./blobListing";
 // ============================================================================
@@ -65,7 +66,6 @@ import type {
   InterpretationResolveRequest,
   InterpretationResolveResponse,
   ListInterpretationEventsResponse,
-  OptOutSummaryResponse,
   PromptReviewSnapshotResponse,
 } from "@/types/interpretation";
 import type { RecoveryTranscriptRow } from "@/types/recovery";
@@ -357,13 +357,9 @@ export async function parseResponse<T>(
 }
 
 function buildApiError(status: number, errorBody: unknown, statusText: string, snapshotHeader?: string): ApiError {
-    // Parse the error envelope into one ApiError contract. Canonical backend
-    // fields are `error_type`, `detail`, and optional `errors`; `kind` and
-    // `message` remain accepted as compatibility aliases for older execution
-    // responses.
     let detail = statusText;
     let errorType: string | undefined;
-    let earlierReleaseConversation: ApiError["earlier_release_conversation"];
+    let inconsistentConversation: ApiError["inconsistent_conversation"];
     let currentState: string | undefined;
     let unavailableStateHead: ApiError["unavailable_state_head"];
     let storageQuota: ApiError["storage_quota"];
@@ -399,12 +395,12 @@ function buildApiError(status: number, errorBody: unknown, statusText: string, s
 
       errorType = firstStringField(
         [body, nestedDetail],
-        ["error_type", "error_code", "refusal", "code", "kind"],
+        ["error_type", "error_code", "refusal", "code"],
       );
-      if (status === 409 && ownField(nestedDetail, "code") === "session_conversation_earlier_release") {
+      if (status === 409 && ownField(nestedDetail, "code") === "session_conversation_inconsistent") {
         const message = ownField(nestedDetail, "message");
         if (typeof message === "string" && message.trim().length > 0) {
-          earlierReleaseConversation = message;
+          inconsistentConversation = message;
         }
       }
       currentState = firstStringField([body, nestedDetail], ["current_state"]);
@@ -429,10 +425,11 @@ function buildApiError(status: number, errorBody: unknown, statusText: string, s
           || (typeof value === "number" && Number.isSafeInteger(value) && value >= 0);
         const validLimit = (value: unknown): value is string | number | null => value === null || validQuantity(value);
         if (dimension === "storage" && validLimit(cap) && validLimit(ceiling) && validQuantity(usage)
-          && (scope === "identity" || scope === "container") && validQuantity(limit)) {
-          const bindingLimit = scope === "identity" ? cap : ceiling;
+          && (scope === "identity" || scope === "container" || scope === "session") && validQuantity(limit)) {
+          const bindingLimit = scope === "identity" ? cap : scope === "container" ? ceiling : limit;
           if (bindingLimit !== null && BigInt(bindingLimit) === BigInt(limit)) {
             storageQuota = { cap, ceiling, usage, scope, limit };
+            if (validQuantity(nestedDetail?.needed)) storageQuota.needed = nestedDetail.needed;
           }
         }
       }
@@ -545,7 +542,7 @@ function buildApiError(status: number, errorBody: unknown, statusText: string, s
 
       const explicitDetail = firstStringField(
         [nestedDetail, body],
-        ["detail", "message"],
+        status === 413 ? ["detail", "message", "error"] : ["detail", "message"],
       );
       const firstErrorMessage = errors
         ?.map((entry) => ownField(entry, "message"))
@@ -598,7 +595,7 @@ function buildApiError(status: number, errorBody: unknown, statusText: string, s
       detail,
       error_type: errorType,
       ...(missingControls === undefined ? {} : { missing_controls: missingControls }),
-      ...(earlierReleaseConversation === undefined ? {} : { earlier_release_conversation: earlierReleaseConversation }),
+      ...(inconsistentConversation === undefined ? {} : { inconsistent_conversation: inconsistentConversation }),
       current_state: currentState,
       unavailable_state_head: unavailableStateHead,
       storage_quota: storageQuota,
@@ -748,6 +745,7 @@ export async function deleteAdminUser(userId: string, reason: string): Promise<v
   }
 }
 
+let uploadLimit: number | undefined;
 /** Return boot-time system readiness for the web UX. */
 export async function fetchSystemStatus(): Promise<SystemStatus> {
   // Health probe must be snappy: during a network drop a bare fetch can hang
@@ -757,7 +755,9 @@ export async function fetchSystemStatus(): Promise<SystemStatus> {
   const response = await authFetch("/api/system/status", {
     signal: AbortSignal.timeout(5000),
   });
-  return parseResponse<SystemStatus>(response);
+  const status = await parseResponse<SystemStatus & { max_upload_bytes?: number }>(response);
+  uploadLimit = status.max_upload_bytes;
+  return status;
 }
 
 // ── Sessions ────────────────────────────────────────────────────────────────
@@ -923,12 +923,15 @@ export async function archiveSession(sessionId: string): Promise<void> {
 
 // ── Messages ────────────────────────────────────────────────────────────────
 
+export type SavedRows<T> = T[] & { unavailable?: boolean };
+
 /** Get the complete conversational history, preserving the server's order. */
 export async function fetchMessages(
   sessionId: string,
   signal?: AbortSignal,
-): Promise<ChatMessage[]> {
+): Promise<SavedRows<ChatMessage>> {
   const limit = 500;
+  let unavailable = false;
   const messages = new Map<string, ChatMessage>();
   for (let offset = 0; ; offset += limit) {
     const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
@@ -940,9 +943,13 @@ export async function fetchMessages(
     // append-only and ordered by sequence number, so new rows cannot move the
     // earlier page boundaries. Preserve that order and avoid duplicate rows.
     const page = await parseResponse<ChatMessage[]>(response);
+    unavailable ||= Number(response.headers.get("X-Elspeth-Tool-Results-Unavailable")) > 0;
     const previousCount = messages.size;
     for (const message of page) messages.set(message.id, message);
-    if (page.length < limit) return [...messages.values()];
+    if (page.length < limit) {
+      const rows = [...messages.values()];
+      return unavailable ? Object.assign(rows, { unavailable }) : rows;
+    }
     if (messages.size === previousCount) {
       throw new Error("Conversation history pagination did not advance.");
     }
@@ -1038,7 +1045,7 @@ export async function updateUserComposerPreferences(
 export async function fetchCompositionProposals(
   sessionId: string,
   signal?: AbortSignal,
-): Promise<CompositionProposal[]> {
+): Promise<SavedRows<CompositionProposal>> {
   const response = await authFetch(
     `/api/sessions/${sessionId}/proposals?status=pending`,
     {
@@ -1046,7 +1053,11 @@ export async function fetchCompositionProposals(
       signal,
     },
   );
-  return parseResponse<CompositionProposal[]>(response);
+  const proposals = await parseResponse<unknown>(response);
+  if (!Array.isArray(proposals)) throw new Error("Expected a list of proposals");
+  const rows = proposals.map((item) => decodeCompositionProposal(item, sessionId));
+  const unavailable = Number(response.headers.get("X-Elspeth-Proposals-Unavailable")) > 0;
+  return unavailable ? Object.assign(rows, { unavailable }) : rows;
 }
 
 /** Accept a pending composition proposal and commit its resulting state. */
@@ -1063,7 +1074,7 @@ export async function acceptCompositionProposal(
       ...(draftHash === null ? {} : { body: JSON.stringify({ draft_hash: draftHash }) }),
     },
   );
-  return parseResponse<CompositionProposal>(response);
+  return decodeCompositionProposal(await parseResponse<unknown>(response), sessionId);
 }
 
 /** Reject a pending composition proposal. */
@@ -1079,7 +1090,7 @@ export async function rejectCompositionProposal(
       body: JSON.stringify({ reason: null }),
     },
   );
-  return parseResponse<CompositionProposal>(response);
+  return decodeCompositionProposal(await parseResponse<unknown>(response), sessionId);
 }
 
 /**
@@ -1270,8 +1281,8 @@ export async function fetchStateVersions(
   };
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const headVersion = await readHead();
-    const offset = Math.max(0, headVersion - limit);
-    const response = await authFetch(`/api/sessions/${sessionId}/state/versions?limit=${limit}&offset=${offset}`, {
+    // Unfinished history rows can be newer than the current head.
+    const response = await authFetch(`/api/sessions/${sessionId}/state/versions?newest=true&limit=${limit}`, {
       headers: authHeaders(),
     });
     const versions = decodeCompositionStateVersions(await parseResponse<unknown>(response));
@@ -1297,7 +1308,7 @@ export async function revertToVersion(
   sessionId: string,
   stateId: string,
   operationId: string,
-  expectedCurrentStateId?: string,
+  expectedCurrentStateId?: string | null,
 ): Promise<CompositionState> {
   const response = await authFetch(
     `/api/sessions/${sessionId}/state/revert`,
@@ -1716,6 +1727,10 @@ export async function uploadBlob(
   sessionId: string,
   file: File,
 ): Promise<BlobMetadata> {
+  if (uploadLimit !== undefined && Number.isSafeInteger(uploadLimit) && uploadLimit > 0 && file.size > uploadLimit) {
+    const size = formatBytes(file.size) === formatBytes(uploadLimit) ? file.size.toLocaleString("en-US") + " bytes" : formatBytes(file.size);
+    throw { error_type: "upload_limit", detail: `This file is ${size}. Choose a file of ${formatBytes(uploadLimit)} or less.` };
+  }
   const formData = new FormData();
   formData.append("file", file);
 
@@ -1981,13 +1996,11 @@ export async function deleteSecret(name: string): Promise<void> {
 
 // ── Interpretation events (Phase 5b) ───────────────────────────────────────
 //
-// HTTP surface mirroring the four routes in
-// src/elspeth/web/sessions/routes.py (Phase 5b Tasks 6 + 7):
+// The full history and automatic decision envelopes use interpretationHistory.ts.
 //
 //   GET  /api/sessions/{id}/interpretations[?status=pending|all]
 //   POST /api/sessions/{id}/interpretations/{event_id}/resolve
 //   POST /api/sessions/{id}/interpretations/opt_out
-//   GET  /api/sessions/{id}/interpretations/opt_out_summary
 //
 // Error envelopes:
 // - 422 (validation, e.g. amended_value missing when choice="amended") flows
@@ -1997,7 +2010,7 @@ export async function deleteSecret(name: string): Promise<void> {
 // - 409 (already-resolved event, or conflict between concurrent resolves)
 //   flows through parseResponse and surfaces as an ApiError with status: 409.
 //
-// Per the existing client convention, all four functions throw the typed
+// Per the existing client convention, these functions throw the typed
 // ApiError envelope; callers branch on error_type / status code, not on
 // detail text.
 
@@ -2107,31 +2120,6 @@ export async function optOutOfInterpretations(
     );
     return parseResponse<InterpretationOptOutResponse>(response);
   }, signal);
-}
-
-/**
- * Retroactive audit of auto-baked interpretations (F-22).
- *
- * After a session has opted out, the composer-LLM continues to auto-bake
- * interpretations.  This route lets the user retroactively review every
- * auto-baked event whose interpretation_source is auto_interpreted_opt_out
- * or auto_interpreted_no_surfaces.  user_approved rows are excluded; the
- * standard list route is the right surface for those.
- */
-export async function getInterpretationOptOutSummary(
-  sessionId: string,
-  signal?: AbortSignal,
-): Promise<InterpretationEvent[]> {
-  const response = await authFetch(
-    `/api/sessions/${sessionId}/interpretations/opt_out_summary`,
-    {
-      method: "GET",
-      headers: authHeaders(),
-      signal,
-    },
-  );
-  const body = await parseResponse<OptOutSummaryResponse>(response);
-  return body.events;
 }
 
 export {

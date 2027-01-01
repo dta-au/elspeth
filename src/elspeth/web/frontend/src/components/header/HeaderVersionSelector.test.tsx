@@ -95,7 +95,7 @@ describe("unavailable composition recovery", () => {
   });
 
   it.each([
-    { activeSessionId: "sess-2" }, { isComposing: true }, { earlierReleaseConversation: "Earlier release" },
+    { activeSessionId: "sess-2" }, { isComposing: true }, { inconsistentConversation: "Earlier release" },
     { unavailableCompositionHead: { ...head, version: 8 } },
     { unavailableCompositionHead: { ...head, revert_target: "empty" as const } },
   ])("withdraws stale confirmation when authority changes %j", async (change) => {
@@ -138,7 +138,7 @@ describe("HeaderVersionSelector", () => {
       compositionState: makeComposition(6),
       stateVersions: [
         defaultVersions[0], unavailable, defaultVersions[2],
-        { ...unavailable, version: 4, id: "st-4", error_type: "session_conversation_earlier_release" },
+        { ...unavailable, version: 4, id: "st-4" },
         makeVersion({ version: 5, id: "st-5" }), makeVersion({ version: 6, id: "st-6" }),
       ],
     });
@@ -147,7 +147,7 @@ describe("HeaderVersionSelector", () => {
     await user.click(screen.getByRole("button", { name: /composition history/i }));
     const rows = screen.getAllByRole("treeitem");
     expect(rows.map((row) => row.textContent?.slice(0, 2))).toEqual(["v6", "v5", "v4", "v3", "v2", "v1"]);
-    expect(rows[2]).toHaveTextContent(/earlier release/i);
+    expect(rows[2]).toHaveTextContent(/saved graph unavailable/i);
     expect(rows[4]).toHaveTextContent(/unavailable/i);
     for (const row of [rows[2], rows[4]]) {
       expect(row).toHaveAttribute("aria-disabled", "true");
@@ -184,6 +184,23 @@ describe("HeaderVersionSelector", () => {
     expect(container.firstChild).toBeNull();
   });
 
+  it("shows the unfinished snapshot in history even before the first successful edit", async () => {
+    const user = userEvent.setup();
+    useSessionStore.setState({
+      compositionState: null, compositionStateLoaded: true,
+      stateVersions: [defaultVersions[0], { ...defaultVersions[0], id: "st-2", version: 2, is_unfinished: true }],
+      loadStateVersions: vi.fn(),
+    });
+    render(<HeaderVersionSelector />);
+    await user.click(screen.getByRole("button", { name: /composition history/i }));
+    expect(screen.getByRole("treeitem", { name: /Version 2 .*Unfinished/ })).toBeInTheDocument();
+    expect(screen.queryByRole("treeitem", { name: /current/i })).toBeNull();
+    await user.click(screen.getByRole("treeitem", { name: /Version 2 .*Unfinished/ }));
+    await user.click(screen.getByRole("button", { name: "Revert to version 2" }));
+    await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Revert" }));
+    expect(useSessionStore.getState().revertToVersion).toHaveBeenCalledExactlyOnceWith("st-2", null);
+  });
+
   it("shows the current composition version label", () => {
     render(<HeaderVersionSelector />);
     expect(screen.getByText(/v3|version 3/i)).toBeInTheDocument();
@@ -206,6 +223,16 @@ describe("HeaderVersionSelector", () => {
     );
 
     expect(loadStateVersions).toHaveBeenCalled();
+  });
+
+  it("refreshes an open menu after a turn that left the current version alone", async () => {
+    const loadStateVersions = vi.fn();
+    useSessionStore.setState({ isComposing: true, loadStateVersions, stateVersions: defaultVersions });
+    render(<HeaderVersionSelector />);
+    fireEvent.click(screen.getByRole("button", { name: /composition history/i }));
+    expect(loadStateVersions).toHaveBeenCalledTimes(1);
+    useSessionStore.setState({ isComposing: false });
+    await waitFor(() => expect(loadStateVersions).toHaveBeenCalledTimes(2));
   });
 
   it("checks an open menu again when the current version advances", async () => {
@@ -376,11 +403,11 @@ describe("HeaderVersionSelector", () => {
     );
 
     const item = screen.getByRole("treeitem", {
-      name: /^version 2 — applied: adds or replaces a connection between two nodes in the pipeline\.$/i,
+      name: /^version 2 — applied: draws a connection\. a link to an output can also change where rows go\.$/i,
     });
     expect(
       within(item).getByText(
-        "Applied: Adds or replaces a connection between two nodes in the pipeline.",
+        "Applied: Draws a connection. A link to an output can also change where rows go.",
       ),
     ).toBeInTheDocument();
   });

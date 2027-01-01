@@ -94,8 +94,9 @@ _CLOSED_ONCE = ("failed", "SinkDiversion", [("divert", "__failsink__")])
 def _prepare(root: Path, kind: str) -> Path:
     """``bad`` is an ASCII file that gets the rejected rows, or every row.
 
-    It refuses the last two rows for different reasons: a letter that ASCII
-    does not have, and a field that its first row did not have.
+    One row has a letter outside ASCII. Another needs an extra column
+    for an ordinary row, or two fields that both need the same heading
+    for a rejected row.
     """
     settings = _settings(root, "csv", fallback={"mode": "observed"})
     config = yaml.safe_load(settings.read_text(encoding="utf-8"))
@@ -104,9 +105,11 @@ def _prepare(root: Path, kind: str) -> Path:
         rows = [
             {"id": 1, "name": "first"},
             {"id": "a", "name": "\u0142"},
-            {"id": "b", "name": "held"},
-            {"id": "c", "name": "long", "note": "new"},
+            {"id": "b", "name": "held", "note": "kept"},
+            {"id": "c", "name": "long", "note": "new", "other": "other"},
         ]
+        config["sources"]["rows"]["options"]["field_mapping"] = {"other": "note__fallback"}
+        config["sinks"]["bad"]["options"]["headers"] = {"id": "id", "name": "note"}
     else:
         rows = [{"id": 1, "name": "held"}, {"id": 2, "name": "\u0142"}, {"id": 3, "name": "long", "note": "new"}]
         config["sources"]["rows"]["on_success"] = "bad"
@@ -201,6 +204,8 @@ def test_each_refusal_is_recorded_once_and_the_resumed_run_can_be_repeated(
         kinds[context["diversion_reason_hash"]] = context["diversion_kind"]
     assert set(kinds.values()) == {"output_encoding_failed", "output_schema_mismatch"}
     assert len(words) == 2
+    if kind == "rejected":
+        assert (uncut / "bad.csv").read_text().splitlines() == ["id,note,note__fallback", "b,held,kept"]
     root = tmp_path / "cut"
     settings = _prepare(root, kind)
     run_id = _die(root, settings, point=point, nth=_FALLBACK_WRITE[kind] if nth is None else nth)

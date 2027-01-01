@@ -241,9 +241,11 @@ def test_early_unlink_failure_is_sanitized_and_cleanup_removes_file(tmp_path: Pa
 
     def fail_first_unlink(path: str | bytes | os.PathLike[str] | os.PathLike[bytes], *args: Any, **kwargs: Any) -> None:
         nonlocal calls
-        calls += 1
-        if calls == 1:
-            raise OSError("/secret/path")
+        # The garbage collector may remove another test's temporary files meanwhile.
+        if ".doctor-probe-" in os.fsdecode(path):
+            calls += 1
+            if calls == 1:
+                raise OSError("/secret/path")
         real_unlink(path, *args, **kwargs)
 
     monkeypatch.setattr(doctor.os, "unlink", fail_first_unlink)
@@ -257,8 +259,12 @@ def test_early_unlink_failure_is_sanitized_and_cleanup_removes_file(tmp_path: Pa
 def test_cleanup_failure_is_a_sanitized_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import elspeth.web.doctor as doctor
 
-    def fail_unlink(_path: str | bytes | os.PathLike[str] | os.PathLike[bytes], *args: Any, **kwargs: Any) -> None:
-        raise OSError("/secret/cleanup")
+    real_unlink = doctor.os.unlink
+
+    def fail_unlink(path: str | bytes | os.PathLike[str] | os.PathLike[bytes], *args: Any, **kwargs: Any) -> None:
+        if ".doctor-probe-" in os.fsdecode(path):
+            raise OSError("/secret/cleanup")
+        real_unlink(path, *args, **kwargs)
 
     monkeypatch.setattr(doctor.os, "unlink", fail_unlink)
 

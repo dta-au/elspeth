@@ -76,6 +76,7 @@ from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.argument_refusals import assert_schema_refusal
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.composer_effect_origins import effect_binder
+from tests.helpers.secret_audit import recorded_scoped_secret_accesses
 from tests.helpers.session_fences import fenced_operation_context
 from tests.helpers.tool_calls import execute_tool as _execute_tool
 
@@ -771,7 +772,9 @@ def test_execute_create_blob_honors_configured_session_quota(tmp_path: Path) -> 
         )
 
     assert result.success is False
-    assert "3 byte limit" in result.validation.errors[0].message
+    message = result.validation.errors[0].message
+    assert "0 bytes used, 7 bytes needed for new files, limit 3 bytes." in message
+    assert "No new files were saved. Shorten the files or delete unused files you created." in message
     assert list((tmp_path / "blobs" / session_id).glob("*")) == []
 
 
@@ -2933,8 +2936,10 @@ class TestExplainValidationCode:
         # The guidance teaches the planner an authorable row shape after a rejection.
         assert "user_term" in fix
         assert "kind" in fix and "draft" in fix
-        # Leaving a decision out never settles it, so the guidance names the only two reviews to leave out.
-        assert "Leave out only the reviews of an LLM prompt template and model choice" in fix
+        # Leaving a decision out never settles it, so the guidance still names
+        # the only two server-owned node reviews to leave out and when they return.
+        assert "Leave out only the server-owned reviews of an LLM prompt template and model choice" in fix
+        assert "the server adds them when applicable" in fix
         assert "decision does not settle it" in fix
         assert "user_term" in explanation or "malformed" in explanation.lower()
 
@@ -3456,11 +3461,11 @@ class TestGetPluginAssistance:
         assert "not a source" in hints
         assert "url_field" in hints
         assert "Unknown source plugin: web_scrape" in hints
-        assert "surface prompt-injection shielding as an important recommendation" in hints
-        assert "Recommendation is not permission to add a node" in hints
+        assert "Put the selected prompt shield directly before each LLM" in hints
+        assert "Respect an optional shield refusal or removal" in hints
         assert "do not add passthrough, placeholder, no-op, or renamed utility nodes" in hints
-        assert "do not substitute azure_content_safety" in hints
-        assert "do not insert it automatically" in hints
+        assert "Do not substitute azure_content_safety" in hints
+        assert "without asking" in hints
         assert "route through azure_content_safety first" not in hints
 
     def test_web_scrape_discovery_explains_pass_through_url_contract(self) -> None:
@@ -3492,9 +3497,8 @@ class TestGetPluginAssistance:
         assert "route the final path through field_mapper with select_only: true" in hints
         assert "a sink name or output name is not cleanup" in hints
         assert "A validator-valid direct route from web_scrape or an LLM to the sink is still incomplete" in hints
-        assert "If scraped public internet content flows into an LLM" in hints
-        assert "azure_prompt_shield" in hints
-        assert "only when discovery lists it" in hints
+        assert "Put the selected prompt shield directly before each LLM you add or feed" in hints
+        assert "Do not substitute azure_content_safety" in hints
         assert "prompt_injection_shield_recommendation" in hints
 
     def test_field_mapper_discovery_explains_cleanup_whitelist_semantics(self) -> None:
@@ -3558,15 +3562,12 @@ class TestGetPluginAssistance:
         payload = result.to_dict()["data"]
         assert payload["issue_code"] is None
         hints = " ".join(hint["text"] for hint in payload["composer_hints"])
-        # run-2 G3 (decided): the advisory covers llms consuming externally-
-        # fetched remote content — not "every unshielded llm"; the old hint
-        # contradicted the skill and the aids' prompt_shield rule.
-        assert "externally-fetched remote content" in hints
-        assert "always advisory (never blocking)" in hints
+        assert "Whenever you add or feed an LLM" in hints
+        assert "directly before it without asking, even for uploads" in hints
         assert "azure_prompt_shield" in hints
         assert "only when discovery lists it" in hints
-        assert "whenever no authorized shield is upstream (State B/C)" in hints
-        assert "recommendation is not permission to add a node" in hints
+        assert "Without coverage or with images, stage one pipeline_decision" in hints
+        assert "A person must acknowledge the risk before running" in hints
         assert "do not add passthrough, placeholder, no-op, or renamed utility nodes" in hints
         assert "backend automatically stages and surfaces llm_prompt_template" in hints
         assert "do not author or request that review" in hints
@@ -3607,7 +3608,8 @@ class TestGetPluginAssistance:
         assert "vague_term" in hints
         assert "good, bad" not in hints
         assert "Subjective user terms" not in hints
-        assert "do not insert it automatically" in hints
+        assert "Respect an optional shield refusal or removal" in hints
+        assert "do not insert it automatically" not in hints
         assert "prompt_injection_shield_recommendation" in hints
         assert "LLM-node reviews stack" in hints
         assert "Interpretation reviews are not transform stages" in hints
@@ -3780,6 +3782,10 @@ def _pending_prompt_template_llm_node() -> NodeSpec:
                     "user_term": "cool",
                     "status": "pending",
                     "draft": "a 1-10 coolness scale",
+                    "event_id": None,
+                    "accepted_value": None,
+                    "accepted_artifact_hash": None,
+                    "resolved_prompt_template_hash": None,
                 }
             ],
             "schema": {"mode": "observed"},
@@ -3896,7 +3902,11 @@ class TestToolContextSecretServiceTyping:
             def resolve(self, user_id: str, name: str, *, auth_provider_type: str) -> None:
                 return None
 
-        resolver = ScopedSecretResolver(_ServiceStub(), auth_provider_type="local")  # type: ignore[arg-type]
+        resolver = ScopedSecretResolver(
+            _ServiceStub(),  # type: ignore[arg-type]
+            auth_provider_type="local",
+            secret_recorder_factory=recorded_scoped_secret_accesses,
+        )
         assert isinstance(resolver, WebSecretResolver)
 
     def test_tool_context_accepts_protocol_implementor(self) -> None:

@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import Engine, func, insert, select, update
 
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.tool_calls import StoredChatCalls, chat_sidecars
 from elspeth.web.coordination.database_clock import database_now
 from elspeth.web.coordination.quota_authority import llm_call_usage_entries, record_token_usage_on_connection
 from elspeth.web.sessions.audit_checkpoint import uncheckpointed_envelopes
@@ -164,8 +165,15 @@ class RepositoryRunDiagnosticsAuditAuthority:
                     select(func.coalesce(func.max(chat_messages_table.c.sequence_no), 0) + 1).where(chat_messages_table.c.session_id == sid)
                 ).scalar_one()
             )
+            written: list[StoredChatCalls | None] = []
             for offset, row in enumerate(rows):
                 # The run_diagnostics principal is outside Composer effect settlement custody.
+                calls = None
+                if row.tool_calls:
+                    if not chat_sidecars(row.tool_calls):
+                        raise AuditIntegrityError("Run diagnostics require audit envelopes")
+                    calls = normalize_untyped_chat_tool_calls(row.tool_calls, role="audit")
+                written.append(calls)
                 conn.execute(
                     insert(chat_messages_table).values(
                         id=str(message_ids[offset]),
@@ -173,7 +181,7 @@ class RepositoryRunDiagnosticsAuditAuthority:
                         role="audit",
                         content=row.content,
                         raw_content=None,
-                        tool_calls=normalize_untyped_chat_tool_calls(row.tool_calls) if row.tool_calls else None,
+                        tool_calls=calls,
                         sequence_no=base_sequence + offset,
                         writer_principal="run_diagnostics",
                         composition_state_id=stid,
@@ -202,7 +210,7 @@ class RepositoryRunDiagnosticsAuditAuthority:
                 role="audit",
                 content=row.content,
                 raw_content=None,
-                tool_calls=row.tool_calls,
+                tool_calls=written[offset],
                 created_at=now,
                 sequence_no=base_sequence + offset,
                 composition_state_id=authority.state_id,

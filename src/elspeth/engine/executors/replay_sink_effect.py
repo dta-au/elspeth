@@ -12,8 +12,9 @@ from collections import Counter
 from collections.abc import Iterator, Mapping
 from hashlib import sha256
 from types import MappingProxyType
-from typing import TypedDict
+from typing import Never, TypedDict
 
+from elspeth.contracts.call_mode import CallModeSession
 from elspeth.contracts.enums import CallType, NodeType, RunMode, RunStatus
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError, VerificationMismatchError
 from elspeth.contracts.freeze import deep_thaw
@@ -249,6 +250,18 @@ class VirtualReplaySinkEffect:
         raise OrchestrationInvariantError("virtual replay sink cannot reconcile publication")
 
 
+def verify_run_results(
+    factory: RecorderFactory, *, source_run_id: str, current_run_id: str, mode: RunMode, session: CallModeSession
+) -> None:
+    """Report upstream evidence even when a changed answer also reaches a sink."""
+    try:
+        verify_virtual_sink_members(factory, source_run_id=source_run_id, current_run_id=current_run_id, mode=mode)
+    except VerificationMismatchError as sink:
+        session.assert_complete(sink_difference=str(sink))
+        raise
+    session.assert_complete()
+
+
 def verify_virtual_sink_members(factory: RecorderFactory, *, source_run_id: str, current_run_id: str, mode: RunMode) -> None:
     """Require exact source/current sink-boundary membership before run success.
 
@@ -281,18 +294,17 @@ def verify_virtual_sink_members(factory: RecorderFactory, *, source_run_id: str,
             for member in members
         )
 
-    source_members = identity(source_run_id)
-    current_members = identity(current_run_id)
-    if source_members != current_members:
-        if mode is RunMode.VERIFY:
-            raise VerificationMismatchError("Verify sink output differs from the source run")
-        raise OrchestrationInvariantError("replay sink output differs from the source run")
+    def mismatch(detail: str) -> Never:
+        if mode is not RunMode.VERIFY:
+            raise OrchestrationInvariantError(f"replay sink {detail} differs from the source run")
+        raise VerificationMismatchError(f"Verify sink {detail} differs from the source run")
+
+    if identity(source_run_id) != identity(current_run_id):
+        mismatch("output")
 
     # Rebuild from durable evidence at the terminal boundary. This also
     # detects source attribution changed after an earlier cached preparation.
     source_dispositions = VirtualReplaySinkEffect._read_run_dispositions(factory, source_run_id)
     current_dispositions = VirtualReplaySinkEffect._read_run_dispositions(factory, current_run_id)
     if source_dispositions != current_dispositions:
-        if mode is RunMode.VERIFY:
-            raise VerificationMismatchError("Verify sink disposition evidence differs from the source run")
-        raise OrchestrationInvariantError("replay sink disposition evidence differs from the source run")
+        mismatch("disposition evidence")

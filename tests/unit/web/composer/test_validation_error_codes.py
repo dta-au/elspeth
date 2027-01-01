@@ -764,7 +764,7 @@ class TestClosedCodeCatalogueInvariants:
         """
         by_code = explain_validation_code("on_error_closer_out_of_region")
         assert by_code is not None
-        assert "closer" in by_code[0]
+        assert "outside the group closed by the step named in on_error" in by_code[0]
         assert "sink name or 'discard'" in by_code[1]
 
         # Representative fragment of the real builder message

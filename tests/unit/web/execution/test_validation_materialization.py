@@ -24,7 +24,6 @@ from elspeth.web.execution._validation_materialization import (
     validate_aws_s3_endpoint_url_policy,
     validate_aws_s3_source_policy,
     validate_llm_base_url_policy,
-    validate_llm_retry_budget_policy,
     validate_llm_tracing_policy,
 )
 from elspeth.web.execution._validation_model import (
@@ -250,7 +249,7 @@ def test_provider_pass_through_retains_detached_materialized_semantic_evidence()
     )
     assert isinstance(materialization, PhaseReport)
 
-    provider_report = validate_llm_retry_budget_policy(materialization.artifact)
+    provider_report = validate_llm_base_url_policy(materialization.artifact)
     assert isinstance(provider_report, PhaseReport)
     interpretation.authored.semantic_contracts[0].outcome = "conflict"
 
@@ -490,7 +489,6 @@ def test_provider_policy_source_component_ids(source_name: str, component_id: st
 @pytest.mark.parametrize(
     ("phase_name", "policy_state", "check_name", "error_code"),
     [
-        ("retry", _state(nodes=(_node(plugin="llm", options={"queries": [{}]}),)), "llm_retry_budget_policy", None),
         (
             "base_url",
             _state(nodes=(_node(plugin="llm", options={"base_url": "https://evil.example/v1"}),)),
@@ -520,9 +518,7 @@ def test_provider_policy_phases_read_authored_policy_and_preserve_failure_eviden
 ) -> None:
     artifact = _materialized(policy_state, materialized_state=_state())
     snapshot = _web_snapshot()
-    if phase_name == "retry":
-        result = validate_llm_retry_budget_policy(artifact)
-    elif phase_name == "base_url":
+    if phase_name == "base_url":
         result = validate_llm_base_url_policy(artifact)
     elif phase_name == "tracing":
         result = validate_llm_tracing_policy(artifact)
@@ -543,7 +539,6 @@ def test_provider_policy_phases_read_authored_policy_and_preserve_failure_eviden
 @pytest.mark.parametrize(
     ("phase_name", "check_name"),
     [
-        ("retry", "llm_retry_budget_policy"),
         ("base_url", "llm_base_url_policy"),
         ("tracing", "llm_tracing_policy"),
         ("aws_endpoint", "aws_s3_endpoint_url_policy"),
@@ -553,9 +548,7 @@ def test_provider_policy_phases_read_authored_policy_and_preserve_failure_eviden
 def test_provider_policy_successes_detach_materialized_semantic_evidence(phase_name: str, check_name: str) -> None:
     artifact = _materialized(_state())
     snapshot = _web_snapshot()
-    if phase_name == "retry":
-        result = validate_llm_retry_budget_policy(artifact)
-    elif phase_name == "base_url":
+    if phase_name == "base_url":
         result = validate_llm_base_url_policy(artifact)
     elif phase_name == "tracing":
         result = validate_llm_tracing_policy(artifact)

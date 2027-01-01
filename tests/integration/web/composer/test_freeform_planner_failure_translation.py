@@ -47,6 +47,7 @@ from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence,
 from elspeth.web.composer.discovery_response import admit_discovery_result, serialize_admitted_discovery_result
 from elspeth.web.composer.pipeline_planner import _HATCH_TRANSCRIPT_HEADER, _RESPONSE_REREQUEST_BUDGET
 from elspeth.web.composer.progress import ComposerProgressRegistry
+from elspeth.web.composer.redaction import redact_source_storage_path
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
@@ -57,6 +58,7 @@ from elspeth.web.middleware.rate_limit import ComposerRateLimiter
 from elspeth.web.plugin_policy.availability import build_plugin_snapshot
 from elspeth.web.plugin_policy.compiler import compile_web_plugin_policy
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
+from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import (
     chat_messages_table,
@@ -74,6 +76,7 @@ from tests.fixtures.identities import ensure_test_identity, wire_test_pipeline_u
 from tests.helpers.advisor_review import parse_advisor_publication_review
 from tests.helpers.composer_operations import install_composer_async_worker, settle_sync
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.web_sources import upload_source
 from tests.unit.web._sync_asgi_client import SyncASGITestClient
 from tests.unit.web.composer.test_operation_outcome_persistence import _web_dispatch
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
@@ -1166,8 +1169,8 @@ def test_hatch_session_fence_loss_reaches_worker_as_lease_lapsed(
     )
 
 
-@pytest.mark.parametrize("stored_shape", ["earlier-release", "current", "invalid-variant"])
-def test_compose_turn_refuses_earlier_tool_history_and_projects_current_history(
+@pytest.mark.parametrize("stored_shape", ["missing-variant", "current", "invalid-variant"])
+def test_compose_turn_refuses_damaged_tool_history_and_projects_current_history(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     stored_shape: str,
@@ -1177,7 +1180,7 @@ def test_compose_turn_refuses_earlier_tool_history_and_projects_current_history(
     requests: list[dict[str, Any]] = []
 
     async def completion(**kwargs: Any) -> _Response:
-        assert stored_shape != "earlier-release", "Earlier-release history must fail before provider dispatch"
+        assert stored_shape != "missing-variant", "Incomplete history must fail before provider dispatch"
         if "response_format" in kwargs:
             return _Response(
                 choices=[
@@ -1238,7 +1241,7 @@ def test_compose_turn_refuses_earlier_tool_history_and_projects_current_history(
                 writer_principal="compose_loop",
                 session_operation_context=context,
             )
-        if stored_shape == "earlier-release":
+        if stored_shape == "missing-variant":
             del envelope["invocation"]["result_variant"], envelope["invocation"]["display_result_variant"]
             with engine.begin() as conn:
                 conn.execute(chat_messages_table.update().where(chat_messages_table.c.id == str(row.id)).values(tool_calls=envelopes))
@@ -1256,14 +1259,11 @@ def test_compose_turn_refuses_earlier_tool_history_and_projects_current_history(
 
     event_id, selected, display, envelopes = asyncio.run(seed())
     settled = settle_sync(client, client.app, path=path, body={"content": _EMPTY_INTENT, "operation_id": str(uuid4())})
-    if stored_shape == "earlier-release":
+    if stored_shape == "missing-variant":
         assert settled.final.json()["status"] == "failed", settled.final.text
         status, body = settled.error()
-        assert status == 409
-        assert body["detail"]["code"] == "session_conversation_earlier_release"
-        assert body["detail"]["message"] == (
-            "This session was recorded by an earlier release. Start a new session to continue in this release."
-        )
+        assert status == 500 and body["error_type"] == "audit_integrity_error"
+        assert body["detail"] == "ELSPETH stopped before replying because it could not verify this session's audit trail."
         assert requests == []
         return
     if stored_shape == "invalid-variant":
@@ -1320,14 +1320,14 @@ def test_compose_turn_refuses_earlier_tool_history_and_projects_current_history(
 
 
 @pytest.mark.parametrize("reader", ["hatch-transcript", "hatch-request-build", "advisor", "loop-request-build"])
-def test_stored_earlier_planner_schema_fails_the_turn_with_the_earlier_release_code(
+def test_stored_incomplete_planner_schema_fails_the_turn_with_integrity_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reader: str
 ) -> None:
     from elspeth.contracts.composer_result_origin import ToolResultOrigin
     from elspeth.contracts.prompt_guard import PromptGuardContentPart
     from elspeth.web.composer import service as composer_service
     from elspeth.web.composer.advisor_transcript import AdvisorVisibleTranscript
-    from tests.unit.web.composer.test_discovery_only_hint_projection import _earlier_planner_card
+    from tests.unit.web.composer.test_discovery_only_hint_projection import _incomplete_planner_card
 
     requests: list[dict[str, Any]] = []
     empty = _malformed_completion()
@@ -1347,7 +1347,7 @@ def test_stored_earlier_planner_schema_fails_the_turn_with_the_earlier_release_c
         content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
         selected = json.loads(serialize_admitted_discovery_result(admit_discovery_result("get_plugin_schema", result)))
         assert selected["success"] is True
-        selected["data"] = _earlier_planner_card()
+        selected["data"] = _incomplete_planner_card()
         with fenced_operation_context(engine, session_id) as context:
             event = VisibleToolEvent.capture(
                 context=context,
@@ -1426,10 +1426,10 @@ def test_stored_earlier_planner_schema_fails_the_turn_with_the_earlier_release_c
     )
     terminal = settled.final.json()
     assert terminal["status"] == "failed", settled.final.text
-    assert terminal["error"]["http_status"] == 409
-    detail = terminal["error"]["body"]["detail"]
-    assert detail["code"] == "session_conversation_earlier_release"
-    assert detail["message"] == "This session was recorded by an earlier release. Start a new session to continue in this release."
+    assert terminal["error"]["http_status"] == 500
+    body = terminal["error"]["body"]
+    assert body["error_type"] == "audit_integrity_error"
+    assert body["detail"] == "ELSPETH stopped before replying because it could not verify this session's audit trail."
     expected_requests = {"advisor": 1, "loop-request-build": 0}
     assert len(requests) == expected_requests.get(reader, _RESPONSE_REREQUEST_BUDGET + 1)
     if reader in {"hatch-request-build", "loop-request-build"}:
@@ -2553,9 +2553,9 @@ def _valid_pipeline_completion(tmp_path: Path, session_id_holder: dict[str, str]
                 "plugin": "csv",
                 "on_success": "rows",
                 "options": {
-                    "path": str(tmp_path / "blobs" / session_id / "input.csv"),
                     "schema": {"mode": "flexible", "fields": ["name: str"]},
                 },
+                "blob_id": session_id_holder["blob_id"],
                 "on_validation_failure": "discard",
             },
             "nodes": [],
@@ -2609,6 +2609,7 @@ def test_later_explicit_imperative_reaches_planner_and_auto_commits(
     )
     session_id = client.post("/api/sessions", json={"title": "later explicit build"}).json()["id"]
     session_id_holder["id"] = session_id
+    session_id_holder["blob_id"] = str(asyncio.run(upload_source(engine, tmp_path, session_id, b"name\nAlice\n")).id)
 
     settled = settle_sync(
         client,
@@ -2826,9 +2827,8 @@ def test_freeform_auto_commit_surfaces_interpretation_reviews(
     assert changed_preferences.json()["session_id"] == session_id
     assert changed_preferences.json()["trust_mode"] == "explicit_approve"
     assert changed_preferences.json()["density_default"] == preferences.json()["density_default"]
-    source_dir = tmp_path / "blobs" / session_id
-    source_dir.mkdir(parents=True)
-    (source_dir / "input.csv").write_text("name\nAlice\n", encoding="utf-8")
+    blob = asyncio.run(upload_source(engine, tmp_path, session_id, b"name\nAlice\n"))
+    session_id_holder["blob_id"] = str(blob.id)
     base_record = None
     if base_kind == "present":
         base_record = asyncio.run(
@@ -2840,7 +2840,11 @@ def test_freeform_auto_commit_surfaces_interpretation_reviews(
                             "plugin": "csv",
                             "on_success": "rows",
                             "on_validation_failure": "discard",
-                            "options": {"path": str(source_dir / "input.csv"), "schema": {"mode": "flexible", "fields": ["name: str"]}},
+                            "options": {
+                                "path": blob.storage_path,
+                                "blob_ref": str(blob.id),
+                                "schema": {"mode": "flexible", "fields": ["name: str"]},
+                            },
                         }
                     },
                     nodes=[],
@@ -2962,7 +2966,11 @@ def test_freeform_auto_commit_surfaces_interpretation_reviews(
         readiness = merge_completion_gates(_green_result(), parse_completion_gates(state["composer_meta"]), composition).readiness
         assert not readiness.completion_ready
         assert any(blocker.detail == ADVISOR_SIGNOFF_PENDING_DETAIL for blocker in readiness.blockers)
-    assert composition_content_hash(composition) == composition_content_hash(prepared_state)
+    stored = asyncio.run(_sessions.get_current_state(UUID(session_id)))
+    assert str(stored.id) == state["id"]
+    assert composition_content_hash(state_from_record(stored)) == composition_content_hash(prepared_state)
+    public = CompositionState.from_dict(redact_source_storage_path(prepared_state.to_dict()))
+    assert composition_content_hash(composition) == composition_content_hash(public)
     pending = client.get(f"/api/sessions/{session_id}/interpretations?status=pending")
     assert pending.status_code == 200, pending.text
     events = pending.json()["events"]
@@ -2980,8 +2988,8 @@ def test_freeform_auto_commit_surfaces_interpretation_reviews(
     cohort = accepted_payload["review_cohort"]
     assert {member["event_id"] for member in cohort} == {event["id"] for event in events}
     assert len(cohort) == len(drafts)
-    assert accepted_payload["committed_state_content_hash"] == composition_content_hash(composition)
-    assert accepted_payload["final_state_content_hash"] == composition_content_hash(composition)
+    assert accepted_payload["committed_state_content_hash"] == composition_content_hash(state_from_record(stored))
+    assert accepted_payload["final_state_content_hash"] == composition_content_hash(state_from_record(stored))
     by_event = {event["id"]: event for event in events}
     for ordinal, (member, draft) in enumerate(zip(cohort, drafts, strict=True)):
         event = by_event[member["event_id"]]

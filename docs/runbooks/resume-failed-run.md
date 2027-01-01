@@ -14,6 +14,8 @@ Resume a pipeline that crashed or was interrupted.
 
 ## Prerequisites
 
+[Confirm the audit database](database-maintenance.md#assess-current-state) before using the example path `runs/audit.db`. The CLI default is `data/audit.db`.
+
 - Access to the original Landscape database with its `checkpoints` table
 - Access to the configuration file used for the original run
 - The original payload store, including any sealed source snapshot and row
@@ -74,10 +76,9 @@ A crash before sealing and source-lifecycle completion still leaves the source
 incomplete and resume refuses. Missing or corrupt snapshot references,
 metadata or payload bytes also refuse recovery; the current input file is not
 a fallback. The usual checkpoint, authority and sink-effect checks still
-apply. In particular, a pipeline containing `web_scrape` with a non-GET method
-(including POST search) refuses automatic resume because the prior remote
-request may have succeeded without its audit call being recorded. A sealed
-source does not resolve that uncertainty.
+apply. Resuming authorises the cost of completing the run. An unfinished
+web retrieval step sends its request again, including POST. Check the
+target of any uncertain output write before deciding how to proceed.
 
 ---
 
@@ -88,13 +89,13 @@ source does not resolve that uncertainty.
 Use the Landscape run ID (`landscape_run_id` for a Web run). The commands
 below assume `settings.yaml`. Otherwise pass `--settings` to `resume` and
 `abandon`. For enrolled deployments use `elspeth --managed` in the managed
-launch environment.
+launch environment and always pass `--settings` explicitly.
 
 Find the run ID of the failed run:
 
 ```bash
 # List recent runs and their status
-sqlite3 runs/audit.db "
+sqlite3 -readonly runs/audit.db "
   SELECT run_id, status, started_at, completed_at,
          (SELECT COUNT(*) FROM rows WHERE rows.run_id = runs.run_id) as source_rows
   FROM runs
@@ -104,14 +105,16 @@ sqlite3 runs/audit.db "
 ```
 
 Look for `failed` or `interrupted` runs, or `running` runs with no live leader.
-Only live-mode runs can resume.
+Only live-mode runs can resume. The CLI refuses runs with JSON array,
+document, S3 or Azure Blob outputs. Check those outputs before starting
+a new run.
 
 ### Step 2: Check Checkpoint State
 
 Verify checkpoints exist for the run:
 
 ```bash
-sqlite3 runs/audit.db "
+sqlite3 -readonly runs/audit.db "
   SELECT checkpoint_id, sequence_number, created_at
   FROM checkpoints
   WHERE run_id = '<RUN_ID>'
@@ -148,10 +151,10 @@ After the run completes:
 
 ```bash
 # Check run status
-sqlite3 runs/audit.db "SELECT status, completed_at FROM runs WHERE run_id = '<RUN_ID>';"
+sqlite3 -readonly runs/audit.db "SELECT status, completed_at FROM runs WHERE run_id = '<RUN_ID>';"
 
 # Verify row and terminal-token counts
-sqlite3 runs/audit.db "
+sqlite3 -readonly runs/audit.db "
   SELECT
     (SELECT COUNT(*) FROM rows WHERE run_id = '<RUN_ID>') as source_rows,
     (SELECT COUNT(*) FROM token_outcomes WHERE run_id = '<RUN_ID>' AND completed = 1) as terminal_tokens;
@@ -203,7 +206,7 @@ The run ID doesn't exist in the audit database:
 
 ```bash
 # List all run IDs
-sqlite3 runs/audit.db "SELECT run_id FROM runs;"
+sqlite3 -readonly runs/audit.db "SELECT run_id FROM runs;"
 ```
 
 ### "Run has no resume baseline"
@@ -237,13 +240,13 @@ already read. It still reports any source that stopped early.
 ### A CSV output refused to append
 
 If the file ends inside a quoted cell, the CSV output leaves it unchanged.
-Close the quoted cell, ask an operator to repair the file, or choose a new
-destination in Composer or your settings.
-
-After a repair, a resume that passes the initial checks and reuses the
-recorded file inspection ends with `UNKNOWN`. Check which rows each output
-already received and [avoid writing them twice](sink-effect-recovery.md#finish-the-work-after-unknown)
-before you start a new run.
+Close the quoted cell in the file and resume the same run with unchanged settings.
+If the file ends in the middle of a character, restore the complete file
+and resume the same run with unchanged settings.
+Use `elspeth resume <run_id> --settings <settings.yaml> --execute`.
+If you resume at once, the command can wait up to about five minutes. Let it wait.
+The output inspects the repaired file again. Completed writes stay complete. If a write
+still reports `UNKNOWN`, [preserve the evidence and check the target](sink-effect-recovery.md#finish-the-work-after-unknown).
 
 ### A row raised an unexpected error
 
@@ -305,8 +308,9 @@ Notes:
 
 ### "source lifecycle is incomplete" on a run that is still `running`
 
-The run's leader died (crash, SIGKILL, evicted replica) before its source was
-recorded `exhausted`, and the run is stuck `running` with an expired seat.
+The run's leader died (crash, SIGKILL, evicted replica) before every source
+was recorded as `exhausted` or `cut_short`. The run is still `running` with
+an expired seat.
 Resume refuses because it cannot prove that all source emissions were
 retained. This covers ordinary streaming runs interrupted before source
 completion and snapshot runs interrupted before sealing/lifecycle completion.
@@ -331,15 +335,29 @@ the next section).
 
 The refusal has the reason `run_owned_by_admitting_service`. A web server
 continues such a run by itself, also after a restart, so there is normally
-nothing to do. To take the run over from the command line, wait until its
-leader seat has expired, end the run, then resume it:
+nothing to do. To take the run over from the command line, stop Web recovery
+and wait for the leader to leave or its seat to expire. Preview the change:
+
+```bash
+elspeth abandon <RUN_ID> --settings pipeline.yaml --database ./runs/audit.db --format json
+```
+
+Continue only if `admissible` is true, `forecast_abandoned_tokens` is null
+and `resume_reason` names Web ownership. End the run and check that its
+status is `interrupted`. Preview the resume to check the pipeline and
+output types. The CLI checks existing append targets during execution.
 
 ```bash
 elspeth abandon <RUN_ID> --settings pipeline.yaml --database ./runs/audit.db --execute
+elspeth resume <RUN_ID> --settings pipeline.yaml --database ./runs/audit.db
 elspeth resume <RUN_ID> --settings pipeline.yaml --database ./runs/audit.db --execute
 ```
 
 A web run that is already `failed` or `interrupted` needs no `abandon`.
+
+**Not yet met in 0.8.22.** If the web server freezes or its host sleeps,
+the session lease expires 30 seconds after its last renewal by default.
+If a source is still loading, recovery can then end the run.
 
 ---
 
@@ -415,7 +433,7 @@ step:
   ends with `PayloadCommitUnknown`. A resume reads the ledger and decides.
 
 Before retrying, check [sink effects](sink-effect-recovery.md). A transform's
-external call may be repeated. This is the state of 0.8.21 and falls short of
+external call may be repeated. This is the state of 0.8.22 and falls short of
 the promise that a resume writes nothing twice.
 
 1. Check the database for a long-held lock, a long transaction or heavy load
@@ -495,6 +513,19 @@ start came and exits with code 3:
   `elspeth resume` again.
 - `Stopped before this worker joined run <run>`: run the same `elspeth join`
   again.
+
+> **Not yet met in 0.8.22.** A second worker can change which rows go into a
+> group, their order, or which branches reach a merge first. `elspeth join`
+> refuses runs with a count trigger (including a condition that reads
+> `batch_count`), an aggregation or collector fed by a split, one aggregation
+> feeding another, or a merge that can finish without all branches.
+> It also refuses runs where a split, a fork or a step after a split,
+> fork or group sends ordinary rows to a local CSV output with an
+> observed or flexible schema, even in append mode.
+> To use several workers, declare all the output fields in a fixed schema.
+> See [which runs can take another
+> worker](../guides/user-manual.md#adding-a-worker). Let the running worker finish
+> alone. If it has stopped, use `elspeth resume <run_id> --settings <settings_file>` to check how to continue.
 
 The web service records a run that was cancelled during its start at its next
 recovery pass.

@@ -22,9 +22,9 @@ from elspeth.web.blobs import service as service_module
 from elspeth.web.blobs.replacement import BlobReplacementCoordinator
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.catalog.policy_view import PolicyCatalogView
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.tools import blobs
 from elspeth.web.composer.tools._common import ToolContext
-from elspeth.web.composer.tools.binding import ReceivedToolArguments
 from elspeth.web.coordination.contracts import SessionOperationFenceLost
 from elspeth.web.coordination.repository import _RepositoryBlobMutations
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
@@ -195,7 +195,7 @@ async def test_admission_is_stageable_without_any_resource_effect(
     blob_service, db_engine, session_id, compose_context, tmp_path, monkeypatch, tool_name, content
 ) -> None:
     record = await blob_service.create_blob(
-        session_id, "admit.csv", b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        session_id, "admit.csv", b"old", "text/csv", created_by="assistant", session_operation_context=compose_context, origin=UserRequest()
     )
     context = replace(_context(blob_service, db_engine, compose_context, tmp_path), user_message_content=content.decode())
     arguments = {"blob_id": str(record.id), **({"content": content.decode()} if tool_name == "update_blob" else {})}
@@ -214,6 +214,49 @@ async def test_admission_is_stageable_without_any_resource_effect(
     result = call_declared_tool(tool_name, arguments, _empty_state(), context)
     assert result.success
     assert _resources(db_engine, tmp_path) != before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["update_blob", "delete_blob"])
+async def test_user_file_refused_before_proposal(blob_service, db_engine, session_id, compose_context, tmp_path, tool_name):
+    record = await blob_service.create_blob(
+        session_id, "orders.csv", b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+    )
+    context = _context(blob_service, db_engine, compose_context, tmp_path)
+    args = {"blob_id": str(record.id), **({"content": "new"} if tool_name == "update_blob" else {})}
+    before = _resources(db_engine, tmp_path)
+    result = blobs.admit_blob_mutation(tool_name, ReceivedToolArguments(args), _empty_state(), context)
+    assert result is not None and not result.success
+    message = result.validation.errors[0].message
+    assert "belongs to the user" in message and "page" in message
+    assert ("create_blob" in message) == (tool_name == "update_blob")
+    assert _resources(db_engine, tmp_path) == before
+
+
+@pytest.mark.asyncio
+async def test_storage_feedback_for_replacement(blob_service, db_engine, session_id, compose_context, tmp_path):
+    record = await blob_service.create_blob(
+        session_id,
+        "file.txt",
+        b"old",
+        "text/plain",
+        created_by="assistant",
+        session_operation_context=compose_context,
+        origin=UserRequest(),
+    )
+    context = replace(
+        _context(blob_service, db_engine, compose_context, tmp_path), user_message_content="longer", max_blob_storage_per_session_bytes=5
+    )
+    args = {"blob_id": str(record.id), "content": "longer"}
+    before = _resources(db_engine, tmp_path)
+    for result in (
+        blobs.admit_blob_mutation("update_blob", ReceivedToolArguments(args), _empty_state(), context),
+        call_declared_tool("update_blob", args, _empty_state(), context),
+    ):
+        assert result is not None and not result.success
+        message = result.validation.errors[0].message
+        assert "3 bytes used, 3 more bytes needed, limit 5 bytes" in message and "Shorten" in message
+    assert _resources(db_engine, tmp_path) == before
 
 
 class _ProcessStopped(BaseException):
@@ -598,7 +641,7 @@ async def test_admission_preserves_source_specific_file_and_readiness_contracts(
     blob_service, db_engine, session_id, compose_context, tmp_path, monkeypatch, tool_name, fault
 ) -> None:
     record = await blob_service.create_blob(
-        session_id, "admit.csv", b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        session_id, "admit.csv", b"old", "text/csv", created_by="assistant", session_operation_context=compose_context, origin=UserRequest()
     )
     path = Path(record.storage_path)
     if fault in {"absent", "symlink", "directory"}:
@@ -648,7 +691,13 @@ async def test_proposal_readiness_does_not_remove_direct_nonready_deletion(
     blob_service, db_engine, session_id, compose_context, tmp_path, status, present
 ):
     record = await blob_service.create_blob(
-        session_id, "nonready.csv", b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        session_id,
+        "nonready.csv",
+        b"old",
+        "text/csv",
+        created_by="assistant",
+        session_operation_context=compose_context,
+        origin=UserRequest(),
     )
     with db_engine.begin() as connection:
         connection.execute(update(blobs_table).where(blobs_table.c.id == str(record.id)).values(status=status, content_hash=None))
@@ -676,7 +725,13 @@ async def test_admission_requires_exact_live_mutation_authority_before_reading_f
     blob_service, db_engine, session_id, compose_context, tmp_path, monkeypatch, tool_name, fence
 ):
     record = await blob_service.create_blob(
-        session_id, "authority.csv", b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        session_id,
+        "authority.csv",
+        b"old",
+        "text/csv",
+        created_by="assistant",
+        session_operation_context=compose_context,
+        origin=UserRequest(),
     )
     authority = blob_service._session_operation_authority
     operation = compose_context
@@ -721,7 +776,7 @@ async def test_final_admission_rechecks_metadata_and_live_fence_after_file_io(
     blob_service, db_engine, session_id, compose_context, tmp_path, monkeypatch, tool_name, race
 ):
     record = await blob_service.create_blob(
-        session_id, "raced.csv", b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        session_id, "raced.csv", b"old", "text/csv", created_by="assistant", session_operation_context=compose_context, origin=UserRequest()
     )
     original_read = BlobServiceImpl._read_deletion_content
     original_replace_read = BlobReplacementCoordinator._read_bytes
@@ -796,7 +851,13 @@ async def test_admission_retains_every_relational_edge_and_admits_settled_edges(
     blob_service, db_engine, session_id, compose_context, tmp_path, tool_name, edge, active
 ):
     record = await blob_service.create_blob(
-        session_id, "retained.csv", b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        session_id,
+        "retained.csv",
+        b"old",
+        "text/csv",
+        created_by="assistant",
+        session_operation_context=compose_context,
+        origin=UserRequest(),
     )
     if edge == "fork_receipt":
         now = datetime.now(UTC)
@@ -876,10 +937,30 @@ async def test_admission_preserves_pending_proposal_retention_without_invented_e
     from elspeth.web.sessions.telemetry import build_sessions_telemetry
 
     record = await blob_service.create_blob(
-        session_id, "pending.csv", b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        session_id,
+        "pending.csv",
+        b"old",
+        "text/csv",
+        created_by="assistant",
+        session_operation_context=compose_context,
+        origin=UserRequest(),
     )
     sessions = SessionServiceImpl(db_engine, telemetry=build_sessions_telemetry(), log=structlog.get_logger("test.admission"))
-    arguments = {"source": {"blob_id": str(record.id)}} if proposal_tool == "set_pipeline" else {"blob_id": str(record.id)}
+    from elspeth.web.composer.redaction import redact_tool_call_arguments
+    from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
+
+    arguments = {"blob_id": str(record.id)}
+    if proposal_tool == "set_pipeline":
+        arguments = {
+            "source": {"plugin": "csv", "blob_id": str(record.id), "options": {}, "on_success": "main", "on_validation_failure": "discard"},
+            "nodes": [],
+            "edges": [],
+            "outputs": [{"sink_name": "main", "plugin": "json", "options": {}, "on_write_failure": "discard"}],
+        }
+    if proposal_tool == "update_blob":
+        arguments["content"] = "replacement"
+    if proposal_tool == "set_source_from_blob":
+        arguments["on_success"] = "rows"
     proposal = await sessions.create_composition_proposal(
         session_id=session_id,
         tool_call_id="call_retention",
@@ -888,7 +969,7 @@ async def test_admission_preserves_pending_proposal_retention_without_invented_e
         rationale="review",
         affects=("blob",),
         arguments_json=arguments,
-        arguments_redacted_json=arguments,
+        arguments_redacted_json=redact_tool_call_arguments(proposal_tool, arguments, telemetry=NoopRedactionTelemetry()),
         base_state_id=None,
         actor="composer-web:user:test-user",
         session_operation_context=compose_context,
@@ -924,7 +1005,13 @@ async def test_admission_effect_oracle_detects_destructive_dispatch_and_changed_
     blob_service, db_engine, session_id, compose_context, tmp_path, monkeypatch, mutation
 ):
     record = await blob_service.create_blob(
-        session_id, "oracle.csv", b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        session_id,
+        "oracle.csv",
+        b"old",
+        "text/csv",
+        created_by="assistant",
+        session_operation_context=compose_context,
+        origin=UserRequest(),
     )
     before = _resources(db_engine, tmp_path)
     from sqlalchemy import event

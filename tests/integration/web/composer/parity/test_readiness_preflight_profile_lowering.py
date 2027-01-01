@@ -1,45 +1,20 @@
-"""The readiness preflight must not false-positive on a
-committed operator-profiled multi-query LLM node.
-
-Background
-----------
-``set_pipeline`` persists a profiled ``llm`` node in AUTHORED-MINIMAL form: the
-``profile`` alias and ``queries`` survive, but the sequential-multi-query retry
-budget (``pool_size`` / ``max_capacity_retry_seconds``) is injected only at
-operator-profile LOWERING (``profiles.OperatorProfileRegistry.lower_options`` →
-``max_capacity_retry_seconds = WEB_LLM_SEQUENTIAL_MULTI_QUERY_MAX_RETRY_SECONDS``).
-
-The execution-service readiness preflight (``_execute_locked``) used to run
-``web_llm_retry_budget_policy_error`` on the UN-LOWERED ``composition_state``,
-so a committed profiled multi-query node — whose raw options legitimately omit
-the retry budget — false-positived and the run was rejected before creation,
-even though the profile-lowered executable config is web-safe. The authoritative
-``validate_pipeline`` check runs on ``policy_result.executable_state`` (the
-lowered state) and PASSES; the fix makes the preflight gate iterate that same
-lowered state.
-
-This probe commits the ``structured_llm`` fixture through the REAL parity
-``set_pipeline`` path, then drives the committed state through the REAL
-``ExecutionServiceImpl`` preflight and asserts the retry-budget gate does not
-reject it. ``validate_pipeline`` is stubbed VALID to isolate the execution
-service's own gate (and to avoid instantiating the profile's bedrock provider),
-exactly as the sibling unit harness does — the retry-budget gate under test is
-driven by the REAL operator-profile lowering (``validate_plugin_policy``).
-"""
+"""A profiled multi-query step reaches run submission with the transform default."""
 
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
+import json
 from typing import Any
 from unittest.mock import MagicMock, patch
 from uuid import UUID
 
 import pytest
 
+from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind, InterpretationSurfaceOrigin
 from elspeth.contracts.hashing import stable_hash
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.composer import yaml_generator as real_yaml_generator
+from elspeth.web.composer.interpretation_surfacing import surface_pending_interpretation_reviews_for_state
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.coordination.contracts import SessionOperationKind
 from elspeth.web.coordination.lifecycle import SessionOperationLease
@@ -47,11 +22,17 @@ from elspeth.web.execution.fanout_guard import LLM_FANOUT_HIGH_CALL_THRESHOLD, E
 from elspeth.web.execution.progress import ProgressBroadcaster
 from elspeth.web.execution.schemas import ValidationReadiness, ValidationResult
 from elspeth.web.execution.service import ExecutionServiceImpl
-from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, prompt_review_anchor_hash_from_options
+from elspeth.web.interpretation_state import (
+    INTERPRETATION_REQUIREMENTS_KEY,
+    PROMPT_SHIELD_USER_TERM,
+    prompt_review_anchor_hash_from_options,
+)
+from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.protocol import CompositionStateData
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
+from tests.helpers.secret_audit import scoped_secret_service_without_secrets
 from tests.integration.web.composer.parity.conftest import PARITY_FIXTURES
 
 execution_fixture = execution_custody.execution_fixture
@@ -70,8 +51,7 @@ def _resolve_prompt_template_review(node: dict[str, Any]) -> dict[str, Any]:
     A real execution resolves every interpretation review before running; the
     committed fixture leaves the ``llm_prompt_template`` review pending. Without
     resolving it, ``materialize_state_for_execution`` short-circuits with an
-    interpretation-review error before the retry-budget gate is ever reached,
-    which would mask the blocker under test.
+    interpretation-review error before profile lowering.
     """
     options = dict(node["options"])
     prompt_template = options["prompt_template"]
@@ -131,7 +111,6 @@ async def test_committed_profiled_multi_query_llm_passes_readiness_preflight(
     parity_env: Any, execution_fixture: ExecutionTestCustody
 ) -> None:
     fixture = _structured_llm_fixture()
-    committed = parity_env.reference_state(fixture)
 
     session = await parity_env.sessions.create_session(
         user_id="alice",
@@ -139,23 +118,12 @@ async def test_committed_profiled_multi_query_llm_passes_readiness_preflight(
         auth_provider_type="local",
     )
     session_id = session.id
-    committed_data = committed.to_dict()
-    for source in committed_data["sources"].values():
-        path = Path(source["options"]["path"])
-        admitted_path = parity_env.data_dir / "blobs" / str(session_id) / path.name
-        admitted_path.parent.mkdir(parents=True, exist_ok=True)
-        # Keep the separate fanout acknowledgement real with known cardinality.
-        admitted_path.write_text(
-            "color_name,hex\n" + "blue,#0000ff\n" * (LLM_FANOUT_HIGH_CALL_THRESHOLD + 1),
-            encoding="utf-8",
-        )
-        source["options"]["path"] = str(admitted_path)
-    committed = CompositionState.from_dict(committed_data)
+    # Keep the separate fanout acknowledgement real with known cardinality.
+    content = b"color_name,hex\n" + b"blue,#0000ff\n" * (LLM_FANOUT_HIGH_CALL_THRESHOLD + 1)
+    pipeline = await parity_env.connected_arguments(fixture, session_id, content)
+    committed = parity_env.reference_state(fixture, session_id, pipeline)
 
-    # The real set_pipeline path persists the profiled multi-query node in
-    # AUTHORED-MINIMAL form: profile alias + queries survive, retry budget does
-    # not (it is an operator-profile lowering concern). This is the precondition
-    # that made the un-lowered preflight gate false-positive.
+    # The authored node retains the profile alias and omits private pacing options.
     assess = next(node for node in committed.to_dict()["nodes"] if node["id"] == "assess_blue")
     assert assess["plugin"] == "llm"
     assert assess["options"].get("profile") == "task-role"
@@ -179,6 +147,30 @@ async def test_committed_profiled_multi_query_llm_passes_readiness_preflight(
             provenance="session_seed",
             session_operation_context=compose_lease.context,
         )
+        await surface_pending_interpretation_reviews_for_state(
+            state_from_record(record),
+            sessions_service=session_service,
+            session_id=str(session_id),
+            current_state_id=str(record.id),
+            surface_origin=InterpretationSurfaceOrigin.COMPOSER_LLM,
+            model_identifier=parity_env.composer._model,
+            model_version=parity_env.composer._model,
+            provider="anthropic",
+            composer_skill_hash=parity_env.composer._composer_skill_hash,
+            session_operation_context=compose_lease.context,
+        )
+
+    [card] = await session_service.list_interpretation_events(session_id, status="pending")
+    assert (card.affected_node_id, card.user_term, card.kind) == (
+        "assess_blue",
+        PROMPT_SHIELD_USER_TERM,
+        InterpretationKind.PIPELINE_DECISION,
+    )
+    await session_service.resolve_interpretation_event(
+        session_id=session_id, event_id=card.id, choice=InterpretationChoice.ACCEPTED_AS_DRAFTED, amended_value=None, actor="user:alice"
+    )
+    record = await session_service.get_current_state(session_id)
+    assert record is not None
 
     loop = asyncio.get_running_loop()
     service = execution_fixture.bind(
@@ -187,10 +179,10 @@ async def test_committed_profiled_multi_query_llm_passes_readiness_preflight(
             broadcaster=MagicMock(spec=ProgressBroadcaster),
             settings=app_state.settings,
             session_service=session_service,
+            secret_service=scoped_secret_service_without_secrets(app_state.session_engine),
             yaml_generator=real_yaml_generator,
             telemetry=build_sessions_telemetry(),
-            blob_service=None,
-            secret_service=None,
+            blob_service=app_state.blob_service,
             plugin_snapshot_factory=lambda user_id: app_state.plugin_snapshot_factory(UserIdentity(user_id=user_id, username=user_id)),
             operator_profile_registry=app_state.operator_profile_registry,
             web_plugin_policy=app_state.web_plugin_policy,
@@ -199,20 +191,13 @@ async def test_committed_profiled_multi_query_llm_passes_readiness_preflight(
         )
     )
 
-    # Stub validate_pipeline VALID to isolate the execution-service preflight
-    # gate (and avoid instantiating the profile's bedrock provider). The
-    # retry-budget gate under test is driven by the REAL operator-profile
-    # lowering in validate_plugin_policy.
+    # Isolate submission and capture the real execution input without calling Bedrock.
     try:
         with (
             patch("elspeth.web.execution.validation.validate_pipeline", return_value=_valid_validation_result()),
             patch.object(service, "_run_pipeline", return_value=None),
         ):
-            # The profiled multi-query node must clear the retry-budget readiness
-            # gate. Were the gate still evaluated on the un-lowered options it would
-            # raise ``PipelineValidationError`` (``llm_retry_budget_policy``) here.
-            # Instead the only remaining pre-submission control is the separate,
-            # expected LLM fanout-ack confirmation — capture its token.
+            # Obtain the independent fanout acknowledgement first.
             fanout_lease = await SessionOperationLease.acquire(
                 parity_env.sessions.session_operation_authority,
                 session_id=session_id,
@@ -265,6 +250,12 @@ async def test_committed_profiled_multi_query_llm_passes_readiness_preflight(
         assert isinstance(run_id, UUID)
         admitted_run = await session_service.get_run(run_id)
         assert admitted_run.state_id == record.id
-        assert await session_service.get_run_execution_input(run_id) is not None
+        execution_input = await session_service.get_run_execution_input(run_id)
+        assert execution_input is not None
+        executable = json.loads(execution_input.envelope_json)["executable_config"]
+        step = next(t for t in executable["transforms"] if t["name"] == "assess_blue")
+        assert step["options"]["provider"] == "bedrock"
+        assert step["options"]["queries"]
+        assert "max_capacity_retry_seconds" not in step["options"]
     finally:
         await execution_fixture.shutdown_service(service)

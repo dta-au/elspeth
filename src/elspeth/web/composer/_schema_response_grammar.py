@@ -11,6 +11,7 @@ from pydantic import JsonValue
 
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import freeze_fields
+from elspeth.contracts.open_mappings import JsonSchemaNode
 from elspeth.web.composer._response_json import FrozenResponseJSON, encode_response_json, parse_frozen_response_json, parse_response_json
 
 _JSON_SCHEMA_PROSE_KEYS: Final[frozenset[str]] = frozenset(
@@ -161,7 +162,7 @@ def _strings(value: object) -> None:
 
 def _predicate(value: object) -> None:
     row = _mapping(value)
-    if set(row) != {"field", "equals"} or type(row["field"]) is not str:
+    if set(row) != {"field", "equals"} or type(row["field"]) is not str or type(row["equals"]) is not str:
         raise SchemaKeywordInvalid
 
 
@@ -220,7 +221,8 @@ _KNOB_BOOLEAN_KEYS = frozenset({"required", "nullable"})
 _KNOB_KEYS = _KNOB_TEXT_KEYS | _KNOB_BOOLEAN_KEYS | {"default", "enum", "choices", "visible_when", "required_when", "item_schema", "items"}
 
 
-def _knob_node(value: object) -> None:
+def check_knob_schema(value: object) -> None:
+    """Refuse a knob schema outside its closed grammar with :class:`SchemaKeywordInvalid`."""
     row = _mapping(value)
     if set(row) != {"fields"} or type(row["fields"]) is not list:
         raise SchemaKeywordInvalid
@@ -240,7 +242,7 @@ def _knob_node(value: object) -> None:
             elif key in {"visible_when", "required_when"}:
                 _predicate(item)
             elif key == "item_schema":
-                _knob_node(item)
+                check_knob_schema(item)
             elif key == "items":
                 _schema_node(item)
         if "enum" in field and "choices" in field and field["enum"] != field["choices"]:
@@ -256,7 +258,7 @@ class JSONSchemaSnapshot:
     def __post_init__(self) -> None:
         freeze_fields(self, "keywords")
 
-    def to_wire(self) -> dict[str, JsonValue]:
+    def to_wire(self) -> JsonSchemaNode:
         """Encode admitted leaves; cached values must pass readmission first."""
         return {key: encode_response_json(value) for key, value in self.keywords.items()}
 
@@ -302,7 +304,7 @@ def readmit_knob_schema(value: KnobSchemaSnapshot) -> KnobSchemaSnapshot:
             raise FrameworkBugError("Cached plugin knob field must be an immutable object")
         admitted.append(field)
     try:
-        _knob_node({"fields": encode_response_json(frozen)})
+        check_knob_schema({"fields": encode_response_json(frozen)})
     except (SchemaKeywordInvalid, RecursionError):
         raise FrameworkBugError("Cached plugin knob schema has malformed field domains") from None
     return KnobSchemaSnapshot(tuple(admitted))
@@ -323,7 +325,7 @@ def parse_json_schema(value: object) -> JSONSchemaSnapshot:
 def parse_knob_schema(value: object) -> KnobSchemaSnapshot:
     frozen = parse_response_json(value, label="Plugin knob schema")
     try:
-        _knob_node(value)
+        check_knob_schema(value)
     except (SchemaKeywordInvalid, RecursionError):
         raise FrameworkBugError("Plugin schema producer returned malformed knob schema") from None
     if not isinstance(frozen, Mapping):

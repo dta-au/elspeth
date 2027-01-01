@@ -36,11 +36,16 @@ from elspeth.web.blobs.protocol import (
     BlobQuotaExceededError,
     BlobRecord,
     BlobStateError,
-    IdentityStorageQuotaExceededError,
     StorageAccountingUnavailableError,
     StorageMimeType,
 )
-from elspeth.web.blobs.schemas import BLOB_DOWNLOAD_RESPONSE, BLOB_PREVIEW_RESPONSE, BlobMetadataResponse, CreateInlineBlobRequest
+from elspeth.web.blobs.schemas import (
+    BLOB_DOWNLOAD_RESPONSE,
+    BLOB_PREVIEW_RESPONSE,
+    BlobMetadataResponse,
+    CreateInlineBlobRequest,
+    session_storage_quota_detail,
+)
 from elspeth.web.blobs.service import BlobServiceImpl, content_hash, sanitize_filename
 from elspeth.web.blobs.sniff import detect_mime_type
 from elspeth.web.coordination.contracts import SessionOperationContext, SessionOperationKind
@@ -259,24 +264,10 @@ def create_blobs_router() -> APIRouter:
                     session_operation_context=lease.context,
                     origin=UserRequest(),
                 )
-            except IdentityStorageQuotaExceededError as exc:
-                raise HTTPException(
-                    status_code=413,
-                    detail={
-                        "error_type": "storage_quota_exceeded",
-                        "detail": str(exc),
-                        "dimension": "storage",
-                        "scope": exc.scope,
-                        "limit": str(exc.limit_bytes),
-                        "cap": None if exc.cap is None else str(exc.cap),
-                        "ceiling": None if exc.ceiling is None else str(exc.ceiling),
-                        "usage": str(exc.usage),
-                    },
-                ) from None
             except StorageAccountingUnavailableError as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from None
             except BlobQuotaExceededError as exc:
-                raise HTTPException(status_code=413, detail=str(exc)) from None
+                raise HTTPException(status_code=413, detail=session_storage_quota_detail(exc, total_size)) from None
             return _blob_response(record)
         finally:
             close_error: BaseExceptionGroup[BaseException] | None = None
@@ -347,24 +338,10 @@ def create_blobs_router() -> APIRouter:
                     session_operation_context=lease.context,
                     origin=UserRequest(),
                 )
-            except IdentityStorageQuotaExceededError as exc:
-                raise HTTPException(
-                    status_code=413,
-                    detail={
-                        "error_type": "storage_quota_exceeded",
-                        "detail": str(exc),
-                        "dimension": "storage",
-                        "scope": exc.scope,
-                        "limit": str(exc.limit_bytes),
-                        "cap": None if exc.cap is None else str(exc.cap),
-                        "ceiling": None if exc.ceiling is None else str(exc.ceiling),
-                        "usage": str(exc.usage),
-                    },
-                ) from None
             except StorageAccountingUnavailableError as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from None
             except BlobQuotaExceededError as exc:
-                raise HTTPException(status_code=413, detail=str(exc)) from None
+                raise HTTPException(status_code=413, detail=session_storage_quota_detail(exc, len(content_bytes))) from None
             return _blob_response(record)
         finally:
             close_error: BaseExceptionGroup[BaseException] | None = None

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import csv
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -18,7 +20,10 @@ from elspeth.engine.executors.sink_effects import (
 )
 from elspeth.plugins.sinks.csv_sink import CSVSink
 from tests.fixtures.base_classes import inject_write_failure
+from tests.integration.cli.test_an_earlier_file_never_blocks_a_replacement import _release_leases
+from tests.integration.cli.test_resume_finishes_open_writes_first import _write as write_settings
 from tests.integration.pipeline.test_builtin_sink_effect_recovery import _begin, _register_sink, _tokens, _write
+from tests.unit.plugins.sinks.test_local_file_sink_effects import _CTX, _prepare
 
 
 def _csv_append_settings(root: Path) -> Path:
@@ -86,6 +91,99 @@ def test_run_refuses_append_inside_quoted_cell(tmp_path: Path) -> None:
     assert result.exit_code != 0, result.output
     assert "the file ends inside a quoted cell" in result.stderr
     assert target.read_bytes() == before
+
+
+@pytest.mark.parametrize("again", [False, True])
+def test_repair_quoted_cell_and_resume_the_same_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, again: bool) -> None:
+    root = tmp_path / "run"
+    first, second = root / "first.csv", root / "second.csv"
+    settings = write_settings(
+        root,
+        [("a", "ann"), ("b", "bob"), ("b", "cat")],
+        f"""gates:
+  - name: split
+    input: gate_in
+    condition: "row['dest'] == 'a'"
+    on_error: discard
+    routes: {{'true': first, 'false': second}}
+sinks:
+  first:
+    plugin: csv
+    on_write_failure: discard
+    options: {{path: {first}, mode: append, collision_policy: append_or_create, schema: {{mode: observed}}}}
+  second:
+    plugin: csv
+    on_write_failure: discard
+    options: {{path: {second}, mode: append, collision_policy: append_or_create, schema: {{mode: observed}}}}
+""",
+    )
+    before = b'dest,id,name\nb,9,"old'
+    second.write_bytes(before)
+    runner = CliRunner()
+    args = ["--settings", str(settings), "--execute"]
+    refused = runner.invoke(app, ["run", *args])
+    assert refused.exit_code != 0
+    assert "Close the quoted cell in the file and resume the same run with unchanged settings." in refused.stderr
+    assert second.read_bytes() == before
+    original = first.stat()
+    run_id = _release_leases(root)
+    with second.open("ab") as stream:
+        stream.write(b'"\n')
+    resume = ["resume", run_id, *args]
+    if again:
+        reached = []
+
+        def cut(self: SinkEffectCoordinator, seam: SinkEffectExecutionSeam) -> None:
+            if seam is SinkEffectExecutionSeam.AFTER_PLAN_CAS:
+                reached.append(seam)
+                raise SinkEffectInjectedFault(seam)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(SinkEffectCoordinator, "_fault", cut)
+            interrupted = runner.invoke(app, resume)
+        assert interrupted.exit_code != 0 and reached == [SinkEffectExecutionSeam.AFTER_PLAN_CAS], interrupted.output
+        assert _release_leases(root) == run_id
+    result = runner.invoke(app, resume)
+    assert result.exit_code == 0, result.output
+    with closing(sqlite3.connect(root / "audit.db")) as conn:
+        assert conn.execute("SELECT run_id, status FROM runs").fetchall() == [(run_id, "completed")]
+        assert conn.execute("SELECT count(*) FROM sink_effect_attempts WHERE action='commit'").fetchone() == (2,)
+    assert (first.stat().st_ino, first.stat().st_mtime_ns) == (original.st_ino, original.st_mtime_ns)
+    assert first.read_text().splitlines() == ["dest,id,name", "a,0,ann"]
+    assert second.read_text().splitlines() == ["dest,id,name", 'b,9,"old"', "b,1,bob", "b,2,cat"]
+
+
+def test_restore_complete_file_and_resume_after_cut_character(tmp_path: Path) -> None:
+    root = tmp_path / "run"
+    target = root / "out.csv"
+    settings = write_settings(
+        root,
+        [("a", "new")],
+        f"""sinks:
+  gate_in:
+    plugin: csv
+    on_write_failure: discard
+    options: {{path: {target}, mode: append, collision_policy: append_or_create, schema: {{mode: observed}}}}
+""",
+    )
+    sink = inject_write_failure(CSVSink({"path": str(target), "schema": {"mode": "observed"}}))
+    sink.commit_effect(_prepare(sink, effect_id="1" * 64, rows=[{"id": 9, "dest": "a", "name": "雪"}]), _CTX)
+    original = target.read_bytes()
+    target.write_bytes(original[:-3])
+    runner = CliRunner()
+    args = ["--settings", str(settings), "--execute"]
+    refused = runner.invoke(app, ["run", *args])
+    assert refused.exit_code != 0, refused.output
+    assert "Restore the complete file and resume the same run with unchanged settings." in refused.stderr
+    assert target.read_bytes() == original[:-3]
+
+    run_id = _release_leases(root)
+    target.write_bytes(original)
+    result = runner.invoke(app, ["resume", run_id, *args])
+    assert result.exit_code == 0, result.output
+    assert target.read_bytes() == original + b"0,a,new\r\n"
+    with closing(sqlite3.connect(root / "audit.db")) as conn:
+        assert conn.execute("SELECT run_id, status FROM runs").fetchall() == [(run_id, "completed")]
 
 
 def test_resume_append_with_lost_stage(tmp_path: Path) -> None:

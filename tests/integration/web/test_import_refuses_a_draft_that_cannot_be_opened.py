@@ -77,7 +77,7 @@ def _stored(app: FastAPI, folder: Path) -> dict[str, Any]:
     with app.state.session_engine.connect() as connection:
         counts = {
             table.name: connection.execute(select(func.count()).select_from(table)).scalar_one()
-            for table in sessions_metadata.sorted_tables
+            for table in sessions_metadata.tables.values()
             if "operation" not in table.name
         }
     files = sorted(str(path) for root in ("blobs", "outputs") for path in (folder / root).rglob("*") if path.is_file())

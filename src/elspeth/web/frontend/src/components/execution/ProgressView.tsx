@@ -27,7 +27,7 @@ import {
   terminalRunAnnouncement,
   terminalRunPhrase,
 } from "./runTerminalPhrases";
-import { isTerminalRunStatus, type RunAccounting, type RunProgress } from "@/types/index";
+import { isTerminalRunStatus, type ModelWait, type RunAccounting, type RunProgress } from "@/types/index";
 
 const WAIT_TIME_FORMATTER = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
 const WAIT_DATE_TIME_FORMATTER = new Intl.DateTimeFormat(undefined, {
@@ -37,10 +37,37 @@ const WAIT_DATE_TIME_FORMATTER = new Intl.DateTimeFormat(undefined, {
   minute: "2-digit",
 });
 
-function auditWaitNotice(since: string, cancelRequested: boolean): string {
+function waitTime(since: string): string {
   const start = new Date(since);
   const today = start.toDateString() === new Date().toDateString();
-  const time = (today ? WAIT_TIME_FORMATTER : WAIT_DATE_TIME_FORMATTER).format(start);
+  return (today ? WAIT_TIME_FORMATTER : WAIT_DATE_TIME_FORMATTER).format(start);
+}
+
+function modelWaitNotice(wait: ModelWait): string {
+  const limit = wait.until === null ? "" : ` The retry limit for this row is ${waitTime(wait.until)}.`;
+  if (wait.kind === "key_refused" || wait.kind === "no_credit") {
+    const since = new Date(wait.since).toTimeString().slice(0, 5);
+    const deadline = limit ? `${limit} If the problem persists until then, the run gives up on this row and continues.` : "";
+    if (wait.kind === "no_credit") {
+      return `The model service reports no credit since ${since}. The run waits and goes on by itself once there is credit again.${deadline}`;
+    }
+    const key = wait.key_entry ? `key ${wait.key_entry}` : "key";
+    const step = wait.step ? ` for step ${wait.step}` : "";
+    return `The model service has refused the ${key}${step} since ${since}. The run resumes automatically only if the service accepts that same key again. To stop the run, select Cancel, then Cancel pipeline. Start it again with the new key.${deadline}`;
+  }
+  const since = waitTime(wait.since);
+  const away = `The model service is not answering or is busy since ${since}.`;
+  if (wait.kind === "startup") {
+    return `${away} The run repeats its start-up check automatically until the service answers. You can stop the run at any time.`;
+  }
+  const reason = wait.kind === "service_away"
+    ? `${away} The run goes on by itself.`
+    : `The model service has failed on one row since ${since}. If it goes on failing, the row goes to the error output and the run goes on.`;
+  return reason + limit;
+}
+
+function auditWaitNotice(since: string, cancelRequested: boolean): string {
+  const time = waitTime(since);
   return cancelRequested
     ? `The cancel takes effect when the audit database is free. The run has been waiting for it since ${time}, because another program or run is using it.`
     : `Waiting for the audit database since ${time}. Another program or run is using it. The pipeline goes on by itself when it is free.`;
@@ -152,6 +179,7 @@ export function ProgressView({ collapsed = false, announcementInAlert = false } 
   const { progress, wsDisconnected, activeRunId } = useWebSocket();
   const wsStreamEnded = useExecutionStore((s) => s.wsStreamEnded);
   const auditWaitSince = useExecutionStore((s) => s.auditWaitSince);
+  const modelWait = useExecutionStore((s) => s.modelWait);
   const cancel = useExecutionStore((s) => s.cancel);
   const runs = useExecutionStore((s) => s.runs);
   const [showCancelConfirm, setShowCancelConfirm] = useState(false);
@@ -165,7 +193,7 @@ export function ProgressView({ collapsed = false, announcementInAlert = false } 
   const isTerminal = isTerminalRunStatus(progress.status);
   const cancelRequested = progress.cancel_requested === true && !isTerminal;
   const isPending = progress.status === "pending";
-  const settlementMessage = progress.status === "cancelled" && settledRun?.settlement != null
+  const settlementMessage = progress.status === "cancelled" && settledRun?.status === "cancelled"
     ? settledRun.error
     : null;
   // A settlement explains the cancellation and can arrive in a later list
@@ -205,6 +233,11 @@ export function ProgressView({ collapsed = false, announcementInAlert = false } 
       {auditWaitSince !== null && !wsDisconnected && !isTerminal && (
         <div role="status" className="progress-ws-banner">
           {auditWaitNotice(auditWaitSince, cancelRequested)}
+        </div>
+      )}
+      {modelWait !== null && !wsDisconnected && !isTerminal && !cancelRequested && (
+        <div role="status" className="progress-ws-banner">
+          {modelWaitNotice(modelWait)}
         </div>
       )}
 

@@ -29,6 +29,10 @@ describe("durable composer observation policy", () => {
     expect(composer.isComposePermanentRefusal("composer_operation_damaged")).toBe(true);
     expect(composer.isComposeRefreshOnlyFailureCode("composer_operation_damaged")).toBe(false);
   });
+  it("offers Retry when only the request could not be read", () => {
+    expect(composer.isComposePermanentRefusal("composer_request_unreadable")).toBe(false);
+    expect(composer.isComposeRefreshOnlyFailureCode("composer_request_unreadable")).toBe(false);
+  });
   it("distinguishes observation detachment from explicit Stop", () => {
     expect(composer.COMPOSE_TIMEOUT_ABORT_REASON).toBe("compose_timeout");
     expect(composer.COMPOSE_USER_CANCEL_ABORT_REASON).toBe("compose_user_cancel");

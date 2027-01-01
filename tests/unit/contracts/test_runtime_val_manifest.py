@@ -12,6 +12,7 @@ import pytest
 import typing_extensions
 
 import elspeth.contracts.credential_material as credential_material_module
+import elspeth.contracts.runtime_val_manifest as runtime_val_manifest_module
 import elspeth.contracts.schema_contract as schema_contract_module
 import elspeth.engine.executors.declared_output_fields as declared_output_fields_module
 from elspeth.contracts.declaration_contracts import (
@@ -2009,3 +2010,42 @@ def test_complex_subclass_constant_normalizes_distinct_from_its_base() -> None:
     assert normalized != plain
     assert normalized["builtin_subclass"]["value"] == plain
     assert "ManifestProbeComplex" in normalized["builtin_subclass"]["type"]
+
+
+def _manifest_and_hashed_callables(
+    monkeypatch: pytest.MonkeyPatch, patterns: tuple[credential_material_module.CredentialPattern, ...]
+) -> tuple[dict[str, object], int]:
+    """Build the manifest over ``patterns`` and count the callables it had to hash."""
+    hashed = 0
+    implementation_hash = runtime_val_manifest_module._callable_implementation_hash
+
+    def counted(func: FunctionType, *, seen: frozenset[int] = frozenset()) -> str:
+        nonlocal hashed
+        hashed += 1
+        return implementation_hash(func, seen=seen)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(credential_material_module, "CREDENTIAL_PATTERNS", patterns)
+        patched.setattr(runtime_val_manifest_module, "_callable_implementation_hash", counted)
+        return build_runtime_val_manifest(), hashed
+
+
+def test_rows_of_the_credential_table_add_no_callable_to_hash(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first run of a process builds this manifest while the user waits.
+
+    Every redaction caller reaches the table. When its rows were objects with
+    methods, each row was hashed again for each caller, and the start of a run
+    took forty seconds instead of one.
+    """
+    prepare_for_run()
+    patterns = credential_material_module.CREDENTIAL_PATTERNS
+    assert len(patterns) > 20
+
+    whole, hashed_for_the_whole_table = _manifest_and_hashed_callables(monkeypatch, patterns)
+    _, hashed_for_one_row = _manifest_and_hashed_callables(monkeypatch, patterns[:1])
+
+    assert hashed_for_the_whole_table == hashed_for_one_row
+    # The rows are still part of what the manifest binds.
+    changed_row = patterns[-1]._replace(pattern=re.compile(patterns[-1].pattern.pattern + "x"))
+    changed, _ = _manifest_and_hashed_callables(monkeypatch, (*patterns[:-1], changed_row))
+    assert changed != whole

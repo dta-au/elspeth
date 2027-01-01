@@ -1,0 +1,131 @@
+{
+ "teaching": [
+  [
+   "List readable saved composition sessions.",
+   "check_directory",
+   "Readable sessions listed, invalid JSON excluded"
+  ]
+ ],
+ "mcp": {
+  "variants": [
+   {
+    "steps": [
+     {
+      "tool": "list_sessions",
+      "case": "empty",
+      "arguments": {},
+      "status": "success",
+      "versions": [
+       1,
+       1
+      ],
+      "answer": {
+       "success": true,
+       "data": {
+        "sessions": []
+       }
+      },
+      "receipt": {
+       "owner": "sessionless",
+       "args": {},
+       "variant": "completed"
+      }
+     },
+     {
+      "tool": "list_sessions",
+      "case": "manual",
+      "arguments": {},
+      "status": "success",
+      "versions": [
+       6,
+       6
+      ],
+      "answer": {
+       "$block": "d3f25fadc58bcedb"
+      },
+      "receipt": {
+       "owner": "sessionless",
+       "args": {},
+       "variant": "completed"
+      }
+     },
+     {
+      "tool": "list_sessions",
+      "case": "mixed",
+      "arguments": {},
+      "status": "success",
+      "versions": [
+       6,
+       6
+      ],
+      "answer": {
+       "$block": "d3f25fadc58bcedb"
+      },
+      "receipt": {
+       "owner": "sessionless",
+       "args": {},
+       "variant": "completed"
+      }
+     },
+     {
+      "tool": "list_sessions",
+      "case": "extra",
+      "arguments": {
+       "extra": true
+      },
+      "status": "arg_error",
+      "versions": [
+       6,
+       null
+      ],
+      "answer": {
+       "success": false,
+       "error_code": "schema_validation",
+       "error": "Tool 'list_sessions' arguments do not match the declared schema.",
+       "validation_errors": [
+        {
+         "loc": [],
+         "msg": "Unexpected value",
+         "type": "unexpected"
+        }
+       ]
+      },
+      "receipt": {
+       "owner": "sessionless",
+       "args": {
+        "_redaction_status": "invalid_tool_arguments",
+        "error_class": "ToolArgumentError",
+        "field_count": 1
+       },
+       "variant": "argument_error"
+      }
+     }
+    ]
+   }
+  ],
+  "blocks": {
+   "d3f25fadc58bcedb": {
+    "success": true,
+    "data": {
+     "sessions": [
+      {
+       "session_id": "012345abcdef",
+       "name": "Mail",
+       "version": 7
+      },
+      {
+       "session_id": "999999999999",
+       "name": "Archive",
+       "version": 2
+      },
+      {
+       "session_id": "aaaaaaaaaaaa",
+       "name": "Theirs",
+       "version": 5
+      }
+     ]
+    }
+   }
+  }
+ }
+}

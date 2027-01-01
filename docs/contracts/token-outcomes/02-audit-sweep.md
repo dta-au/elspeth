@@ -7,6 +7,8 @@ target the ADR-019 two-axis token outcome model.
 
 ## Preconditions
 
+Open the configured Landscape database read-only. In SQLite use `.parameter set :run_id "'<RUN_ID>'"` with the actual ID. In `psql` use `\set run_id '<RUN_ID>'` and write `:'run_id'` in place of `:run_id` in each query. Check `SELECT COUNT(*) FROM tokens WHERE run_id = :run_id;` first. If zero, verify the database and run before interpreting empty results.
+
 - The run has finished and cannot resume. A resumable run can still have undecided tokens.
 - Use `completed`, not the retired `is_terminal` column.
 - Join `nodes` with both `node_id` and `run_id`.

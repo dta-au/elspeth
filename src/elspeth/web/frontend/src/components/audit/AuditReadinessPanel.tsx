@@ -29,6 +29,7 @@ import type {
 } from "../../types/api";
 import { Button, Icon, type IconName } from "@/components/ui";
 import { ReadinessRowDetail } from "./ReadinessRowDetail";
+import { AutomaticSummary } from "./AutomaticDefinitions";
 import { ExplainDialog } from "./ExplainDialog";
 import { AuditReadinessRow, type RowPresentation } from "./AuditReadinessRow";
 import { isRunGatingReadinessRow } from "../sidebar/ExecuteButton";
@@ -85,46 +86,14 @@ function isActionable(status: ReadinessStatus): boolean {
   return status === "warning" || status === "error";
 }
 
-/**
- * Phase 5b.18b.7 — LLM-interpretations row text format.
- *
- * The backend returns one of three statuses (`not_applicable`, `warning`,
- * `ok`) for the `llm_interpretations` row. The frontend re-formats the
- * summary to a stylised form (spec lines 657-674 of
- * `docs/composer/ux-redesign-2026-05/18b-phase-5b-frontend.md`):
- *
- *   | Backend status   | Frontend summary text                                     |
- *   |------------------|-----------------------------------------------------------|
- *   | `not_applicable` | (row hidden), the backend source-only narrative, OR       |
- *   |                  | "not yet surfaced" when an LLM transform exists but no   |
- *   |                  | events yet (frontend-derived F-14 state)                  |
- *   | `warning`        | "{P} pending review ({R} resolved)"                       |
- *   | `ok`             | "all {N} resolved"                                        |
- *
- * A failed decision load replaces count-based summaries with a warning
- * until a successful refresh. With current counts:
- *
- *   When `optedOutBySession[sessionId]` is true, the summary becomes
- *   "opted out for this session ({N} drafted, not reviewed)" regardless
- *   of backend status.
- *
- * Counts are sourced from `interpretationEventsStore`:
- *   - P = `Object.keys(pendingBySession[sid]).length`
- *   - R = sum of `resolvedCountBySession[sid]` fields
- *   - N = P + R (total drafted)
- *
- * CLOSED switch over `ReadinessStatus`; the `never` arm prevents silent
- * fallthrough if a future backend extension adds a new status value.
- *
- * @returns null when the row should be HIDDEN (not_applicable with no LLM
- *   transform or source to surface). The caller must skip rendering the row
- *   entirely on null.
- */
+/** Session counts come from the history store. An opt-out changes future
+ *  reviews and can coexist with both earlier approvals and pending cards. */
 interface LlmInterpretationsRenderInputs {
   status: ReadinessStatus;
   decisionsFailed: boolean;
   pendingCount: number;
   resolvedCount: number;
+  automaticCount: number;
   optedOut: boolean;
   hasLlmTransform: boolean;
   hasLlmSource: boolean;
@@ -148,12 +117,13 @@ function formatLlmInterpretationsRow(
     decisionsFailed,
     pendingCount,
     resolvedCount,
+    automaticCount,
     optedOut,
     hasLlmTransform,
     hasLlmSource,
     backendSummaryText,
   } = inputs;
-  const total = pendingCount + resolvedCount;
+  const total = pendingCount + resolvedCount + automaticCount;
 
   if (decisionsFailed) {
     const stale = total > 0 ? " The list may be out of date." : "";
@@ -164,18 +134,21 @@ function formatLlmInterpretationsRow(
     };
   }
 
-  // With current counts the opt-out override suppresses the status mapping
-  // entirely. Per spec lines 665-669, the opt-out summary surfaces even
-  // when the backend status is `not_applicable` as long as the session
-  // has at least one event in the store. When opt-out is true and there
-  // are no events at all, we still show the opt-out line because the
-  // user has explicitly chosen to silence the surface — hiding it would
-  // create the impression the opt-out preference didn't land.
-  if (optedOut) {
+  if (status === "warning" && pendingCount === 0) {
     return {
-      summaryText: `Opted out for this session (${total} drafted, not reviewed)`,
-      icon: "status-opted-out",
-      ariaStatusLabel: "Opted out",
+      summaryText: backendSummaryText,
+      icon: "status-warning",
+      ariaStatusLabel: "Warning",
+    };
+  }
+
+  if (optedOut || automaticCount) {
+    const preference = optedOut ? "Opted out for this session. " : "";
+    const pending = pendingCount ? `, ${pendingCount} pending review` : "";
+    return {
+      summaryText: `${preference}${resolvedCount} approved, ${automaticCount} automatic${pending}`,
+      icon: pendingCount ? "status-warning" : optedOut ? "status-opted-out" : "status-ready",
+      ariaStatusLabel: pendingCount ? "Warning" : optedOut ? "Opted out" : "OK",
     };
   }
 
@@ -321,12 +294,23 @@ export function AuditReadinessPanel({
     (s) => activeSessionId !== null && s.refreshFailedBySession[activeSessionId] === true,
   );
   const optedOut = activeSessionId !== null && optedOutInterpretationsBySession[activeSessionId] === true;
-  const decisionsFailed = refreshFailed && snapshot?.rows.some(
+  const historyResult = useInterpretationEventsStore(
+    s => activeSessionId ? s.refreshOrderBySession[activeSessionId]?.history?.result : undefined,
+  );
+  const automaticCount = activeSessionId ? resolvedInterpretationCountsBySession[activeSessionId]?.opted_out ?? 0 : 0;
+  const hasHistory = useInterpretationEventsStore(
+    s => activeSessionId !== null && s.resolvedBySession[activeSessionId] !== undefined,
+  );
+  const usesHistory = snapshot?.rows.some(
     (row) => row.id === "llm_interpretations" && (
       optedOut || row.status === "ok" || row.status === "warning" ||
       (row.status === "not_applicable" && compositionHasLlmTransform(compositionState))
     ),
   ) === true;
+  const lastOmitted = useInterpretationEventsStore((s) => activeSessionId ? s.refreshOrderBySession[activeSessionId]?.lastOmitted : undefined);
+  const omittedRecords = typeof historyResult === "number" ? historyResult : lastOmitted ?? 0;
+  const decisionsFailed = usesHistory && (refreshFailed || historyResult === "failed");
+  const loadingHistory = usesHistory && !hasHistory && historyResult === "loading";
 
   const compositionHasContent = hasCompositionContent(compositionState);
 
@@ -580,14 +564,14 @@ export function AuditReadinessPanel({
               const counts = activeSessionId
                 ? resolvedInterpretationCountsBySession[activeSessionId]
                 : undefined;
-              const resolvedCount = counts
-                ? counts.accepted_as_drafted + counts.amended + counts.opted_out
-                : 0;
+              const resolvedCount = counts ? counts.accepted_as_drafted + counts.amended : 0;
+              const status = pendingCount && row.status === "ok" ? "warning" : row.status;
               const formatted = formatLlmInterpretationsRow({
-                status: row.status,
+                status,
                 decisionsFailed,
                 pendingCount,
                 resolvedCount,
+                automaticCount,
                 optedOut,
                 hasLlmTransform: compositionHasLlmTransform(compositionState),
                 hasLlmSource: compositionHasLlmSource(compositionState),
@@ -601,9 +585,14 @@ export function AuditReadinessPanel({
               const heading = row.label || rowHeading(row.id);
               const presentation: RowPresentation = {
                 id: row.id,
-                status: decisionsFailed ? "warning" : row.status,
+                status: decisionsFailed ? "warning" : status,
                 heading,
-                summaryText: formatted.summaryText,
+                summaryText: loadingHistory && status !== "warning" ? "Loading decision history…"
+                  : decisionsFailed && historyResult === "failed"
+                  ? (pendingCount && !refreshFailed ? `${pendingCount} pending review. ` : "") + "Could not load decision history. Retry in Approvals."
+                  : status === "ok" && !decisionsFailed && !optedOut && row.detail
+                  ? `In this session, ${formatted.summaryText}. For this composition, ${row.summary}. ${row.detail}`
+                  : formatted.summaryText,
                 icon: formatted.icon,
                 ariaStatusLabel: formatted.ariaStatusLabel,
                 blocksRun: isRunGatingReadinessRow(
@@ -656,6 +645,12 @@ export function AuditReadinessPanel({
             );
           })}
         </ul>
+        {omittedRecords > 0 && (
+          <p role="status">Incomplete history. Unreadable records omitted: {omittedRecords}.</p>
+        )}
+        {activeSessionId && (optedOut || automaticCount > 0) && (
+          <AutomaticSummary key={activeSessionId} sessionId={activeSessionId} />
+        )}
       </section>
 
       {selectedRowId && (

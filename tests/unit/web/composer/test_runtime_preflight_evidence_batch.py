@@ -53,6 +53,7 @@ from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.secret_audit import recorded_scoped_secret_accesses
 from tests.unit.web.composer._helpers import _make_settings
 
 _FENCE_CHECK = "UPDATE session_operation_fences"
@@ -276,7 +277,11 @@ def make_rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
             catalog=CatalogServiceImpl(get_shared_plugin_manager()),
             settings=_make_settings(data_dir=data_dir),
             blob_service=blobs,
-            secret_service=ScopedSecretResolver(secrets, auth_provider_type="local"),
+            secret_service=ScopedSecretResolver(
+                secrets,
+                auth_provider_type="local",
+                secret_recorder_factory=recorded_scoped_secret_accesses,
+            ),
         )
         rig = _Rig(engine, counter, sessions, blobs, service, context, owner, session.id, data_dir, blob_ids)
         built.append(rig)

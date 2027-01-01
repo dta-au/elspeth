@@ -181,6 +181,11 @@ ENVELOPE_MAX_PROMPT_TOKENS_TRIVIAL_PROMPT = 50_000
 # row and not the run) and the authoring aids (+429 B, mostly the output for
 # unroutable rows in the gate example), less shorter tool descriptions (-81 B)
 # and a small rest. The turn count is unchanged.
+# Rebaselined 2026-12-27 by the measured growth of the largest turn (+106 B,
+# 306,595 -> 306,701), keeping the 68 B headroom: the expression reference is
+# also named for LLM result_checks, in its tool description (+66 B) and in the
+# planner's prompt (+19 B), and the set_metadata description (+21 B). The turn
+# count is unchanged.
 # Rebaselined 2026-12-27 by the measured growth of the largest turn (+343 B,
 # 306,374 -> 306,717), keeping the 68 B headroom: the skill says that the next
 # step of a removed kind has a card, and it and one tool description say which
@@ -194,7 +199,10 @@ ENVELOPE_MAX_PROMPT_TOKENS_TRIVIAL_PROMPT = 50_000
 # order, conditions that match no route, what a blocking finding means and the
 # work limit of the CSV check, and two tool descriptions name the order fields.
 # The turn count is unchanged.
-ENVELOPE_MAX_PRODUCTION_BYTES_TRIVIAL_PROMPT = 307_875
+# The joined tree measures 303,062 and 305,380 bytes for the same two turns.
+# The corrected proposal guidance saves four bytes on each turn, leaving
+# 2,600 bytes of headroom under the existing per-turn limit.
+ENVELOPE_MAX_PRODUCTION_BYTES_TRIVIAL_PROMPT = 307_980
 
 # Keep the existing two-payload allowance for catalog discovery followed by a
 # concrete clarification. The scenario has two legitimate provider transitions;

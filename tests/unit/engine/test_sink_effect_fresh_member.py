@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from datetime import timedelta
@@ -46,6 +47,7 @@ from elspeth.engine.executors.sink_effects import (
     SinkEffectExecutionRequest,
     SinkEffectExecutionSeam,
     SinkEffectInjectedFault,
+    SinkEffectLeaseHeld,
     SinkEffectUnknownError,
     _SinkEffectLeaseHeartbeat,
 )
@@ -143,6 +145,7 @@ def _dataverse_sink(monkeypatch: pytest.MonkeyPatch, client: _TracingDataverseCl
     ("prior", "target", "takeover"),
     [
         pytest.param((), "GET", "grant", id="fresh-lookup"),
+        pytest.param((200,), "GET", "grant", id="paged-lookup"),
         pytest.param((404,), "PATCH", "grant", id="commit"),
         pytest.param((404, 204), "GET", "grant", id="recovery-lookup"),
         pytest.param((503,), "GET", "grant", id="throttled-lookup"),
@@ -159,7 +162,8 @@ def test_dataverse_member_checks_lease_before_every_send(
     sink = inject_write_failure(DataverseSink(dataverse._config()))
     request = _request(setup, sink.name, dict(_ROW))
     effects = setup.execution.sink_effects
-    transport = MockTransport([httpx.Response(status) for status in prior])
+    continuation = {"value": [], "@odata.nextLink": f"{dataverse._ENV_URL}/api/data/v9.2/contacts?page=2"}
+    transport = MockTransport([httpx.Response(status, json=continuation) if status == 200 else httpx.Response(status) for status in prior])
     transport.add_response(httpx.Response(404 if target == "GET" else 204))
     queued = threading.Event()
     interrupted = False
@@ -301,9 +305,11 @@ def test_fresh_dataverse_member_with_exact_record_finalizes_without_patch(setup:
 
 
 class _AmbiguousDataverseClient(_TracingDataverseClient):
+    duplicates = True
+
     def get_page(self, url: str, *, annotations: tuple[str, ...] = (), before_send: Callable[[], None]) -> DataversePageResponse:
         page = super().get_page(url, annotations=annotations, before_send=before_send)
-        return replace(page, rows=[*page.rows, *page.rows])
+        return replace(page, rows=[*page.rows, *page.rows]) if self.duplicates else page
 
 
 def test_fresh_dataverse_member_with_ambiguous_lookup_refuses_patch(setup: RecorderSetup, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -632,14 +638,41 @@ def test_fresh_power_automate_member_checks_status_before_write(setup: RecorderS
     assert result.effect.state is SinkEffectState.FINALIZED
 
 
+@pytest.mark.parametrize("proof", ["applied", "not_applied", "rejected"])
+def test_a_flow_can_prove_a_delivery_outcome_after_unknown(setup: RecorderSetup, proof: str) -> None:
+    sink = inject_write_failure(PowerAutomateSink(power_automate._config()))
+    request = _request(setup, sink.name, {"record_id": "one", "result": "approved"})
+    flow = power_automate._Flow("unknown")
+    coordinator = SinkEffectCoordinator(
+        factory=setup.factory,
+        worker_id=setup.coordination_token.worker_id,
+        coordination_token=setup.coordination_token,
+        http_post_factory=_FlowPostFactory(flow, stable_hash(sink.config)),
+        http_environment=SinkEffectHTTPEnvironment(lambda _event: None),
+    )
+    for _ in range(2):
+        with pytest.raises(SinkEffectUnknownError, match="row 1"):
+            coordinator.execute(request, sink)
+    assert [body["operation"] for body in flow.requests] == ["status", "status"]
+    flow.state = proof
+    result = coordinator.execute(request, sink)
+    assert result.effect.state is SinkEffectState.FINALIZED
+    assert coordinator.execute(request, sink).effect == result.effect
+    expected = ["status"] * 3
+    if proof != "applied":
+        expected.append("write")
+    assert [body["operation"] for body in flow.requests] == expected
+    assert len({body["delivery_id"] for body in flow.requests}) == 1
+    (member,) = setup.factory.execution.sink_effects.get_members(result.effect.effect_id)
+    assert member.prepared_disposition == ("diverted" if proof == "rejected" else "accepted")
+
+
 def test_new_run_writes_member_left_unknown_by_an_earlier_run(setup: RecorderSetup, monkeypatch: pytest.MonkeyPatch) -> None:
     # A member halted UNKNOWN before any write keeps that verdict in its own run;
     # a new run of the same pipeline has its own attempt history and performs the upsert.
-    client = _TracingDataverseClient()
+    client = _AmbiguousDataverseClient()
     client.records[_KEY] = {"emailaddress1": _KEY, "fullname": "Old Name"}
     earlier_sink = _dataverse_sink(monkeypatch, client)
-    # The earlier run reconciled this fresh member the ordinary way and recorded UNKNOWN.
-    monkeypatch.setattr(earlier_sink, "reconcile_fresh_member_effect", earlier_sink.reconcile_member_effect)
     earlier_request = _request(setup, earlier_sink.name, dict(_ROW))
     effects = setup.factory.execution.sink_effects
 
@@ -656,6 +689,7 @@ def test_new_run_writes_member_left_unknown_by_an_earlier_run(setup: RecorderSet
     ]
     assert client.patch_count_by_key == {}
 
+    client.duplicates = False
     later = make_recorder_with_run(db=setup.db)
     later_sink = _dataverse_sink(monkeypatch, client)
     later_request = _request(later, later_sink.name, dict(_ROW))
@@ -673,12 +707,10 @@ def test_new_run_writes_member_left_unknown_by_an_earlier_run(setup: RecorderSet
     assert effects.get_attempts(halted.value.effect_id) == earlier_attempts
 
 
-def test_resumed_earlier_run_keeps_its_unknown_verdict(setup: RecorderSetup, monkeypatch: pytest.MonkeyPatch) -> None:
-    # Resuming the run that recorded UNKNOWN reuses that verdict; only a new run performs the upsert.
-    client = _TracingDataverseClient()
+def test_resume_checks_an_unknown_record_again_without_overwriting_it(setup: RecorderSetup, monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _AmbiguousDataverseClient()
     client.records[_KEY] = {"emailaddress1": _KEY, "fullname": "Old Name"}
     earlier_sink = _dataverse_sink(monkeypatch, client)
-    monkeypatch.setattr(earlier_sink, "reconcile_fresh_member_effect", earlier_sink.reconcile_member_effect)
     request = _request(setup, earlier_sink.name, dict(_ROW))
     effects = setup.factory.execution.sink_effects
     with pytest.raises(SinkEffectUnknownError) as halted:
@@ -687,16 +719,19 @@ def test_resumed_earlier_run_keeps_its_unknown_verdict(setup: RecorderSetup, mon
         ).execute(request, earlier_sink)
     before = effects.get_attempts(halted.value.effect_id)
     client.calls.clear()
-    fixed_sink = _dataverse_sink(monkeypatch, client)
+    client.duplicates = False
+    resumed_sink = _dataverse_sink(monkeypatch, client)
     with pytest.raises(SinkEffectUnknownError) as again:
         SinkEffectCoordinator(
             factory=setup.factory, worker_id=setup.coordination_token.worker_id, coordination_token=setup.coordination_token
-        ).execute(request, fixed_sink)
+        ).execute(request, resumed_sink)
     assert again.value.effect_id == halted.value.effect_id
-    assert client.calls == []
+    assert client.calls == [("get", _KEY)]
     assert client.patch_count_by_key == {}
     assert client.records == {_KEY: {"emailaddress1": _KEY, "fullname": "Old Name"}}
-    assert [a.attempt_id for a in effects.get_attempts(halted.value.effect_id)] == [a.attempt_id for a in before]
+    *kept, checked = effects.get_attempts(halted.value.effect_id)
+    assert kept == list(before)
+    assert checked.action is SinkEffectAttemptAction.RECONCILE and checked.state is SinkEffectAttemptState.RETURNED
 
 
 def _batch_request(
@@ -737,6 +772,96 @@ def _batch_request(
             for ordinal, row in enumerate(rows)
         ),
     )
+
+
+def test_one_report_names_every_ambiguous_member_after_writing_the_others(setup: RecorderSetup, monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _AmbiguousDataverseClient()
+    for key in ("b", "d"):
+        client.records[key] = {"emailaddress1": key, "fullname": "unchanged"}
+    sink = _dataverse_sink(monkeypatch, client)
+    sink_id = register_test_node(setup.factory.data_flow, setup.run_id, "sink", node_type=NodeType.SINK, plugin_name=sink.name)
+    request = _batch_request(setup, sink_id, [{"email": key, "name": key} for key in "abcde"], first_index=10)
+    coordinator = SinkEffectCoordinator(
+        factory=setup.factory, worker_id=setup.coordination_token.worker_id, coordination_token=setup.coordination_token
+    )
+    with pytest.raises(SinkEffectUnknownError) as caught:
+        coordinator.execute(request, sink)
+    assert client.calls == [
+        ("get", "a"),
+        ("upsert", "a"),
+        ("get", "b"),
+        ("get", "c"),
+        ("upsert", "c"),
+        ("get", "d"),
+        ("get", "e"),
+        ("upsert", "e"),
+    ]
+    message = str(caught.value)
+    assert "rows 12, 14" in message and "output" in message and "contacts" in message
+    assert "unchanged" not in message
+    assert client.patch_count_by_key == {"a": 1, "c": 1, "e": 1}
+
+
+@pytest.mark.parametrize("take_over", [False, True], ids=["two_live_workers", "lease_takeover"])
+def test_a_second_worker_meets_a_member_pass_after_an_uncertain_row(
+    setup: RecorderSetup, monkeypatch: pytest.MonkeyPatch, take_over: bool
+) -> None:
+    """Pause the owner inside the third lookup. A rival uses the real reservation and lease while that call is live."""
+    client = _AmbiguousDataverseClient()
+    client.records["b"] = {"emailaddress1": "b", "fullname": "B"}
+    sink = _dataverse_sink(monkeypatch, client)
+    node = register_test_node(setup.factory.data_flow, setup.run_id, "sink", node_type=NodeType.SINK, plugin_name=sink.name)
+    request = _batch_request(setup, node, [{"email": key, "name": key.upper()} for key in "abcd"])
+    effects = setup.execution.sink_effects
+    owner = SinkEffectCoordinator(factory=setup.factory, worker_id="owner", coordination_token=setup.coordination_token)
+    rival = SinkEffectCoordinator(factory=setup.factory, worker_id="rival", coordination_token=setup.coordination_token)
+    lookup = client.get_page
+    visited = []
+
+    def overlap(url, **kwargs):
+        try:
+            return lookup(url, **kwargs)
+        finally:
+            # The record of c does not exist yet, so its lookup ends with the "missing" answer.
+            if client._key(url) == "c" and not visited:
+                meet_the_owner()
+
+    def meet_the_owner() -> None:
+        (effect,) = effects.get_open_pipeline_effects(setup.run_id)
+        visited.append(effect.generation)
+        assert effect.lease_owner == "owner"
+        assert client.patch_count_by_key == {"a": 1}
+        if take_over:
+            expire_sink_effect_lease(setup.db.engine, effect.effect_id)
+            lease = effects.takeover_expired(
+                effect.effect_id, owner="rival", ttl=timedelta(minutes=5), coordination_token=setup.coordination_token
+            )
+            assert lease.generation == effect.generation + 1
+        else:
+            before = list(client.calls)
+            with ThreadPoolExecutor(max_workers=1) as workers, pytest.raises(SinkEffectLeaseHeld, match="live lease"):
+                workers.submit(rival.execute, request, sink).result()
+            assert client.calls == before
+
+    monkeypatch.setattr(client, "get_page", overlap)
+    if take_over:
+        from elspeth.engine.executors.sink_effects import output_notes
+
+        with pytest.raises(LandscapeRecordError, match="stale") as stale:
+            owner.execute(request, sink)
+        assert "row 2" in output_notes(stale.value)
+        assert client.patch_count_by_key == {"a": 1}
+        assert ("get", "d") not in client.calls
+    else:
+        with pytest.raises(SinkEffectUnknownError, match="row 2"):
+            owner.execute(request, sink)
+        assert client.patch_count_by_key == {"a": 1, "c": 1, "d": 1}
+    assert len(visited) == 1
+    client.duplicates = False
+    assert (rival if take_over else owner).execute(request, sink).effect.state is SinkEffectState.FINALIZED
+    assert client.patch_count_by_key == {"a": 1, "c": 1, "d": 1}
+    assert client.calls.count(("get", "a")) == 1
+    assert client.calls.count(("get", "b")) == 2
 
 
 def test_of_rows_sharing_an_alternate_key_in_one_batch_only_the_first_is_sent(

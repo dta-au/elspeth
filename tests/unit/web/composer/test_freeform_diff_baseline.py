@@ -130,10 +130,14 @@ async def test_zero_change_diff_teaches_provider_what_to_report(
     assert "For `last_validated`, `from_version` is a validated milestone" in description
     assert "older history may be missing from the menu" in description
     assert "a broken pipeline compares with its last validated version; a valid one with the previous validated version" in description
+    assert "If `total_changes` is 0, report no component or metadata differences from `from_version`" in description
+    assert "`order_changed` names reordered collections. Each counts toward `total_changes`." in description
+    assert "Reordering a merge's branches marks it `modified`." in description
     if baseline_kind == "last_validated":
-        assert "nothing has changed since the compared validated version `from_version`" in description
+        assert "including a valid request start after edits" in description
     else:
-        assert "`baseline_kind` is `request_start`, say nothing has changed in this turn" in description
+        assert "falls back to `request_start`" in description
+    assert "Without a baseline, `validation.errors` starts with `diff_baseline_unavailable`" in description
 
 
 @pytest.mark.asyncio
@@ -316,7 +320,7 @@ async def test_diff_reports_baseline_and_preserves_accepted_state_across_request
                     rationale="User requested this description",
                     affects=("metadata",),
                     arguments_json={"patch": {"description": description}},
-                    arguments_redacted_json={"patch": {"description": description}},
+                    arguments_redacted_json={"patch": "<metadata-patch:description>"},
                     base_state_id=current_state_id,
                     actor="test-user",
                     session_operation_context=context,
@@ -425,7 +429,7 @@ async def test_accepted_baseline_is_not_rescanned_for_the_diff(
     sid = (await sessions.create_session("test-user", "Refused baseline", "local")).id
     session_id = str(sid)
     clean = _stage1_valid_preview_state() if valid else _empty_state()
-    marker = "sk-" + "a" * 24
+    marker = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     poisoned = replace(
         _stage1_valid_preview_state(),
         outputs=(replace(_stage1_valid_preview_state().outputs[0], name=marker),),
@@ -444,7 +448,7 @@ async def test_accepted_baseline_is_not_rescanned_for_the_diff(
                 rationale="Baseline test",
                 affects=("metadata",),
                 arguments_json={"patch": {}},
-                arguments_redacted_json={"patch": {}},
+                arguments_redacted_json={"patch": "<metadata-patch:empty>"},
                 base_state_id=base_id,
                 actor="test-user",
                 session_operation_context=context,
@@ -602,7 +606,13 @@ async def test_baseline_lookup_follows_response_scan_and_audit(
     )
     if credential_in_response:
         # Exercise the batch guard for an internal already-admitted completion.
-        completion = replace(completion, message=replace(completion.message, content="sk-" + "a" * 24))
+        completion = replace(
+            completion,
+            message=replace(
+                completion.message,
+                content="sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20,
+            ),
+        )
     with patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as provider:
         provider.return_value = completion
         if credential_in_response:

@@ -22,16 +22,18 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TypedDict
+from types import ModuleType
+from typing import TypedDict
 
 if importlib.util.find_spec("fcntl") is None:  # pragma: no cover - Windows fallback
-    fcntl_module: Any = None
+    fcntl_module: ModuleType | None = None
 else:
     import fcntl as fcntl_module
 
 from elspeth.contracts.hashing import declared_json, declared_json_loads
 from elspeth.core.canonical import canonical_json
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
+from elspeth.web.interpretation_state import UnregisteredStoredDecisionReviewError, refuse_unregistered_stored_decision_reviews
 
 # Tier-3 boundary: session_id arrives as an LLM-controlled MCP argument.
 # The valid shape is the output of ``new_session`` — ``uuid.uuid4().hex[:12]``
@@ -114,10 +116,16 @@ class StaleSessionVersionError(ValueError):
     """Raised when a save is not based on the current durable session."""
 
     def __init__(self, session_id: str, *, incoming_version: int, on_disk_version: int) -> None:
-        super().__init__(
-            f"Refusing stale save for {session_id}: incoming version {incoming_version} "
-            f"does not match the current base at on-disk version {on_disk_version}."
-        )
+        if on_disk_version == 0:
+            # The checkout outlived its file. There is nothing to reload.
+            detail = f"incoming version {incoming_version}, no saved session (on-disk version 0)"
+        else:
+            if incoming_version == on_disk_version:
+                detail = f"both copies are version {incoming_version} but their contents differ"
+            else:
+                detail = f"incoming version {incoming_version}, on-disk version {on_disk_version}"
+            detail += ". Reload the session before saving"
+        super().__init__(f"Refusing stale save for {session_id}: {detail}.")
         self.session_id = session_id
         self.incoming_version = incoming_version
         self.on_disk_version = on_disk_version
@@ -318,6 +326,11 @@ class SessionManager:
         try:
             with self._locked_session(session_id):
                 state, raw = self._read_session_snapshot(path, session_id)
+                try:
+                    refuse_unregistered_stored_decision_reviews(state)
+                except (ValueError, UnregisteredStoredDecisionReviewError) as exc:
+                    self.mark_damaged(session_id)
+                    raise DamagedSessionError(session_id, self._damaged[session_id]) from exc
                 return SessionCheckout(
                     session_id=session_id,
                     state=state,
@@ -358,7 +371,7 @@ class SessionManager:
                 raise
 
     def list_sessions(self) -> list[SessionListingRow]:
-        """List all saved sessions with ID, name, and version."""
+        """List readable saved sessions with ID, name, and version."""
         if not self._dir.exists():
             return []
         sessions: list[SessionListingRow] = []

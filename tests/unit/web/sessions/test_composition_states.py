@@ -32,11 +32,11 @@ def test_provenance_check_accepts_known_values(engine):
         "convergence_persist",
         "plugin_crash_persist",
         "preflight_persist",
-        "tutorial_normalization",
         "post_compose",
         "session_seed",
         "session_fork",
         "interpretation_resolve",
+        "graph_recovery",
     ):
         with engine.begin() as conn:
             _make_session(conn, session_id=f"s_{provenance}")
@@ -54,7 +54,8 @@ def test_provenance_check_accepts_known_values(engine):
             )
 
 
-def test_provenance_check_rejects_unknown_value(engine):
+@pytest.mark.parametrize("provenance", ["rogue_value", "tutorial_normalization"])
+def test_provenance_check_rejects_unknown_value(engine, provenance):
     with engine.begin() as conn:
         _make_session(conn, session_id="s1")
         with pytest.raises(IntegrityError, match="ck_composition_states_provenance"):
@@ -63,7 +64,7 @@ def test_provenance_check_rejects_unknown_value(engine):
                     id="cs_x",
                     session_id="s1",
                     version=1,
-                    provenance="rogue_value",
+                    provenance=provenance,
                     created_at=datetime.now(UTC),
                 )
             )

@@ -44,6 +44,7 @@ from elspeth.contracts import (
 from elspeth.contracts.audit import FIRST_NODE_ATTEMPT, NodeAttempt
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import AuditIntegrityError, ConfigGateReason, ExecutionError, TransformSuccessReason
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.schema import SchemaConfig
@@ -1247,6 +1248,7 @@ class TestFindCallByRequestHash:
             CallStatus.SUCCESS,
             request_data,
             RawCallPayload({"status": 200}),
+            effect_class=CallEffect.READS,
             member_token=_leader_token(repo).membership,
             work_item=_work_item_for_state(repo, state.state_id),
         )
@@ -1476,6 +1478,7 @@ class TestRecordOperationCall:
             CallStatus.SUCCESS,
             RawCallPayload({"url": "https://api.example.com/data"}),
             RawCallPayload({"status": 200, "body": "ok"}),
+            effect_class=CallEffect.READS,
             latency_ms=150.0,
             coordination_token=_leader_token(repo),
         )
@@ -1522,6 +1525,7 @@ class TestRecordOperationCall:
             CallType.HTTP,
             CallStatus.ERROR,
             RawCallPayload({"url": "https://api.example.com/data"}),
+            effect_class=CallEffect.READS,
             error=RawCallPayload({"error": "connection_refused", "code": 503}),
             latency_ms=5000.0,
             coordination_token=_leader_token(repo),
@@ -1544,6 +1548,7 @@ class TestRecordOperationCall:
                 CallStatus.SUCCESS,
                 RawCallPayload({"request": i}),
                 RawCallPayload({"response": i}),
+                effect_class=CallEffect.READS,
                 coordination_token=_leader_token(repo),
             )
 
@@ -1562,6 +1567,7 @@ class TestRecordOperationCall:
             CallStatus.SUCCESS,
             RawCallPayload({"url": "https://example.com"}),
             RawCallPayload({"body": "response data"}),
+            effect_class=CallEffect.READS,
             coordination_token=_leader_token(repo),
         )
         # Both refs should be set when payload store is available
@@ -2677,6 +2683,7 @@ class TestOperationQueries:
             CallStatus.SUCCESS,
             RawCallPayload({"url": "a"}),
             RawCallPayload({"resp": "a"}),
+            effect_class=CallEffect.READS,
             coordination_token=_leader_token(repo),
         )
         repo.record_operation_call(
@@ -2685,6 +2692,7 @@ class TestOperationQueries:
             CallStatus.SUCCESS,
             RawCallPayload({"url": "b"}),
             RawCallPayload({"resp": "b"}),
+            effect_class=CallEffect.READS,
             coordination_token=_leader_token(repo),
         )
 
@@ -2825,6 +2833,7 @@ class TestCallRecordingWithPayloadStore:
                 CallStatus.SUCCESS,
                 RawCallPayload({"url": "https://example.com"}),
                 RawCallPayload({"status": 200}),
+                effect_class=CallEffect.READS,
                 coordination_token=_leader_token(repo),
             )
 
@@ -3107,6 +3116,7 @@ class TestDelegationSignatureAlignment:
             ExecutionRepository.allocate_call_index,
             id="allocate_call_index",
         ),
+        pytest.param("begin_call", lambda execution: execution.begin_call, ExecutionRepository.begin_call, id="begin_call"),
         pytest.param("record_call", lambda execution: execution.record_call, ExecutionRepository.record_call, id="record_call"),
         pytest.param(
             "record_verification_decision",
@@ -3409,6 +3419,7 @@ class TestResolvedPromptTemplateHashAnchor:
                 CallType.HTTP,
                 CallStatus.SUCCESS,
                 RawCallPayload({"prompt": "hello"}),
+                effect_class=CallEffect.READS,
                 approved_prompt_artifact_hash="a" * 64,
                 member_token=_leader_token(repo).membership,
                 work_item=_work_item_for_state(repo, state.state_id),
@@ -3445,6 +3456,7 @@ class TestResolvedPromptTemplateHashAnchor:
                 CallType.HTTP,
                 CallStatus.SUCCESS,
                 RawCallPayload({"prompt": "hello"}),
+                effect_class=CallEffect.READS,
                 approved_prompt_artifact_hash="a" * 64,
                 coordination_token=_leader_token(repo),
             )

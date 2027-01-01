@@ -15,6 +15,7 @@ import pytest
 from fastapi import FastAPI, Request
 from sqlalchemy.pool import StaticPool
 
+from elspeth.web import landscape_access as landscape_access_module
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.secrets.routes import create_secrets_router
@@ -24,6 +25,7 @@ from elspeth.web.secrets.user_store import UserSecretStore
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import ensure_test_identity, wire_test_pipeline_user_authority
+from tests.helpers.secret_audit import recorded_web_secret_accesses
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 
 
@@ -36,6 +38,7 @@ def _ensure_fingerprint_key(monkeypatch: pytest.MonkeyPatch) -> None:
     assertions that expect available=True after a successful create.
     """
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-routes-fp-key")
+    monkeypatch.setattr(landscape_access_module, "web_secret_access_recorder", recorded_web_secret_accesses)
 
 
 # ---------------------------------------------------------------------------

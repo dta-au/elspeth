@@ -232,9 +232,9 @@ def _source3_local_transfers(units):
     compose_calls = _calls(turn, compose_predicate)
     if len(compose_calls) != 1 or compose_calls[0].func.attr != "compose":
         return ["composer turn compose call universe changed"], None
-    if not isinstance(turn.body[37], ast.Try) or len(turn.body[37].body) < 22:
+    if not isinstance(turn.body[37], ast.Try) or len(turn.body[37].body) < 23:
         return ["composer call executed path or preceding terminal changed"], None
-    dispatch = composer_dispatch_calls(turn.body[37].body[21])
+    dispatch = composer_dispatch_calls(turn.body[37].body[22])
     if dispatch is None or set(dispatch) != set(compose_calls) or _direct_prefix_has_terminal(turn, 37):
         return ["composer turn direct await, authority or result capture changed"], None
     (compose_call,) = dispatch
@@ -242,7 +242,7 @@ def _source3_local_transfers(units):
         return ["composer retained operation context argument changed"], None
     if _executed_path(turn, compose_call) != (
         ("AsyncFunctionDef", "body", 37, "Try"),
-        ("Try", "body", 21, "Try"),
+        ("Try", "body", 22, "Try"),
         ("Try", "body", 1, "Assign"),
         ("Assign", "value", None, "Await"),
         ("Await", "value", None, "Call"),
@@ -384,10 +384,13 @@ def _source3_local_transfers(units):
 # hashes bind structural ASTs, not import identity or physical custody; those
 # remain explicit common-boundary obligations in the returned receipt.
 _REVIEWED_METHOD_SHAPES = {
-    TURN: "3fe23a0ec17ad713f4b00085e795e596cef97c2b35b69820f32b5cf1629a78af",
-    SERVICE: "9e9022ffeb5e24fce7cf122b17eb8dbc7eb59138d51f775b73381d5673cbc35f",
-    PROPOSALS: "3bb64235c1aeaa4ae8affbee85156cafb7af9f1916d87106c78ed8b93d647e6d",
-    SETTLEMENT: "7c7465be32aeab7821c08a1a511541f23bb394aa39cd756b2f2215cda3cde599",
+    # The stored-data error the turn re-raises has a new class name.
+    TURN: "7e8d686d35ccd7185e70f6f2fd02a5368f2712589f5e40c4f3a08c3c9a6212a0",
+    SERVICE: "2bc9e2805d0525c75d1fddb84ad3a2d106dc7cb7733cc7c6dec88dcf5d0d6093",
+    # Reviewed: accepting first checks that the stored display belongs to the proposal; a mismatch releases the lease like a missing proposal.
+    PROPOSALS: "ae27b0c6f8af7d7821810a64f790f1483a2527ecccdaaa26ed6edc5a3611ee41",
+    # The metadata parameter has its record type; the calls are unchanged.
+    SETTLEMENT: "3b187a51467d1c55fbcf39424a8ee0b2477da275583b63de2b84cd53b9b95bf9",
 }
 _REVIEWED_ANNOTATIONS = {TURN: frozenset({"assistant_write", "parent_assistant_id"})}
 _METHOD_PATHS = {

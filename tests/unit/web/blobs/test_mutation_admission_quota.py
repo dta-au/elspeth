@@ -13,7 +13,7 @@ from elspeth.contracts.blobs import StorageAccountingUnavailableError
 from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.blobs.service import BlobServiceImpl, _atomic_write_blob, content_hash
-from elspeth.web.composer.tools.binding import ReceivedToolArguments
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.tools.blobs import admit_blob_mutation
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.sessions.models import output_storage_reservations_table, quota_policies_table
@@ -53,7 +53,7 @@ async def test_independent_admission_bounds_keep_truthful_durable_quota_evidence
     authority = SQLiteLocalSessionOperationAuthority(db_engine, quota_exceeded_recorder=recorder.record_quota_exceeded)
     service = BlobServiceImpl(db_engine, tmp_path, session_operation_authority=authority)
     record = await service.create_blob(
-        session_id, "quota.csv", b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        session_id, "quota.csv", b"old", "text/csv", created_by="assistant", session_operation_context=compose_context, origin=UserRequest()
     )
     _policies(
         db_engine,
@@ -98,7 +98,7 @@ async def test_nonpositive_growth_bypasses_policy_measurement_but_never_session_
 ):
     service = BlobServiceImpl(db_engine, tmp_path)
     record = await service.create_blob(
-        session_id, "quota.csv", b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        session_id, "quota.csv", b"old", "text/csv", created_by="assistant", session_operation_context=compose_context, origin=UserRequest()
     )
     _policies(db_engine, cap=1, ceiling=1, revoked=policy == "revoked")
     context = replace(
@@ -208,7 +208,7 @@ async def test_admission_accounts_for_other_sessions_and_other_identities(db_eng
     authority = SQLiteLocalSessionOperationAuthority(db_engine, quota_exceeded_recorder=recorder.record_quota_exceeded)
     service = BlobServiceImpl(db_engine, tmp_path, session_operation_authority=authority)
     record = await service.create_blob(
-        session_id, "quota.csv", b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        session_id, "quota.csv", b"old", "text/csv", created_by="assistant", session_operation_context=compose_context, origin=UserRequest()
     )
     other_session = uuid4()
     owner = "other-owner" if foreign_owner else "test-user"

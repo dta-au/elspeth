@@ -440,6 +440,7 @@ def test_full_unannotated_page_one_with_nonempty_probe_refuses_to_truncate() -> 
     assert error is not None, "a full page 1 without paging annotations was accepted as the whole result set"
     assert error.error_category == "protocol_violation"
     assert "refusing to truncate" in str(error)
+    assert "returned rows" in str(error)
     assert [len(p.rows) for p in pages] == [2]
     assert len(transport.requests) == 2
     probe = transport.requests[1]
@@ -451,6 +452,22 @@ def test_full_unannotated_page_one_with_nonempty_probe_refuses_to_truncate() -> 
     assert error.request_url != pages[0].request_url
     error_query = urllib.parse.parse_qs(urllib.parse.urlparse(error.request_url).query)
     assert ET.fromstring(error_query["fetchXml"][0]).get("page") == "2"
+
+
+@pytest.mark.parametrize(
+    "continuation",
+    [{MORERECORDS: True}, {PAGINGCOOKIE: _doc_wrapper_cookie()}, {"@odata.nextLink": f"{ENV_URL}/contacts?page=3"}],
+    ids=["morerecords", "cookie", "next_link"],
+)
+def test_empty_probe_announcing_more_refuses_to_truncate(continuation: dict[str, object]) -> None:
+    transport = _RecordingTransport([{"value": _TWO_ROWS}, {"value": [], **continuation}])
+    pages, error = _drain(transport)
+
+    assert len(transport.requests) == 2
+    assert error is not None
+    assert error.error_category == "protocol_violation"
+    assert "more" in str(error) and "returned rows" not in str(error)
+    assert [len(p.rows) for p in pages] == [2]
 
 
 def test_full_unannotated_page_one_with_empty_probe_ends_cleanly() -> None:

@@ -14,11 +14,12 @@ from enum import StrEnum
 from hashlib import sha256
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple, NoReturn, NotRequired, TypedDict, cast, final
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from elspeth.contracts.credential_material import CredentialTraversalPolicy, find_credential_material
 from elspeth.contracts.enums import _LEGAL_TERMINAL_PAIRS, CallType, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import LimiterWaitExceeded
+from elspeth.contracts.export_records import SinkEffectAttemptExportRecord, SinkEffectExportRecord, SinkEffectMemberExportRecord
 from elspeth.contracts.freeze import deep_freeze, deep_thaw, freeze_fields, require_int
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads
 from elspeth.contracts.results import ArtifactDescriptor, require_no_artifact_uri_credentials
@@ -761,8 +762,11 @@ class SinkEffectMember:
     member_effect_id: str | None = None
     primary_effect_id: str | None = None
     routing_context: SinkEffectRoutingContext | None = None
+    terminal_path: TerminalPath | None = None  # Publication only, from finalization or an accepted predecessor.
 
     def __post_init__(self) -> None:
+        if self.terminal_path is not None and type(self.terminal_path) is not TerminalPath:
+            raise TypeError("terminal_path must be an exact TerminalPath or None")
         require_int(self.ordinal, "ordinal", min_value=0)
         require_int(self.ingest_sequence, "ingest_sequence", min_value=0)
         _require_nonempty_string(self.token_id, "token_id")
@@ -885,6 +889,8 @@ class SinkEffectAttemptRequest:
     action: SinkEffectAttemptAction
     call_kind: CallType
     request_hash: str
+    local_inspection: bool = field(default=False, kw_only=True)
+    require_first_commit: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         _require_lower_hex_64(self.effect_id, "effect_id")
@@ -897,6 +903,16 @@ class SinkEffectAttemptRequest:
             raise TypeError("action must be exact SinkEffectAttemptAction")
         if type(self.call_kind) is not CallType:
             raise TypeError("call_kind must be exact CallType")
+        if type(self.local_inspection) is not bool:
+            raise TypeError("local_inspection must be an exact bool")
+        if type(self.require_first_commit) is not bool:
+            raise TypeError("require_first_commit must be an exact bool")
+        if self.require_first_commit and self.action is not SinkEffectAttemptAction.COMMIT:
+            raise ValueError("require_first_commit requires a commit attempt")
+        if self.local_inspection and (
+            self.action is not SinkEffectAttemptAction.INSPECT or self.member_ordinal is not None or self.call_kind is not CallType.HTTP
+        ):
+            raise ValueError("local_inspection requires an HTTP effect inspection")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1741,6 +1757,9 @@ class SinkEffectPrepareRequest:
     effect_id: str
     effect_input: SinkEffectPipelineMembersInput | SinkEffectAuditExportSnapshotInput
     inspection: SinkEffectInspection
+    # Transient context for an append sink. An earlier attempt that
+    # published nothing cannot establish the origin of the target.
+    first_publication: SinkEffectPlan | None = None
 
     def __post_init__(self) -> None:
         _require_nonempty_string(self.effect_id, "effect_id")
@@ -1748,6 +1767,8 @@ class SinkEffectPrepareRequest:
             raise TypeError("effect_input must be an exact member of the closed sink effect input union")
         if type(self.inspection) is not SinkEffectInspection:
             raise TypeError("inspection must be an exact SinkEffectInspection")
+        if self.first_publication is not None and type(self.first_publication) is not SinkEffectPlan:
+            raise TypeError("first_publication must be an exact SinkEffectPlan")
 
     @property
     def input_kind(self) -> SinkEffectInputKind:
@@ -1998,6 +2019,8 @@ class SinkEffectContract:
 class SinkEffectAuditContextCapability:
     """Nominal opt-in for an audit-context rendering representation."""
 
+    requires_terminal_path = False
+
     @property
     def requires_audit_context(self) -> bool:
         raise NotImplementedError
@@ -2080,6 +2103,14 @@ class RestagingSinkEffectCapability:
         raise NotImplementedError
 
 
+class FirstPublicationCapability:
+    """Opt in to the plan that established the target for this stream."""
+
+    @property
+    def needs_first_publication(self) -> bool:
+        raise NotImplementedError
+
+
 class ReplanningSinkEffectCapability:
     """Nominal opt-in for sinks whose first write replaces its target, whatever the target holds."""
 
@@ -2091,6 +2122,51 @@ class ReplanningSinkEffectCapability:
         cannot be read.
         """
         raise NotImplementedError
+
+
+@dataclass(frozen=True, slots=True)
+class SinkEffectRecoveryHistory:
+    """Complete safe history for one effect and its external calls."""
+
+    effect: SinkEffectExportRecord
+    members: tuple[SinkEffectMemberExportRecord, ...]
+    uncertain_member_ordinals: tuple[int, ...]
+    attempts: tuple[SinkEffectAttemptExportRecord, ...]
+    member_progress: Mapping[str, int]
+    response_lost_attempts: int
+    operator_guidance: str
+
+    def __post_init__(self) -> None:
+        freeze_fields(self, "member_progress")
+
+
+@dataclass(frozen=True, slots=True)
+class UncertainWrite:
+    """A reference to an open effect, without the rows themselves or provider evidence."""
+
+    effect_id: str
+    output: str
+    target: str
+    rows: str
+    attempt_reference: str | None = None
+
+    def describe(self, *, web: bool) -> str:
+        target = self.target
+        label = "target"
+        if target.startswith("file:"):
+            label = "file"
+            path = unquote(urlsplit(target).path)
+            target = path.rsplit("/", 1)[-1] if web else path
+        # repr keeps control characters on one line, including after URI decoding.
+        reference = self.effect_id if self.attempt_reference is None else f"{self.effect_id}, {self.attempt_reference}"
+        detail = f"Output {self.output!r}, {label} {target!r}, {self.rows} (reference {reference})."
+        if self.rows.startswith("starting at row "):
+            detail += (
+                " Ask the operator for the full list using this reference."
+                if web
+                else " Use get_sink_effect_history with this reference for the full list."
+            )
+        return detail
 
 
 __all__ = [
@@ -2106,6 +2182,7 @@ __all__ = [
     "AuditExportSignedManifestInput",
     "AuditExportSigningMode",
     "AuditExportSnapshotChunkInput",
+    "FirstPublicationCapability",
     "FreshMemberReconcileCapability",
     "MemberSinkEffectCapability",
     "ReplanningSinkEffectCapability",
@@ -2139,12 +2216,14 @@ __all__ = [
     "SinkEffectPrepareRequest",
     "SinkEffectReconcileKind",
     "SinkEffectReconcileResult",
+    "SinkEffectRecoveryHistory",
     "SinkEffectReservationRequest",
     "SinkEffectResponseLostCause",
     "SinkEffectRole",
     "SinkEffectRuntimeBinding",
     "SinkEffectState",
     "SinkEffectTargetUnavailableError",
+    "UncertainWrite",
     "sink_effect_descriptor_payload",
     "sink_effect_returned_result_body",
 ]

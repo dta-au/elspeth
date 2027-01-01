@@ -1,16 +1,17 @@
 # 13 — Incident response and continuity
 
-**Status:** generic response and continuity method complete; deployment records
+**Status:** reviewed by AI, not by a person; deployment records
 open · **Product source compared with:** ELSPETH `0.8.21` @
-`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28) ·
+`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28);
+selected checks for `0.8.22` @
+`dba8eb08cdb654b26b9420fbf0b5f4b88f2e045d` (2026-12-31) and `b64331d190` ·
 **Owner:** DTA Cloud Engineering
 
 This document defines the reusable security-incident and continuity method for
 ELSPETH. Each deploying organisation completes the labelled **Deployment
 record** fields in its controlled copy. Those fields include people, contact
 details, reporting obligations, infrastructure, backup services, recovery
-objectives and exercise results; this public product document does not infer
-them from a development machine.
+objectives and exercise results. Keep those details in the controlled copy.
 
 The existing [incident-response runbook](../runbooks/incident-response.md) is
 pipeline operations guidance for outages, data-quality problems and degraded
@@ -173,7 +174,7 @@ has explicitly accepted and recorded why a containment action is unsafe.
    identifier, custodian, storage location and every transfer.
 3. Work from copies where practicable. Keep originals read-only and retain the
    failed state until the evidence custodian releases it.
-4. Do not patch Tier-1 audit rows, synthesize missing transcript rows, change
+4. Do not patch Tier-1 audit rows, synthesise missing transcript rows, change
    sink-effect status with SQL or repeat an uncertain publish operation.
 
 **Exit criterion:** the custodian confirms that volatile and durable evidence
@@ -299,7 +300,7 @@ decision explicit. A normal set is:
 | Secrets and keys | Secret version identifiers, access/revocation logs and custody record | Export key material only when the deployment's approved recovery and evidence policy requires it. |
 | Logs, metrics and traces | Bounded incident window plus clock/time-zone information | Operational telemetry is diagnostic evidence; it does not replace Landscape audit evidence. |
 | LLM, identity, cloud and other provider records | Request/event identifiers, provider audit logs, policy/configuration snapshot and support correspondence | Capture through the provider's approved export or preservation mechanism. |
-| Host, container and network state | Process/container state, image digest, orchestration events, network/security-control logs and relevant volatile state | Use platform forensic procedures; do not place this device's identifiers in the public pack. |
+| Host, container and network state | Process/container state, image digest, orchestration events, network/security-control logs and relevant volatile state | Use platform forensic procedures. Keep host and device identifiers in the controlled copy. |
 
 For a Tier-1 incident, start with the preservation and triage procedure in
 [Audit Tier-1 violation](../runbooks/audit-tier1-violation.md) [EV-308]
@@ -398,8 +399,9 @@ and detailed
    of assessment, move immediately to notification; do not wait for the
    30-day target. Record any statutory exception and whether it leaves a
    partial duty. Unless an exception applies, as soon as practicable give the
-   OAIC a statement and notify the individuals at risk of serious harm. The
-   statement identifies the entity/contact, describes the breach and kinds of
+   OAIC a statement. Notify either everyone whose information was involved or
+   those at risk of serious harm. The [OAIC guidance](https://www.oaic.gov.au/__data/assets/pdf_file/0023/214637/NDB-Team-Data-Breach-Preparation-and-Response-guide-June-2024.pdf#page=49) explains both options.
+   The statement identifies the entity/contact, describes the breach and kinds of
    information, and recommends practical steps. If neither direct-notification
    option is practicable, publish the statement and take reasonable steps to
    publicise its contents.
@@ -436,7 +438,7 @@ controls.
 
 The product [backup-and-recovery runbook](../runbooks/backup-and-recovery.md)
 supplies fail-closed local procedures for self-contained SQLite backups and
-artifact-set restores of Landscape, Sessions and conditional `auth.db`, plus
+artefact-set restores of Landscape, Sessions and conditional `auth.db`, plus
 location-independent payload and managed-blob archives with manifests. It
 requires separate Landscape and Sessions PostgreSQL dumps while leaving
 provider restore mechanics to the deployment. Its validation sequence separates
@@ -446,13 +448,22 @@ successfully, provide an atomic cross-store snapshot, choose provider PITR or
 object-store recovery, recover secret/key material, or recover every external
 output. Set backup retention independently.
 
+The separate [staging hardware recovery procedure](../runbooks/staging-hardware-upgrade-recovery.md)
+captures one recovery set for a single-host Docker deployment. Before it
+publishes the set pointer, it restores every logical PostgreSQL dump into an
+offline cluster and checks schema, epoch, table counts and foreign keys. It also
+makes every physical base backup pass `pg_verifybackup` and a corruption
+control [EV-007]. This is a source-enforced capture check, not evidence that a
+deployment restore succeeded. It does not schedule captures or replace the
+deployment backup design and restore exercise [EV-804].
+
 ### 8.1 Backup inventory and ownership
 
 | State | Product boundary | Deployment responsibility |
 |---|---|---|
-| Landscape audit database | Product records and can inspect run/audit state; the runbook gives SQLite online backup/artifact-set restore and an explicit PostgreSQL dump boundary | Back up the actual database, logs and provider metadata; encrypt, monitor and restore it; coordinate its point with dependent stores |
+| Landscape audit database | Product records and can inspect run/audit state; the runbook gives SQLite online backup/artefact-set restore and an explicit PostgreSQL dump boundary | Back up the actual database, logs and provider metadata; encrypt, monitor and restore it; coordinate its point with dependent stores |
 | Sessions database | Product owns its schema and web state; the runbook gives the corresponding SQLite and PostgreSQL procedures | Back up and restore the actual store and prove schema/release compatibility |
-| Local `auth.db` | Product creates a separate owner-only SQLite credential store; the runbook backs it up and restores its complete SQLite artifact set when present | Protect credential backups, restore ownership/mode, and prove the chosen identity recovery decision |
+| Local `auth.db` | Product creates a separate owner-only SQLite credential store; the runbook backs it up and restores its complete SQLite artefact set when present | Protect credential backups, restore ownership/mode, and prove the chosen identity recovery decision |
 | Payload store | Product records hashes/references; the runbook stages a configured-root archive and verifies its digest and per-file manifest before publication | Preserve referenced content and metadata with the Landscape recovery point and prove content retrieval/hash agreement |
 | Managed blobs | Product uses a separate managed blob directory; the runbook applies the same staged archive mechanics and requires representative Sessions/hash reconciliation | Back up and restore it with the Sessions records that reference it; supply an enumerating verifier or record the current representative-check limitation |
 | Configuration and release artefacts | Product can be reconstructed from versioned source/images and settings; the runbook gives a settings-file copy example | Retain approved settings, plugin inventory, exact image/package digest and deployment definition |
@@ -521,9 +532,10 @@ recovery point.
 ### 9.3 External sink effects
 
 Supported durable sink effects reconcile the exact prepared plan before
-another commit. If reconciliation returns `UNKNOWN`, the coordinator stops and
-the effect and successors remain blocked. `UNKNOWN` is an operator boundary,
-not permission to retry, manually publish or set a database status [EV-803].
+another commit. An unresolved `UNKNOWN` holds the write and its successors.
+Independent outputs and other members of a row-by-row write continue. A
+pipeline resume asks the target again. Only proof can settle the write.
+Do not retry the request manually or set a database status [EV-803].
 Follow [Sink-effect recovery](../runbooks/sink-effect-recovery.md) and retain
 target-side evidence with the Landscape record.
 

@@ -16,6 +16,7 @@ from tests.helpers.postgres_target import postgres_test_target
 from elspeth.contracts import CallStatus, CallType, NodeType
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.core.landscape.database import LandscapeDB
@@ -142,6 +143,7 @@ def test_postgres_completed_effects_survive_call_index_collision(
                     0,
                     CallType.HTTP,
                     CallStatus.SUCCESS,
+                    effect_class=CallEffect.READS,
                     request_data=RawCallPayload({"worker": name}),
                     response_data=RawCallPayload({"ok": True}),
                     member_token=authority.membership,
@@ -152,6 +154,7 @@ def test_postgres_completed_effects_survive_call_index_collision(
                     parent_id,
                     CallType.HTTP,
                     CallStatus.SUCCESS,
+                    effect_class=CallEffect.READS,
                     request_data=RawCallPayload({"worker": name}),
                     response_data=RawCallPayload({"ok": True}),
                     call_index=0,

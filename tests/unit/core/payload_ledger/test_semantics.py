@@ -12,6 +12,7 @@ from sqlalchemy import Column, Connection, MetaData, String, Table, Text, inspec
 
 from elspeth.contracts import CallStatus, CallType, Determinism
 from elspeth.contracts.call_data import RawCallPayload
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.payload_identity import PayloadLedgerError
 from elspeth.core.landscape.database import LandscapeDB
@@ -129,6 +130,7 @@ class SemanticCases:
             CallStatus.SUCCESS,
             RawCallPayload({"request": "body"}),
             RawCallPayload(shared),
+            effect_class=CallEffect.READS,
             coordination_token=leader,
         )
         execution.complete_operation(

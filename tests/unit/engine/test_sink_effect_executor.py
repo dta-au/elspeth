@@ -8,6 +8,7 @@ import threading
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from sqlalchemy import update
@@ -53,6 +54,7 @@ from elspeth.engine.executors.sink_effects import (
     SinkEffectInjectedFault,
     SinkEffectLeaseHeld,
     SinkEffectPredecessorPending,
+    SinkEffectUnknownError,
 )
 from elspeth.plugins.sinks import _local_file_effects as local_effects
 from elspeth.plugins.sinks.csv_sink import CSVSink
@@ -1137,6 +1139,27 @@ def test_replacing_successor_prepares_cumulative_predecessor_and_current_members
         db.close()
 
 
+def test_repeated_snapshots_keep_each_route_of_a_mixed_write() -> None:
+    with make_landscape_db() as db:
+        factory = make_factory(db, payload_store=MockPayloadStore())
+        run_id, sink_id, members = _pipeline_members(factory, 3)
+        coordinator = SinkEffectCoordinator(factory=factory, worker_id="worker-a", coordination_token=leader_token_for(db, run_id))
+        sink = _CumulativeObservableSink(_CumulativeTarget())
+        first = _execution_request(run_id, sink_id, members[:2])
+        direct, routed = first.finalization_members
+        coordinator.execute(replace(first, finalization_members=(direct, replace(routed, path=TerminalPath.GATE_ROUTED))), sink)
+        successor = coordinator.execute(_execution_request(run_id, sink_id, members[2:]), sink)
+
+        current = replace(members[2], terminal_path=TerminalPath.DEFAULT_FLOW)
+        for _ in range(2):
+            snapshot, _count = coordinator._target_snapshot_members(successor.effect, (current,), known_members={})
+            assert [(member.token_id, member.terminal_path) for member in snapshot] == [
+                (members[0].token_id, TerminalPath.DEFAULT_FLOW),
+                (members[1].token_id, TerminalPath.GATE_ROUTED),
+                (members[2].token_id, TerminalPath.DEFAULT_FLOW),
+            ]
+
+
 def test_a_stream_longer_than_256_effects_keeps_publishing() -> None:
     """A stream's length is not a fault: every resume and every late drain legally adds an effect.
 
@@ -1348,6 +1371,29 @@ def test_a_precomputed_descriptor_carrying_a_double_beyond_2_53_finalizes_agains
         assert target.descriptor.metadata == {"mean": float(2**60)}
     finally:
         db.close()
+
+
+def test_csv_reads_a_completed_group_once_and_reloads_after_reopen(tmp_path: Path) -> None:
+    with make_landscape_db() as db:
+        store = MockPayloadStore()
+        factory = make_factory(db, payload_store=store)
+        run_id, sink_id, members = _pipeline_members(factory, 4)
+        target = tmp_path / "out.csv"
+        config = {"path": str(target), "schema": {"mode": "observed"}}
+
+        def publish(owner: RecorderFactory, index: int) -> None:
+            coordinator = SinkEffectCoordinator(factory=owner, worker_id="worker-a", coordination_token=leader_token_for(db, run_id))
+            coordinator.execute(_execution_request(run_id, sink_id, members[index : index + 1]), CSVSink(config))
+
+        with patch.object(factory.query, "get_token_outcomes_for_tokens", wraps=factory.query.get_token_outcomes_for_tokens) as reads:
+            for index in range(3):
+                publish(factory, index)
+            assert [call.args[1] for call in reads.call_args_list] == [(member.token_id,) for member in members[:2]]
+        reopened = make_factory(db, payload_store=store)
+        with patch.object(reopened.query, "get_token_outcomes_for_tokens", wraps=reopened.query.get_token_outcomes_for_tokens) as reads:
+            publish(reopened, 3)
+            assert [call.args[1] for call in reads.call_args_list] == [(member.token_id,) for member in members[:3]]
+        assert target.read_text() == "ordinal\n0\n1\n2\n3\n"
 
 
 def test_append_mode_successor_preserves_pre_run_baseline(tmp_path: Path) -> None:
@@ -1757,7 +1803,7 @@ def test_non_open_latest_state_refuses_before_sink_io(terminal_status: NodeState
         db.close()
 
 
-def test_retry_reuses_durable_returned_inspection_without_second_provider_call() -> None:
+def test_retry_inspects_again_after_preparation_fails_before_delivery() -> None:
     db = make_landscape_db()
     try:
         factory = make_factory(db)
@@ -1775,8 +1821,9 @@ def test_retry_reuses_durable_returned_inspection_without_second_provider_call()
         )
 
         assert result.effect.state.value == "finalized"
-        assert sink.inspect_calls == 1
+        assert sink.inspect_calls == 2
         assert sink.prepare_calls == 2
+        assert sink.commit_calls == 1
     finally:
         db.close()
 
@@ -2148,10 +2195,12 @@ def test_unknown_reconciliation_never_commits() -> None:
             ),
         )
         target = DuplicateObservableTarget(publication_count=1, effect_id="f" * 64)
-        with pytest.raises(Exception, match=r"UNKNOWN|unknown|divergent"):
+        with pytest.raises(SinkEffectUnknownError, match="It is uncertain whether these rows were written") as caught:
             SinkEffectCoordinator(factory=factory, worker_id="worker-a", coordination_token=leader_token_for(db, run_id)).execute(
                 request, DuplicateObservableSink(target)
             )
+        assert "Output 'duplicate-observable'" in str(caught.value)
+        assert "A person must check these rows at the target." in str(caught.value)
         assert target.publication_count == 1
     finally:
         db.close()

@@ -24,7 +24,7 @@ TURN = "src/elspeth/web/sessions/composer_turn.py"
 # the direct constructor statement. No tail or source coordinates authorize it.
 REVIEWED_GRAMMARS = {
     "ComposerAsyncWorker.__init__": "1e0eda5bd4296aba49bb22d3168a9affb11aae07c894fee8cc76249762fc5694",
-    "ComposerAsyncWorker._job": "0b6543ca0bbd391d45d731408c79490a0ae3c64a611456f0708fdd3e40b0d835",
+    "ComposerAsyncWorker._job": "260f647216721f29128b2e64c38d4aefb38821a09e54d5b9851b4150665c1cb1",
     "ComposerAsyncWorker._run_started": "3bac6518c02e38c7556a14d4b2db4d98d07fe26f623486fd93d158f8af13804f",
     "ComposerAsyncWorker._run_started_under_lease": "daf38d630a65beb59e65af3a81a44ee074492814371c532a285113ad897c2b68",
     # 0.8.18: the body-size middleware takes max_upload_bytes from settings.
@@ -32,7 +32,11 @@ REVIEWED_GRAMMARS = {
     # The audit integrity handler names a damaged run record in its answer.
     # It also makes the reader that says since when a run waits for the audit database.
     # An error handler logs the route and the session and run ids, not the full path.
-    "_create_app": "e79dcb26aa0ab2b589dfb444c27ce5e1e0081283cda9951ae7a31ed993751105",
+    # Two secret resolvers get the recorder of declared secret accesses. Worker construction and its calls are unchanged.
+    # The recorder of secret accesses takes the shared store handle of the server. Worker construction and its calls are unchanged.
+    # One more response header is readable for the page. Worker construction and its calls are unchanged.
+    # The secret resolver gets the recorder of the open Landscape, and two response headers are exposed. Worker construction and its calls are unchanged.
+    "_create_app": "971ecf0ae3e7462af007a07e164342836daee699fa2420b3e77ba9455ae1d645",
     "run_composer_turn": "3076e583c646de8005d6b1e20cd0df431c22384cd0ada0e9a96bf79b0aaae07a",
 }
 SELECTED = (

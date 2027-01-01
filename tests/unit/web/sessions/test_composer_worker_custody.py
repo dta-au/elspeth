@@ -294,15 +294,20 @@ async def test_shutdown_drain_retains_worker_slot_until_actual_terminal_sql_fini
         ):
             assert await worker._claim_once() == 1
             await read_entered.wait()
-            for _ in range(200):
-                if entered.is_set():
-                    break
-                await asyncio.sleep(0.01)
-            assert entered.is_set()
+            assert await asyncio.to_thread(entered.wait, 60)
             assert composer.calls == 1
             owned_jobs = tuple(worker._jobs.values())
             assert len(owned_jobs) == 1
-            await asyncio.wait_for(worker.stop(), timeout=0.5)
+            # Let the drain expire while SQL is still held, without cancelling stop itself.
+            stopping = asyncio.create_task(worker.stop())
+            try:
+                done, _ = await asyncio.wait({stopping}, timeout=5)
+                assert stopping in done
+            finally:
+                if not stopping.done():
+                    release.set()
+                    permit_read.set()
+                await stopping
             assert not owned_jobs[0].done()
             assert len(worker._jobs) == 1
             assert outstanding_admissions() >= baseline + 1

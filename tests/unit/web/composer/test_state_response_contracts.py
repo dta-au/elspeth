@@ -67,7 +67,12 @@ def state_cases():
                 options={
                     "path": "/internal/blobs/session/data.csv",
                     "blob_ref": "blob-123",
-                    "source_authoring": {"origin": "uploaded"},
+                    "source_authoring": {
+                        "modality": "llm_generated",
+                        "content_hash": "a" * 64,
+                        "review_event_id": None,
+                        "resolved_kind": None,
+                    },
                     "schema": {"mode": "observed"},
                 },
             )
@@ -219,8 +224,11 @@ LEGACY_WIRES = {
     '"observed"}, "custom": [null, true, 1, 1.5, "\\u00e9"]}, "on_validation_failure": '
     '"discard", "description": null}}}',
     "blob_full": '{"sources": {"source": {"plugin": "csv", "on_success": "rows", "options": {"path": '
-    '"<redacted-blob-source-path>", "blob_ref": "blob-123", "source_authoring": {"origin": '
-    '"uploaded"}, "schema": {"mode": "observed"}}, "on_validation_failure": "discard", '
+    '"<redacted-blob-source-path>", "blob_ref": "blob-123", "source_authoring": {"modality": '
+    '"llm_generated", "content_hash": "'
+    + "a"
+    * 64
+    + '", "review_event_id": null, "resolved_kind": null}, "schema": {"mode": "observed"}}, "on_validation_failure": "discard", '
     '"description": "Read source"}}, "nodes": [{"id": "t1", "node_type": "transform", "plugin": '
     '"passthrough", "input": "rows", "on_success": "out", "on_error": "discard", "options": '
     '{"schema": {"mode": "observed"}}, "condition": null, "routes": null, "fork_to": null, '
@@ -306,6 +314,56 @@ def test_actual_state_producer_preserves_legacy_wire(name):
     assert json.dumps(admitted.readmit(_contract()).to_wire()) == LEGACY_WIRES[name]
 
 
+@pytest.mark.parametrize("name", ["sources", "node", "output", "full", "authoring", "named_authoring", "changes", "page"])
+def test_named_state_wire(name: str) -> None:
+    import hashlib
+
+    from elspeth.web.composer.tools import _common, state_responses
+    from tests.unit.web.composer.test_pipeline_proposal import _container_ids
+
+    cases = state_cases()
+    if name == "changes":
+        raw = state_responses.pipeline_state_changes(cases["empty_full"][0], cases["full"][0])
+    elif name == "page":
+        page = state_responses.StateInspectionPage("structure", None, "json", "{}", 0, 2, None, hashlib.sha256(b"{}").hexdigest())
+        raw = state_responses.state_inspection_page_payload(page)
+    else:
+        state, arguments = cases[name]
+        result = execute_tool("get_pipeline_state", arguments, state, _mock_catalog())
+        assert result.success
+        raw = result.data
+
+    contract = _contract()
+    admitted = contract.admit(raw)
+    wire = admitted.to_wire()
+    assert json.dumps(wire) == json.dumps(deep_thaw(raw))
+    assert json.dumps(wire) == json.dumps(admitted.readmit(contract).to_wire())
+    assert wire == json.loads(json.dumps(wire))  # lists, not tuples
+    assert _container_ids(wire).isdisjoint(_container_ids(admitted.to_wire()))
+    record, row_record = {
+        "sources": (state_responses.SourceStateWire, _common._DiagnosticSourceStatePayload),
+        "node": (state_responses.NodeStateWire, _common._SetPipelineNodePayload),
+        "output": (state_responses.OutputStateWire, _common._DiagnosticOutputStatePayload),
+        "full": (_common._FullPipelineStatePayload, _common._DiagnosticSourceStatePayload),
+        "authoring": (_common._SetPipelineArgumentsPayload, _common._SetPipelineNodePayload),
+        "named_authoring": (_common._SetPipelineArgumentsPayload, _common._SetPipelineNodePayload),
+        "changes": (state_responses.StateChangesPayload, state_responses.StateChangePayload),
+        "page": (state_responses.StateInspectionPagePayload, None),
+    }[name]
+    keys = list(record.__annotations__)
+    if name in ("authoring", "named_authoring"):
+        keys.remove("sources" if name == "authoring" else "source")
+    assert list(wire) == keys
+    if row_record is not None:
+        if name in ("sources", "full"):
+            row = wire["sources"]["source"]
+        elif name in ("node", "output"):
+            row = wire[name]
+        else:
+            row = wire["changes" if name == "changes" else "nodes"][0]
+        assert list(row) == list(row_record.__annotations__)
+
+
 def test_diagnostic_node_distinguishes_absent_optional_fields_from_falsey_scalars() -> None:
     from elspeth.web.composer.tools._common import _serialize_node
 
@@ -320,7 +378,8 @@ def test_diagnostic_node_distinguishes_absent_optional_fields_from_falsey_scalar
     saved = replace(state, nodes=(node,)).to_dict()["nodes"][0]
     emitted = _serialize_node(node)
     assert [saved[key] for key in ("routes", "fork_to", "branches", "trigger")] == [{}, [], [], {}]
-    assert all(emitted[key] is None for key in ("routes", "fork_to", "branches", "trigger"))
+    assert [emitted[key] for key in ("routes", "fork_to", "branches", "trigger")] == [{}, [], [], {}]
+    assert all(bare_wire[key] is None for key in ("routes", "fork_to", "branches", "trigger"))
     assert emitted["condition"] == "" and emitted["expected_output_count"] == 0
     assert saved["description"] == emitted["description"] == ""
     assert list(emitted) == list(bare_wire)

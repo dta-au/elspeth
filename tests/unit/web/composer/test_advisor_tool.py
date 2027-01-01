@@ -524,8 +524,8 @@ async def test_advisor_credential_arguments_are_refused_before_egress() -> None:
     catalog = _mock_catalog()
     service, session_id = _composer_service_with_session(catalog=catalog, settings=_make_settings(budget=3))
     state = _empty_state()
-    openai_key = "sk-" + ("A" * 48)
-    bearer_token = "Bearer " + ("b" * 24)
+    openai_key = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
+    bearer_token = "Authorization: Bearer " + "b" * 24
     args = {
         "trigger": "proactive_security_safety",
         "problem_summary": f"Validator repeated api_key={openai_key}",

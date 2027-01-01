@@ -56,6 +56,7 @@ vi.mock("@/components/execution/InlineRunResults", () => ({
 // Spy-style mock of the blob-fetch surface so the inline-source-projection
 // effect can be driven from the test. The actual module is preserved
 // (`...actual`) so we don't accidentally stub other exports the file uses.
+vi.mock("@/api/interpretationHistory", () => import("@/test/interpretationHistoryDouble"));
 vi.mock("@/api/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/api/client")>();
   return {
@@ -294,6 +295,27 @@ describe("ChatPanel", () => {
     });
   });
 
+  it.each([[1, 0], [0, 2], [1, 2], [0, 0]])(
+    "shows one saved items note for message count %i and proposal count %i",
+    async (messages, proposals) => {
+      vi.stubGlobal("fetch", async (url: string) => {
+        if (url.endsWith("/state")) return new Response(null, { status: 404 });
+        const headers = new Headers();
+        if (url.includes("/session-1/messages?")) headers.set("X-Elspeth-Tool-Results-Unavailable", String(messages));
+        if (url.includes("/session-1/proposals?")) headers.set("X-Elspeth-Proposals-Unavailable", String(proposals));
+        return new Response("[]", { headers });
+      });
+      onTestFinished(() => { vi.unstubAllGlobals(); });
+      const note = "Some saved items in this session could not be read and are not shown.";
+      await useSessionStore.getState().selectSession("session-1");
+      expect(useSessionStore.getState().compositionStateLoaded).toBe(true);
+      render(<ChatPanel />);
+      expect(screen.queryAllByText(note)).toHaveLength(messages + proposals > 0 ? 1 : 0);
+      await act(() => useSessionStore.getState().selectSession("session-2"));
+      expect(screen.queryByText(note)).not.toBeInTheDocument();
+    },
+  );
+
   it("honours store-opened files and retains toggle and Use-as-input close behaviour", () => {
     useSessionStore.setState({ activeSessionId: "session-1" });
     useBlobStore.getState().activateSession("session-1");
@@ -331,7 +353,7 @@ describe("ChatPanel", () => {
     render(<ChatPanel />);
     expect(screen.getByRole("note", { name: "Composer operation outcome" })).toHaveTextContent("Composition failed");
     expect(screen.getByText(/2 draft revisions/)).toBeInTheDocument();
-    expect(screen.getByText(/last saved version 7/)).toBeInTheDocument();
+    expect(screen.getByText(/Unfinished version 7/)).toBeInTheDocument();
     expect(useSessionStore.getState().messages).toEqual([]);
     fireEvent.click(screen.getByRole("button", { name: "Load earlier outcomes" }));
     expect(loadEarlier).toHaveBeenCalledWith(true);
@@ -1034,6 +1056,7 @@ describe("ChatPanel", () => {
       summary: "Replace the pipeline.",
       rationale: "Requested by the current composer turn.",
       affects: ["graph"],
+      declared_order: { sources: [], branches: {} },
       arguments_redacted_json: {},
       base_state_id: null,
       committed_state_id: null,
@@ -1089,6 +1112,7 @@ describe("ChatPanel", () => {
       summary: "Replace the pipeline.",
       rationale: "Requested by the current composer turn.",
       affects: ["graph"],
+      declared_order: { sources: [], branches: {} },
       arguments_redacted_json: {},
       base_state_id: null,
       committed_state_id: null,
@@ -1758,6 +1782,7 @@ describe("ChatPanel generic inline-source proposal review", () => {
       summary: recorded.proposal_summary,
       rationale: "",
       affects: ["source"],
+      declared_order: { sources: [], branches: {} },
       arguments_redacted_json: structuredClone(recorded.redacted),
       base_state_id: null,
       committed_state_id: null,
@@ -2005,6 +2030,16 @@ describe("ChatPanel interpretation-review inline-message dispatch", () => {
     });
   });
 
+  it("offers to reload the draft without resending the message", async () => {
+    const retry = vi.fn();
+    useSessionStore.setState({ activeSessionId: sessionFixture.id, sessions: [sessionFixture], messages: [],
+      draftRefreshFailed: true, compositionStateLoaded: false, retryDraftRefresh: retry });
+    render(<ChatPanel />);
+    expect(screen.getByText("We couldn't reload your draft. Reload it before sending another message.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Reload draft" }));
+    expect(retry).toHaveBeenCalledOnce();
+  });
+
   it("offers a retry with no cards and clears the notice when decisions load", async () => {
     const sid = sessionFixture.id;
     const card = makeInterpretationEvent({ session_id: sid });
@@ -2020,6 +2055,24 @@ describe("ChatPanel interpretation-review inline-message dispatch", () => {
     expect(await screen.findByTestId("acknowledgement-card")).toBeInTheDocument();
     expect(fetchCards).toHaveBeenLastCalledWith(sid, "all");
     expect(screen.queryByText(notice)).toBeNull();
+  });
+
+  it("announces the open card alongside a recovery receipt without editing the planner's reply", async () => {
+    const event = makeInterpretationEvent({ session_id: sessionFixture.id });
+    const row = { session_id: sessionFixture.id, tool_calls: null, created_at: "2026-05-18T10:00:00Z" };
+    useSessionStore.setState({
+      activeSessionId: sessionFixture.id, sessions: [sessionFixture],
+      messages: [
+        { ...row, id: "u", role: "user", content: "Check the meaning" },
+        { ...row, id: "s", role: "system", content: "Restored saved draft as a new editable version." },
+        { ...row, id: "a", role: "assistant", content: "Which meaning should I use?" },
+      ],
+    });
+    render(<ChatPanel />);
+    act(() => useInterpretationEventsStore.getState().addPendingEvent(sessionFixture.id, event));
+    expect(screen.getByRole("region", { name: "Awaiting your decision (1)" })).toContainElement(screen.getByTestId("acknowledgement-card"));
+    await waitFor(() => expect(screen.getByTestId("decision-panel-live-region")).toHaveTextContent("1 item needs your decision"));
+    expect(screen.getByText("Which meaning should I use?")).toBeInTheDocument();
   });
 
   it("updates the persisted handoff notice when its pending review resolves", () => {
@@ -2132,8 +2185,8 @@ describe("ChatPanel interpretation-review inline-message dispatch", () => {
     expect(widgets[1].textContent).toMatch(/later-term/);
   });
 
-  // Test 16: after opt-out the pending map is cleared → no inline messages.
-  it("renders no inline messages after opt-out clears the pending map locally", async () => {
+  it("renders no inline messages when the server confirms no pending cards after opt-out", async () => {
+    vi.spyOn(apiClient, "listInterpretationEvents").mockResolvedValueOnce([]);
     const event = makeInterpretationEvent();
     // Mock the opt-out API call so the store action completes
     // synchronously-as-far-as-the-store-is-concerned.
@@ -2161,8 +2214,7 @@ describe("ChatPanel interpretation-review inline-message dispatch", () => {
     ).toBeInTheDocument();
 
     // Drive the opt-out via the store action — same surface the widget's
-    // "Stop reviewing" confirm modal calls into.  The store clears
-    // pendingBySession[sessionId] on success.
+    // "Stop reviewing" confirm modal calls into.
     await act(async () => {
       await useInterpretationEventsStore.getState().optOut(sessionFixture.id);
     });
@@ -4356,6 +4408,7 @@ describe("ChatPanel decision panel (elspeth-cb0d4b8dba)", () => {
           summary: "Change one option on colour_questions.",
           rationale: "Requested by the current composer turn.",
           affects: ["nodes"],
+          declared_order: { sources: [], branches: {} },
           arguments_redacted_json: {},
           base_state_id: null,
           committed_state_id: null,

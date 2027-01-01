@@ -17,6 +17,7 @@ from elspeth.contracts.security import SecretFingerprintError
 from elspeth.core.config import AggregationSettings, ElspethSettings
 from elspeth.core.dag.graph import ExecutionGraph
 from elspeth.core.dag.models import EdgeContractError, GraphValidationError, GraphValidationWarning
+from elspeth.core.dag.protection_routes import BlockingControlSharedOutputError
 from elspeth.core.dag.wiring import WiredTransform
 from elspeth.core.secrets import (
     exact_env_reference_as_marker,
@@ -28,7 +29,7 @@ from elspeth.engine.orchestrator.types import PipelineConfig, RouteValidationErr
 from elspeth.engine.orchestrator.value_source_validation import ValueSourceValidationError
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.infrastructure.manager import PluginNotFoundError
-from elspeth.plugins.infrastructure.runtime_factory import PluginBundle, PluginPlacementError
+from elspeth.plugins.infrastructure.runtime_factory import OutputConfigError, PluginBundle, PluginPlacementError
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.config import WebSettings
 from elspeth.web.execution._rendered_pipeline_yaml import RenderedPipelineYaml
@@ -60,8 +61,10 @@ from elspeth.web.execution.schemas import (
 )
 from elspeth.web.interpretation_state import strip_authoring_options
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from elspeth.web.plugin_policy.protection_routes import authored_protection_route_message
 
 if TYPE_CHECKING:
+    from elspeth.core.security.secret_audit import SecretAccessRecorder
     from elspeth.web.execution._validation_diagnostics import (
         _EdgePatchTargetResolver,
         _GateFanOutFinding,
@@ -205,6 +208,7 @@ def load_runtime_settings(
     user_id: str | None,
     load_settings_dict: _DictSettingsLoader,
     reframe_missing_parts: Callable[[PydanticValidationError], list[ValidationError]],
+    secret_recorder: SecretAccessRecorder,
 ) -> PhaseReport[LoadedRuntime] | PhaseFailure:
     """Load the exact materialized YAML through the execution settings path.
 
@@ -227,7 +231,13 @@ def load_runtime_settings(
         if secret_service is not None and user_id is not None and admitted is not None and admitted.sites:
             # Only the positions the secret evidence gate admitted are
             # resolved; any other reference stays the literal text it is.
-            resolved_dict, _resolutions = resolve_secret_refs(config_dict, secret_service, user_id, sites=admitted)
+            resolved_dict, _resolutions = resolve_secret_refs(
+                config_dict,
+                secret_service,
+                user_id,
+                sites=admitted,
+                recorder=secret_recorder,
+            )
             settings_config = resolved_dict
         elif secret_service is None:
             deferred = pipeline.mentions("secret_ref")
@@ -320,9 +330,9 @@ def validate_runtime_plugins(
         )
     except PluginConfigError as exc:
         component_type = exc.component_type
-        plugin_name = exc.plugin_name
-        if exc.cause is not None and plugin_name is not None:
-            detail = f"Invalid configuration for {component_type} '{plugin_name}': {exc.cause}"
+        component_id = exc.output_name if isinstance(exc, OutputConfigError) else exc.plugin_name
+        if exc.cause is not None and component_id is not None:
+            detail = f"Invalid configuration for {component_type} '{component_id}': {exc.cause}"
         else:
             detail = str(exc)
         return PhaseFailure(
@@ -330,7 +340,7 @@ def validate_runtime_plugins(
             failed_check=_check(RUNTIME_CHECK_PLUGIN_INSTANTIATION, passed=False, detail=detail),
             errors=(
                 ValidationError(
-                    component_id=plugin_name,
+                    component_id=component_id,
                     component_type=component_type,
                     message=detail,
                     suggestion=None,
@@ -340,7 +350,7 @@ def validate_runtime_plugins(
             readiness=_blocked_readiness(
                 code="plugin_instantiation",
                 detail="Plugin instantiation failed.",
-                component_id=plugin_name,
+                component_id=component_id,
                 component_type=component_type,
             ),
             semantic_contracts=semantic_contracts,
@@ -444,6 +454,7 @@ def validate_value_source_compliance(instantiated: InstantiatedRuntime) -> Phase
 def validate_graph_structure(
     instantiated: InstantiatedRuntime,
     *,
+    plugin_snapshot: PluginAvailabilitySnapshot,
     build_graph: _GraphBuilder,
     warning_to_validation_warning: _WarningConverter,
     edge_patch_target_for_node_id: _EdgePatchTargetResolver,
@@ -496,6 +507,11 @@ def validate_graph_structure(
             semantic_contracts=_semantic_contracts(instantiated.loaded.materialized),
         )
     except GraphValidationError as exc:
+        message = (
+            authored_protection_route_message(exc.finding, plugin_snapshot)
+            if isinstance(exc, BlockingControlSharedOutputError)
+            else str(exc)
+        )
         component_id = exc.component_id
         component_type = exc.component_type
         if component_id is not None:
@@ -509,12 +525,12 @@ def validate_graph_structure(
             component_type = target.component_type
         return PhaseFailure(
             passed_checks=(),
-            failed_check=_check(RUNTIME_CHECK_GRAPH_STRUCTURE, passed=False, detail=str(exc)),
+            failed_check=_check(RUNTIME_CHECK_GRAPH_STRUCTURE, passed=False, detail=message),
             errors=(
                 ValidationError(
                     component_id=component_id,
                     component_type=component_type,
-                    message=str(exc),
+                    message=message,
                     suggestion=None,
                     error_code=exc.code.value if exc.code is not None else None,
                 ),

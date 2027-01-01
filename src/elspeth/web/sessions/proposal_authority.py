@@ -5,17 +5,18 @@ from __future__ import annotations
 import copy
 import json
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, TypedDict, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from pydantic import JsonValue, ValidationError
-from sqlalchemy import Connection, func, select
+from pydantic import JsonValue
+from sqlalchemy import Connection, func, insert, select, update
 
 from elspeth.contracts.composer_audit import ComposerToolStatus, PipelineDispatchAuditPayload
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.contracts.hashing import canonical_json, is_lower_sha256_hex, stable_hash
+from elspeth.contracts.hashing import is_lower_sha256_hex, stable_hash
 from elspeth.contracts.literal_values import literal_values
 from elspeth.web.compartments import is_compartment_id
 from elspeth.web.composer.authority_hashing import composer_authority_hash
@@ -25,6 +26,7 @@ from elspeth.web.composer.pipeline_proposal import (
     composition_content_hash,
 )
 from elspeth.web.composer.stored_tool_invocation import StoredToolInvocation, indexed_invocation_call_id
+from elspeth.web.composer_metadata import ComposerMetadata
 from elspeth.web.coordination.repository import (
     _ForkCreationTransaction,
 )
@@ -32,7 +34,9 @@ from elspeth.web.sessions._persist_payload import RedactedToolRow
 from elspeth.web.sessions.converters import state_from_committed_record
 from elspeth.web.sessions.models import (
     chat_messages_table,
+    composition_proposals_table,
     composition_states_table,
+    proposal_blob_effect_receipts_table,
     proposal_events_table,
 )
 from elspeth.web.sessions.pipeline_settlement_payloads import PipelineAcceptedEvidence
@@ -85,6 +89,7 @@ from elspeth.web.sessions.protocol import (
     PipelineProposalRejectionReason,
     SessionForkCreationTransaction,
     ToolCallIDMismatchError,
+    ordinary_proposal_rejected_payload,
 )
 
 if TYPE_CHECKING:
@@ -100,21 +105,6 @@ _PROPOSAL_COMPOSER_PROVENANCE_FIELDS = (
 
 
 _PIPELINE_REJECTION_REASONS = frozenset(literal_values(PipelineProposalRejectionReason))
-
-_PIPELINE_ACCEPTED_FIELDS = frozenset(
-    {
-        "schema",
-        "tool_call_id",
-        "tool_name",
-        "status",
-        "outcome",
-        "draft_hash",
-        "committed_state_id",
-        "committed_state_content_hash",
-        "final_composer_metadata_hash",
-        "dispatch",
-    }
-)
 
 _PIPELINE_REJECTED_FIELDS = frozenset(
     {
@@ -146,19 +136,6 @@ class _PipelineCreatedEventPayload(TypedDict):
     composer_operation: dict[str, str | int] | None
     admission_reference: str
     candidate_evidence_id: str | None
-
-
-class _PipelineAcceptedEventPayload(TypedDict):
-    schema: str
-    tool_call_id: str
-    tool_name: str
-    status: str
-    outcome: str
-    draft_hash: str
-    committed_state_id: str
-    committed_state_content_hash: str
-    final_composer_metadata_hash: str
-    dispatch: PipelineDispatchAuditPayload
 
 
 class _PipelineRejectedEventPayload(TypedDict):
@@ -274,35 +251,13 @@ def _valid_chat_ingress_inputs_metadata(value: object) -> bool:
     return True
 
 
-def _final_composer_metadata_hash(metadata: Mapping[str, Any] | None) -> str:
+def _final_composer_metadata_hash(metadata: ComposerMetadata | None) -> str:
     return stable_hash(
         {
             "schema": "composer.pipeline-final-metadata.v1",
             "metadata": deep_thaw(metadata),
         }
     )
-
-
-def _pipeline_accepted_payload(
-    *,
-    authority: AuthoritativePipelineProposal,
-    state_id: str,
-    state_content_hash: str,
-    final_composer_metadata: Mapping[str, Any] | None,
-    dispatch: PipelineDispatchAuditBinding,
-) -> _PipelineAcceptedEventPayload:
-    return {
-        "schema": "pipeline_proposal_accepted.v1",
-        "tool_call_id": authority.row.tool_call_id,
-        "tool_name": "set_pipeline",
-        "status": "committed",
-        "outcome": "accepted",
-        "draft_hash": authority.proposal.draft_hash,
-        "committed_state_id": state_id,
-        "committed_state_content_hash": state_content_hash,
-        "final_composer_metadata_hash": _final_composer_metadata_hash(final_composer_metadata),
-        "dispatch": dispatch.to_dict(),
-    }
 
 
 def _validated_pipeline_rejection_reason(value: object) -> PipelineProposalRejectionReason:
@@ -329,6 +284,56 @@ def _pipeline_rejected_payload(
         "draft_hash": authority.proposal.draft_hash,
         "dispatch": dispatch.to_dict() if dispatch is not None else None,
     }
+
+
+def reject_unpublished_proposals(conn: Connection, *, session_id: str, failed_fence: str, now: datetime) -> None:
+    """Close only proposals based on private versions, under the terminal transaction's session lock."""
+    states = composition_states_table.c
+    proposals = composition_proposals_table.c
+    private = select(states.id).where(states.session_id == session_id, states.creator_operation_id == failed_fence)
+    pending = select(composition_proposals_table).where(
+        proposals.session_id == session_id, proposals.status == "pending", proposals.base_state_id.in_(private)
+    )
+    for row in conn.execute(pending).all():
+        events = conn.execute(
+            select(proposal_events_table).where(
+                proposal_events_table.c.session_id == session_id,
+                proposal_events_table.c.proposal_id == row.id,
+            )
+        ).all()
+        if len(events) != 1 or events[0].event_type != "proposal.created" or events[0].id != row.audit_event_id:
+            raise AuditIntegrityError("Unpublished pending proposal lacks its unique creation event")
+        authority = _classify_authoritative_composition_proposal(
+            row=_proposal_record_from_row(row), creation_event=_proposal_event_record_from_row(events[0])
+        )
+        if (
+            conn.scalar(
+                select(proposal_blob_effect_receipts_table.c.proposal_id).where(proposal_blob_effect_receipts_table.c.proposal_id == row.id)
+            )
+            is not None
+        ):
+            raise AuditIntegrityError("Unpublished proposal already has an applied blob effect")
+        event_id = str(uuid4())
+        conn.execute(
+            insert(proposal_events_table).values(
+                id=event_id,
+                session_id=session_id,
+                proposal_id=row.id,
+                actor="composer_turn",
+                event_type="proposal.rejected",
+                created_at=now,
+                payload=ordinary_proposal_rejected_payload()
+                if authority.pipeline is None
+                else _pipeline_rejected_payload(authority=authority.pipeline, reason="superseded", dispatch=None),
+            )
+        )
+        changed = conn.execute(
+            update(composition_proposals_table)
+            .where(proposals.session_id == session_id, proposals.id == row.id, proposals.status == "pending")
+            .values(status="rejected", audit_event_id=event_id, updated_at=now)
+        )
+        if changed.rowcount != 1:
+            raise AuditIntegrityError("Unpublished proposal disposition lost its pending authority")
 
 
 def _load_pipeline_dispatch_envelope_groups(conn: Connection, *, session_id: str) -> Mapping[str, tuple[JsonValue, ...]]:
@@ -637,23 +642,15 @@ def _verify_committed_pipeline_authority(
     if len(terminal_rows) != 1 or terminal_rows[0].event_type != "proposal.accepted":
         raise AuditIntegrityError("committed pipeline proposal must have one accepted terminal event")
     terminal = _proposal_event_record_from_row(terminal_rows[0])
-    payload = deep_thaw(terminal.payload)
-    if type(payload) is not dict:
-        raise AuditIntegrityError("committed pipeline proposal terminal payload is malformed")
-    accepted_v2 = None
-    if payload.get("schema") == "pipeline_proposal_accepted.v2":
-        try:
-            accepted_v2 = PipelineAcceptedEvidence.model_validate_json(canonical_json(payload))
-        except ValidationError as exc:
-            raise AuditIntegrityError("committed pipeline proposal v2 evidence is malformed") from exc
-    elif set(payload) != _PIPELINE_ACCEPTED_FIELDS:
+    payload = terminal.payload
+    if type(payload) is not PipelineAcceptedEvidence:
         raise AuditIntegrityError("committed pipeline proposal terminal payload is malformed")
     row = authority.row
     if row.audit_event_id != terminal.id:
         raise AuditIntegrityError("committed pipeline proposal terminal event pointer is malformed")
     if row.committed_state_id is None:
         raise AuditIntegrityError("committed pipeline proposal is missing committed state")
-    dispatch = PipelineDispatchAuditBinding.from_payload(payload["dispatch"])
+    dispatch = PipelineDispatchAuditBinding.from_payload(payload.dispatch.model_dump(mode="json"))
     state_row = conn.execute(
         select(composition_states_table)
         .where(composition_states_table.c.session_id == sid)
@@ -663,19 +660,15 @@ def _verify_committed_pipeline_authority(
         raise AuditIntegrityError("committed pipeline proposal state is missing")
     state_record = service._row_to_state_record(state_row)
     state_hash = composition_content_hash(state_from_committed_record(state_record))
-    expected = _pipeline_accepted_payload(
-        authority=authority,
-        state_id=str(state_record.id),
-        state_content_hash=state_hash,
-        final_composer_metadata=state_record.composer_meta,
-        dispatch=dispatch,
-    )
-    compared_payload = {key: payload[key] for key in _PIPELINE_ACCEPTED_FIELDS}
-    if accepted_v2 is not None:
-        compared_payload["schema"] = "pipeline_proposal_accepted.v1"
-        if accepted_v2.creation_composer_operation != authority.composer_operation:
-            raise AuditIntegrityError("committed pipeline proposal creation operation mismatch")
-    if compared_payload != expected:
+    if payload.creation_composer_operation != authority.composer_operation:
+        raise AuditIntegrityError("committed pipeline proposal creation operation mismatch")
+    if (
+        payload.tool_call_id != authority.row.tool_call_id
+        or payload.draft_hash != authority.proposal.draft_hash
+        or payload.committed_state_id != str(state_record.id)
+        or payload.committed_state_content_hash != state_hash
+        or payload.final_composer_metadata_hash != _final_composer_metadata_hash(state_record.composer_meta)
+    ):
         raise AuditIntegrityError("committed pipeline proposal exact retry binding mismatch")
     if _persisted_pipeline_dispatch_content_hashes(conn, session_id=sid, dispatch=dispatch, dispatch_index=dispatch_index) != (state_hash,):
         raise AuditIntegrityError("committed pipeline proposal dispatch audit is missing or duplicated")

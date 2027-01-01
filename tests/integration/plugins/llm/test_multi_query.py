@@ -442,7 +442,7 @@ class TestMultiQueryIntegration:
             config=config,
             schema_config=SchemaConfig.from_dict(DYNAMIC_SCHEMA),
         ).node_id
-        monkeypatch.setattr("elspeth.plugins.transforms.llm.transform.time.sleep", lambda _: None)
+        monkeypatch.setattr("elspeth.plugins.transforms.llm.service_wait.time.sleep", lambda _: None)
         with mock_azure_openai_multi_query([{"score": 5}, {"score": 6}]) as client, closing(LLMTransform(config)) as transform:
             create = client.chat.completions.create.side_effect
             attempts = 0

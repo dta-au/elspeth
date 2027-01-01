@@ -103,6 +103,8 @@ def test_run_entries_are_the_llm_calls_in_creation_order_with_their_node_model()
         with db.write_connection() as conn:
             conn.execute(
                 calls_table.insert().values(
+                    effect_class="paid",
+                    settled_at=T0 + timedelta(seconds=offset),
                     call_id=call_id,
                     state_id=state_id,
                     operation_id=operation_id,
@@ -268,6 +270,8 @@ def test_settling_one_call_reads_that_call_and_not_the_earlier_ones(parent: str)
                         "status": CallStatus.SUCCESS.value,
                         "request_hash": fake_sha256(f"call-{index}-request"),
                         "created_at": T0 + timedelta(seconds=index),
+                        "settled_at": T0 + timedelta(seconds=index),
+                        "effect_class": "paid",
                         "prompt_tokens": index,
                         "completion_tokens": 1,
                     }
@@ -328,6 +332,8 @@ def test_settling_a_call_of_another_run_is_refused(parent: str) -> None:
     with db.write_connection() as conn:
         conn.execute(
             calls_table.insert().values(
+                effect_class="paid",
+                settled_at=T0,
                 call_id="call-of-the-other-run",
                 **owner,
                 call_index=0,

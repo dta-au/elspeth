@@ -49,6 +49,7 @@ def _append_plan(
     member: SinkEffectMember = _FIRST,
     *,
     predecessor: ArtifactDescriptor | None = None,
+    first_publication: SinkEffectPlan | None = None,
     diverted: int = 0,
     ctx: RestrictedSinkEffectContext = _CTX,
 ) -> SinkEffectPlan:
@@ -60,6 +61,7 @@ def _append_plan(
         SinkEffectPrepareRequest(
             effect_id=effect_id,
             inspection=inspection,
+            first_publication=first_publication,
             effect_input=SinkEffectPipelineMembersInput(
                 members=(member,), target_snapshot_members=snapshot, target_delivered_member_count=len(snapshot) + diverted
             ),
@@ -229,7 +231,7 @@ def test_append_keeps_byte_order_twice(tmp_path: Path, encoding: str, byte_codec
     after_first = mark + "id,name\n0,z\r\n1,a\r\n".encode(byte_codec)
     _assert_published_csv(path, first, after_first)
 
-    second = _append_plan(sink, _SECOND, predecessor=result.descriptor)
+    second = _append_plan(sink, _SECOND, predecessor=result.descriptor, first_publication=first)
     sink.commit_effect(second, _CTX)
     _assert_published_csv(path, second, after_first + "2,b\r\n".encode(byte_codec))
     with path.open(encoding=encoding, newline="") as stream:
@@ -395,7 +397,7 @@ def test_append_refuses_open_cell_before_staging(tmp_path: Path, monkeypatch: py
     message = f"Existing CSV output {_CTX.sink_node_id} is incompatible: the file ends inside a quoted cell and no row can follow it."
     if widen:
         message += " It cannot get further columns."
-    assert str(exc.value) == message + " Close the quoted cell or move the file away, then start a new run."
+    assert str(exc.value) == message + " Close the quoted cell in the file and resume the same run with unchanged settings."
     assert path.read_bytes() == before
     assert list(tmp_path.iterdir()) == [path]
 
@@ -451,7 +453,9 @@ def test_append_twice(tmp_path: Path, new_run: bool) -> None:
 
     ctx = replace(_CTX, run_id="run-2") if new_run else _CTX
     second_sink = _append_sink(path) if new_run else sink
-    second = _append_plan(second_sink, _SECOND, predecessor=None if new_run else result.descriptor, ctx=ctx)
+    second = _append_plan(
+        second_sink, _SECOND, predecessor=None if new_run else result.descriptor, first_publication=None if new_run else first, ctx=ctx
+    )
     second_sink.commit_effect(second, ctx)
     _assert_published_csv(path, second, _AFTER + b"2,b\r\n")
 
@@ -485,7 +489,7 @@ def test_resume_append_after_replace(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert recovered.kind is SinkEffectReconcileKind.APPLIED_WITH_EXACT_DESCRIPTOR
     _assert_published_csv(path, plan, _AFTER)
     assert recovered.descriptor == plan.expected_descriptor
-    second = _append_plan(resumed, _SECOND, predecessor=recovered.descriptor)
+    second = _append_plan(resumed, _SECOND, predecessor=recovered.descriptor, first_publication=plan)
     resumed.commit_effect(second, _CTX)
     _assert_published_csv(path, second, _AFTER + b"2,b\r\n")
 
@@ -532,7 +536,7 @@ def test_append_scans_only_before_first_publication(tmp_path: Path, monkeypatch:
     first = _append_plan(sink)
     result = sink.commit_effect(first, _CTX)
     assert reads == [path]
-    second = _append_plan(sink, _SECOND, predecessor=result.descriptor)
+    second = _append_plan(sink, _SECOND, predecessor=result.descriptor, first_publication=first)
     sink.commit_effect(second, _CTX)
     assert reads == [path]
     _assert_published_csv(path, second, _AFTER + b"2,b\r\n")

@@ -6,8 +6,8 @@ Plugin options and trigger objects are JSON without imposing plugin schemas.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Literal, NotRequired, TypedDict
+from collections.abc import Mapping, Sequence
+from typing import Literal, Never, NotRequired, TypedDict
 
 from pydantic import JsonValue
 
@@ -86,6 +86,31 @@ class CompositionOutputPayload(TypedDict):
     options: CompositionJsonObject
     on_write_failure: str
     description: NotRequired[str]
+
+
+class ReviewedSourceRecord(TypedDict):
+    """One source as it was reviewed.
+
+    The writer leaves ``observed_columns`` and ``sample_rows`` empty. A record
+    without a content anchor leaves ``content_hash_prefix`` out.
+    """
+
+    name: str
+    plugin: str
+    options: Mapping[str, JsonValue]
+    observed_columns: Sequence[Never]
+    sample_rows: Sequence[Never]
+    on_validation_failure: str
+    content_hash_prefix: NotRequired[str]
+
+
+class ReviewedSourceFacts(TypedDict):
+    """The reviewed facts that the reviewed anchor hash covers, by stable source id.
+
+    Facts without ``reviewed_sources`` grant no private source authority.
+    """
+
+    reviewed_sources: NotRequired[Mapping[str, ReviewedSourceRecord]]
 
 
 class CompositionGraphPayload(TypedDict):

@@ -21,7 +21,8 @@ def test_stale_base_has_named_refusal_and_remains_rejectable(tmp_path: Path) -> 
     client = SyncASGITestClient(app)
     session = client.post("/api/sessions", json={"title": "Obsolete proposal"}).json()
     session_id = UUID(session["id"])
-    base = asyncio.run(_save_test_composition_state(service, session_id, CompositionStateData(), provenance="session_seed"))
+    draft = CompositionStateData(metadata_={"name": "Draft", "description": ""})
+    base = asyncio.run(_save_test_composition_state(service, session_id, draft, provenance="session_seed"))
     proposal = asyncio.run(
         _create_test_composition_proposal(
             service,
@@ -37,7 +38,7 @@ def test_stale_base_has_named_refusal_and_remains_rejectable(tmp_path: Path) -> 
             actor="composer-web:user:alice",
         )
     )
-    newer = asyncio.run(_save_test_composition_state(service, session_id, CompositionStateData(), provenance="session_seed"))
+    newer = asyncio.run(_save_test_composition_state(service, session_id, draft, provenance="session_seed"))
     response = client.post(f"/api/sessions/{session_id}/proposals/{proposal.id}/accept")
     assert response.status_code == 409, response.text
     assert response.json()["detail"]["error_type"] == "proposal_base_state_changed"

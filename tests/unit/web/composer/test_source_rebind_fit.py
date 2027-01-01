@@ -9,6 +9,7 @@ fit, the options stay in place and the result says they were not checked.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import replace
@@ -18,12 +19,15 @@ from typing import Any
 import pytest
 
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.plugins.sources.csv_source import CSVSourceConfig
-from elspeth.web.composer.source_rebind_fit import FileSample, RebindFit, csv_rebind_fit
+from elspeth.plugins.sources.csv_source import CSVSource, CSVSourceConfig
+from elspeth.web.composer.source_rebind_fit import FileSample, RebindFit, csv_rebind_fit, encoding_fit, shown_encoding
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools import ToolResult, build_set_pipeline_candidate, sources
+from elspeth.web.composer.tools._common import _source_options_for_prevalidation
+from elspeth.web.composer.tools.blobs import _locked_read_ready_blob
 from elspeth.web.composer.tools.generation import explain_validation_code
 from elspeth.web.composer.tools.sessions import SetPipelineCandidate
+from tests.fixtures.factories import make_source_context
 from tests.unit.web.composer import test_blob_inline_tools as blob_tools
 from tests.unit.web.composer.test_set_pipeline_candidate import _linear_args, _trained_context
 from tests.unit.web.composer.test_source_rebind_keeps_description import _empty_state, _execute, _upload_csv
@@ -70,6 +74,7 @@ _MISFITS = [
     ),
     pytest.param({"schema": _ORDERS}, "b.csv", "order_id,email\n1,y\n", ("schema",), id="one-column-gone"),
     pytest.param({"delimiter": ";", **_OBSERVED}, "b.csv", "order_id,total\n1,2\n", ("delimiter",), id="other-delimiter"),
+    pytest.param({"delimiter": ";", **_OBSERVED}, "b.csv", "City, region\nBrisbane, QLD\n", ("delimiter",), id="one-column-of-text"),
     pytest.param({"delimiter": ";", **_OBSERVED}, "b.tsv", "order_id\ttotal\n1\t2\n", ("delimiter",), id="other-delimiter-tsv"),
     # The declared fields are there once the file is split, so only the delimiter is wrong.
     pytest.param({"delimiter": ";", "schema": _ORDERS}, "b.csv", "order_id,total\n1,2\n", ("delimiter",), id="delimiter-hides-columns"),
@@ -92,7 +97,9 @@ _MISFITS = [
 def _first_file(options: Mapping[str, Any]) -> str:
     delimiter = options.get("delimiter", ",")
     header = "" if "columns" in options else f"order_id{delimiter}total\n"
-    return "# exported\n" * options.get("skip_rows", 0) + header + f"1{delimiter}10\n"
+    skip_rows = options.get("skip_rows", 0)
+    assert type(skip_rows) is int
+    return "# exported\n" * skip_rows + header + f"1{delimiter}10\n"
 
 
 @pytest.mark.parametrize(("options", "filename", "content", "misfits"), _MISFITS)
@@ -107,15 +114,26 @@ def test_a_kept_setting_that_does_not_fit_the_new_file_is_refused(
     assert refused.success is False
     assert refused.updated_state is state
     (error,) = [error for error in refused.validation.errors if error.error_code == _CODE]
-    assert f"kept settings ({', '.join(misfits)})" in error.message
-    assert "Nothing was changed" in error.message
-    assert "send options for it" in error.message
-    # Setting names only: no column of either file, and no suggested value.
+    separator = "\t" if filename.endswith(".tsv") else ","
+    if misfits == ("delimiter",):
+        assert error.message == (
+            "Nothing was changed. The kept delimiter does not split the file. "
+            f"To split the columns, send all options except blob_ref and set delimiter to {separator!r}. "
+            "To keep one column, send all options except blob_ref with the original delimiter."
+        )
+    else:
+        assert "Nothing was changed" in error.message
+        assert f"kept settings ({', '.join(misfits)})" in error.message
+        assert "send options for it" in error.message
+        if "delimiter" in misfits:
+            assert f"send options with delimiter {separator!r}" in error.message
+    # No column of either file or raw control character.
     for word in ("order_id", "email", "oid", "flexible", "\t", ";"):
         assert word not in error.message.replace("; ", " ")
 
     # The taught repair: look at the new file, send options for it.
-    repaired = _call(blob_env, state, new_file, _OBSERVED)
+    retry = {**options, "delimiter": separator} if misfits == ("delimiter",) else _OBSERVED
+    repaired = _call(blob_env, state, new_file, retry)
     assert repaired.success is True, [error.message for error in repaired.validation.errors]
 
 
@@ -137,6 +155,30 @@ def test_a_new_file_with_the_same_layout_keeps_the_options(blob_env: dict[str, A
     rebound = deep_thaw(kept.updated_state.sources["source"].options)
     assert {key: rebound[key] for key in options} == options
     assert _hints(kept) == [f"Source 'source' kept its stored options ({', '.join(sorted(options))}); send options to replace them all."]
+
+
+@pytest.mark.parametrize("keep", [True, False], ids=["kept", "supplied"])
+def test_file_delimiter_is_refused_but_a_replacement_character_works(blob_env: dict[str, Any], keep: bool) -> None:
+    state = _bound(blob_env, "a.csv", "x;y\n1;2\n", _OBSERVED)
+    marker = {
+        "blob_ref": _upload_csv(blob_env, "separator.csv", ";"),
+        "mode": "inline_content",
+        "sha256": hashlib.sha256(b";").hexdigest(),
+    }
+    if keep:
+        source = state.sources["source"]
+        state = replace(state, sources={"source": replace(source, options={**source.options, "delimiter": marker})})
+    new_file = _upload_csv(blob_env, "b.csv", "x;y\n3;4\n")
+    refused = _call(blob_env, state, new_file, None if keep else {**_OBSERVED, "delimiter": marker})
+    assert refused.success is False
+    assert refused.updated_state is state
+    (error,) = [error for error in refused.validation.errors if error.error_code == "plugin_options_invalid"]
+    assert error.message == "A CSV delimiter cannot come from a file. Write the character into the source options."
+
+    repaired = _call(blob_env, state, new_file, {**_OBSERVED, "delimiter": ";"})
+    assert repaired.success is True
+    assert repaired.updated_state.sources["source"].options["delimiter"] == ";"
+    assert repaired.updated_state.sources["source"].options["blob_ref"] == new_file
 
 
 def test_one_declared_column_that_contains_the_usual_delimiter_still_fits(blob_env: dict[str, Any]) -> None:
@@ -208,19 +250,157 @@ def test_options_that_only_seem_to_fit_are_reported_as_not_checked(
     assert ("not checked against the new file" not in " ".join(_hints(kept))) is checked
 
 
-def test_bytes_the_kept_encoding_cannot_read_are_reported_as_not_checked() -> None:
+@pytest.mark.parametrize("encoding", ["latin-1", "cp1252"])
+@pytest.mark.parametrize("name", ["René", "Rene"])
+def test_kept_encoding_names_the_other_reading_only_when_it_differs(blob_env, encoding, name):
+    state = _bound(blob_env, "old.csv", "id;name\n1;Ana\n", {**_OBSERVED, "delimiter": ";", "encoding": encoding})
+    new = _upload_csv(blob_env, "new.csv", f"id;name\n2;{name}\n")
+    kept = _call(blob_env, state, new)
+    assert kept.success and kept.updated_state.sources["source"].options["encoding"] == encoding
+    if name.isascii():
+        assert not kept.approval_notes and "utf-8" not in " ".join(_hints(kept))
+        return
+    (note,) = kept.approval_notes
+    assert note in _hints(kept) and "not checked" in note
+    assert "Reads as utf-8. Resend options except blob_ref with encoding=utf-8." in note
+    options = _read_options(blob_env, kept.updated_state, "source")
+    assert options.pop("blob_ref") == new
+    options["encoding"] = "utf-8"
+    retry = _call(blob_env, kept.updated_state, new, options)
+    assert retry.success and not retry.approval_notes
+    saved = retry.updated_state.sources["source"].options
+    assert (saved["encoding"], saved["delimiter"], saved["blob_ref"]) == ("utf-8", ";", new)
+
+
+def _read_options(env: dict[str, Any], state: CompositionState, component: str | None) -> dict[str, Any]:
+    read = _execute("get_pipeline_state", {} if component is None else {"component": component}, state, env)
+    assert read.success
+    data = read.to_dict()["data"]
+    source = data["source"] if component == "set_pipeline_arguments" else data["sources"]["source"]
+    options = source["options"]
+    assert ("blob_ref" in options) is (component != "set_pipeline_arguments")
+    return options
+
+
+@pytest.mark.parametrize("component", [None, "source", "set_pipeline_arguments"])
+@pytest.mark.parametrize(("plugin", "content"), [("csv", "a,b\ncafé,2\n"), ("json", '[{"a":"café"}]'), ("text", "café")])
+def test_kept_encoding_retry(blob_env: dict[str, Any], plugin: str, content: str, component: str | None) -> None:
+    options = {**_OBSERVED, **({"column": "line"} if plugin == "text" else {})}
+    state = _bound(blob_env, "a.csv", content.replace("é", "e"), {**options, "encoding": "ascii"}, plugin=plugin)
+    stored = _read_options(blob_env, state, component)
+    new = _upload_csv(blob_env, "b.csv", content)
+    result = _call(blob_env, state, new, plugin=plugin)
+    assert not result.success and result.updated_state is state
+    assert result.validation.errors[0].error_code == _CODE
+    message = result.validation.errors[0].message
+    if "except blob_ref" in message:
+        stored.pop("blob_ref", None)
+    retry = _call(blob_env, state, new, {**stored, "encoding": "utf-8"}, plugin=plugin)
+    assert retry.success, [error.message for error in retry.validation.errors]
+    saved = retry.updated_state.sources["source"].options
+    assert saved["encoding"] == "utf-8" and saved["blob_ref"] == new
+    assert options.items() <= deep_thaw(saved).items()
+    assert result.validation.errors[0].message == (
+        "The kept encoding cannot read the new file. Nothing was changed. "
+        "Retry with all source options except blob_ref, including schema, and set encoding to 'utf-8'. "
+        "If the encoding is right and the file is damaged, send the same encoding."
+    )
+
+
+@pytest.mark.parametrize("component", [None, "source", "set_pipeline_arguments"])
+@pytest.mark.parametrize("split", [True, False], ids=["split", "keep"])
+def test_delimiter_retry_reads_the_chosen_columns(blob_env: dict[str, Any], component: str | None, split: bool) -> None:
+    state = _bound(blob_env, "a.csv", "place\nPerth\n", {**_OBSERVED, "delimiter": ";"})
+    stored = _read_options(blob_env, state, component)
+    new = _upload_csv(blob_env, "b.csv", "city,region\nBrisbane,QLD\n")
+    refused = _call(blob_env, state, new)
+    assert not refused.success and refused.updated_state is state
+    (error,) = [entry for entry in refused.validation.errors if entry.error_code == _CODE]
+    assert error.message == (
+        "Nothing was changed. The kept delimiter does not split the file. "
+        "To split the columns, send all options except blob_ref and set delimiter to ','. "
+        "To keep one column, send all options except blob_ref with the original delimiter."
+    )
+    stored.pop("blob_ref", None)
+    if split:
+        stored["delimiter"] = ","
+    retry = _call(blob_env, state, new, stored)
+    assert retry.success, [entry.message for entry in retry.validation.errors]
+    source = retry.updated_state.sources["source"]
+    assert source.options["blob_ref"] == new and source.options["delimiter"] == stored["delimiter"]
+    config = deep_thaw(_source_options_for_prevalidation(source.options))
+    reader = CSVSource({**config, "on_validation_failure": source.on_validation_failure})
+    expected = ["Brisbane", "QLD"] if split else ["Brisbane,QLD"]
+    assert [list(row.row.values()) for row in reader.load(make_source_context())] == [expected]
+
+
+def test_delimiter_and_encoding_are_both_named_and_repaired_together(blob_env: dict[str, Any]) -> None:
+    state = _bound(blob_env, "a.csv", "id;name\n1;Amy\n", {**_OBSERVED, "delimiter": ";", "encoding": "ascii"})
+    new = _upload_csv(blob_env, "b.csv", "id,name\n2,Zoë\n")
+    refused = _call(blob_env, state, new)
+    assert not refused.success and refused.updated_state is state
+    (error,) = [entry for entry in refused.validation.errors if entry.error_code == _CODE]
+    assert "set encoding to 'utf-8'" in error.message and "To split the columns, set delimiter to ','." in error.message
+    options = {**_OBSERVED, "encoding": "utf-8", "delimiter": ","}
+    retry = _call(blob_env, state, new, options)
+    assert retry.success and options.items() <= deep_thaw(retry.updated_state.sources["source"].options).items()
+
+
+@pytest.mark.parametrize(("encoding", "misfits"), [("ascii", "schema, encoding"), ("latin-1", "schema")])
+def test_schema_retry_distinguishes_unreadable_bytes_from_an_uncertain_encoding(
+    blob_env: dict[str, Any], encoding: str, misfits: str
+) -> None:
+    state = _bound(blob_env, "a.csv", "order_id,total\n1,10\n", {"schema": _ORDERS, "encoding": encoding})
+    new = _upload_csv(blob_env, "b.csv", "name,email\nZoë,y\n")
+    refused = _call(blob_env, state, new)
+    assert not refused.success and refused.updated_state is state
+    (error,) = [entry for entry in refused.validation.errors if entry.error_code == _CODE]
+    assert f"kept settings ({misfits})" in error.message
+    assert "The file reads as 'utf-8'. Send this encoding and a schema matching its columns" in error.message
+    options = {**_OBSERVED, "encoding": "utf-8"}
+    retry = _call(blob_env, state, new, options)
+    assert retry.success and options.items() <= deep_thaw(retry.updated_state.sources["source"].options).items()
+
+
+def test_every_kept_setting_that_misses_names_an_unreadable_encoding() -> None:
     def fit(content: bytes, **options: Any) -> RebindFit:
+        config = {"path": "b.csv", "on_validation_failure": "discard", "schema": _OBSERVED["schema"], **options}
+        return csv_rebind_fit(
+            CSVSourceConfig.from_dict(config), FileSample(content=content, filename="b.csv", mime_type="text/csv", size_bytes=len(content))
+        )
+
+    assert fit(b"1,2,\xe9\n", columns=["a", "b"]).misfits == ("columns", "encoding")
+    # Wider characters read as single bytes prove nothing about UTF-8.
+    wide = FileSample(content="name,email\n".encode("utf-16-le"), filename="b.csv", mime_type="text/csv", size_bytes=22)
+    assert encoding_fit("utf-8", wide) == RebindFit(checked=False) and shown_encoding(wide) is None
+
+
+@pytest.mark.parametrize(("encoding", "text"), [("utf-8", "name,email\nZoë,y\n"), ("latin-1", "name,email\nZoe,y\n")])
+def test_a_schema_misfit_in_a_proven_encoding_says_nothing_about_the_encoding(blob_env: dict[str, Any], encoding: str, text: str) -> None:
+    state = _bound(blob_env, "a.csv", "order_id,total\n1,10\n", {"schema": _ORDERS, "encoding": encoding})
+    refused = _call(blob_env, state, _upload_csv(blob_env, "b.csv", text))
+    (error,) = [entry for entry in refused.validation.errors if entry.error_code == _CODE]
+    assert "kept settings (schema)" in error.message and "encoding" not in error.message
+
+
+def test_bytes_the_kept_encoding_cannot_read_are_distinct_from_a_cut_character() -> None:
+    def fit(content: bytes, *, complete: bool = False, **options: Any) -> RebindFit:
         config = {"path": "b.csv", "on_validation_failure": "discard", "schema": _ORDERS, **options}
-        return csv_rebind_fit(CSVSourceConfig.from_dict(config), FileSample(content, "b.csv", "text/csv", len(content) + 100))
+        size = len(content) if complete else len(content) + 100
+        return csv_rebind_fit(CSVSourceConfig.from_dict(config), FileSample(content, "b.csv", "text/csv", size))
 
     table = "order_id,total\n1,caf\u00e9"
     assert fit(table.encode()) == RebindFit(checked=True)
-    assert fit(table.encode("latin-1") + b"\n2,3\n") == RebindFit(checked=False)
+    assert fit(table.encode("latin-1") + b"\n2,3\n") == RebindFit(checked=True, misfits=("encoding",))
     # The sample may end inside a character.
     assert fit(table.encode()[:-1]) == RebindFit(checked=True)
     # A proven misfit is still refused.
-    assert fit(b"name,email\ncaf\xe9,y\n") == RebindFit(checked=True, misfits=("schema",))
+    assert fit(b"name,email\ncaf\xe9,y\n") == RebindFit(checked=True, misfits=("schema", "encoding"))
     assert fit("name,email\ncaf\u00e9,y\n".encode(), encoding="latin-1") == RebindFit(checked=True, misfits=("schema",))
+    # No complete header in this reading until EOF. UTF-8 cannot restore the declared fields either.
+    other = b"name,email\nxy,y\n"
+    assert fit(other, encoding="utf-16-le") == RebindFit(checked=False)
+    assert fit(other, complete=True, encoding="utf-16-le") == RebindFit(checked=True, misfits=("schema",))
 
 
 @pytest.mark.parametrize(("encoding", "checked"), [("latin-1", False), ("utf-8", True)])
@@ -327,6 +507,8 @@ _WRAPPED = {"data_key": "rows", **_JSON_ORDERS}
         (_WRAPPED, '{"meta": {"rows": [1]}, "rows": ' + _long({"name": "x", "email": "y"}) + "}", "schema"),
         (_WRAPPED, _long(_ORDER), "data_key"),
         (_JSON_ORDERS, _cut_character(), "fits"),
+        (_JSON_ORDERS, json.dumps([_ORDER]) + "\n" + _long(_ORDER), "fits"),
+        (_JSON_ORDERS, "[" + json.dumps(_ORDER) + ",oops" + " " * 9000, "fits"),
         # A byte-order mark is not part of the first record.
         (_JSON_ORDERS, "\ufeff" + _long(_ORDER), "fits"),
         # The first record does not end inside the sample.
@@ -343,6 +525,8 @@ _WRAPPED = {"data_key": "rows", **_JSON_ORDERS}
         "selected-other-keys",
         "selection-gone",
         "sample-ends-inside-a-character",
+        "two-pages-keep-the-first-record",
+        "mistake-after-a-whole-record",
         "byte-order-mark",
         "first-record-too-large",
         "array-starts-too-late",
@@ -370,10 +554,10 @@ def test_a_json_array_longer_than_the_sample_is_checked_by_its_first_records(
 def test_a_new_file_that_is_gone_or_changed_is_refused(blob_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
     state = _bound(blob_env, "a.csv", "order_id,total\n1,10\n", {"schema": _ORDERS})
     second = _upload_csv(blob_env, "b.csv", "order_id,total\n2,20\n")
-    read = sources._locked_read_ready_blob
 
     def changed(*args: Any, **kwargs: Any) -> Any:
-        record, data = read(*args, **kwargs)
+        record, data = _locked_read_ready_blob(*args, **kwargs)
+        assert record is not None
         return {**record, "content_hash": "0" * 64}, data
 
     monkeypatch.setattr(sources, "_locked_read_ready_blob", changed)
@@ -418,7 +602,7 @@ def test_a_source_with_a_file_and_new_content_is_repaired_by_keeping_one(blob_en
 
     def propose(**binding: Any) -> SetPipelineCandidate:
         args = _linear_args(Path(blob_env["data_dir"]))
-        args["source"] = {**args["source"], "options": _OBSERVED, **binding}
+        args["source"] = {**args["source"], "plugin": "csv", "options": _OBSERVED, **binding}
         context = _trained_context(
             data_dir=blob_env["data_dir"],
             session_engine=blob_env["engine"],
@@ -435,3 +619,34 @@ def test_a_source_with_a_file_and_new_content_is_repaired_by_keeping_one(blob_en
     assert "either an existing blob_id or new inline_blob content, never both" in explained[1]
     kept = propose(blob_id=uploaded)
     assert kept.acceptable, [(error.error_code, error.message) for error in kept.result.validation.errors]
+
+
+@pytest.mark.parametrize("kept", [";", "\t"])
+@pytest.mark.parametrize(
+    ("content", "is_misfit"),
+    [
+        ("a,b\n1,2\n3,4\n", True),
+        ("a,b\n1,2\n3,4,5\n6,7\n", True),
+        ("a,b\n1\n3,4\n", True),
+        ("a,b\n", True),
+        ('"name, first"\nAnn\nBob\n', False),
+        ("name, first\nAnn\nBob\n", False),
+    ],
+    ids=["clean", "ragged", "short-record", "header-only", "quoted-name", "plain-name"],
+)
+def test_a_kept_delimiter_stands_only_where_no_record_splits(kept: str, content: str, is_misfit: bool) -> None:
+    """One irregular record does not turn a comma file into a file with one column."""
+    config = CSVSourceConfig.from_dict(
+        {"path": "new.csv", "delimiter": kept, "schema": {"mode": "observed"}, "on_validation_failure": "discard"}
+    )
+    raw = content.encode()
+    assert ("delimiter" in csv_rebind_fit(config, FileSample(raw, "new.csv", "text/csv", len(raw))).misfits) is is_misfit
+
+
+def test_blank_lines_before_the_header_hide_no_record() -> None:
+    """``skip_rows`` counts blank lines too, so the first record after the header is looked at."""
+    config = CSVSourceConfig.from_dict(
+        {"path": "new.csv", "delimiter": ";", "skip_rows": 2, "schema": {"mode": "observed"}, "on_validation_failure": "discard"}
+    )
+    raw = b"title\n\nid,qty\n1,2\n3\n"
+    assert "delimiter" in csv_rebind_fit(config, FileSample(raw, "new.csv", "text/csv", len(raw))).misfits

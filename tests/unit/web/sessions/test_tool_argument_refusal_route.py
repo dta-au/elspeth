@@ -23,6 +23,7 @@ from tests.unit.web.sessions.test_routes import _make_app
 from tests.unit.web.sessions.test_run_composer_turn import _seed_output_only_draft
 
 _VALUE = "plain-words-of-one-call"
+_SHORT_TAIL = "r" * 24
 
 
 def _allow_every_text(request: Request) -> Response:
@@ -98,8 +99,8 @@ async def _open(app: FastAPI) -> UUID:
     return session_id
 
 
-async def _send(app: FastAPI, session_id: UUID, *, retry: bool = False) -> tuple[SettledComposerOperation, str]:
-    """Settle one message, or its Retry; return it with every reply of the session's message route."""
+async def _send(app: FastAPI, session_id: UUID, *, retry: bool = False) -> tuple[SettledComposerOperation, str, str]:
+    """Return the operation, ordinary message history and history with tool rows."""
     service = app.state.session_service
     head = await service.get_current_state(session_id)
     assert head is not None
@@ -112,20 +113,35 @@ async def _send(app: FastAPI, session_id: UUID, *, retry: bool = False) -> tuple
         settled = await submit_and_settle(client, app, path=sent_to, body=body)
         shown = [await client.get(path), await client.get(path, params={"include_tool_rows": "true"})]
     assert [reply.status_code for reply in shown] == [200, 200]
-    return settled, settled.final.text + "".join(reply.text for reply in shown)
+    return settled, shown[0].text, shown[1].text
 
 
 def _stored(app: FastAPI) -> str:
     metadata = MetaData()
     metadata.reflect(bind=app.state.session_engine)
     with app.state.session_engine.connect() as conn:
-        return "".join(str(tuple(row)) for table in metadata.sorted_tables for row in conn.execute(select(table)))
+        return "".join(str(tuple(row)) for table in metadata.tables.values() for row in conn.execute(select(table)))
 
 
 @pytest.mark.asyncio
-async def test_the_model_is_told_the_rule_and_can_repair_the_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    app, requests = _app(tmp_path, monkeypatch, f'{{"patch": {{"name": "{_VALUE}", "name": "b"}}}}', 1)
-    settled, shown = await _send(app, await _open(app))
+@pytest.mark.parametrize(
+    ("arguments", "text"),
+    [
+        (f'{{"patch": {{"name": "{_VALUE}", "name": "b"}}}}', _VALUE),
+        (f'{{"patch": {{"name": "a", "name": "b"}}, "note": "s\\u006b-{_SHORT_TAIL}"}}', _SHORT_TAIL),
+    ],
+    ids=["ordinary", "short-marker"],
+)
+async def test_the_model_is_told_the_rule_and_can_repair_the_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arguments: str, text: str
+) -> None:
+    app, requests = _app(tmp_path, monkeypatch, arguments, 1)
+    session_id = await _open(app)
+    before = await app.state.session_service.get_current_state(session_id)
+    settled, shown, with_tools = await _send(app, session_id)
+    after = await app.state.session_service.get_current_state(session_id)
+    assert before is not None and after is not None
+    assert (after.id, after.version, after.metadata_) == (before.id, before.version, before.metadata_)
     assert settled.result()["message"]["content"].startswith("I can explain pipelines.")
     assert len(requests) == 2
     call, answer = json.loads(requests[1])[-2:]
@@ -134,17 +150,19 @@ async def test_the_model_is_told_the_rule_and_can_repair_the_call(tmp_path: Path
         "error_class": "ValueError",
     }
     assert json.loads(answer["content"]) == {
-        "error": "Invalid JSON in arguments: set_metadata arguments repeat a member name in one object"
+        "success": False,
+        "error_code": "wire_json_invalid",
+        "error": "Invalid JSON in arguments: set_metadata arguments repeat a member name in one object",
     }
-    assert _VALUE not in "".join(requests)
-    # The received text is evidence of the turn: the control for the two searches of the next test.
-    assert _VALUE in _stored(app) and _VALUE in shown
+    assert text not in "".join(requests) and text not in settled.final.text and text not in shown
+    # Ordinary malformed input remains available as tool evidence.
+    assert text in _stored(app) and text in with_tools
 
 
 def _refused_forms() -> list[tuple[str, str, str]]:
     """A tool, its arguments, and the text to look for afterwards."""
     twice = '"patch": {"name": "a", "name": "b"}'
-    tail = "r" * 24
+    tail = "r" * 48
     return [
         ("set_metadata", f'{{{twice}, "api_key": "{_VALUE}"}}', _VALUE),
         ("set_metadata", f'{{{twice}, "api\\u005fkey": "{_VALUE}"}}', _VALUE),
@@ -165,21 +183,27 @@ async def test_a_refused_reply_is_kept_nowhere_and_a_retry_completes(
 ) -> None:
     app, requests = _app(tmp_path, monkeypatch, arguments, 1, tool=tool)
     session_id = await _open(app)
-    settled, shown = await _send(app, session_id)
+    before = await app.state.session_service.get_current_state(session_id)
+    settled, shown, with_tools = await _send(app, session_id)
     status, body = settled.error()
     assert (status, body["detail"]["error_type"]) == (422, "credential_material_rejected")
     assert len(requests) == 1
-    retried, shown_after = await _send(app, session_id, retry=True)
+    after = await app.state.session_service.get_current_state(session_id)
+    assert before is not None and after is not None
+    assert (after.id, after.version, after.metadata_) == (before.id, before.version, before.metadata_)
+    retried, shown_after, with_tools_after = await _send(app, session_id, retry=True)
     assert retried.result()["message"]["content"].startswith("I can explain pipelines.")
     assert len(requests) == 2
     logged = "".join(capfd.readouterr())
-    assert [text in place for place in ("".join(requests), shown, shown_after, _stored(app), logged)] == [False] * 5
+    replies = (settled.final.text, shown, with_tools, retried.final.text, shown_after, with_tools_after)
+    for place in ("".join(requests), *replies, _stored(app), logged):
+        assert text not in place
 
 
 @pytest.mark.asyncio
 async def test_a_call_repeated_without_repair_ends_the_turn_at_its_ordinary_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     app, requests = _app(tmp_path, monkeypatch, '{"patch": {"name": "a", "name": "b"}}', 100)
-    settled, _shown = await _send(app, await _open(app))
+    settled, _, _ = await _send(app, await _open(app))
     limit = app.state.settings.composer_max_composition_turns
     status, body = settled.error()
     assert (status, body["detail"]["error_type"], body["detail"]["reason"]) == (422, "convergence", "convergence_composition_budget")

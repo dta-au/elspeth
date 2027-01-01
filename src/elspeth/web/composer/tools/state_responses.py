@@ -6,7 +6,7 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Literal, NotRequired, TypedDict
+from typing import Literal, NotRequired, TypedDict, cast
 
 from pydantic import JsonValue, TypeAdapter
 
@@ -19,9 +19,15 @@ from elspeth.web.composer.state import _serialize_composition_edge as _serialize
 from elspeth.web.composer.state_comparison import is_reordered, reordered_branches, same_value
 from elspeth.web.composer.tools._common import (
     _FULL_STATE_COMPONENT_ALIASES,
+    _DiagnosticOutputStatePayload,
+    _DiagnosticSourceStatePayload,
+    _FullPipelineStatePayload,
     _serialize_node,
     _serialize_output,
     _serialize_source,
+    _SetPipelineArgumentsPayload,
+    _SetPipelineNodePayload,
+    _SetPipelineSourcePayload,
 )
 
 
@@ -138,6 +144,29 @@ class StateChangesPayload(TypedDict):
     changes: list[StateChangePayload]
 
 
+class SourceStateWire(TypedDict):
+    sources: dict[str, _DiagnosticSourceStatePayload]
+
+
+class NodeStateWire(TypedDict):
+    node: _SetPipelineNodePayload
+
+
+class OutputStateWire(TypedDict):
+    output: _DiagnosticOutputStatePayload
+
+
+type PipelineStateWire = (
+    SourceStateWire
+    | NodeStateWire
+    | OutputStateWire
+    | _FullPipelineStatePayload
+    | _SetPipelineArgumentsPayload
+    | StateChangesPayload
+    | StateInspectionPagePayload
+)
+
+
 type PipelineStateResponse = (
     SourceStateResponse
     | NodeStateResponse
@@ -206,6 +235,11 @@ def _json(value: object) -> JsonValue:
     if isinstance(value, list | tuple):
         return [_json(item) for item in _array(value)]
     return {key: _json(item) for key, item in _mapping(value).items()}
+
+
+def _json_record[T](value: T) -> T:
+    """Detach a wire record while retaining its declared JSON shape."""
+    return cast(T, _json(value))
 
 
 def _options(value: object) -> dict[str, JsonValue]:
@@ -357,13 +391,9 @@ def _node(value: object) -> NodeSpec:
         scope_opener=_optional_text(wire["scope_opener"]),
         scope_policy=_optional_text(wire["scope_policy"]),
     )
-    # SourceSpec/NodeSpec freeze configuration without rewriting it. Only
-    # these node fields normalize or collapse in the existing serializer;
-    # compare them without thawing the entire options tree a second time.
+    # Check normalized fields without thawing the entire options tree a second time.
     _require(result.policy == wire["policy"] and result.merge == wire["merge"])
     _require(_json(result.branches) == _json(wire["branches"]))
-    for name in ("routes", "fork_to", "branches", "trigger"):
-        _require(wire[name] is None or bool(wire[name]))
     return result
 
 
@@ -514,7 +544,8 @@ def pipeline_state_changes(baseline: CompositionState, current: CompositionState
     changes: list[StateFieldSet | StateFieldRemoval] = []
 
     def compare(old: JsonValue, new: JsonValue, path: tuple[str, ...]) -> None:
-        if type(old) is dict and type(new) is dict:
+        # A filled empty branch map is set as a whole: its order is part of the pipeline.
+        if type(old) is dict and type(new) is dict and (old or path[-1:] != ("branches",)):
             for key in sorted(old.keys() - new.keys()):
                 changes.append(StateFieldRemoval((*path, key)))
             for key in sorted(new):
@@ -667,20 +698,24 @@ def parse_pipeline_state_response(value: object) -> PipelineStateResponse:
         raise FrameworkBugError(_ERROR) from None
 
 
-def _authoring_source_wire(value: AuthoringSource) -> JsonValue:
+def _authoring_source_wire(value: AuthoringSource) -> _SetPipelineSourcePayload:
     source = _serialize_source(value.source)
     if value.blob_id is None:
-        return _json(source)
-    return _json(
-        {
+        return {
             "plugin": source["plugin"],
             "on_success": source["on_success"],
-            "blob_id": value.blob_id,
             "options": source["options"],
             "on_validation_failure": source["on_validation_failure"],
             "description": source["description"],
         }
-    )
+    return {
+        "plugin": source["plugin"],
+        "on_success": source["on_success"],
+        "blob_id": value.blob_id,
+        "options": source["options"],
+        "on_validation_failure": source["on_validation_failure"],
+        "description": source["description"],
+    }
 
 
 def state_inspection_page_payload(value: StateInspectionPage) -> StateInspectionPagePayload:
@@ -712,23 +747,26 @@ def state_changes_payload(value: StateChangesResponse) -> StateChangesPayload:
     }
 
 
-def _encode(value: PipelineStateResponse) -> JsonValue:
+def _encode(value: PipelineStateResponse) -> PipelineStateWire:
     if type(value) is StateInspectionPage:
-        return _json(state_inspection_page_payload(value))
+        return _json_record(state_inspection_page_payload(value))
     if type(value) is StateChangesResponse:
-        return _json(state_changes_payload(value))
+        return _json_record(state_changes_payload(value))
     if type(value) is SourceStateResponse:
-        return {"sources": {name: _json(_serialize_source(source)) for name, source in value.sources.items()}}
+        sources: SourceStateWire = {"sources": {name: _json_record(_serialize_source(source)) for name, source in value.sources.items()}}
+        return sources
     if type(value) is NodeStateResponse:
-        return {"node": _json(_serialize_node(value.node))}
+        node_wire: NodeStateWire = {"node": _json_record(_serialize_node(value.node))}
+        return node_wire
     if type(value) is OutputStateResponse:
-        return {"output": _json(_serialize_output(value.output))}
+        output_wire: OutputStateWire = {"output": _json_record(_serialize_output(value.output))}
+        return output_wire
     if type(value) is FullStateResponse:
-        return {
-            "sources": {name: _json(_serialize_source(source)) for name, source in value.sources.items()},
-            "nodes": [_json(_serialize_node(node)) for node in value.nodes],
-            "outputs": [_json(_serialize_output(output)) for output in value.outputs],
-            "edges": [_json(_serialize_edge(edge)) for edge in value.edges],
+        full: _FullPipelineStatePayload = {
+            "sources": {name: _json_record(_serialize_source(source)) for name, source in value.sources.items()},
+            "nodes": [_json_record(_serialize_node(node)) for node in value.nodes],
+            "outputs": [_json_record(_serialize_output(output)) for output in value.outputs],
+            "edges": [_json_record(_serialize_edge(edge)) for edge in value.edges],
             "metadata": {"name": value.metadata.name, "description": value.metadata.description},
             "inspection": {
                 "requested_component": value.inspection.requested_component,
@@ -736,12 +774,13 @@ def _encode(value: PipelineStateResponse) -> JsonValue:
                 "accepted_full_state_aliases": list(value.inspection.accepted_full_state_aliases),
             },
         }
+        return full
     if not isinstance(value, AuthoringStateResponse) or type(value) is not AuthoringStateResponse:
         raise FrameworkBugError(_ERROR)
-    result: dict[str, JsonValue] = {
-        "nodes": [_json(_serialize_node(node)) for node in value.nodes],
-        "edges": [_json(_serialize_edge(edge)) for edge in value.edges],
-        "outputs": [_json(_serialize_output(output)) for output in value.outputs],
+    result: _SetPipelineArgumentsPayload = {
+        "nodes": [_serialize_node(node) for node in value.nodes],
+        "edges": [_serialize_edge(edge) for edge in value.edges],
+        "outputs": [_serialize_output(output) for output in value.outputs],
         "metadata": {"name": value.metadata.name, "description": value.metadata.description},
     }
     if value.source is not None:
@@ -749,7 +788,7 @@ def _encode(value: PipelineStateResponse) -> JsonValue:
     else:
         assert value.sources is not None
         result["sources"] = {name: _authoring_source_wire(source) for name, source in value.sources.items()}
-    return result
+    return _json_record(result)
 
 
 @dataclass(frozen=True, slots=True)
@@ -758,7 +797,7 @@ class AdmittedPipelineStateResponse(AdmittedResponse):
     contract: PipelineStateResponseContract
     _value_type: type[PipelineStateResponse]
 
-    def to_wire(self) -> JsonValue:
+    def to_wire(self) -> PipelineStateWire:
         return _encode(self.value)
 
     def readmit(self, contract: ResponseContract) -> AdmittedPipelineStateResponse:

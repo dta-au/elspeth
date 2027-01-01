@@ -25,7 +25,7 @@ subsequent ADRs amend them independently:
    scheduler): RC6 ships concurrent token execution across N > 1
    workers. Determinism along the audit-trail axis is preserved by
    different mechanisms — the durable scheduler row carries
-   `ingest_sequence, step_index, created_at` as the deterministic claim
+   `ingest_sequence, step_index, creation_seq` as the deterministic claim
    ordering, and every state-changing transition uses compare-and-set
    so that two workers contending for the same token produce one
    winner and one no-op rather than a race.
@@ -43,6 +43,12 @@ scheduler's CAS discipline and `(token_id, node_id, attempt)` uniqueness
 constraint, not by single-worker serialisation. Replay reproducibility
 is now established via deterministic claim order over the durable
 scheduler row, not via thread-count.
+
+**Not yet met in 0.8.22** for replay of split rows across worker schedules.
+Workers claim eligible siblings at the same step in emission order but
+may finish in a different order. In a nested split, the order between
+families depends on which parent finishes first. `elspeth join` refuses
+runs with count windows or a `first` coalesce.
 
 
 
@@ -67,6 +73,8 @@ ELSPETH pipelines process rows through a DAG of transforms (sources → transfor
 - Every routing decision
 - Every external call (request hash, response hash, latency)
 - Every token's terminal outcome
+
+> 2027-01-01 — For the current invariant see the [complete token state diagram](../../contracts/system-operations.md#complete-token-state-diagram). The architecture headings and table mentioned here and under Implementation Status are historical.
 
 **Auditability requirements, as worded in CLAUDE.md at the time of this decision.**
 The live homes are ARCHITECTURE.md §Design Principles (auditability) and
@@ -162,6 +170,8 @@ class DatabaseSink:
    - No race conditions in `node_states` recording
    - Deterministic order: `(token_id, node_id, attempt)` uniqueness constraint works
    - Replay reproducibility: re-running produces identical audit records
+     (**Not yet met in 0.8.22** for arrival-dependent work across workers.
+     See the concurrency amendment above.)
 
 2. **Orchestrator remains simple**
    - No thread pool management
@@ -303,6 +313,8 @@ class TransformActor:
    - Plugin-level concurrency is sufficient
 
 ## Related Decisions
+
+> 2027-01-01 — Both lists below date from 2026-02-02. The requirements matrix is retired. Current sources are the [orchestrator](../../../src/elspeth/engine/orchestrator/), [pool executor](../../../src/elspeth/plugins/infrastructure/pooling/executor.py) and [concurrency settings](../../../src/elspeth/core/config.py).
 
 - **Requirements PRD-005:** Marked as DIVERGED in `docs/architecture/requirements.md`
 - **LND-011:** `node_states` table design assumes sequential recording

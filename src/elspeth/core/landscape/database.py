@@ -585,6 +585,8 @@ _REQUIRED_COLUMNS: tuple[tuple[str, str], ...] = (
     ("calls", "reasoning_tokens"),
     ("calls", "returned_model"),
     ("calls", "limiter_wait_ms"),
+    ("calls", "effect_class"),
+    ("calls", "settled_at"),
     # Phase 4 tutorial audit-story projection fields.
     ("runs", "llm_call_count"),
     ("runs", "seeded_from_cache"),
@@ -617,6 +619,7 @@ _REQUIRED_COLUMNS: tuple[tuple[str, str], ...] = (
     ("run_sources", "cut_short_error_id"),
     ("rows", "source_row_index"),
     ("rows", "ingest_sequence"),
+    ("token_work_items", "creation_seq"),
     ("token_work_items", "work_item_id"),
     ("token_work_items", "run_id"),
     ("token_work_items", "token_id"),
@@ -785,6 +788,7 @@ _PAYLOAD_LEDGER_TABLES = (
     "sidecar_journal_receipts",
 )
 _REQUIRED_COLUMNS += tuple((name, column.name) for name in _PAYLOAD_LEDGER_TABLES for column in metadata.tables[name].columns)
+_REQUIRED_COLUMNS += tuple(("secret_resolutions", column.name) for column in metadata.tables["secret_resolutions"].columns)
 
 # Required foreign keys for audit integrity (Tier 1 trust).
 # Format: (table_name, column_name, referenced_table)
@@ -977,6 +981,8 @@ _REQUIRED_CHECK_CONSTRAINTS: tuple[tuple[str, str], ...] = (
     ("calls", "calls_cached_prompt_tokens_nonnegative"),
     ("calls", "calls_reasoning_tokens_nonnegative"),
     ("calls", "calls_limiter_wait_nonnegative"),
+    ("calls", "calls_effect_class"),
+    ("calls", "calls_settlement"),
     ("preflight_results", "ck_preflight_result_type"),
     ("runs", "ck_runs_openrouter_catalog_source"),
     # Epoch 21: multi-worker coordination substrate (ADR-030).
@@ -1040,6 +1046,15 @@ _REQUIRED_CHECK_CONSTRAINTS: tuple[tuple[str, str], ...] = (
     ("aggregation_result_members", "ck_aggregation_result_members_error_hash_hex"),
     # Epoch 45: the collector group-failure reason is a closed vocabulary.
     ("collector_group_failures", "ck_collector_group_failures_failure_reason"),
+    ("secret_resolutions", "ck_secret_resolutions_names_nonempty"),
+    ("secret_resolutions", "ck_secret_resolutions_occurrence_kind"),
+    ("secret_resolutions", "ck_secret_resolutions_source"),
+    ("secret_resolutions", "ck_secret_resolutions_outcome"),
+    ("secret_resolutions", "ck_secret_resolutions_failure_class"),
+    ("secret_resolutions", "ck_secret_resolutions_source_fields"),
+    ("secret_resolutions", "ck_secret_resolutions_lifecycle"),
+    ("secret_resolutions", "ck_secret_resolutions_latency"),
+    ("secret_resolutions", "ck_secret_resolutions_fingerprint_hex"),
 )
 
 # Required indexes (including partial unique indexes) for audit integrity.
@@ -1101,10 +1116,12 @@ _REQUIRED_INDEXES: tuple[tuple[str, str], ...] = (
     ("routing_events", "ix_routing_events_reason_ref"),
     ("coalesce_effects", "ix_coalesce_effects_expected_token_data_ref"),
     ("sink_effect_members", "ix_sink_effect_members_payload_hash"),
+    ("secret_resolutions", "ix_secret_resolutions_run"),
+    ("secret_resolutions", "ix_secret_resolutions_occurrence"),
 )
 
 # PostgreSQL tgtype bits: ROW=1, BEFORE=2, INSERT=4, DELETE=8, UPDATE=16.
-_REQUIRED_POSTGRES_TRIGGERS: Mapping[str, tuple[str, str, int]] = MappingProxyType(
+REQUIRED_POSTGRES_TRIGGERS: Mapping[str, tuple[str, str, int]] = MappingProxyType(
     {
         "trg_audit_export_chunk_insert_validate": ("audit_export_snapshot_chunks", "fn_audit_export_chunk_insert_validate", 7),
         "trg_audit_export_snapshot_insert_seal": ("audit_export_snapshots", "fn_audit_export_snapshot_insert_seal", 7),
@@ -1115,6 +1132,9 @@ _REQUIRED_POSTGRES_TRIGGERS: Mapping[str, tuple[str, str, int]] = MappingProxyTy
         "trg_run_prompt_inputs_no_update": ("run_prompt_inputs", "elspeth_run_prompt_inputs_no_update", 19),
         "trg_payload_uses_insert": ("payload_uses", "fn_payload_uses_guard", 7),
         "trg_run_payload_update": ("runs", "fn_run_payload_guard", 19),
+        "trg_secret_resolutions_insert": ("secret_resolutions", "fn_secret_resolutions_insert_guard", 7),
+        "trg_secret_resolutions_update": ("secret_resolutions", "fn_secret_resolutions_guard", 19),
+        "trg_secret_resolutions_delete": ("secret_resolutions", "fn_secret_resolutions_guard", 11),
         **{
             f"trg_{table}_{action}": (table, f"fn_{table}_guard", bits)
             for table in _PAYLOAD_LEDGER_TABLES
@@ -1122,7 +1142,7 @@ _REQUIRED_POSTGRES_TRIGGERS: Mapping[str, tuple[str, str, int]] = MappingProxyTy
         },
     }
 )
-_REQUIRED_TRIGGERS: tuple[str, ...] = tuple(_REQUIRED_POSTGRES_TRIGGERS)
+_REQUIRED_TRIGGERS: tuple[str, ...] = tuple(REQUIRED_POSTGRES_TRIGGERS)
 _REQUIRED_SQLITE_TRIGGERS = (
     *_REQUIRED_TRIGGERS,
     "trg_run_payload_insert",
@@ -1225,8 +1245,7 @@ def _collect_missing_triggers(connection: Connection) -> list[str]:
         trigger_names = {
             row.tgname
             for row in trigger_rows
-            if row.tgname in _REQUIRED_POSTGRES_TRIGGERS
-            and (row.relname, row.proname, row.tgtype) == _REQUIRED_POSTGRES_TRIGGERS[row.tgname]
+            if row.tgname in REQUIRED_POSTGRES_TRIGGERS and (row.relname, row.proname, row.tgtype) == REQUIRED_POSTGRES_TRIGGERS[row.tgname]
         }
     return sorted(set(_REQUIRED_TRIGGERS) - trigger_names)
 
@@ -1734,8 +1753,17 @@ class LandscapeDB:
         arguments = LandscapeDB.sqlcipher_arguments(parsed, read_only=read_only)
         target, _ = _scrub_database_query(parsed, cipher=arguments)
 
+        def _open() -> sqlcipher3.Connection:
+            try:
+                return sqlcipher3.connect(arguments.filename, **arguments.kwargs)
+            except sqlcipher3.OperationalError as error:
+                # The pysqlite dialect only reports failed connects for its own driver.
+                failure = sqlite3.OperationalError(*error.args)
+                failure.sqlite_errorcode = sqlite_result_code(error)
+                raise failure from error
+
         def _creator() -> object:
-            conn = sqlcipher3.connect(arguments.filename, **arguments.kwargs)
+            conn = _open()
             try:
                 # PRAGMA key MUST be the first statement — SQLCipher contract.
                 # Escape double quotes in the passphrase (SQLite literal syntax:
@@ -2393,12 +2421,12 @@ class LandscapeDB:
         return f"{parsed.drivername}:///file:{uri_path}?mode=ro&uri=true"
 
     @classmethod
-    def _admit_sqlite_target(cls, url: str, *, passphrase: str | None) -> None:
+    def _admit_sqlite_target(cls, url: str, *, passphrase: str | None) -> bool | None:
         parsed = parse_database_url(url)
         if passphrase is None:
             require_sqlite_filename(parsed)
         if parsed.get_backend_name() != "sqlite" or parsed.database in (None, ":memory:"):
-            return
+            return None
         assert parsed.database is not None
         if parsed.database.startswith("file:"):
             raise ValueError("Landscape database admission requires a plain SQLite file URL; preserve existing stores")
@@ -2413,7 +2441,8 @@ class LandscapeDB:
         if Path(parsed.database).is_symlink():
             raise ValueError("Landscape database target must not be a symlink; preserve existing stores")
         if Path(parsed.database).exists():
-            cls.admit_existing_sqlite_store(url, passphrase=passphrase)
+            return cls.admit_existing_sqlite_store(url, passphrase=passphrase)
+        return False
 
     @classmethod
     @contextmanager
@@ -2427,13 +2456,16 @@ class LandscapeDB:
             else create_engine(parse_database_url(cls._sqlite_read_only_url(url)))
         )
         try:
+            from elspeth.core.landscape.unanswered import record_write_refusal
+
+            event.listen(engine, "handle_error", record_write_refusal)
             cls._configure_sqlite(engine, read_only=True)
             yield engine
         finally:
             engine.dispose()
 
     @classmethod
-    def admit_existing_sqlite_store(cls, url: str, *, passphrase: str | None = None) -> None:
+    def admit_existing_sqlite_store(cls, url: str, *, passphrase: str | None = None) -> bool:
         """Admit a current store or pristine allocation without bootstrap writes."""
         from sqlalchemy import inspect
 
@@ -2449,7 +2481,7 @@ class LandscapeDB:
                                 "Landscape creation requires an unstamped, object-free target. "
                                 "Preserve this store unchanged and configure an explicitly new Landscape database."
                             )
-                        return
+                        return False
                     inspector = inspect(connection)
                     if inspector.get_view_names():
                         raise SchemaCompatibilityError(
@@ -2458,6 +2490,7 @@ class LandscapeDB:
                         )
                 instance = cls._from_parts(url, engine, passphrase=passphrase, require_existing_schema=True, read_only=True)
                 instance._validate_schema()
+                return True
         except SchemaCompatibilityError as exc:
             if exc.additive_index_upgrade:
                 raise
@@ -2542,6 +2575,8 @@ class LandscapeDB:
         Returns:
             LandscapeDB instance
         """
+        from elspeth.core.landscape.unanswered import record_write_refusal
+
         if read_only and create_tables:
             raise ValueError("read_only=True requires create_tables=False")
         if read_only and dump_to_jsonl:
@@ -2549,7 +2584,13 @@ class LandscapeDB:
 
         parsed = parse_database_url(cls._sqlite_read_only_url(url) if read_only and passphrase is None else url)
         if not read_only:
-            cls._admit_sqlite_target(url, passphrase=passphrase)
+            sqlite_store_present = cls._admit_sqlite_target(url, passphrase=passphrase)
+            if not create_tables and sqlite_store_present is False:
+                raise SchemaCompatibilityError(
+                    "Database does not contain any Landscape tables.\n\n"
+                    "This does not appear to be an ELSPETH audit database. Verify the database path is correct.\n\n"
+                    f"Database: {_safe_database_descriptor(url)}"
+                )
 
         if passphrase is not None:
             if engine_kwargs:
@@ -2559,6 +2600,7 @@ class LandscapeDB:
             engine = create_engine(parsed, echo=False, hide_parameters=LANDSCAPE_HIDE_BOUND_PARAMETERS, **engine_kwargs)
 
         try:
+            event.listen(engine, "handle_error", record_write_refusal)
             install_transaction_ownership(engine)
             report_refused_sessions(engine)
             keep_connections_alive(engine)

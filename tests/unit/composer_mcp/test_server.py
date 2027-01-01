@@ -25,7 +25,7 @@ from elspeth.web.composer.state import (
     PipelineMetadata,
     SourceSpec,
 )
-from elspeth.web.credential_guard import CREDENTIAL_REFUSAL_DETAIL, CredentialMaterialRefused
+from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.interpretation_state import SOURCE_AUTHORING_KEY
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 
@@ -323,7 +323,7 @@ async def test_mcp_refuses_blob_substring_target_at_schema_admission(tmp_path: P
 
     before = await call("get_pipeline_state", {})
     assert not before.isError
-    candidate = "sk-" + "a" * 24 if credential_shaped else "original"
+    candidate = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20 if credential_shaped else "original"
     denied = await call(
         "change_substring",
         {
@@ -339,7 +339,7 @@ async def test_mcp_refuses_blob_substring_target_at_schema_admission(tmp_path: P
     content = denied.content[0]
     assert isinstance(content, TextContent)
     if credential_shaped:
-        assert content.text == CREDENTIAL_REFUSAL_DETAIL
+        assert content.text.startswith('The tool call seems to contain a secret key: text starting with "sk-" (API key)')
     else:
         body = json.loads(content.text)
         assert body["success"] is False and body["error_code"] == "schema_validation"
@@ -598,7 +598,7 @@ class TestDispatchTool:
         assert result["success"] is True
 
     def test_session_tool_arguments_use_the_shared_credential_guard(self, scratch_dir: Path) -> None:
-        candidate = "sk-" + "a" * 24
+        candidate = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
         session_manager, session_checkout_ref = _session_authority(scratch_dir)
 
         with pytest.raises(CredentialMaterialRefused) as caught:
@@ -623,7 +623,7 @@ class TestDispatchTool:
             nodes=(),
             edges=(),
             outputs=(),
-            metadata=PipelineMetadata(name="sk-" + "b" * 24),
+            metadata=PipelineMetadata(name="sk-" + "b" * 20 + "T3Bl" + "bkFJ" + "B" * 20),
             version=1,
         )
 
@@ -1025,6 +1025,11 @@ class TestDispatchTool:
                     options={
                         "file": "/private/path-only.csv",
                         SOURCE_AUTHORING_KEY: {
+                            # Listing open decisions reads the authored source. Keep the nested private values below.
+                            "modality": "llm_generated",
+                            "content_hash": "a" * 64,
+                            "review_event_id": None,
+                            "resolved_kind": None,
                             "path": "/private/nested.csv",
                             "blob_ref": "20b944e3-fd46-434f-b9a2-4fb508db30f0",
                         },
@@ -1110,6 +1115,7 @@ class TestDispatchTool:
         serialized = yaml.safe_dump(result)
 
         assert result["success"] is True, result
+        assert any("generated source" in line for line in result["open_decisions"])
         assert all(value not in serialized for value in private_values)
         assert "blob_ref" not in serialized
         assert "blob_id" not in serialized
@@ -1243,15 +1249,36 @@ class TestValidationToDictSemanticContracts:
         assert contract["consumer_plugin"] == "line_explode"
         assert contract["producer_plugin"] == "web_scrape"
         assert contract["requirement_code"] == "line_explode.source_field.line_framed_text"
+        assert list(payload) == ["is_valid", "errors", "warnings", "suggestions", "edge_contracts", "semantic_contracts"]
+        assert payload["is_valid"] is False
+        assert payload["errors"] == [entry.to_dict() for entry in validation.errors]
+        assert payload["edge_contracts"] == [
+            {
+                "from": "source",
+                "to": "scrape",
+                "producer_guarantees": ["url"],
+                "consumer_requires": ["url"],
+                "missing_fields": [],
+                "satisfied": True,
+            }
+        ]
+        assert payload["edge_contracts"][0]["satisfied"] is True
+
+    def test_warnings_and_suggestions_keep_their_own_lists(self) -> None:
+        from elspeth.composer_mcp.server import _validation_to_dict
+        from elspeth.web.composer.state import ValidationEntry, ValidationSummary
+
+        warning = ValidationEntry("node:a", "a warning", "medium", "warning_code")
+        suggestion = ValidationEntry("node:b", "a suggestion", "low", "suggestion_code")
+        payload = _validation_to_dict(ValidationSummary(True, errors=(), warnings=(warning,), suggestions=(suggestion,)))
+
+        assert payload["is_valid"] is True
+        assert payload["errors"] == []
+        assert payload["warnings"] == [warning.to_dict()]
+        assert payload["suggestions"] == [suggestion.to_dict()]
 
     def test_empty_semantic_contracts_emits_empty_list_not_absent(self) -> None:
-        """Surface parity: pre-semantic short-circuits emit [], not absent.
-
-        /validate's pre-semantic short-circuit returns serialize the
-        Pydantic default of [] rather than omitting the field; MCP must
-        match that surface so clients can treat 'absent' as a clear
-        signal of an older server version, not as 'maybe satisfied'.
-        """
+        """Both surfaces send the field as an empty list when there is no contract."""
         from elspeth.composer_mcp.server import _validation_to_dict
 
         state = _empty_state()

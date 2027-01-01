@@ -724,6 +724,26 @@ class TestDownloadLifecycleGuard:
 class TestFilenameValidation:
     """Malformed filenames must produce 4xx, never 500."""
 
+    @pytest.mark.parametrize("inline", [False, True])
+    def test_blank_basename_is_explained_but_spaces_are_preserved(self, tmp_path, inline: bool) -> None:
+        app, _, _ = _make_app(tmp_path)
+        client = TestClient(app)
+        blobs = f"/api/sessions/{_create_session(client)}/blobs"
+
+        def upload(name: str):
+            if inline:
+                return client.post(f"{blobs}/inline", json={"filename": name, "content": "a,b", "mime_type": "text/csv"})
+            return client.post(blobs, files={"file": (name, io.BytesIO(b"a,b"), "text/csv")})
+
+        for name in ("   ", "folder/   "):
+            refused = upload(name)
+            assert refused.status_code == 422
+            assert "blank" in refused.text.lower()
+        assert client.get(blobs).json() == []
+        admitted = upload("my data.csv")
+        assert admitted.status_code == 201
+        assert admitted.json()["filename"] == "my data.csv"
+
     def test_multipart_upload_rejects_dotdot_filename(self, tmp_path) -> None:
         app, _, _ = _make_app(tmp_path)
         client = TestClient(app)

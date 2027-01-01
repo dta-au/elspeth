@@ -11,7 +11,6 @@ These tests verify the core multiplexing behavior:
 from __future__ import annotations
 
 import threading
-import time
 
 import pytest
 
@@ -136,7 +135,6 @@ class TestSharedBatchAdapter:
 
         thread.join()
 
-    @pytest.mark.timing_sensitive
     def test_emit_before_wait(self) -> None:
         """Test that emit() before wait() still works correctly.
 
@@ -152,15 +150,12 @@ class TestSharedBatchAdapter:
         result = TransformResult.success(make_pipeline_row({"fast": True}), success_reason={"action": "test"})
         adapter.emit(token, result, "state-fast")
 
-        # Now wait - should return immediately since event is already set
-        start = time.perf_counter()
-        got_result = waiter.wait(timeout=5.0)
-        elapsed = time.perf_counter() - start
+        # The result is there already: no waiting is needed.
+        got_result = waiter.wait(timeout=0)
 
         assert got_result.status == "success"
         assert got_result.row is not None
         assert got_result.row.to_dict() == {"fast": True}
-        assert elapsed < 0.1  # Should be nearly instant
 
     def test_duplicate_register_fails_fast_and_preserves_existing_waiter(self) -> None:
         """Duplicate register() for the same key must not orphan the first waiter."""

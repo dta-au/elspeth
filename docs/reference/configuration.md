@@ -99,7 +99,7 @@ Nested environment variables use double underscore: `ELSPETH_LANDSCAPE__URL`.
 |------|----------|
 | `live` | Execute normally, make real external calls |
 | `replay` | Reconstruct audited source rows and external responses from `replay_from`; execute the pipeline without contacting those providers or publishing configured sinks |
-| `verify` | Read current sources and call providers, compare source rows and stable call response fields with `replay_from`, and publish no configured sinks |
+| `verify` | Read current sources and call providers, compare source rows, stable call response fields and deterministic step results with `replay_from`, and publish no configured sinks |
 
 Replay and verify require a completed, compatible source run with retained
 payloads and call evidence. The source run may have been interrupted and
@@ -114,6 +114,10 @@ bytes or external artifacts. A mismatch makes verify fail with exit code 2 and
 a `verification_mismatch` event. Replay and verify must run with
 `concurrency.max_workers: 1`; the source live run may use a different worker
 count, including the default of 4.
+
+**Not yet met in 0.8.22.** Declare decimal columns as `float` in the source
+schema before the live run so replay does not read `1.0` as `1` and stop
+when a later step turns it into different text.
 
 If you plan to replay or verify an LLM transform with two or more queries,
 use `pool_size: 1` for the original live run and keep that setting for later
@@ -238,6 +242,7 @@ operator-owned `credential_ref`. A server-scoped profile resolves only through
 the server store; a user-scoped profile resolves only through that principal's
 store. Web-authored pipeline state stores the opaque profile alias, not the
 provider, model, endpoint, or credential binding.
+Model requests go to the configured provider address only.
 
 An operator may set `pool_size` to an integer of at least 1 in an `llm_profiles`
 entry. It bounds concurrent provider calls within each profile-bound LLM
@@ -246,10 +251,9 @@ setting does not apply to LLM sources or transforms with
 `query_input_mode: ordered`, which always run sequentially. In batch YAML, a
 pooled profile requires a literal `query_input_mode` of `upstream` or `ordered`
 when that option is present; an environment placeholder is refused before
-expansion. Authors and the Composer cannot set `pool_size` on a profile-bound
-LLM transform. On the web, a profile-bound multi-query transform with a pool
-above 1 keeps the runtime capacity-retry budget of one hour; the web adds
-the 30-second bound only to sequential multi-query transforms.
+expansion. Authors and the Composer cannot set `pool_size` or
+`max_capacity_retry_seconds` on a profile-bound LLM transform. Both sequential
+and pooled queries use the same one-hour default for a busy or unavailable service.
 
 For profiled LLM sources and transforms, `temperature` belongs to the
 operator's LLM profile. An omitted profile setting adds no temperature option;
@@ -461,8 +465,8 @@ consulted.
 |-------|------|----------|---------|-------------|
 | `auth_provider` | string | No | `"local"` | `local`, `entra`, `google`, `oidc`, or `vanguard`. Selects the profile that decides every other rule in this section |
 | `registration_mode` | string | No | `"open"` | `open`, `email_verified`, or `closed`. Governs **local** self-registration only. Under any identity provider it is accepted and inert: an SSO first login is always pending an administrator regardless of this value |
-| `workflow_governance` | string | No | `"off"` | `off` or `on`. Declares the workflow-governance mode for later approval, review, and library authorities. With `on`, readiness refuses local authentication with `registration_mode: open` (R11) and requires a valid `compartment_id`. The configured value remains `on` when readiness fails |
-| `dev_admin_user` | string | `local` only | - | Names the one local-auth user granted the in-app user-management surface (`/api/auth/admin/users`). Unset removes that surface entirely. Setting it under any identity provider refuses at load: `dev_admin_user requires auth_provider=local; IdP deployments must not carry it`. A blank value is refused too |
+| `workflow_governance` | string | No | `"off"` | `off` or `on`. See [run approval and readiness requirements](environment-variables.md#elspeth_web__workflow_governance). |
+| `dev_admin_user` | string | `local` only | - | Allows one named local user to manage local accounts (`/api/auth/admin/users`). Active administrators retain access when unset. Setting it under any identity provider refuses at load: `dev_admin_user requires auth_provider=local; IdP deployments must not carry it`. A blank value is refused too |
 
 `registration_mode: email_verified` on a non-local host (anything other than
 `127.0.0.1`, `localhost` or `::1`) additionally requires a publicly reachable
@@ -554,8 +558,7 @@ provider cannot be reached, the process exits with `FATAL: SSO discovery
 failed`.
 
 **What skipping discovery costs, and why these are not for permanent use.**
-The exact-issuer check lives inside the discovery path: it is the comparison
-that produces `discovery document failed the exact issuer check`. With the
+Discovery checks the exact issuer [at startup](../guides/identity-providers.md#the-task-starts-and-immediately-exits). With the
 trio configured, the provider's document is never fetched, so that check never
 runs, and the origin policy is the only remaining tie between the configured
 issuer and the endpoints in use. Second, `sso_jwks_uri` becomes a fixed
@@ -707,7 +710,7 @@ secrets:
 Web deployments authorize Composer secret destinations with `secret_wiring_allowlist`. Azure Blob SAS and service-principal rules
 name the secret, destination and exact HTTPS origin; managed-identity rules name `use_managed_identity` and the origin but omit
 `secret`. Host case, port 443, a DNS trailing dot and one trailing slash normalize; other ports are preserved. User information,
-wildcards, longer paths, queries and fragments are refused. The client disables redirects for these three methods.
+wildcards, longer paths, queries and fragments are refused. Azure Blob requests go to the configured address only for all four sign-in methods.
 Omit `origin` for every other option, including `connection_string`.
 
 ### Source Options
@@ -811,6 +814,9 @@ directing the operator to rewrite it as `sources: { <name>: { ... } }`.
 | `llm` | Generate data with an LLM |
 | `power_automate` | Read pages of rows from a [Power Automate flow](power-automate.md) |
 | `"null"` | Empty source for resume |
+
+If a key appears twice in one JSON object, `json`, `aws_s3` and `azure_blob` reject that line in JSON Lines or stop reading the array document.
+The transform `blob_json_expand` refuses the row, and an `llm` step or source refuses the answer.
 
 ### CSV field and record limits
 
@@ -1135,6 +1141,28 @@ needs at the right of the header (its own fields, `__diversion_reason`,
 `__diverted_from` and `__diversion_timestamp`), and all other records have
 empty cells there, including those of an earlier file in `mode: append`.
 
+When an output appends to a file that already exists, a direct row may
+use an existing fallback column if its schema permits that field. This also
+applies when another output created the file in the same run. A fixed schema
+limits direct rows to its declared fields.
+
+In a new local CSV file with an observed or flexible schema, the first ordinary
+row that can be written sets the columns for ordinary rows. Later ordinary
+rows with extra fields go to `on_write_failure` even if a rejected row has
+already added columns for those fields. Rows sent by
+`on_validation_failure` or `on_error` can add columns on the right, even when
+the same output also receives ordinary rows. An unmapped field uses its own
+name as the column heading, with `__fallback` added if that heading is taken.
+Other records have empty cells in those columns. A refused row adds no
+columns. A fixed schema still limits source and step failures to the
+declared fields. Rows sent by another
+output's `on_write_failure` can add columns even with a fixed schema.
+
+For local, Azure Blob and S3 CSV outputs, map every field in a fixed or flexible schema (including optional fields) and every field in `required_fields` in `headers`, or use `headers: normalized`.
+In a CSV `headers` mapping, do not rename a field to a name ending in
+`__fallback` or to any of the three diversion names above. Settings checks
+identify the output and the header to change. A field may keep its own name.
+
 A failsink's own `on_write_failure` is always `discard`. A row that it cannot
 write either, or that lacks a field its schema requires, is dropped and counted
 as failed. The audit record holds the reason of both sinks, and the run goes on.
@@ -1147,6 +1175,9 @@ For local file sinks (`csv`, `json`, `text`), `options.collision_policy` can mak
 | `auto_increment` | `mode: write` | Pick a free sibling path such as `results-1.json` |
 | `append_or_create` | `mode: append` | Append to an existing output or create it if missing |
 
+Without `collision_policy`, `mode: write` replaces an existing file. Choose
+`fail_if_exists` or `auto_increment` to preserve earlier results.
+
 **One path for two outputs.** Two outputs of one run may name the same local
 file only if each uses `append_or_create` (all rows in one file) or
 `auto_increment` (one numbered file each). Appending also needs one file format
@@ -1155,6 +1186,10 @@ ELSPETH refuses the settings before the run starts. Relative paths, `..` and sym
 for the comparison. Two `aws_s3` or `azure_blob` outputs always need different
 objects. The audit export always needs its own path. One output can still receive rows from several steps and serve as the
 `on_write_failure` destination of others.
+
+**Not yet met in 0.8.22.** When two outputs take turns appending to one file,
+the run can stop after some rows have been written. Use numbered files
+(`auto_increment`) for both outputs or give each a separate path.
 
 ### Available Sink Plugins
 
@@ -1172,6 +1207,12 @@ objects. The audit export always needs its own path. One output can still receiv
 
 The `chroma_sink` sink was removed in 0.8.18; settings that name it are refused
 as an unknown plugin.
+
+The local `csv` sink writes each object or list as single-line JSON in one cell, for example `{"tags": ["a", "b"]}`.
+Read the CSV record first, then parse that cell as JSON.
+
+With `format: csv`, the `azure_blob` and `aws_s3` sinks also write objects and lists as single-line JSON in one cell, for example `[true, null]`.
+Read the CSV record first, then parse that cell as JSON.
 
 ### Text sink contract
 
@@ -1197,7 +1238,7 @@ from the ordinary AWS default credential chain, so on ECS you grant the task
 role access to the target prefix rather than configuring keys. The sink calls
 `HeadObject` before `PutObject` — to reconcile an existing object against the
 run's write plan — so the identity needs `s3:GetObject` as well as
-`s3:PutObject` on the key it writes.
+`s3:PutObject` on the key it writes and `s3:ListBucket` on the bucket to distinguish an absent object.
 
 ```yaml
 sinks:
@@ -1359,7 +1400,7 @@ Options common to all providers:
 | `pricing_model` | string or null | No | (none) | LiteLLM catalogue identity used for cost calculation without changing the routed model. For profile-bound nodes, configure this in the operator's `llm_profiles` entry; it cannot be overridden in node options |
 | `system_prompt` | string | No | (none) | Optional system message |
 | `temperature` | float or null | No | `null` | Sampling temperature, `0.0`–`2.0`. Omitted or `null` leaves the provider default. Explicit numbers are sent unchanged and must be supported by the model and reasoning mode. Before 0.8.5, non-Azure providers implicitly sent `0.0`; set `temperature: 0.0` explicitly to retain that request behavior where supported. |
-| `max_tokens` | int | No | (provider default) | Maximum response tokens; must be > 0. The `azure` provider sends it as `max_completion_tokens`, which also counts reasoning tokens |
+| `max_tokens` | int | No | (provider default) | Maximum response tokens, from 1 to 9007199254740991 (up to 131072 for `gateway`). The `azure` provider sends it as `max_completion_tokens`, which also counts reasoning tokens |
 | `response_field` | string | No | `llm_response` | Row field for the model response; must be a valid Python identifier |
 | `queries` | list or mapping | No | (none) | Multi-query specs; omit for single-query mode |
 | `query_input_mode` | `upstream` \| `ordered` | No | `upstream` | Query input binding mode; `ordered` requires uniquely named list-form queries and `pool_size: 1`, and permits explicit bindings to earlier validated outputs |
@@ -1372,7 +1413,77 @@ Options common to all providers:
 | `max_dispatch_delay_ms` | int | No | `5000` | Ceiling for the delay between dispatches |
 | `backoff_multiplier` | float | No | `2.0` | Delay multiplier applied on a capacity error; must be > 1 |
 | `recovery_step_ms` | int | No | `50` | Delay reduction applied after a success |
-| `max_capacity_retry_seconds` | int | No | `3600` | Per-row ceiling on retrying capacity errors |
+| `max_capacity_retry_seconds` | int | No | `3600` | Per-row ceiling on retrying capacity errors (1 to 3600 seconds) |
+
+**Not yet met in 0.8.22:** each engine retry gives the row a fresh wait for a busy or unavailable model service.
+
+**When the model service gives no answer**, the row waits in this step and asks
+again. Other rows stay where they are, and the run goes on afterwards.
+
+- A row waits up to `max_capacity_retry_seconds` when the service refuses
+  the key (401 or the gateway codes `inbound_authentication_failed` and
+  `upstream_unauthorized`) or reports no credit (402). The step also reports
+  no credit for a direct provider's 429 when the code is
+  `insufficient_quota`, `credit_balance_exhausted`, `organization_spend_limit_exceeded`,
+  `project_spend_limit_exceeded`, `api_key_spend_limit_exceeded` or `organization_usage_limit_exceeded`.
+- When the service is busy or away (429, 502, 503, 521, 522, 523, 529, or it
+  cannot be reached), the row waits up to `max_capacity_retry_seconds`.
+  An HTTP 429 is always tried again within that time, whatever its text or any
+  other error code in it says. **Not yet met in 0.8.22:**
+  - A 429 whose compressed body cannot be unpacked. Azure ends the row at
+    once, and the other services use the shorter limit for the fault of one
+    request.
+  - A 429 from OpenRouter or the gateway whose body repeats an image from the
+    request. It ends the row at once. A 429 in the gateway's start-up check is
+    not tried again if its body is too large or cannot be decoded.
+  - A 502 or 503 from Azure or Bedrock whose text mentions a content policy or
+    a context window. It ends the row at once.
+  - A busy or unavailable service (429 or 503) that is reported as an error
+    inside a 200. It is tried only `retry.max_attempts` times, and only once
+    if the answer also gives `error` as its finish reason.
+  - The row's limit when a row asks more questions than `pool_size` and
+    `pool_size` is above 1. A question that has to wait for a free place starts
+    its own time, so the row can take a multiple of the limit. The row can then
+    be tried again, and questions already answered are asked and paid for
+    again. Set `pool_size` to 1 or to at least the number of questions.
+- For a gateway response without a gateway error code, the step retries
+  only the statuses above plus 504 and 524. It treats 408, 500, 507 and 520
+  as final on the first response. The gateway code `internal_error` is also final.
+- Other retryable server errors or timeouts can be the fault of one
+  request. The step tries at least three times and stops after ten minutes,
+  unless the service also reports that it is away. With `pool_size` above 1
+  the row waits up to `max_capacity_retry_seconds` here too.
+- With `pool_size: 1` the pauses grow from one second to 30 seconds.
+
+A row that is still without an answer goes to `on_error` with the reason
+`retry_timeout`. The next row gets its own wait, even if the service still
+refuses the key or reports no credit. `retry.max_attempts` does not limit these tries. It counts
+answers that the step cannot use, such as text where JSON was asked for.
+For a single question, a malformed answer after a wait gives the next attempt
+a fresh wait, so three attempts with the default settings can hold the step
+for about three hours on one row.
+Stopping the run ends the wait at once.
+
+A new run stops immediately if a model step's start-up check reports a
+refused key or no credit. When a run continues after an interruption, it
+repeats its start-up checks for either refusal or a retryable service failure.
+While a later step is refused, each healthy model step before it makes one small, billable check per round.
+Pauses grow from five seconds to five minutes. The checks do not count
+against any row's time limit. You can stop the run at any time. Replay and verify use the
+last complete round of checks.
+
+**Not yet met in 0.8.22** — A model used as a source can still end the run
+on a refused key or missing credit, even after another source has supplied
+rows. A refused key stops the source immediately. For missing credit or a
+busy service (429) the source gets only the configured retry attempts.
+
+**Not yet met in 0.8.22** — The gateway does not pass on a report of missing
+credit from the service behind it. The step follows the gateway's code.
+`upstream_rate_limited` makes the row wait for a busy service and
+`upstream_request_rejected` ends the row immediately.
+
+The web server runs one pipeline at a time per process, so a run waiting for
+its service holds up the runs behind it until it finishes or you stop it.
 
 Pipeline Jinja templates reject power expressions (`**`). An `{% autoescape %}`
 block accepts only a literal `true` or `false`; an expression in that position
@@ -1582,7 +1693,7 @@ Bedrock uses the AWS default credential chain unless you supply
 | `model` | string | **Yes** | — | Model identifier such as `anthropic/claude-sonnet-4.6`; must appear in the OpenRouter catalog while `base_url` is the canonical endpoint |
 | `api_key` | string | **Yes** | — | OpenRouter API key |
 | `base_url` | string | No | `https://openrouter.ai/api/v1` | API base URL; HTTPS is required except for loopback hosts |
-| `timeout_seconds` | float | No | `60.0` | Positive wall-clock limit in seconds for the provider HTTP request only, including DNS, connect, TLS, send, headers, body, and redirects. Configure limiter waits under `rate_limit`. |
+| `timeout_seconds` | float | No | `60.0` | Positive wall-clock limit in seconds for the provider HTTP request only, including DNS, connect, TLS, send, headers and body; a redirect ends the request. Configure limiter waits under `rate_limit`. |
 | `tracing` | mapping | No | (none) | Optional plugin-internal tracing (`langfuse` only; `azure_ai` is not supported for OpenRouter) |
 
 ```yaml
@@ -1639,7 +1750,7 @@ recovery details.
 | `output_fields` | list | No | (none) | Typed structured-output definitions; omit for an unstructured response |
 | `structured_output_prefix` | string or null | No | null | Structured row-field stem: null uses the query name; empty emits bare suffixes; an ASCII identifier of at most 64 characters emits `<stem>_<suffix>` |
 | `template` | string | No | (the node's `prompt_template`) | Per-query Jinja2 template override |
-| `max_tokens` | int | No | (the node's `max_tokens`) | Per-query override |
+| `max_tokens` | int | No | (the node's `max_tokens`) | Per-query override from 1 to 9007199254740991 (up to 131072 for `gateway`) |
 
 Each `output_fields` entry:
 
@@ -1709,7 +1820,7 @@ transforms:
       model: anthropic/claude-sonnet-4.6
       api_key: ${OPENROUTER_API_KEY}
       prompt_template: "Assess this review: {{ row.review }}"
-      max_capacity_retry_seconds: 30
+      max_capacity_retry_seconds: 3600
       required_input_fields: [review_text]
       schema:
         mode: observed
@@ -1741,14 +1852,12 @@ second, plus the per-query metadata pair for each —
 
 #### Web-authored LLM nodes
 
-Three of these options are constrained further on the Web Composer surface,
-beyond whatever the plugin itself accepts:
+The Web Composer places additional limits on these options.
 
 | Option | Web policy |
 |--------|------------|
 | `base_url` | **Forbidden.** The `api_key` is resolved server-side, so an author-chosen base URL would direct a server-held bearer token to a destination the author picked — a credential-egress/SSRF path. Omit it to use the canonical OpenRouter endpoint; a private OpenAI-compatible gateway is an operator-controlled runtime concern. |
 | `tracing` | **Forbidden.** Tracing can send server-held credentials and pipeline inputs or outputs to a configured destination. |
-| `max_capacity_retry_seconds` | Omit this option on profile-bound nodes. The web service sets it to 30 for a **sequential** multi-query node. Pooled nodes keep the one-hour default. |
 
 The plugin itself tolerates an HTTP loopback `base_url` so the shipped local-dev
 examples run under the CLI. That single-machine threat model does not hold for a
@@ -2070,9 +2179,9 @@ inline `content` and in `default_content` before expansion. Text read from a
 In Composer, `content` must be a file the user uploaded, attached at
 `node:<node_id>.options.files.<entry_name>.content`. Anything else there is
 refused, including in imported YAML: literal text, a file the planner created,
-a file a pipeline wrote as output, an upload the planner has since rewritten
-with `update_blob` (it becomes the planner's file), and a session-fork copy of
-any of these.
+a file a pipeline wrote as output and a session-fork copy of either file.
+To change the content, upload the new file and connect it with
+`wire_blob_inline_ref`. Composer leaves the original upload intact.
 `default_content` is refused in any form.
 
 An upload can only be attached to an entry whose name starts with a letter or
@@ -2272,6 +2381,10 @@ Throttling, 5xx and transport failures are handed to the engine retry policy,
 which re-runs every configured field under a new attempt; each call from the
 failed attempt stays recorded against that attempt. Web Composer sessions do
 not expose this option and use the default.
+
+**Not yet met in 0.8.22:** a malformed response that the AWS library itself
+cannot read, for example a body that is not valid UTF-8, ends the run instead
+of the row. This also holds for the two Textract steps below.
 
 The harmful-content categories required by this AWS plugin do not include
 Azure Content Safety's `self_harm` category. A deployment must not claim Azure
@@ -2515,14 +2628,36 @@ among untrusted-content producers.
 
 ### Required controls and error routing
 
-When a control mode is `required`, the web surface checks that the control
-*dominates* (for `prompt_shield`) or *post-dominates* (for `content_safety`)
-every `llm` node. The check treats **each stream a node emits as an independent
-path**: `on_success`, `on_error`, every gate route, and every fork branch.
-Two targets produce no stream. One is the virtual `discard` target. The other
-is the `coalesce` or `row_union` that closes the branch a step stands on: the
-step's `on_error` may also name it, and the failed row ends there as with
-`discard`.
+When a control mode is `required`, the web surface checks each `llm` source or
+transform separately. A required prompt shield stands directly before each
+model transform. A required content-safety control stands directly after each
+model source or transform. Before a model, gates, queues, row unions,
+coalesces with `merge: union`, `passthrough`, `keyword_filter` and pass-through
+checks may intervene
+only when every arm is covered and no step adds fields or changes values. After
+a model, only gates, queues, row unions and pass-through checks may intervene.
+Every fork branch, gate route and queue input must satisfy the same rule.
+Before a model, an intervening step's error route need not discard, because
+that route does not reach the model. After a model, every intervening step
+uses `on_error: discard`, except that a content-safety check may route its own
+rejected rows separately. On a branch, a gate may also end failed rows at
+the row union that closes the branch.
+
+The prompt shield scans every declared model input. If the model has no
+provably complete declaration, only `fields: all` covers it. The shield reads
+the text immediately before the model receives it. Earlier steps may have
+changed the text; those earlier values are not treated as scanned.
+
+The content-safety control scans the raw response and every structured text
+field the model says it writes. The control reads the text as the model wrote
+it. Later steps may change it, and it is not scanned again. Consecutive
+controls may divide the same field set when one control has a field-count
+limit.
+
+A step whose class declares a blocking content-protection capability is
+refused when its `on_error` names an output that its own success route can
+also reach. This holds in every control mode. Send rejected rows to a separate
+output or discard them.
 
 **With `content_safety: required`, an `llm` node's `on_error` may not name a
 sink.** Two independent rules combine:
@@ -2571,9 +2706,9 @@ transforms:
         mode: observed
 ```
 
-Note that the success-path control must scan the `llm` node's `response_field`:
-coverage requires the control's `fields` to include every protected field, so
-`response_field: summary` pairs with `fields: [summary]`.
+The success-path control must scan every text field the `llm` node writes. In
+this example the only such field is `response_field: summary`, so it pairs with
+`fields: [summary]`.
 
 What `discard` costs you is the row's **content**, not the record of it. The
 failed row reaches no sink, so there is nothing to inspect or re-drive later; the
@@ -2589,24 +2724,15 @@ control mode that rejects it. Either the operator sets `content_safety` to
 author's responsibility, as it is by default — or the pipeline runs under the
 CLI/batch runtime, where the web plugin policy does not apply.
 
-On the success path, intermediate transforms between the `llm` node and the
-control are allowed — the check keeps walking downstream until it finds one —
-but every stream that intermediate node emits must itself reach a control,
-`discard` or, for `on_error`, the join that closes its branch, and a `field_mapper` that renames a protected field is followed
-through while one that drops it (`select_only: true` without that field) fails
-the check.
+Prompt shields inspect text fields only; they do not read image bytes. An
+`llm` transform with non-empty `image_inputs` therefore does not satisfy a required
+prompt-shield control. Read the text out of the document first, check it with
+the prompt shield, then give the text to the model.
 
-On the input side, every way into the `llm` node counts: each branch of a
-`row_union`, and each source and step that publishes to a queue. Send each
-source of a queue through the control first, or put one control behind the
-queue. For a source that publishes straight to a queue, the refusal names the
-queue and the source.
-
-The input side has the mirror-image trap: a node between the prompt shield and
-the `llm` node that writes a shielded field replaces scanned content with
-unscanned content, so the shield no longer covers it. Coverage fails closed
-there on any node whose write set it cannot prove — only `passthrough`,
-`value_transform`, and `field_mapper` have provable write sets.
+On both sides, the control's field names are interpreted by that control's own
+configuration contract. A model declaration and its adjacent shield resolve a
+header spelling and the corresponding normalized row name to the same value;
+no processing step is permitted between them.
 
 ---
 
@@ -2790,6 +2916,19 @@ batch-aware plugin under `transforms:`, because a batch plugin processes a list
 of rows and cannot run one row at a time.
 
 ### Trigger Configuration
+
+> **Not yet met in 0.8.22.** A second worker can change which rows go into a
+> group, their order, or which branches reach a merge first. `elspeth join`
+> refuses runs with a count trigger (including a condition that reads
+> `batch_count`), an aggregation or collector fed by a split, one aggregation
+> feeding another, or a merge that can finish without all branches.
+> It also refuses runs where a split, a fork or a step after a split,
+> fork or group sends ordinary rows to a local CSV output with an
+> observed or flexible schema, even in append mode.
+> To use several workers, declare all the output fields in a fixed schema.
+> See [which runs can take another
+> worker](../guides/user-manual.md#adding-a-worker). Let the running worker finish
+> alone. If it has stopped, use `elspeth resume <run_id> --settings <settings_file>` to check how to continue.
 
 Every trigger type is optional. Configure any combination for early flushes, or
 omit `trigger` (or use `{}`) to flush only at end of source, which is always
@@ -3115,13 +3254,29 @@ Keep the original table name in sink settings. In artifact locations,
 `db+quoted://sales%402026@sqlite:///out.db`. Decode the table component
 once for `db+quoted://`. The artifact metadata retains the original name.
 
-### Landscape schema epoch 57
+### Landscape schema epoch 59
+
+Epoch 59 records call effects and settlement times in `calls`. An admitted
+request has status `sent` until a `success` or `error` sets `settled_at`.
+Work item insertion order is recorded in `token_work_items.creation_seq`.
+Workers use it to claim eligible siblings at the same step in emission order,
+including after a retry. See [scheduler ordering](../architecture/adr/026-durable-token-scheduler.md#identity-and-ordering)
+for the effect of concurrent workers on count windows.
+
+Epoch 59 records declared secret accesses in `secret_resolutions`. A row is
+inserted with `outcome = 'pending'` and settled once as `success` or `failure`.
+Web commits the pending row before access. A command-line process retains
+value-free access metadata and commits its completed rows together when its
+ordinary Landscape lifecycle opens the store. An access made before run
+creation carries its occurrence identity and can be linked to the run later.
+A pending row has no terminal meaning.
 
 Epoch 57 records each run's payload mode and, for runs with a payload
 store, its namespace and inputs. The [payload ledger](../architecture/landscape.md)
 records file use and refusals. For Web, provision a fresh Sessions store
-at epoch 85 alongside Landscape and the new payload folder. Earlier
-epoch-85 stores have a different `shared_imports` layout.
+at epoch 89 alongside Landscape epoch 59 and the new payload folder. The Sessions
+store records the current pipeline version separately from history and records
+credential findings with detector version 4.
 
 Epoch 56 adds the state `cut_short` to `run_sources.lifecycle_state`, for a
 source that was [not read to its end](#when-a-source-is-not-read-to-its-end),
@@ -3161,12 +3316,12 @@ before dispatch has no provider latency. A call with rate limiting disabled
 has no measured wait. Replay uses archived timings without acquiring
 capacity. Verify records fresh timings for live calls.
 
-This release refuses earlier Landscape stores, including epochs 51 to 56.
+This release refuses earlier Landscape stores.
 Preserve each database, its payload store and its compatible application.
 Provision an explicitly new, object-free target for a fresh installation.
 There is no in-place upgrade.
 Do not delete, recreate, restamp or downgrade an existing store, or roll an
-older application back over an epoch-57 store. PostgreSQL schema-owner and
+older application back over an epoch-59 store. PostgreSQL schema-owner and
 runtime/DML roles remain separate.
 
 #### Earlier Landscape schema epochs (26 to 51)
@@ -3343,11 +3498,14 @@ compatibility record rather than relying on a structural probe alone.
 | `content_store.retention_days` | int | required | Retention period |
 | `content_store.durability` | string | required | `fsync` or `replicated` |
 
-`audit-export-v4` includes the decoded `rate_limit_policy` object on the run
-record. Both operation and state call records contain nullable `latency_ms`
+In `audit-export-v4`, the run record includes `run_mode` (`live`, `replay` or
+`verify`), `replay_from_run_id` (null for live runs) and the decoded
+`rate_limit_policy` object. Operation and state calls include `source_call_id`
+when linked to a source call and null otherwise. CSV uses empty cells for nulls.
+Record signatures cover these fields. Both kinds of call contain nullable `latency_ms`
 and `limiter_wait_ms` fields. Their meanings match the [Landscape
-columns](#landscape-schema-epoch-57). The `sink_effect_stream` record has no
-`role` field; the `sink_effect` and `sink_effect_member` records have it. These
+columns](#landscape-schema-epoch-59). The `sink_effect_stream` record has no
+`role` field. The `sink_effect` and `sink_effect_member` records have it. These
 differences change record hashes.
 Use the earlier application to finish pending exports and verify archived
 bundles. This release refuses `audit-export-v3` settings, bundles and pending
@@ -3579,7 +3737,7 @@ rate_limit:
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `enabled` | bool | `true` | Enable rate limiting |
-| `default_requests_per_minute` | int | `60` | Positive rate for any service without its own rate |
+| `default_requests_per_minute` | int | `200` | Positive rate for any service without its own rate |
 | `default_limiter_wait_seconds` | float | `null` | Maximum seconds a call may wait for capacity. Use a finite positive value or leave unset for no cap. |
 | `persistence_path` | string | - | SQLite path for cross-process rate limit state |
 | `services` | object | `{}` | Per-service rate limit configurations |
@@ -3599,9 +3757,8 @@ like an omitted value. Omitting the global cap or setting it to `null`
 allows an unlimited wait unless the service sets a cap. Use a positive,
 finite number of seconds for a cap. Zero and quoted numbers are invalid.
 
-Before 0.8.21 a service entry without a rate used 60 requests per minute.
-Set `requests_per_minute: 60` on that service to preserve the old rate if
-your default differs.
+To keep a service at 60 requests per minute when the default differs,
+set `requests_per_minute: 60` on that service.
 
 ### Built-in Service Names
 
@@ -3615,9 +3772,14 @@ ELSPETH's built-in plugins use these service names for rate limiting:
 | `gateway` | `llm` (provider: gateway) | Model gateway calls |
 | `azure_content_safety` | `azure_content_safety` | Azure Content Safety API |
 | `azure_prompt_shield` | `azure_prompt_shield` | Azure Prompt Shield API |
+| `web_scrape` | `web_scrape` | Page requests to all sites together |
 
 Match the plugin's service name exactly. For example, an entry named
 `azure-openai` leaves `azure_openai` on the defaults.
+
+`web_scrape` has one rate for every site a pipeline reads. With the default, a
+single site can receive up to 200 requests per minute. Set a lower rate for
+`web_scrape` when a site asks for one.
 
 ### How Rate Limiting Works
 
@@ -3631,7 +3793,7 @@ Rate limits apply per-service across all uses in a pipeline. For example, if you
 The CLI announces the defaults and service count at run start when rate
 limiting is enabled. JSON mode includes a bounded `rate_limit_policy`
 summary in the `run_started` event.
-See [Landscape](#landscape-schema-epoch-57) for the complete policy.
+See [Landscape](#landscape-schema-epoch-59) for the complete policy.
 
 The request timeout covers the provider call. Waiting for capacity can
 extend wall time beyond that timeout. A run shutdown interrupts a pending
@@ -3655,7 +3817,8 @@ sources:
       path: data/prompts.csv
       on_validation_failure: discard
       schema:
-        mode: observed
+        mode: flexible
+        fields: ["text: str"]
 
 transforms:
   # First LLM transform
@@ -3825,7 +3988,7 @@ transforms:
 | Queries too slow (blocking unnecessarily) | `rate_limit.services.<name>.requests_per_minute` | Raise RPM (if quota allows) |
 | `limiter_wait_exceeded` before dispatch | `rate_limit.services.<name>.limiter_wait_seconds` | Check the inherited cap and raise the wait budget if appropriate |
 | 429 recovery too aggressive | Plugin `max_dispatch_delay_ms` | Increase max backoff |
-| 429s causing row failures | Plugin `max_capacity_retry_seconds` | Increase retry timeout |
+| 429s causing row failures | LLM transform `max_capacity_retry_seconds` | Increase the wait up to 3600 seconds |
 
 **Key insight:** RateLimiter is your first line of defense (smooth, predictable throttling), while PooledExecutor AIMD is your safety net (handles bursts and quota changes gracefully).
 
@@ -3836,8 +3999,8 @@ transforms:
 Configure operational telemetry exports (OTLP, Azure Monitor, Datadog, console). Telemetry provides **real-time operational visibility** alongside the Landscape audit trail.
 
 **Key distinction:**
-- **Landscape**: Legal record, complete lineage, persisted forever, source of truth
-- **Telemetry**: Operational visibility, real-time streaming, ephemeral, for dashboards/alerting
+- **Landscape**: Authoritative audit record with complete lineage, persisted forever
+- **Telemetry**: Operational visibility, real-time streaming, ephemeral, for dashboards/alerting. Delivery is not guaranteed
 
 ```yaml
 telemetry:
@@ -3861,13 +4024,17 @@ telemetry:
 | `fail_on_total_exporter_failure` | bool | `true` | Crash run if all exporters fail repeatedly |
 | `exporters` | list | `[]` | Exporter configurations |
 
+The audit record stores text values inside nested exporter options as
+fingerprints. By default these require `ELSPETH_FINGERPRINT_KEY` even when
+telemetry is disabled.
+
 ### Granularity Levels
 
 | Level | Events Emitted | Volume | Use Case |
 |-------|----------------|--------|----------|
 | `lifecycle` | Run start/complete, phase transitions | ~10-20/run | Production monitoring |
 | `rows` | Lifecycle + row creation, transform completion, gate routing, field-resolution mapping | N × M events | Debugging, progress tracking |
-| `full` | Rows + external call details (LLM prompts/responses, HTTP, SQL) | High | Deep debugging, call analysis |
+| `full` | Rows + external call details (LLM prompts/responses, HTTP, SQL) | High | Deep debugging with [approved destinations](../guides/telemetry.md#granularity-levels) |
 
 **Choosing a granularity:**
 
@@ -3907,13 +4074,11 @@ telemetry:
 
 | Mode | Behavior | Trade-off |
 |------|----------|-----------|
-| `block` | Block pipeline when exporters can't keep up | Complete telemetry, may slow pipeline |
+| `block` | Wait up to 30 seconds for queue space, then drop the incoming event | Fewer lost events, may slow pipeline |
 | `drop` | Evict the oldest queued event to admit the newest when full | No pipeline impact, lossy telemetry |
 | `slow` | Reserved | Refused at runtime |
 
-**Not yet met in 0.8.21:** `block` waits at most 30 seconds for queue space and then drops the incoming event.
-
-**Recommendation:** Use `block` for debugging sessions (complete data), `drop` for production (no pipeline impact).
+**Recommendation:** Use `drop` in production, so that a run does not wait for monitoring. Use `block` while debugging, to lose fewer events. Neither mode guarantees delivery. The complete record is Landscape.
 
 ### Exporter Configuration
 
@@ -4109,9 +4274,9 @@ because unread source rows may exist. In that case, start a fresh run. See
 
 ## Payload Store Settings
 
-Configure storage for large binary payloads. When upgrading to 0.8.21,
+Configure storage for large binary payloads. When upgrading to 0.8.22,
 provision a new payload directory with the [new Landscape
-database](#landscape-schema-epoch-57). Preserve the old pair together.
+database](#landscape-schema-epoch-59). Preserve the old pair together.
 
 A payload directory belongs to one Landscape database. ELSPETH refuses it with
 any other database, and refuses a new database on the directory of a deleted one.
@@ -4270,6 +4435,9 @@ gates:
 
 ## Complete Example
 
+Load `OTEL_TOKEN` and the [fingerprint key](environment-variables.md#elspeth_fingerprint_key)
+from your secret store. This example sends telemetry to a local collector on port 4317.
+
 ```yaml
 # Sources - where data comes from (one or more named sources)
 sources:
@@ -4293,6 +4461,7 @@ sinks:
     on_write_failure: discard
     options:
       path: output/normal.csv
+      collision_policy: fail_if_exists
       schema:
         mode: observed
 
@@ -4301,6 +4470,7 @@ sinks:
     on_write_failure: discard
     options:
       path: output/high_values.csv
+      collision_policy: fail_if_exists
       schema:
         mode: observed
 
@@ -4309,6 +4479,7 @@ sinks:
     on_write_failure: discard
     options:
       path: output/quarantine.csv
+      collision_policy: fail_if_exists
       schema:
         mode: observed
 
@@ -4371,7 +4542,7 @@ retry:
 
 rate_limit:
   enabled: true
-  default_requests_per_minute: 60
+  default_requests_per_minute: 200
   services:
     azure_openai:
       requests_per_minute: 100

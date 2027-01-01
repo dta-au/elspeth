@@ -24,6 +24,7 @@ from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
 from elspeth.web.sessions.protocol import CompositionProposalRecord
 from elspeth.web.sessions.routes.composer import proposals as proposal_routes
 from elspeth.web.sessions.routes.composer import state as state_routes
+from tests.helpers.proposal_admission import staged_display
 
 
 def _create_ordinary_proposal(
@@ -56,7 +57,7 @@ def _create_ordinary_proposal(
                 rationale="Requested by the user.",
                 affects=("graph",),
                 arguments_json=arguments,
-                arguments_redacted_json=arguments,
+                arguments_redacted_json=staged_display(tool_name, arguments),
                 base_state_id=None,
                 actor="composer-web:user-alice",
                 session_operation_context=context,

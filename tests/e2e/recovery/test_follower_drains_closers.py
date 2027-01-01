@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import multiprocessing
 import threading
+from contextlib import nullcontext
 from multiprocessing.connection import Connection
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,7 @@ from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
 from elspeth.engine.admission import AdmissionPermit
 from elspeth.engine.orchestrator.follower import build_follower_processor
 from elspeth.engine.scheduler_drain import SchedulerDrainCoordinator
+from tests.helpers.count_group_followers import at_source_end, exercise_restricted_follower
 from tests.integration.pipeline.test_nested_loss_stop_and_crash import (
     _FINALIZE,
     _HEAD,
@@ -244,7 +246,8 @@ def _written(sink_file: Path) -> list[int]:
 
 def _pipeline(root: Path, shape: str) -> dict[str, Any]:
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr("tests.integration.pipeline.test_nested_loss_stop_and_crash._SHAPES", {shape: (_SHAPES[shape], lambda *_: False)})
+        settings = at_source_end(_SHAPES[shape])
+        patch.setattr("tests.integration.pipeline.test_nested_loss_stop_and_crash._SHAPES", {shape: (settings, lambda *_: False)})
         return _build(root, shape, docs=_DOCS)
 
 
@@ -254,7 +257,8 @@ def _follow(root: Path, shape: str, pipe: Connection) -> None:
     db, config, settings, graph = env["db"], env["config"], env["settings"], env["graph"]
     run_id = pipe.recv()
     binding = require_ready_payload_root(db, env["payload_store"].base_path)
-    member = env["orchestrator"].join_run(run_id, settings, config=config, graph=graph, payload_binding=binding)
+    with exercise_restricted_follower() if settings.collectors or shape == "last-aggregation" else nullcontext():
+        member = env["orchestrator"].join_run(run_id, settings, config=config, graph=graph, payload_binding=binding)
     store = member_payload_store(db, binding=binding, member_token=member, dependencies=PayloadDependencyPlan.from_graph(graph))
     factory = RecorderFactory(db, payload_store=store)
     follower = build_follower_processor(

@@ -33,7 +33,7 @@ from elspeth.web.composer.provider_gateway import (
     composer_loop_tool_definitions,
 )
 from elspeth.web.composer.recovery_controls import recovery_tool_definitions
-from elspeth.web.composer.tool_offer import TOOL_NOT_OFFERED_CODE, TOOL_NOT_OFFERED_ERROR, ToolOffer
+from elspeth.web.composer.tool_offer import ToolOffer
 from elspeth.web.composer.tools import ToolContext
 from elspeth.web.dependencies import create_catalog_service
 from tests.unit.web.composer import _helpers as composer_helpers
@@ -41,6 +41,7 @@ from tests.unit.web.composer.test_compose_loop_persistence import _text_response
 from tests.unit.web.composer.test_pipeline_planner import _budget, _plan, _response, _response_with_call_id, _ScriptedCompletion
 from tests.unit.web.composer.test_pipeline_planner import _text_response as _planner_text_response
 from tests.unit.web.composer.test_tools import _empty_state
+from tests.unit.web.composer.tool_dictionary.instructions import instructed_tools
 
 _stub_advisor_end_gate_clean = composer_helpers._stub_advisor_end_gate_clean
 
@@ -70,8 +71,9 @@ def _assert_stored_as_refused(invocation: Any) -> None:
 def _refusal_of(offer: tuple[str, ...]) -> dict[str, object]:
     return {
         "success": False,
-        "error_code": TOOL_NOT_OFFERED_CODE,
-        "error": TOOL_NOT_OFFERED_ERROR,
+        # Written out: a model acts on these words, so that a change of them has to be meant.
+        "error_code": "tool_not_offered",
+        "error": "This tool was not offered in this request. Nothing ran and nothing changed.",
         "repair_instruction": "Call only a tool offered in this request: " + ", ".join(offer) + ".",
     }
 
@@ -105,7 +107,7 @@ def test_refusal_names_the_offered_tools_and_never_the_name_received() -> None:
     offer = ToolOffer(("list_sinks", "handoff_to_user"))
 
     assert offer.refusal_payload() == _refusal_of(("list_sinks", "handoff_to_user"))
-    assert offer.refusal().code == TOOL_NOT_OFFERED_CODE
+    assert offer.refusal().code == "tool_not_offered"
     assert offer.refusal().category is ToolArgumentErrorCategory.TOOL_NOT_OFFERED
     assert ToolOffer(()).refusal_payload()["repair_instruction"] == "No tools are offered in this request. Reply in text."
 
@@ -134,12 +136,15 @@ async def _run_loop(
     calls: list[tuple[str, str, dict[str, Any]]],
     *,
     sent: list[dict[str, Any]] | None = None,
+    then: tuple[str, str, dict[str, Any]] | None = None,
 ) -> tuple[Any, list[str], list[dict[str, Any]]]:
     service, session_id = composer_helpers._composer_service_with_session(create_catalog_service(), composer_helpers._make_settings())
     requests: list[dict[str, Any]] = []
 
     async def completion(messages: Any, tools: Any, **kwargs: Any) -> Any:
         requests.append({"messages": messages, "tools": tools})
+        if len(requests) == 2 and then is not None:
+            return _admit_composer_llm_completion(_tool_batch_response(then))
         if len(requests) > 1:
             return _text_response("Which data source should the pipeline use?")
         return _admit_composer_llm_completion(_tool_batch_response(*calls))
@@ -221,6 +226,18 @@ async def test_loop_runs_a_tool_its_request_offered() -> None:
     assert "list_sources" in ran and len(requests) == 2
     (outcome,) = result.tool_outcomes_for_assertion
     assert outcome.error_class is None and outcome.response.success
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_stub_advisor_end_gate_clean")
+async def test_loop_runs_a_tool_that_the_refusal_names() -> None:
+    """The refusal is read in the next request, so that this one has to offer the tools that the refusal lists."""
+    _, ran, requests = await _run_loop([("call_unknown", _INVENTED, {})], then=("call_told", "list_sources", {}))
+
+    told = instructed_tools(_tool_feedback(requests[1], "call_unknown"))
+    assert told == _names(requests[1]["tools"]) and "list_sources" in told
+    # A read that can be cached is prepared once and then run once.
+    assert ran == ["list_sources", "list_sources"] and _tool_feedback(requests[2], "call_told")["success"] is True
 
 
 @pytest.mark.asyncio
@@ -344,6 +361,19 @@ async def test_reply_stage_offer_runs_no_other_tool() -> None:
         await _gateway_completion(recovery_tool_definitions(_NONE), _tool_batch_response(("call_1", "list_sources", {})))
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_stub_advisor_end_gate_clean")
+async def test_recovery_only_offer_before_the_last_chance_keeps_its_refusal() -> None:
+    """Removing the last-chance condition would misreport this malformed batch as budget exhaustion."""
+    with pytest.raises(_MalformedLLMResponseError, match="Reply stage requires text"):
+        await _run_loop([("call_1", "list_sources", {})], sent=recovery_tool_definitions(_NONE))
+    with pytest.raises(_MalformedLLMResponseError, match="Reply stage requires text"):
+        await _run_loop([], sent=recovery_tool_definitions(_NONE))
+    with pytest.raises(_MalformedLLMResponseError, match="Reply stage requires text") as refused:
+        await _gateway_completion(recovery_tool_definitions(_NONE), composer_helpers._make_llm_response(content=""))
+    assert refused.value.empty_reply is not None and refused.value.rejected_reply_calls == 0
+
+
 # ---------------------------------------------------------------------------
 # Planner (primary and senior turns share this dispatch)
 # ---------------------------------------------------------------------------
@@ -422,6 +452,22 @@ async def test_planner_refuses_a_discovery_tool_its_request_did_not_offer(tmp_pa
     assert json.loads(refused.result_canonical) == _refusal_of(offered)
     ran_record = next(item for item in recorder.invocations if item.tool_call_id == "call-2")
     assert ran_record.status is ComposerToolStatus.SUCCESS
+
+
+@pytest.mark.asyncio
+async def test_planner_runs_a_tool_that_the_refusal_names(tmp_path: Path, tool_context: ToolContext) -> None:
+    """The refusal is read in the next request, so that this one has to offer the tools that the refusal lists."""
+    completion, _, ran, terminal = await _run_planner(
+        tmp_path,
+        tool_context,
+        _response_with_call_id("call-unknown", _INVENTED, {}),
+        _response_with_call_id("call-told", "list_sinks", {}),
+    )
+
+    told = instructed_tools(_planner_feedback(completion.requests[1], "call-unknown"))
+    assert told == _names(completion.requests[1]["tools"]) and "list_sinks" in told
+    assert ran == ["list_sinks"] and _planner_feedback(completion.requests[2], "call-told")["success"] is True
+    assert terminal.planner_code is ComposerPlannerCode.DECLINED
 
 
 @pytest.mark.asyncio

@@ -4,17 +4,20 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from elspeth.contracts.enums import CallStatus
 from elspeth.contracts.identity import path_branch_name
 from elspeth.core.landscape.serialization import serialize_datetime
 
 if TYPE_CHECKING:
     from elspeth.core.landscape.lineage import LineageResult
 
+PAYLOAD_UNCHECKED = "not checked. Run this command again with --settings followed by the path to the run's settings file."
+
 
 class LineageTextFormatter:
     """Format LineageResult as human-readable text for CLI output."""
 
-    def format(self, result: LineageResult | None) -> str:
+    def format(self, result: LineageResult | None, *, payload_checked: bool = True) -> str:
         """Format lineage result as text."""
         if result is None:
             return "No lineage found. Token or row may not exist, or processing is incomplete."
@@ -33,9 +36,10 @@ class LineageTextFormatter:
         lines.append("")
 
         lines.append("--- Source ---")
-        lines.append(f"Row Index: {result.source_row.row_index}")
+        lines.append(f"Source: {result.source_row.source_node_id}")
+        lines.append(f"Source row index: {result.source_row.source_row_index}")
         lines.append(f"Source Data Hash: {result.source_row.source_data_hash}")
-        lines.append(f"Payload Available: {result.source_row.payload_available}")
+        lines.append(f"Payload Available: {result.source_row.payload_available if payload_checked else PAYLOAD_UNCHECKED}")
         if result.source_row.source_data is not None:
             lines.append(f"Source Data: {serialize_datetime(result.source_row.source_data)}")
         lines.append("")
@@ -93,6 +97,9 @@ class LineageTextFormatter:
         if result.calls:
             lines.append("--- External Calls ---")
             for call in result.calls:
+                if call.status is CallStatus.SENT:
+                    lines.append(f"  {call.call_type.value}: sent, outcome unknown ({call.effect_class.value})")
+                    continue
                 latency_display = "N/A" if call.latency_ms is None else f"{call.latency_ms:.1f}ms"
                 wait_display = "N/A" if call.limiter_wait_ms is None else f"{call.limiter_wait_ms:.1f}ms"
                 lines.append(f"  {call.call_type.value}: {call.status.value} (provider {latency_display}, limiter wait {wait_display})")

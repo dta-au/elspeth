@@ -1,5 +1,6 @@
 """CLI admission rejects damaged archives before any secret effects."""
 
+from pathlib import Path
 from typing import Never
 
 import pytest
@@ -7,7 +8,7 @@ import yaml
 from sqlalchemy import update
 from typer.testing import CliRunner
 
-from elspeth.cli import _admit_raw_cli_nonlive_run, _load_runtime_settings_with_secrets, app, bootstrap_and_run
+from elspeth.cli import _admit_raw_cli_nonlive_run, _load_settings_with_secrets, app, bootstrap_and_run
 from elspeth.contracts.enums import Determinism, NodeType, RunStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import CANONICAL_VERSION
@@ -17,6 +18,7 @@ from elspeth.core.config import ElspethSettings, resolve_config
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import nodes_table, run_sources_table, runs_table
+from elspeth.core.security.command_accesses import command_accesses
 from elspeth.plugins.infrastructure.power_automate_nonlive import PowerAutomateArchive
 from tests.fixtures.landscape import leader_coordination_token
 from tests.fixtures.run_payload_admission import reserve_run_payload
@@ -111,16 +113,24 @@ def archived_pipeline(tmp_path, monkeypatch):
     return settings_path, settings.landscape.url
 
 
+def _admitted_archive(path: Path) -> object | None:
+    return _admit_raw_cli_nonlive_run(path)[2]
+
+
+def _load_archive(path: Path, archive: object | None):
+    with command_accesses("run"):
+        return _load_settings_with_secrets(path, source_settings=archive)
+
+
 def test_cli_loading_never_resolves_unused_source_secret(archived_pipeline, monkeypatch):
     import elspeth.cli as cli
 
     path, _ = archived_pipeline
     trap = _ForbiddenExternalCall("secret loader reached")
     monkeypatch.setattr(cli, "load_secrets_from_config", trap)
-    _, _, archive = _admit_raw_cli_nonlive_run(path)
+    archive = _admitted_archive(path)
     assert type(archive) is PowerAutomateArchive
-    loaded = _load_runtime_settings_with_secrets(path, source_settings=archive)
-    assert loaded.secret_resolutions == ()
+    loaded = _load_archive(path, archive)
     assert loaded.power_automate_nonlive.source_credentials == {}
     assert loaded.settings.sources["input"].options == dict(archive.sources["input"].safe_options)
     assert trap.calls == []
@@ -146,8 +156,8 @@ def test_owned_archive_fields_cannot_be_deleted_even_with_recomputed_hash(archiv
     trap = _ForbiddenExternalCall("secret loader reached")
     monkeypatch.setattr(cli, "load_secrets_from_config", trap)
     with pytest.raises(AuditIntegrityError, match="power_automate_archive_settings_invalid"):
-        _, _, archive = _admit_raw_cli_nonlive_run(path)
-        _load_runtime_settings_with_secrets(path, source_settings=archive)
+        archive = _admitted_archive(path)
+        _load_archive(path, archive)
     assert trap.calls == []
 
 
@@ -181,8 +191,8 @@ def test_masked_archive_values_refused_even_with_recomputed_hash(archived_pipeli
     trap = _ForbiddenExternalCall("secret loader reached")
     monkeypatch.setattr(cli, "load_secrets_from_config", trap)
     with pytest.raises(AuditIntegrityError, match="power_automate_archive_settings_invalid"):
-        _, _, archive = _admit_raw_cli_nonlive_run(path)
-        _load_runtime_settings_with_secrets(path, source_settings=archive)
+        archive = _admitted_archive(path)
+        _load_archive(path, archive)
     assert trap.calls == []
 
 
@@ -199,8 +209,8 @@ def test_live_archive_ignored_string_replay_reference_preserves_producer_behavio
             connection.execute(update(runs_table).values(settings_json=canonical_json(raw), config_hash=stable_hash(raw)))
     finally:
         db.close()
-    _, _, archive = _admit_raw_cli_nonlive_run(path)
-    assert _load_runtime_settings_with_secrets(path, source_settings=archive).settings.replay_from == "old-run"
+    archive = _admitted_archive(path)
+    assert _load_archive(path, archive).settings.replay_from == "old-run"
 
 
 @pytest.mark.parametrize("status", [RunStatus.COMPLETED, RunStatus.COMPLETED_WITH_FAILURES, RunStatus.EMPTY])
@@ -308,9 +318,9 @@ def test_outer_execution_drift_precedes_secrets(archived_pipeline, monkeypatch):
     path.write_text(yaml.safe_dump(raw))
     trap = _ForbiddenExternalCall("secret loader reached")
     monkeypatch.setattr(cli, "load_secrets_from_config", trap)
-    _, _, archive = _admit_raw_cli_nonlive_run(path)
+    archive = _admitted_archive(path)
     with pytest.raises(ValueError, match="execution_settings_differ"):
-        _load_runtime_settings_with_secrets(path, source_settings=archive)
+        _load_archive(path, archive)
     assert trap.calls == []
 
 

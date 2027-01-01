@@ -18,7 +18,9 @@ from elspeth.contracts.call_mode import ReplayCallEvidence
 from elspeth.contracts.errors import PluginRetryableError, VerifiedDocumentRetryableError
 from elspeth.core.landscape.schema import node_states_table
 from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
+from elspeth.plugins.transforms.aws.bedrock_prompt_shield import AWSBedrockPromptShield
 from tests.fixtures.generation import completion
+from tests.integration.pipeline.payload_reference_harness import PayloadPipeline, SimulatedCrash
 from tests.integration.pipeline.test_replay_damaged_calls import _MODES, _assert_stops, _damage_calls, _failed_state
 from tests.integration.pipeline.test_replay_failed_rows import _IP, Names, _assert_same_run, _Pipeline
 from tests.integration.plugins.transforms.aws.test_textract_document_analysis_pipeline import (
@@ -139,6 +141,10 @@ def _capacity(_request: httpx.Request) -> httpx.Response:
     return httpx.Response(429)
 
 
+def _unreachable(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("no route", request=request)
+
+
 def _no_attack(request: httpx.Request) -> httpx.Response:
     documents = [{"attackDetected": False} for _document in json.loads(request.content)["documents"]]
     return httpx.Response(200, json={"userPromptAnalysis": {"attackDetected": False}, "documentsAnalysis": documents})
@@ -212,6 +218,93 @@ def test_safety_row_out_of_time_between_fields_replays_and_verifies(
     live, reason = _live(pipeline, service)
     assert (reason["reason"], reason["error_type"], reason["field"]) == ("retry_timeout", "row_deadline_exceeded", "b")
     _assert_repeats(pipeline, live, service)
+
+
+@pytest.mark.parametrize("plugin", _SAFETY)
+def test_long_safety_field_replays_and_verifies_every_part(
+    tmp_path: Path,
+    router: respx.MockRouter,
+    clock: _Clock,
+    plugin: str,
+) -> None:
+    pipeline, service = _safety(
+        tmp_path,
+        router,
+        clock,
+        plugin,
+        slow=None,
+        rows=[{"a": "x" * 19_001, "b": "tail"}],
+        expires_at=99,
+    )
+    service.start(measured=False)
+
+    live = pipeline.live(_NAMES)
+
+    assert pipeline.attempts(live) == [(0, 0, "completed", 4)]
+    sent = len(router.calls)
+    _assert_same_run(pipeline, live, pipeline.replay())
+    assert len(router.calls) == sent
+    _assert_same_run(pipeline, live, pipeline.verify(_NAMES))
+    assert len(router.calls) == sent + 4
+
+
+def _long_deadline_rows(part_index: int) -> list[dict[str, object]]:
+    if part_index == 1:
+        limited = {"a": "SLOW", "b": "x" * 19_001}
+    else:
+        marker_start = 0 if part_index == 2 else 10_500
+        limited = {"a": "x" * marker_start + "SLOW" + "x" * (19_001 - marker_start - 4), "b": "two"}
+    return [{"a": "one", "b": "one"}, limited, {"a": "last", "b": "last"}]
+
+
+def _long_capacity_rows(part_index: int) -> list[dict[str, object]]:
+    marker_start = {1: 0, 2: 10_500, 3: 19_000}[part_index]
+    length = max(19_001, marker_start + 4)
+    limited = {"a": "x" * marker_start + "SLOW" + "x" * (length - marker_start - 4), "b": "two"}
+    return [{"a": "one", "b": "one"}, limited, {"a": "last", "b": "last"}]
+
+
+def _assert_all_rows_repeated(pipeline: _Pipeline, live: str, service: _Service) -> None:
+    assert [attempt[0] for attempt in pipeline.attempts(live)] == [0, 1, 2]
+    _assert_repeats(pipeline, live, service)
+
+
+@pytest.mark.parametrize("plugin", _SAFETY)
+@pytest.mark.parametrize("part_index", [1, 2, 3], ids=["first", "middle", "last"])
+def test_long_safety_field_time_limit_replays_and_verifies(
+    tmp_path: Path,
+    router: respx.MockRouter,
+    clock: _Clock,
+    plugin: str,
+    part_index: int,
+) -> None:
+    pipeline, service = _safety(tmp_path, router, clock, plugin, slow=None, rows=_long_deadline_rows(part_index), expires_at=1)
+    live, reason = _live(pipeline, service)
+    assert (reason["reason"], reason["part_index"], reason["part_count"]) == ("retry_timeout", part_index, 3)
+    _assert_all_rows_repeated(pipeline, live, service)
+
+
+@pytest.mark.parametrize("plugin", _SAFETY)
+@pytest.mark.parametrize("part_index", [1, 2, 3], ids=["first", "middle", "last"])
+def test_long_safety_field_capacity_limit_replays_and_verifies(
+    tmp_path: Path,
+    router: respx.MockRouter,
+    clock: _Clock,
+    plugin: str,
+    part_index: int,
+) -> None:
+    pipeline, service = _safety(
+        tmp_path,
+        router,
+        clock,
+        plugin,
+        slow=_capacity,
+        rows=_long_capacity_rows(part_index),
+        expires_at=2,
+    )
+    live, reason = _live(pipeline, service)
+    assert (reason["reason"], reason["part_index"], reason["part_count"]) == ("retry_timeout", part_index, 3)
+    _assert_all_rows_repeated(pipeline, live, service)
 
 
 def test_a_slower_replay_or_verify_keeps_a_row_which_met_its_limit(tmp_path: Path, router: respx.MockRouter, clock: _Clock) -> None:
@@ -347,6 +440,32 @@ def test_queries_out_of_capacity_replay_and_verify(
     pipeline, service = _queries(tmp_path, router, clock, rows, provider)
     live, reason = _live(pipeline, service)
     assert (reason["reason"], service.requests) == ("retry_timeout", 2)
+    _assert_repeats(pipeline, live, service)
+
+
+@pytest.mark.parametrize("provider", ["openrouter", "azure"])
+@pytest.mark.parametrize("back", [False, True], ids=["limit", "service-is-back"])
+@pytest.mark.parametrize("away", [_capacity, _unreachable], ids=["busy", "unreachable"])
+def test_one_question_that_waits_for_its_service_replays_and_verifies(
+    tmp_path: Path, router: respx.MockRouter, clock: _Clock, away: Answer, back: bool, provider: str
+) -> None:
+    """All tries belong to one attempt of the row, although the engine allows two."""
+    rows: list[dict[str, object]] = [{"a": "one"}, {"a": "SLOW"}, {"a": "last"}]
+
+    def slow(request: httpx.Request) -> httpx.Response:
+        return completion("back") if back and service.requests == 3 else away(request)
+
+    pipeline, service = _queries(tmp_path, router, clock, rows, provider, slow=slow, expires_at=0 if back else 3)
+    options = pipeline.settings["transforms"][0]["options"]
+    del options["queries"]
+    options["prompt_template"] = "Score {{ row.a }}"
+    service.start(measured=True)
+    live = pipeline.live(_NAMES)
+    assert service.requests == 3
+    assert [reason["reason"] for _index, _destination, reason in pipeline.failures(live)] == ([] if back else ["retry_timeout"])
+    status = "completed" if back else "failed"
+    records = 2 if provider == "openrouter" else 1
+    assert pipeline.attempts(live) == [(0, 0, "completed", records), (1, 0, status, 3 * records), (2, 0, "completed", records)]
     _assert_repeats(pipeline, live, service)
 
 
@@ -564,6 +683,104 @@ def test_guardrail_row_out_of_time_replays_and_verifies(
     assert sdk.requests == 5
     _assert_same_run(pipeline, live, pipeline.verify(_NAMES))
     assert sdk.requests == 10
+
+
+@pytest.mark.parametrize("plugin", _FILTERS)
+def test_long_guardrail_field_replays_and_verifies_every_part(
+    tmp_path: Path,
+    clock: _Clock,
+    monkeypatch: pytest.MonkeyPatch,
+    plugin: str,
+) -> None:
+    sdk = _GuardrailSDK(clock, _FILTERS[plugin])
+    sdk.measured = False
+    monkeypatch.setattr("elspeth.plugins.transforms.aws._guardrail_transform.build_bedrock_runtime_client", lambda _region: sdk)
+    options = {
+        "guardrail_identifier": "testguardrail",
+        "guardrail_version": "1",
+        "region": "us-east-1",
+        "fields": ["a", "b"],
+    }
+    pipeline = _pipeline(tmp_path, plugin, options, [{"a": "x" * 19_001, "b": "tail"}])
+
+    live = pipeline.live(_NAMES)
+
+    assert sdk.requests == 4
+    assert pipeline.attempts(live) == [(0, 0, "completed", 4)]
+    _assert_same_run(pipeline, live, pipeline.replay())
+    assert sdk.requests == 4
+    _assert_same_run(pipeline, live, pipeline.verify(_NAMES))
+    assert sdk.requests == 8
+
+
+@pytest.mark.parametrize("plugin", _FILTERS)
+@pytest.mark.parametrize("part_index", [1, 2, 3], ids=["first", "middle", "last"])
+def test_long_guardrail_field_time_limit_replays_and_verifies(
+    tmp_path: Path,
+    clock: _Clock,
+    monkeypatch: pytest.MonkeyPatch,
+    plugin: str,
+    part_index: int,
+) -> None:
+    sdk = _GuardrailSDK(clock, _FILTERS[plugin])
+    monkeypatch.setattr("elspeth.plugins.transforms.aws._guardrail_transform.build_bedrock_runtime_client", lambda _region: sdk)
+    options = {
+        "guardrail_identifier": "testguardrail",
+        "guardrail_version": "1",
+        "region": "us-east-1",
+        "fields": ["a", "b"],
+        "row_deadline_seconds": _LIMIT,
+    }
+    pipeline = _pipeline(tmp_path, plugin, options, _long_deadline_rows(part_index))
+    live = pipeline.live(_NAMES)
+    ((index, _destination, reason),) = pipeline.failures(live)
+    assert (index, reason["reason"], reason["part_index"], reason["part_count"]) == (1, "retry_timeout", part_index, 3)
+    assert [attempt[0] for attempt in pipeline.attempts(live)] == [0, 1, 2]
+    sdk.measured = False
+    _assert_same_run(pipeline, live, pipeline.replay())
+    _assert_same_run(pipeline, live, pipeline.verify(_NAMES))
+
+
+def test_long_guardrail_field_resumes_after_calls_completed(
+    tmp_path: Path,
+    clock: _Clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sdk = _GuardrailSDK(clock, _FILTERS["aws_bedrock_prompt_shield"])
+    sdk.measured = False
+    monkeypatch.setattr("elspeth.plugins.transforms.aws._guardrail_transform.build_bedrock_runtime_client", lambda _region: sdk)
+    pipeline = PayloadPipeline.create(tmp_path)
+    pipeline.source_rows({"text": "x" * 19_001})
+    pipeline.transform(
+        "shield",
+        "aws_bedrock_prompt_shield",
+        source="rows",
+        on_success="out",
+        guardrail_identifier="testguardrail",
+        guardrail_version="1",
+        region="us-east-1",
+        fields=["text"],
+    )
+    process = AWSBedrockPromptShield.process
+
+    def crash_after_calls(self: AWSBedrockPromptShield, row: Any, ctx: Any) -> Any:
+        result = process(self, row, ctx)
+        if "text" in row:
+            raise SimulatedCrash
+        return result
+
+    with monkeypatch.context() as crash_patch, pytest.raises(SimulatedCrash):
+        crash_patch.setattr(AWSBedrockPromptShield, "process", crash_after_calls)
+        pipeline.run()
+    run_id = pipeline.run_id()
+    with pipeline.database() as database:
+        pipeline._lapse(database, run_id)
+
+    resumed = pipeline.resume(run_id)
+
+    assert resumed.exit_code == 0, resumed.output
+    assert sdk.requests == 6
+    assert pipeline.rows() == [{"text": "x" * 19_001}]
 
 
 class _TextractSDK(_FakeTextractSDK):

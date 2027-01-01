@@ -19,6 +19,7 @@ from elspeth.web.composer.authority_hashing import (
     project_composer_authority_payload,
     restore_composer_authority_payload,
 )
+from elspeth.web.composer.call_arguments import CustodySafeArguments
 from elspeth.web.composer.pipeline_commit import PipelineDispatchAuditBinding
 from elspeth.web.composer.pipeline_proposal import (
     AbsentBase,
@@ -225,8 +226,8 @@ def test_non_first_row_union_reorder_changes_set_pipeline_dispatch_binding_witho
 
     abc_audit = begin_dispatch("call-abc", "set_pipeline", abc, version_before=1, actor="test")
     acb_audit = begin_dispatch("call-acb", "set_pipeline", acb, version_before=1, actor="test")
-    rebound_abc = rebind_dispatch_arguments(abc_audit, abc)
-    rebound_acb = rebind_dispatch_arguments(acb_audit, acb)
+    rebound_abc = rebind_dispatch_arguments(abc_audit, CustodySafeArguments.of_call("set_pipeline", abc))
+    rebound_acb = rebind_dispatch_arguments(acb_audit, CustodySafeArguments.of_call("set_pipeline", acb))
 
     assert abc_audit.arguments_canonical == canonical_json(abc)
     assert acb_audit.arguments_canonical == canonical_json(acb)

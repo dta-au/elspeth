@@ -264,6 +264,7 @@ _UNREPORTED_STOP_SITES: dict[tuple[str, str, str], tuple[int, str]] = {
     ("orchestrator/leader_follower_drain.py", "_raise_if_the_leader_must_end", "shutdown raise"): (1, _FACTORY_RECORDS),
     ("orchestrator/leader_follower_drain.py", "drain_pending_sink_work", "shutdown raise"): (1, _FACTORY_RECORDS),
     ("orchestrator/leader_follower_drain.py", "wait_for_peer_leases", "shutdown raise"): (1, _FACTORY_RECORDS),
+    ("orchestrator/sink_flush.py", "write_pending_to_sinks", "stop check"): (1, _FACTORY_RECORDS),
     ("orchestrator/sink_flush.py", "flush_and_write_sinks", "shutdown raise"): (1, _ON_THE_RECORD),
     ("orchestrator/resume.py", "run_resume_processing_loop", "stop check"): (1, _ENTRY_SKIP),
     ("orchestrator/run_state.py", "interrupted_run", "shutdown signal built"): (2, _CALLERS_ARE_SITES),
@@ -465,6 +466,7 @@ def test_stop_site_gate_accepts_a_reporting_site_and_other_checks(body: str) -> 
         ("orchestrator/source_iteration.py", "record_work_prevented(processor.work_prevented)"),
         ("orchestrator/resume.py", "record_work_prevented(processor.work_prevented)"),
         ("orchestrator/leader_drain.py", "record_work_prevented(loop_ctx.processor.work_prevented)"),
+        ("orchestrator/sink_flush.py", "work_prevented.record()"),
         ("scheduler_drain.py", "self._record_work_left_behind(pending_items)"),
     ],
 )

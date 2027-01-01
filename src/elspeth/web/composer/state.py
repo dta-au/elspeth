@@ -15,7 +15,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from math import isfinite
 from pathlib import PurePosixPath
-from types import MappingProxyType
+from types import MappingProxyType, TracebackType
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, NotRequired, Self, TypedDict, TypeGuard, cast, get_args
 
 from jinja2 import TemplateSyntaxError
@@ -53,6 +53,7 @@ from elspeth.contracts.field_spelling import (
 )
 from elspeth.contracts.freeze import FrozenJsonArray, deep_thaw, freeze_fields
 from elspeth.contracts.guarantee_propagation import compose_propagation
+from elspeth.contracts.open_mappings import PluginOptions, UnparsedObject
 from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
 from elspeth.contracts.plugin_protocols import SourceProtocol, TransformProtocol
 from elspeth.contracts.plugin_semantics import SemanticEdgeContract
@@ -73,6 +74,7 @@ from elspeth.contracts.sink import (
     FAILSINK_ELIGIBLE_SINK_PLUGINS,
     FILE_SINK_PLUGINS,
     LOCAL_RECOVERY_SINK_PLUGINS,
+    validate_raw_csv_headers,
 )
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
 from elspeth.contracts.union_merge import (
@@ -94,13 +96,14 @@ from elspeth.core.config import (
     _validate_connection_or_sink_name,
     _validate_max_length,
     _validate_node_name_chars,
+    input_copy_error,
     validate_sink_name,
 )
 from elspeth.core.dag.bound_regions import BOUND_REGION_EXIT_RULE, nested_collector_output_error
 from elspeth.core.dag.coalesce_merge import merge_coalesce_schema, merge_guaranteed_fields
 from elspeth.core.dag.guarantees import ResolutionMode
 from elspeth.core.dag.models import GraphValidationError
-from elspeth.core.expression_types import UNRESOLVED, ResultKinds, SchemaFieldType, expression_kinds, input_kinds
+from elspeth.core.expression_types import UNRESOLVED, ResultKinds, SchemaFieldType, Unresolved, expression_kinds, input_kinds
 from elspeth.core.templates import PromptTemplateRefusal, extract_jinja2_field_usage
 from elspeth.plugins.infrastructure.base import aggregation_trigger_count_cap_error
 from elspeth.plugins.infrastructure.templates import TemplateError, create_sandboxed_environment, find_runtime_unbound_variables
@@ -377,17 +380,31 @@ def _label_message(value: str, *, field_label: str) -> str | None:
     return None
 
 
+def on_error_guidance(
+    input_name: str | None, sources: Mapping[str, SourceSpec], nodes: tuple[NodeSpec, ...], *, brief: bool = False
+) -> str:
+    """Describe gate and transform choices. Only the DAG decides actual group membership."""
+    possible_group = (
+        bool(input_name)
+        and not any(source.on_success == input_name for source in sources.values())
+        and any(node.node_type in ("coalesce", "row_union", "collector") for node in nodes)
+    )
+    if brief:
+        if possible_group:
+            return "on_error: sink, 'discard' or group's last step (row counts as lost)."
+        return "Set on_error to a sink name or 'discard'."
+    choices = "Use a sink name to keep failed rows or 'discard' for no output."
+    if possible_group:
+        return choices + " In a group, name the step that closes it to count the row as lost."
+    return choices
+
+
 @trust_boundary(
     tier=3,
-    source="NodeSpec fields (branches, routes, fork_to, connections) admitted un-typed from persisted session payloads via NodeSpec.from_dict",
+    source="NodeSpec.from_dict accepts only text labels, but directly constructed nodes can contain non-text branch entries.",
     source_param="nodes",
     suppresses=("R5",),
-    invariant=(
-        "returns label-rule ValidationEntry diagnostics for well-typed label values only; a non-string "
-        "branch name or connection yields no entry from this advisory rule and the value's shape rejection "
-        "is owned by the intrinsic node-shape checks in CompositionState.validate "
-        "(row_union_branch_invalid / coalesce_branches_invalid); never raises"
-    ),
+    invariant="Label validation skips non-text branch names and connections so the coalesce and row_union shape checks can report them.",
     non_raising=True,
 )
 def _routing_label_errors(
@@ -417,23 +434,7 @@ def _routing_label_errors(
     def add(component: str, message: str, code: str = "connection_label_invalid") -> None:
         found.append(ValidationEntry(component, message, "high", code))
 
-    @trust_boundary(
-        tier=3,
-        source="a source/node label value (on_success, route, branch, connection) admitted un-typed from persisted session payloads",
-        source_param="value",
-        suppresses=("R5",),
-        invariant=(
-            "a non-string value yields no label entry (malformed shapes are owned by the intrinsic "
-            "node-shape checks); only well-typed labels are checked; never raises"
-        ),
-        non_raising=True,
-    )
-    def label(component: str, value: object, field_label: str) -> None:
-        # Malformed external values (a non-string branch value from a
-        # persisted payload) are owned by the intrinsic node-shape checks;
-        # this rule only speaks to well-typed labels.
-        if not isinstance(value, str):
-            return
+    def label(component: str, value: str, field_label: str) -> None:
         message = _label_message(value, field_label=field_label)
         if message is not None:
             add(component, message)
@@ -461,9 +462,9 @@ def _routing_label_errors(
                     label(component, node.on_success, "Transform on_success connection name")
             if node.on_error is not None:
                 if not node.on_error.strip():
-                    add(component, "on_error must be a sink name or 'discard'")
+                    add(component, on_error_guidance(node.input, sources, nodes, brief=True))
                 elif node.on_error != _DISCARD_ROUTE_TARGET:
-                    label(component, node.on_error, "Transform on_error sink name")
+                    label(component, node.on_error, "Transform on_error destination")
         elif node.node_type == "aggregation":
             if node.on_success is not None:
                 if not node.on_success.strip():
@@ -489,9 +490,9 @@ def _routing_label_errors(
                 label(component, destination, f"Route destination for label '{route_label}'")
             if node.on_error is not None:
                 if not node.on_error.strip():
-                    add(component, "on_error must be a sink name or 'discard'")
+                    add(component, on_error_guidance(node.input, sources, nodes, brief=True))
                 elif node.on_error != _DISCARD_ROUTE_TARGET:
-                    label(component, node.on_error, "Gate on_error sink name")
+                    label(component, node.on_error, "Gate on_error destination")
             for branch in node.fork_to or ():
                 if not branch or not branch.strip():
                     add(component, "Fork branch names must not be empty")
@@ -511,10 +512,7 @@ def _routing_label_errors(
         elif node.node_type in ("coalesce", "row_union"):
             kind = "Coalesce" if node.node_type == "coalesce" else "row_union"
             raw_branches = node.branches
-            # A persisted payload can carry a non-string branch name or
-            # connection that ``NodeSpec.from_dict`` admits; the intrinsic
-            # node-shape checks own that rejection, so this rule keeps only
-            # the well-typed pairs and walks nothing else.
+            # The coalesce and row_union shape checks report non-text branch entries in directly constructed nodes.
             items: list[tuple[str, str]]
             if isinstance(raw_branches, Mapping):
                 items = [
@@ -722,6 +720,13 @@ class PipelineMetadata:
             if "owed_decisions" in d
             else {},
         )
+
+
+class PipelineMetadataPatch(TypedDict, total=False):
+    """The metadata fields one edit replaces. An absent field keeps its value."""
+
+    name: str
+    description: str
 
 
 class CompositionRestoreError(ValueError):
@@ -941,7 +946,7 @@ class NodeSpec:
     branches: CoalesceBranches | None
     policy: str | None
     merge: str | None
-    trigger: Mapping[str, Any] | None = None
+    trigger: UnparsedObject | None = None
     output_mode: str | None = None
     expected_output_count: int | None = None
     timeout_seconds: int | float | None = None
@@ -1179,7 +1184,7 @@ def _project_text_array(value: object, field: str) -> list[str]:
         "int is caught, so this boundary never raises"
     ),
 )
-def _timeout_seconds_is_invalid(value: object) -> bool:
+def _timeout_seconds_is_invalid(value: int | float) -> bool:
     """Return whether a structural barrier timeout violates runtime bounds.
 
     Persisted session payloads reach this helper through ``NodeSpec.from_dict``
@@ -2093,7 +2098,7 @@ def _batch_aware_placement_error(
     node_type: str,
     plugin_name: str | None,
     output_mode: str | None,
-    trigger: Mapping[str, Any] | None,
+    trigger: UnparsedObject | None,
 ) -> str | None:
     """Reject a batch-aware transform from a node kind it cannot run in.
 
@@ -2497,7 +2502,7 @@ class ValidationProbeCache:
     def __enter__(self) -> ValidationProbeCache:
         return self
 
-    def __exit__(self, *exc_info: object) -> None:
+    def __exit__(self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: TracebackType | None) -> None:
         self.close()
 
     def transform(self, plugin: str, holder: NodeSpec | ProducerEntry) -> TransformProtocol:
@@ -3900,9 +3905,7 @@ def edge_lowering_error(edge: EdgeSpec, *, from_kind: ComponentKind | None, to_k
         return f"Only gates can use '{edge_type}' edges; '{edge.from_node}' is a {from_kind}."
     if from_kind in ("transform", "aggregation"):
         if edge_type == "on_error" and to_kind is not None and to_kind != "output":
-            return (
-                f"{from_kind.capitalize()} '{edge.from_node}' on_error must route to a sink or 'discard'; '{edge.to_node}' is a {to_kind}."
-            )
+            return f"{from_kind.capitalize()} '{edge.from_node}' on_error edges must target a sink; '{edge.to_node}' is a {to_kind}."
         return None
     if from_kind == "collector":
         if edge_type == "on_error":
@@ -4236,7 +4239,7 @@ def aggregation_trigger_error_detail(error: PydanticValidationError) -> str:
     return "; ".join(details)
 
 
-def _parse_aggregation_trigger(node_id: str, trigger: Mapping[str, Any]) -> tuple[TriggerConfig | None, ValidationEntry | None]:
+def _parse_aggregation_trigger(node_id: str, trigger: UnparsedObject) -> tuple[TriggerConfig | None, ValidationEntry | None]:
     """Parse a composer-authored aggregation trigger at the Tier-3 boundary.
 
     ``node.trigger`` is composer/LLM/user-authored config read back from session
@@ -4626,7 +4629,7 @@ def _well_formed_query_entries(queries: Any) -> tuple[tuple[str, Mapping[str, An
     suppresses=("R1",),
     invariant="returns whether the node-level prompt_template is neither absent, None nor blank; never raises",
 )
-def llm_common_prompt_supplied(options: Mapping[str, Any]) -> bool:
+def llm_common_prompt_supplied(options: PluginOptions) -> bool:
     """Whether an ``llm`` node has a node-level prompt, the one its queries fall back to."""
     return not _prompt_role_is_unsupplied(options.get("prompt_template"))
 
@@ -4641,7 +4644,7 @@ def llm_common_prompt_supplied(options: Mapping[str, Any]) -> bool:
         "None or blank, in authoring order; malformed queries or entries yield nothing; never raises"
     ),
 )
-def llm_queries_without_own_prompt(options: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
+def llm_queries_without_own_prompt(options: PluginOptions) -> tuple[tuple[str, str], ...]:
     """The queries that hold no prompt of their own, with the field path a prompt file binds to.
 
     The path uses the mapping key, or the list position in the list form, as
@@ -4688,7 +4691,7 @@ def llm_prompt_missing(node: NodeSpec) -> bool:
     return not _well_formed_query_entries(node.options.get("queries")) or bool(llm_queries_without_own_prompt(node.options))
 
 
-def llm_queries_without_prompt(options: Mapping[str, Any]) -> tuple[str, ...]:
+def llm_queries_without_prompt(options: PluginOptions) -> tuple[str, ...]:
     """The queries for which nothing could be sent to the model: no prompt of their own and none to fall back on.
 
     The one answer for the draft check and for every writer of a prompt review:
@@ -5155,7 +5158,7 @@ def _bind_composer_value_transforms(
     attempted: set[str] = set()
     visiting: set[str] = set()
 
-    def input_producer(connection: str) -> ProducerEntry | None | object:
+    def input_producer(connection: str) -> ProducerEntry | None | Unresolved:
         seen: set[str] = set()
         while connection not in seen:
             seen.add(connection)
@@ -5173,7 +5176,7 @@ def _bind_composer_value_transforms(
             return producer
         return None
 
-    def field_type(producer: ProducerEntry, name: str, seen: frozenset[str] = frozenset()) -> str | None | object:
+    def field_type(producer: ProducerEntry, name: str, seen: frozenset[str] = frozenset()) -> str | None | Unresolved:
         if producer.producer_id in seen:
             return None
         if is_source_producer_id(producer.producer_id):
@@ -5259,7 +5262,7 @@ def _bind_composer_value_transforms(
                 return UNRESOLVED
             return None
         upstream = input_producer(node.input)
-        if upstream is UNRESOLVED:
+        if isinstance(upstream, Unresolved):
             return UNRESOLVED
         if upstream is None:
             return None
@@ -5280,14 +5283,14 @@ def _bind_composer_value_transforms(
             unresolved_inputs: set[str] = set()
             reads = {name for operation in transform._operations for name in operation.get_parser().static_field_reads().fields}
             for name in sorted(reads - authored.keys()):
-                if producer is UNRESOLVED:
-                    resolved: str | None | object = UNRESOLVED
+                if isinstance(producer, Unresolved):
+                    resolved: str | None | Unresolved = UNRESOLVED
                 elif producer is None:
                     resolved = None
                 else:
                     assert isinstance(producer, ProducerEntry)
                     resolved = field_type(producer, name)
-                if resolved is UNRESOLVED:
+                if isinstance(resolved, Unresolved):
                     unresolved_inputs.add(name)
                 elif isinstance(resolved, str):
                     bound[name] = FieldDefinition(name=name, field_type=cast("SchemaFieldType", resolved), required=True, nullable=True)
@@ -7279,6 +7282,7 @@ def _check_schema_contracts(
     ) -> tuple[frozenset[str] | None, ValidationEntry | None]:
         try:
             raw_required = get_raw_sink_required_fields(output.options, owner=f"output:{output.name}")
+            validate_raw_csv_headers(output.plugin, output.options)
         except ValueError as exc:
             return None, _err(f"output:{output.name}", f"Invalid contract config: {exc}", "high", "contract_config_invalid")
         # UNION, not replace. On a successful probe the plugin's value is the
@@ -8191,6 +8195,8 @@ def _check_schema_contracts(
         if sink_locked_input is not None:
             seen_sink_boundaries: set[str] = set()
             for sink_producer in sink_producers:
+                if sink_producer.is_divert:
+                    continue
                 sink_boundary = _producer_entry_row_union_boundary(sink_producer)
                 if sink_boundary is None:
                     continue
@@ -8209,7 +8215,9 @@ def _check_schema_contracts(
                     errors.append(sink_extras_error)
 
         seen_sink_contract_producers: set[str] = set()
-        for sink_producer in sink_producers:
+        # Resolve live routes first: a gate can lead back to the same producer
+        # as a direct DIVERT. Only the required-name vote applies to both.
+        for sink_producer in sorted(sink_producers, key=lambda entry: entry.is_divert):
             actual_producer = _walk_producer_entry_to_real_producer(
                 sink_producer,
                 connection_name=output.name,
@@ -8237,7 +8245,7 @@ def _check_schema_contracts(
             # Field-TYPE conflict on the producer -> sink edge. Direct typed
             # declarations and safely forwarded ancestor types share the same
             # resolver as node consumers above.
-            sink_type_error = _edge_field_type_conflict(actual_producer, output)
+            sink_type_error = None if sink_producer.is_divert else _edge_field_type_conflict(actual_producer, output)
             if sink_type_error is not None:
                 errors.append(sink_type_error)
 
@@ -8292,7 +8300,7 @@ def _check_schema_contracts(
             # Same predicate as Rule A but routed at the sink boundary; runtime
             # surface is the auto-generated sink Pydantic model with
             # ``extra="forbid"`` triggered by ``mode: fixed`` on the sink schema.
-            if sink_locked_input is not None:
+            if sink_locked_input is not None and not sink_producer.is_divert:
                 # See Rule A above: _effective_producer_guarantees(actual_producer)
                 # already succeeded for this producer in this iteration, so its
                 # contract config parsed cleanly. _producer_emit_profile walks the
@@ -8825,8 +8833,7 @@ def _check_schema_contracts(
             sink_spelling_producers = () if direct_producer is None else (direct_producer,)
         seen_spelling_producers: set[str] = set()
         for sink_producer in sink_spelling_producers:
-            # An ``on_error`` edge delivers an error envelope, not the
-            # producer's row: the builder's ``_live_predecessors`` skips it.
+            # The builder's ``_live_predecessors`` skips error routes.
             if not _publishes_live(sink_producer, output.name):
                 continue
             real_producer = _walk_producer_entry_to_real_producer(
@@ -9261,8 +9268,8 @@ class CompositionState:
         edges = tuple(e for e in self.edges if e.from_node != output_name and e.to_node != output_name)
         return replace(self, outputs=outputs, edges=edges, version=self.version + 1)
 
-    def with_metadata(self, patch: dict[str, Any]) -> CompositionState:
-        """Update metadata fields from partial dict. Version incremented."""
+    def with_metadata(self, patch: PipelineMetadataPatch) -> CompositionState:
+        """Replace the metadata fields that ``patch`` carries. Version incremented."""
         current = self.metadata
         name = patch["name"] if "name" in patch else current.name
         description = patch["description"] if "description" in patch else current.description
@@ -9374,6 +9381,10 @@ class CompositionState:
                 component = "source" if source_name == "source" else f"source:{source_name}"
                 errors.append(_err(component, source_name_error, "high", "source_name_invalid"))
             errors.extend(_source_path_file_reference_errors(source_name, self.sources[source_name]))
+            options = self.sources[source_name].options
+            if "snapshot_for_resume" in options and (copy_error := input_copy_error(len(self.sources), options["snapshot_for_resume"])):
+                component = "source" if source_name == "source" else f"source:{source_name}"
+                errors.append(_err(component, copy_error, "high", "input_copy_requires_one_source"))
 
         # 1b. Every routing label the runtime settings model validates
         # (elspeth-2ed41f0a4a): connection/route/branch labels and sink names.
@@ -9594,8 +9605,7 @@ class CompositionState:
                     errors.append(
                         _err(
                             f"node:{node.id}",
-                            f"Gate '{node.id}' is missing required field 'on_error'. Set on_error to a sink name "
-                            "that receives the rows the gate cannot route, or to 'discard' to send them to no output.",
+                            f"Gate '{node.id}' needs on_error. " + on_error_guidance(node.input, self.sources, self.nodes),
                             "high",
                             "gate_missing_on_error",
                         )
@@ -9764,14 +9774,7 @@ class CompositionState:
                         )
                     )
                 if node.branches is not None:
-                    # Mirror of the row_union arm's per-branch type rejection
-                    # (row_union_branch_invalid below): a persisted payload can
-                    # carry a non-string branch name/connection that
-                    # NodeSpec.from_dict admits, _routing_label_errors abstains
-                    # on (well-typed labels only), and the runtime's
-                    # CoalesceSettings would reject at settings_load — so
-                    # without this check the shape validated green here and
-                    # died there (valid-but-not-runnable).
+                    # Direct construction can supply non-text branch names or connections that NodeSpec.from_dict rejects.
                     for branch_name, connection_name in zip(
                         _coalesce_branch_names(node.branches),
                         _coalesce_branch_connections(node.branches),

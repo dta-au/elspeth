@@ -11,6 +11,7 @@ from tests.fixtures import composer_operation_store
 from tests.fixtures.resource_identity import PARK_UUID_SPELLINGS, case_bearing_uuid, park_uuid_spelling
 from tests.unit.web.coordination.test_composer_operation_authority import response, start
 
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.composer.graph_recovery import GraphRecoveryIntent
 from elspeth.web.composer.state import CompositionRestoreError, NodeSpec, PipelineMetadata
 from elspeth.web.interpretation_state import (
@@ -21,6 +22,7 @@ from elspeth.web.interpretation_state import (
 )
 from elspeth.web.sessions.composer_operations import ComposerOperationAssistantWrite
 from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.sessions.current_state import publish_state
 from elspeth.web.sessions.graph_recovery import checkpoint_data, empty_recovery_state, read_editable_checkpoint
 from elspeth.web.sessions.models import chat_messages_table, composition_graph_parks_table, composition_states_table
 from elspeth.web.sessions.protocol import CompositionStateData, StaleComposeStateError, StoredGraphIntegrityError
@@ -297,9 +299,8 @@ async def test_park_settles_exact_checkpoint_and_receipt(operation_store, case):
         assert checkpoint_data(read_editable_checkpoint(conn, sid, current.id)) == checkpoint_data(expected)
 
 
-@pytest.mark.asyncio
-async def test_malformed_head_stops_admission_without_changing_stored_bytes(operation_store):
-    engine, _repo, _authority, service, sid = operation_store
+async def _begin_at_published_checkpoint(operation_store):
+    _engine, repository, _authority, service, sid = operation_store
     running, _admission = await begin(operation_store)
     saved = await service.save_composition_state(
         sid,
@@ -307,6 +308,17 @@ async def test_malformed_head_stops_admission_without_changing_stored_bytes(oper
         provenance="tool_call",
         session_operation_context=running.session_operation_context,
     )
+    assert (await finish(operation_store, running, None)).status == "completed"
+    repository.release(running.session_operation_context)
+    assert (await service.get_composition_head(sid)).state_id == saved.id
+    running, _admission = await begin(operation_store, saved.id)
+    return running, saved
+
+
+@pytest.mark.asyncio
+async def test_malformed_head_stops_admission_without_changing_stored_bytes(operation_store):
+    engine, _repo, _authority, service, sid = operation_store
+    running, saved = await _begin_at_published_checkpoint(operation_store)
     with engine.begin() as conn:
         # JSON storage corruption must be caught at result decoding itself.
         conn.execute(text("UPDATE composition_states SET nodes = 'not-json' WHERE id = :id"), {"id": str(saved.id)})
@@ -373,6 +385,8 @@ async def test_foreign_intermediate_checkpoint_refuses_recovery(operation_store)
         conn.execute(
             update(composition_states_table).where(composition_states_table.c.id == str(saved.id)).values(creator_operation_id="foreign")
         )
+        # Model a competing committed edit. A foreign history row alone does not change the head.
+        publish_state(conn, str(sid), str(saved.id))
     with pytest.raises(StaleComposeStateError):
         await service.prepare_graph_recovery(
             sid,
@@ -469,9 +483,10 @@ async def test_safe_checkpoint_skips_unreadable_draft_without_rewriting_it(opera
     with engine.begin() as conn:
         conn.execute(update(table).where(table.c.id == str(bad.id)).values(**corruption))
         original_row = conn.execute(raw_checkpoint).one()
-        with pytest.raises(CompositionRestoreError) as exc:
+        with pytest.raises(AuditIntegrityError, match=r"^Saved composition state cannot be restored$") as exc:
             read_editable_checkpoint(conn, sid, bad.id)
-        assert str(exc.value) == restore_error
+        assert isinstance(exc.value.__cause__, CompositionRestoreError)
+        assert str(exc.value.__cause__) == restore_error
     settlement = await service.prepare_graph_recovery(
         sid,
         context=admission.context,
@@ -491,13 +506,7 @@ async def test_safe_checkpoint_skips_unreadable_draft_without_rewriting_it(opera
 @pytest.mark.asyncio
 async def test_malformed_gate_metadata_stops_admission_without_rewriting_the_checkpoint(operation_store):
     engine, _repo, _authority, service, sid = operation_store
-    running, _admission = await begin(operation_store)
-    saved = await service.save_composition_state(
-        sid,
-        checkpoint_data(empty_recovery_state()),
-        provenance="tool_call",
-        session_operation_context=running.session_operation_context,
-    )
+    running, saved = await _begin_at_published_checkpoint(operation_store)
     with engine.begin() as conn:
         conn.execute(
             update(composition_states_table).where(composition_states_table.c.id == str(saved.id)).values(composer_meta={"_version": 999})
@@ -515,16 +524,8 @@ async def test_malformed_gate_metadata_stops_admission_without_rewriting_the_che
 async def test_corrupt_park_identity_cannot_enter_model_context(operation_store):
     from sqlalchemy import insert
 
-    from elspeth.contracts.errors import AuditIntegrityError
-
     engine, _repo, _authority, service, sid = operation_store
-    running, _admission = await begin(operation_store)
-    saved = await service.save_composition_state(
-        sid,
-        checkpoint_data(empty_recovery_state()),
-        provenance="tool_call",
-        session_operation_context=running.session_operation_context,
-    )
+    running, saved = await _begin_at_published_checkpoint(operation_store)
     with engine.begin() as conn:
         conn.execute(
             insert(composition_graph_parks_table).values(

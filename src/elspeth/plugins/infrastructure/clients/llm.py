@@ -11,11 +11,13 @@ from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal
 
+import httpx
 import structlog
 
 import elspeth.contracts.errors as contract_errors
 from elspeth.contracts import CallStatus, CallType, RunMode
 from elspeth.contracts.call_data import CallPayload, LLMCallError, LLMCallRequest, LLMCallResponse, LLMErrorCategory, RawCallPayload
+from elspeth.contracts.call_dispatch import InvalidCallRequest, PendingCall
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.chat_parts import ChatMessage, audit_messages, image_response_is_audit_safe, wire_messages
 from elspeth.contracts.completion_verdict import (
@@ -26,11 +28,14 @@ from elspeth.contracts.completion_verdict import (
     read_completion_finish_reason,
 )
 from elspeth.contracts.composer_llm_audit import ComposerLLMProviderCostSource
+from elspeth.contracts.configured_address import CONFIGURED_ADDRESS_ERROR, configured_address_response
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.events import ExternalCallCompleted
 from elspeth.contracts.freeze import deep_freeze
 from elspeth.contracts.generation import LLMClientError as LLMClientError
 from elspeth.contracts.generation import MalformedGenerationError as MalformedGenerationError
+from elspeth.contracts.generation import model_refusal, refusal_category
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, require_provider_headers
 from elspeth.contracts.malformed_response import MalformedResponseError, MalformedResponseReason
 from elspeth.contracts.scheduler import TokenWorkItem
@@ -113,6 +118,7 @@ class RateLimitError(LLMClientError):
     """
 
     category: LLMErrorCategory = "rate_limit"
+    service_away = True
 
     def __init__(self, message: str) -> None:
         super().__init__(message, retryable=True)
@@ -123,32 +129,30 @@ class NetworkError(LLMClientError):
 
     Raised for transient network issues like timeouts, connection refused,
     DNS failures, etc. These errors are typically transient and should be retried.
+    ``service_away`` says that no connection was made. An answer that does not
+    arrive in time can belong to the one request.
     """
 
     category: LLMErrorCategory = "network"
 
-    def __init__(self, message: str) -> None:
+    def __init__(self, message: str, *, service_away: bool = False) -> None:
         super().__init__(message, retryable=True)
+        self.service_away = service_away
 
 
 class ServerError(LLMClientError):
     """Server error (5xx) - retryable.
 
-    Raised for server-side errors that are typically transient:
-    - 500 Internal Server Error
-    - 502 Bad Gateway
-    - 503 Service Unavailable
-    - 504 Gateway Timeout
-    - 529 Model Overloaded (Azure-specific)
-
-    These errors indicate temporary infrastructure issues that may
-    resolve on retry.
+    ``service_away`` says that the service declared itself busy or away
+    (``SERVICE_AWAY_STATUSES``). Any other server error can belong to the one
+    request, for example a text on which the service always fails.
     """
 
     category: LLMErrorCategory = "server"
 
-    def __init__(self, message: str) -> None:
+    def __init__(self, message: str, *, service_away: bool = False) -> None:
         super().__init__(message, retryable=True)
+        self.service_away = service_away
 
 
 class ContentPolicyError(LLMClientError):
@@ -196,6 +200,7 @@ class FilteredCompletionError(ContentPolicyError):
 EMPTY_COMPLETION_FILTERED_MESSAGE: Final = "LLM returned empty content: provider refused or filtered the response"
 EMPTY_COMPLETION_LENGTH_MESSAGE: Final = "LLM exhausted the output token budget before returning content"
 EMPTY_COMPLETION_UNEXPLAINED_MESSAGE: Final = "LLM returned empty content without an explicit refusal"
+COMPLETION_ERROR_MESSAGE: Final = "LLM response reports an error beside its answer"
 UNSUPPORTED_TOOL_CALLS_MESSAGE: Final = "LLM returned tool_calls response (not supported by ELSPETH)"
 
 
@@ -251,6 +256,21 @@ def completion_declares_tools(envelope: object) -> bool:
     """Some providers set tool_calls on the message while reporting an ordinary stop."""
     match envelope:
         case {"choices": [{"message": {"tool_calls": [_, *_]}}, *_]}:
+            return True
+    return False
+
+
+def _reports_something(error: object) -> bool:
+    """Some services send an error field without content beside every good answer."""
+    return any(error.values()) if isinstance(error, Mapping) else bool(error)
+
+
+def completion_declares_error(envelope: object) -> bool:
+    """A 200 can report a failed generation beside its text, on top or in the first choice."""
+    match envelope:
+        case {"error": error} if _reports_something(error):
+            return True
+        case {"choices": [{"error": error}, *_]} if _reports_something(error):
             return True
     return False
 
@@ -313,8 +333,14 @@ _RATE_LIMIT_PATTERNS = (
     re.compile(r"\btoo many requests\b"),
     re.compile(r"\bthrottl(?:e|ed|ing)\b"),
 )
+# The service, or a proxy before it, says that it is busy or away. 504 is not
+# here: it says that an answer took too long, which one request can cause.
+# Cloudflare got no connection that works to the service in 521, 522 and 523. 520 (broken answer) and 524 (too slow) can be one request.
+SERVICE_AWAY_STATUSES: Final = frozenset({429, 502, 503, 521, 522, 523, 529})
 _SERVER_ERROR_CODE_PATTERN = re.compile(r"\b(?:500|502|503|504|529)\b")
 _CLIENT_ERROR_CODE_PATTERN = re.compile(r"\b(?:400|401|403|404|422)\b")
+# The request got no whole answer. The other HTTP errors are faults of the request or of its settings.
+_NO_ANSWER_ERRORS = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError, httpx.ProxyError)
 _NETWORK_ERROR_PATTERNS = (
     "timeout",
     "timed out",
@@ -341,6 +367,37 @@ CONTEXT_LENGTH_PATTERNS = (
 )
 
 
+def _http_failure(exception: BaseException) -> httpx.HTTPError | None:
+    """The HTTP exception that an SDK wrapped in its own.
+
+    An SDK's own text and status do not always say what happened: OpenAI names
+    an unreachable service only "Connection error.", and LiteLLM gives it the
+    status 500 and reports a 500 of the service as 503.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exception
+    while current is not None and id(current) not in seen:
+        if isinstance(current, httpx.HTTPError):
+            return current
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return None
+
+
+def is_unreachable(exception: BaseException) -> bool:
+    """Whether no connection to the service was made, so nothing about the request can be the cause."""
+    return isinstance(_http_failure(exception), (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError))
+
+
+def _http_status(exception: Exception) -> int | None:
+    """The status of the answer: the one on the wire if there is one, else the one that the SDK's exception carries."""
+    failure = _http_failure(exception)
+    if isinstance(failure, httpx.HTTPStatusError):
+        return failure.response.status_code
+    status_code = exception.__dict__.get("status_code")
+    return status_code if type(status_code) is int else None
+
+
 @trust_boundary(
     tier=3,
     source="provider/SDK exception objects raised by the LLM client library (OpenAI, Azure, LiteLLM, httpx)",
@@ -360,6 +417,11 @@ def _classify_llm_error(exception: Exception) -> LLMErrorCategory:
     instance dict only — a class-level or property ``status_code`` on an SDK
     exception type is not a per-response fact.
     """
+    status_code = _http_status(exception)
+    if refusal := model_refusal(status_code, code=exception.__dict__.get("code")):
+        return refusal
+    if status_code == 429:
+        return "rate_limit"
     error_str = str(exception).lower()
 
     if any(pattern in error_str for pattern in _CONTENT_POLICY_PATTERNS):
@@ -367,13 +429,14 @@ def _classify_llm_error(exception: Exception) -> LLMErrorCategory:
     if any(pattern in error_str for pattern in CONTEXT_LENGTH_PATTERNS):
         return "context_length"
 
-    status_code = exception.__dict__.get("status_code")
-    if type(status_code) is int:
-        if status_code == 429:
-            return "rate_limit"
-        if status_code in (500, 502, 503, 504, 529):
+    if isinstance(_http_failure(exception), _NO_ANSWER_ERRORS):
+        return "network"
+    if status_code is not None:
+        if status_code == 408:
+            return "network"
+        if 500 <= status_code <= 599:
             return "server"
-        if status_code in (400, 401, 403, 404, 422):
+        if status_code in (400, 403, 404, 409, 413, 422, 424):
             return "client"
 
     # Text fallback is for exceptions without a recognized HTTP status. A
@@ -529,8 +592,11 @@ def _rebuild_recorded_error(evidence: ReplayCallEvidence) -> LLMCallError:
     )
 
 
-def _provider_error(category: LLMErrorCategory) -> LLMClientError:
-    """Expose only the bounded provider failure, for both dispatch and replay."""
+def _provider_error(category: LLMErrorCategory, *, service_away: bool = False) -> LLMClientError:
+    """Expose only the bounded provider failure, for both dispatch and replay.
+
+    A replay gives no ``service_away``: the record decides there how long a row was tried.
+    """
     if category == "rate_limit":
         return RateLimitError(_AUDIT_SAFE_PROVIDER_ERROR)
     if category == "content_policy":
@@ -538,10 +604,10 @@ def _provider_error(category: LLMErrorCategory) -> LLMClientError:
     if category == "context_length":
         return ContextLengthError(_AUDIT_SAFE_PROVIDER_ERROR)
     if category == "server":
-        return ServerError(_AUDIT_SAFE_PROVIDER_ERROR)
+        return ServerError(_AUDIT_SAFE_PROVIDER_ERROR, service_away=service_away)
     if category == "network":
-        return NetworkError(_AUDIT_SAFE_PROVIDER_ERROR)
-    return LLMClientError(_AUDIT_SAFE_PROVIDER_ERROR)
+        return NetworkError(_AUDIT_SAFE_PROVIDER_ERROR, service_away=service_away)
+    return LLMClientError(_AUDIT_SAFE_PROVIDER_ERROR, refusal=refusal_category(category))
 
 
 def _retained_finish(response: LLMCallResponse) -> str | None:
@@ -565,6 +631,8 @@ def _completion_rejection(response: LLMCallResponse, finish: str | None, complet
         return classify_empty_completion(finish, refused=True)
     if finish == "tool_calls" or (finish in (None, "stop") and completion_declares_tools(response.raw_response)):
         return classify_empty_completion("tool_calls", refused=False)
+    if completion_declares_error(response.raw_response):
+        return apply_output_contract(wire_failure(response.raw_response, COMPLETION_ERROR_MESSAGE), completion_check)
     if not response.content.strip():
         return apply_output_contract(classify_empty_completion(finish, refused=False), completion_check)
     return None
@@ -896,6 +964,7 @@ class AuditedLLMClient(AuditedClientBase):
         llm_call_attempt: str | None = None,
         source_call_id: str | None = None,
         image_rejected: bool = False,
+        pending: PendingCall | None = None,
     ) -> Call:
         image_rejected = image_rejected or any(
             payload is not None and not image_response_is_audit_safe(messages, payload) for payload in (response_data, error)
@@ -919,6 +988,7 @@ class AuditedLLMClient(AuditedClientBase):
                 provider_cost_source="not_available" if pricing is None else pricing.provider_cost_source,
             )
         call = super()._record_call(
+            pending=pending,
             call_index=call_index,
             call_type=call_type,
             status=status,
@@ -1028,6 +1098,14 @@ class AuditedLLMClient(AuditedClientBase):
                 require_provider_headers(header_option)
         except InvalidHTTPHeaderValue:
             return False
+        return True
+
+    def _provider_headers_admissible(self) -> bool:
+        if self._provider_header_check is not None:
+            try:
+                self._provider_header_check()
+            except InvalidHTTPHeaderValue:
+                return False
         return True
 
     @classmethod
@@ -1148,6 +1226,7 @@ class AuditedLLMClient(AuditedClientBase):
             )
 
         llm_call_attempt: str | None = None
+        pending: PendingCall | None = None
         usage = TokenUsage.unknown()
 
         pricing_model = self._pricing_model or model
@@ -1157,6 +1236,7 @@ class AuditedLLMClient(AuditedClientBase):
         def record_sdk_attempt(payload: CallPayload | None, error: LLMCallError | None, *, image_rejected: bool = False) -> str:
             status = CallStatus.SUCCESS if error is None else CallStatus.ERROR
             call = self._record_image_call(
+                pending=pending,
                 messages=messages,
                 llm_call_attempt=llm_call_attempt,
                 call_index=call_index,
@@ -1220,13 +1300,8 @@ class AuditedLLMClient(AuditedClientBase):
         except contract_errors.LimiterWaitExceeded as refusal:
             record_sdk_attempt(None, LLMCallError.from_limiter_refusal(refusal))
             raise
-        if self._provider_header_check is not None:
-            try:
-                self._provider_header_check()
-            except InvalidHTTPHeaderValue:
-                header_refused = True
-            if header_refused:
-                raise record_header_refusal() from None
+        if not self._provider_headers_admissible():
+            raise record_header_refusal() from None
 
         # Materialize image bytes only after acquisition. Omit optional sampling
         # parameters when unset because providers may reject explicit JSON null.
@@ -1241,6 +1316,22 @@ class AuditedLLMClient(AuditedClientBase):
             sdk_kwargs[self._max_tokens_param] = max_tokens
 
         llm_call_attempt = self._before_llm_call()
+        # The host can change the provider environment during admission.
+        if llm_call_attempt is not None and not self._provider_headers_admissible():
+            raise record_header_refusal() from None
+        try:
+            pending = self._begin_call(
+                call_index=call_index,
+                call_type=CallType.LLM,
+                effect_class=CallEffect.PAID,
+                request_data=request_dto,
+                approved_prompt_artifact_hash=approved_prompt_artifact_hash,
+                llm_call_attempt=llm_call_attempt,
+            )
+        except InvalidCallRequest as invalid:
+            rejected = LLMClientError("LLM request cannot be serialized")
+            rejected.call_id = invalid.call_id
+            raise rejected from None
         try:
             with timing.provider_call():
                 response = self._client.chat.completions.create(**sdk_kwargs)
@@ -1265,8 +1356,12 @@ class AuditedLLMClient(AuditedClientBase):
                 image_rejected=_unsafe_image_diagnostic(messages, decoding_error),
             ) from None
         except Exception as exc:
-            category = _classify_llm_error(exc)
-            provider_error = _provider_error(category)
+            status = _http_status(exc)
+            configured_address = configured_address_response(exc)
+            category = "client" if configured_address else _classify_llm_error(exc)
+            provider_error = _provider_error(category, service_away=is_unreachable(exc) or status in SERVICE_AWAY_STATUSES)
+            if configured_address:
+                provider_error = LLMClientError(CONFIGURED_ADDRESS_ERROR)
             provider_error.call_id = record_sdk_attempt(
                 None,
                 LLMCallError(

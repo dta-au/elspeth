@@ -132,11 +132,14 @@ Use a mode-0600 temporary file so secret values do not appear in command-line
 arguments. Load the provider key from an approved secret source first:
 
 ```bash
+set +x
 set -Eeuo pipefail
 : "${AZURE_OPENAI_API_KEY:?load the Azure OpenAI key from the secret store}"
 : "${AZURE_OPENAI_ENDPOINT:?set the Azure OpenAI endpoint}"
 
-SECRET_FILE=$(mktemp)
+umask 077
+: "${SECRET_DIR:?set an approved private directory for temporary secrets}"
+SECRET_FILE=$(mktemp "$SECRET_DIR/elspeth.XXXXXXXX")
 chmod 600 "$SECRET_FILE"
 trap 'rm -f -- "$SECRET_FILE"' EXIT HUP INT TERM
 
@@ -157,8 +160,10 @@ az keyvault secret set \
   --value "$AZURE_OPENAI_ENDPOINT" \
   --output none
 
-# ELSPETH fingerprint key (used for secret fingerprinting in audit trail)
-openssl rand -hex 32 >"$SECRET_FILE"
+# Generate the audit fingerprint key once for a new installation. Keep it for later runs.
+fingerprint_key=$(openssl rand -hex 32)
+printf '%s' "$fingerprint_key" >"$SECRET_FILE"
+unset fingerprint_key
 az keyvault secret set \
   --vault-name "$VAULT_NAME" \
   --name "elspeth-fingerprint-key" \
@@ -349,7 +354,8 @@ elspeth run \
 
 ### 5.3 Full Pipeline Test
 
-Validation and dry runs do not write secret resolutions.
+Validation and dry runs write the same begin/outcome secret-access evidence
+as execution. They do not create a run merely to hold that evidence.
 
 ```bash
 # Run the actual pipeline
@@ -366,7 +372,12 @@ elspeth run --settings settings.yaml --execute
 # Query the audit database for secret resolutions
 sqlite3 runs/audit.db "
   SELECT
+    occurrence_kind,
+    env_var_name,
+    source,
     secret_name,
+    outcome,
+    failure_class,
     fingerprint,
     resolution_latency_ms,
     timestamp
@@ -376,13 +387,18 @@ sqlite3 runs/audit.db "
 "
 
 # Output shows:
-# - secret_name: The vault secret name (e.g., 'azure-openai-key')
-# - fingerprint: HMAC fingerprint of the secret value (not the value itself)
-# - resolution_latency_ms: Time to fetch from Key Vault (useful for performance debugging)
-# - timestamp: When the fetch started (Unix seconds)
+# - occurrence_kind: which command, request or worker made the access
+# - env_var_name and source: the trusted declaration and its source
+# - secret_name: the Key Vault name when source is keyvault
+# - outcome: pending, success or failure; pending has no terminal meaning
+# - failure_class: closed failure category, present only on failure
+# - fingerprint: optional HMAC fingerprint on success (not the value itself)
+# - resolution_latency_ms: access time when settled
+# - timestamp: when the access began (Unix seconds)
 ```
 
-The fingerprint allows auditors to verify which secret was used without storing the actual secret value.
+When present, the fingerprint allows auditors to compare successful accesses
+under the same fingerprint key without storing the secret value.
 
 ---
 
@@ -593,7 +609,7 @@ AZURE_OPENAI_ENDPOINT=https://example-resource.openai.azure.com/
 ### After (Key Vault)
 
 ```yaml
-# settings.yaml (new)
+# settings.yaml
 secrets:
   source: keyvault
   vault_url: https://elspeth-prod-vault.vault.azure.net
@@ -605,60 +621,50 @@ secrets:
 # Keep the pipeline and its ${AZURE_OPENAI_KEY} reference as in Step 4.1.
 ```
 
-**Benefits of new approach:**
+**Properties:**
 - Secret values are fetched at startup and injected into the process environment; plaintext is not stored in ELSPETH's audit records
 - RBAC controls who can access each secret
 - Audit trail shows when/which secrets were accessed
 - Same settings template across environments, with a literal vault URL for each
 - New CLI runs fetch rotated values at startup
 
-### Migration Steps
+### Provisioning Steps
 
 1. **Create Key Vault** (Step 1 above)
 
 2. **Grant access to your user/service** (Step 2 above)
 
-3. **Migrate secrets one by one:**
-   ```bash
-   # Get the current value through your approved secret handoff path.
-   # Do not print it to the terminal or commit it to a file.
-   read -rsp "Current AZURE_OPENAI_KEY: " CURRENT_VALUE
-   echo
-
-   # Store in Key Vault
-   az keyvault secret set \
-     --vault-name "elspeth-prod-vault" \
-     --name "azure-openai-key" \
-     --value "$CURRENT_VALUE" --output none
-
-   # Verify it was stored without printing the value
-   az keyvault secret show \
-     --vault-name "elspeth-prod-vault" \
-     --name "azure-openai-key" \
-     --query id --output tsv
-   ```
+3. **Check for exposure before storing secrets.** If `.env` was ever committed,
+   treat every secret it contained as exposed. Follow your incident procedure,
+   issue replacements and revoke the exposed credentials at the provider.
+   Use Step 3.1 to store only unexposed values and Step 3.2 to verify them.
 
 4. **Update settings.yaml** to add `secrets:` section (Step 4 above)
 
 5. **Test with dry-run** (Step 5.2 above)
 
-6. **Remove .env file** from git (if not already done):
+6. **Stop tracking `.env`** if it is still tracked. This leaves earlier commits
+   and existing copies unchanged. Review the staged changes before committing.
    ```bash
-   git rm --cached .env
-   echo ".env" >> .gitignore
-   git add .gitignore
-   git commit -m "Remove .env from git - secrets now in Key Vault"
+   umask 077
+   git rm --cached -- .env
+   printf '\n.env\n' >> .gitignore
+   git add -- .gitignore
+   git diff --cached --name-status
    ```
 
-7. **Update deployment instructions:**
-   - Old: "Set up .env file with secrets"
-   - New: "Authenticate with `az login` and grant vault access (Step 2)"
+7. **Record the vault authentication and access-grant steps in the deployment instructions.**
 
 ---
 
 ## Audit Trail: Secret Resolutions
 
-New pipeline runs record Key Vault resolutions during run initialisation.
+ELSPETH records every access named by its trusted secret declarations. Accesses
+with a writable Landscape use `secret_resolutions`. Web commits a begin before
+the access; command-line processes commit completed accesses together when the
+Landscape opens. An access needed before the store can open uses a structured
+operational outcome entry, and command-line Key Vault calls also emit a pending
+begin marker before the provider call.
 
 ### Viewing Secret Resolutions
 
@@ -668,25 +674,38 @@ sqlite3 runs/audit.db
 
 # Query secret resolution records
 SELECT
+  occurrence_id,
+  occurrence_kind,
   run_id,
+  principal_id,
+  env_var_name,
+  source,
+  vault_url,
   secret_name,
+  outcome,
+  failure_class,
   fingerprint,
   resolution_latency_ms,
-  timestamp
+  timestamp,
+  settled_at
 FROM secret_resolutions
 WHERE run_id = '<RUN_ID>'
-ORDER BY timestamp;
+ORDER BY timestamp, resolution_id;
 ```
 
 ### What Gets Recorded
 
 | Field | What It Contains | Why |
 |-------|------------------|-----|
-| `run_id` | The pipeline run ID | Links secret to the specific run |
-| `secret_name` | Name in Key Vault (e.g., 'azure-openai-key') | Logs which secret was needed |
-| `fingerprint` | HMAC-SHA256 of secret value | Compares values across runs using the same fingerprint key |
-| `resolution_latency_ms` | Time to fetch from vault | Detects network/vault performance issues |
-| `timestamp` | Fetch start in Unix seconds | Audit trail of access events |
+| `occurrence_id`, `occurrence_kind` | The command, request, server or worker occurrence | Keeps independent resolvers distinct |
+| `run_id` | The pipeline run ID, when a run exists | Links an access to its run without requiring one |
+| `principal_id` | The requesting Web principal, for Web accesses | Keeps accesses attributable without storing a value |
+| `env_var_name`, `source` | Trusted declaration name and `env`, `keyvault` or `user` | Identifies the ELSPETH access and source |
+| `vault_url`, `secret_name` | Key Vault identity, only for `keyvault` | Identifies the requested vault entry |
+| `timestamp`, `settled_at` | Begin and terminal time | A missing settlement leaves the access pending |
+| `outcome`, `failure_class` | Pending, success, or one closed failure class | Distinguishes terminal outcomes without provider text |
+| `fingerprint` | Optional HMAC-SHA256 on success | Compares successful values under the same fingerprint key |
+| `resolution_latency_ms` | Access time when settled | Supports operational timing review |
 
 ### Why Fingerprints Instead of Values?
 
@@ -706,9 +725,10 @@ fingerprint = hmac.new(
 ```
 
 **Benefits:**
-- Auditors can compare secret values across runs. Identical values in different vault versions have the same fingerprint with the same key.
-- If a secret is compromised, audit shows when the old value was used
-- The resolution record stores the fingerprint only, without the secret value
+- Auditors can compare successful accesses under the same fingerprint key.
+- An operator can identify every recorded use of a selected fingerprint.
+- Pending, successful and failed accesses remain distinguishable.
+- The resolution record stores no secret value or value length.
 
 ---
 
@@ -751,7 +771,7 @@ For pipelines with many runs, consider:
 
 2. **Cache in environment:** For settings files using `secrets.source: env`,
    pre-load the required values, including the fingerprint key, before running
-   multiple pipelines. This omits Key Vault resolution records.
+   multiple pipelines.
 
    ```bash
    # Load once
@@ -765,6 +785,11 @@ For pipelines with many runs, consider:
      elspeth run --settings settings-$i.yaml --execute
    done
    ```
+
+   With `secrets.source: env`, ELSPETH records each access to a trusted
+   declaration with source `env`; no Key Vault request is made. Credentials
+   that a provider SDK obtains through its own default credential chain are
+   resolved by the SDK and are not ELSPETH accesses.
 
 ---
 

@@ -76,6 +76,23 @@ def test_reviewed_slots_teaching_requires_all_queries_to_render_node_template() 
     assert "{{ lookup.<key> }}" in rendered
 
 
+def test_required_control_text_distinguishes_input_and_output_adjacency(tmp_path: Path) -> None:
+    from elspeth.contracts.plugin_capabilities import PluginCapability
+
+    root = Path(__file__).resolve().parents[4]
+    skill = " ".join((root / "src/elspeth/web/composer/skills/pipeline_composer.md").read_text(encoding="utf-8").split())
+    reference = " ".join((root / "docs/reference/configuration.md").read_text(encoding="utf-8").split())
+    view, _snapshot = _direct_control_view(tmp_path, control_mode="required")
+    live = planner_authoring_aids.required_control_authoring_instruction(view, PluginCapability.PROMPT_SHIELD)
+    input_rule = "coalesces with `merge: union`, `passthrough`, `keyword_filter` and pass-through checks may intervene"
+    output_rule = "after it, only gates, queues, row unions and pass-through checks may intervene"
+
+    assert input_rule in skill and output_rule in skill
+    assert input_rule in reference
+    assert "coalesces with merge: union, passthrough, keyword_filter and pass-through check steps" in live
+    assert "After a model, only gates, queues, row unions and pass-through checks may intervene" in reference
+
+
 def _trained_view() -> tuple[PolicyCatalogView, PluginAvailabilitySnapshot]:
     catalog = create_catalog_service()
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
@@ -817,12 +834,9 @@ class TestForkCoalesceExemplar:
     def test_forked_exemplar_still_builds_with_controls_inserted(self, tmp_path: Path) -> None:
         """Inserting the control nodes must not break the exemplar's topology.
 
-        Scope: this proves the bytes still construct a valid pipeline with two
-        extra nodes spliced into the stream chain. It does NOT prove control
-        coverage — ``build_set_pipeline_candidate`` does not run the plugin-policy
-        coverage check (an uncovered fork is accepted here and rejected later, at
-        completion validation). The dominance relationships that satisfy coverage
-        are asserted structurally in the next test.
+        Scope: this proves the bytes still construct a valid pipeline with four
+        controls spliced into the two branch chains. Completion validation is
+        checked separately below.
         """
         (tmp_path / "outputs").mkdir(exist_ok=True)
         view, snapshot = _guardrail_profile_view(tmp_path)
@@ -837,16 +851,7 @@ class TestForkCoalesceExemplar:
         assert candidate.acceptable is True, f"control-required fork exemplar rejected: {rejection}"
 
     def test_selected_controls_are_wired_into_the_forked_llm_exemplar(self, tmp_path: Path) -> None:
-        """A control-required deployment must not be taught two bare llm branches.
-
-        ``control_coverage_findings`` proves coverage per LLM node: the shield
-        must dominate the node's prompt inputs and content safety must dominate
-        every one of its output streams. An exemplar modelling an uncovered fork
-        would teach exactly the topology this deployment's validator rejects, so
-        the controls are wired — one shield upstream of the fork covering both
-        branches' prompt fields, one safety node downstream of the rejoin
-        covering both branches' response fields.
-        """
+        """Each model branch carries its own adjacent input and output controls."""
         view, _snapshot = _guardrail_profile_view(tmp_path)
         args = fork_coalesce_exemplar_args(view)
         assert args is not None
@@ -854,39 +859,30 @@ class TestForkCoalesceExemplar:
         nodes = {node["id"]: node for node in args["nodes"]}
         llms = [node for node in nodes.values() if node.get("plugin") == "llm"]
         assert len(llms) == 2
-        gate = next(node for node in nodes.values() if node["node_type"] == "gate")
         coalesce = next(node for node in nodes.values() if node["node_type"] == "coalesce")
 
-        shield = next(node for node in nodes.values() if node.get("plugin") == "aws_bedrock_prompt_shield")
-        safety = next(node for node in nodes.values() if node.get("plugin") == "aws_bedrock_content_safety")
-
-        # The shield dominates the fork, so one node covers both branches, and it
-        # covers exactly the row fields the branch prompts interpolate.
-        assert shield["input"] == args["source"]["on_success"]
-        assert gate["input"] == shield["on_success"]
-        prompt_fields = {"ticket_id", "body"}
-        assert prompt_fields <= set(shield["options"]["fields"])
-
-        # Safety dominates the rejoin, covering both branches' response fields.
-        assert safety["input"] == coalesce["id"]
-        assert {llm["options"]["response_field"] for llm in llms} <= set(safety["options"]["fields"])
+        shields = {node["id"]: node for node in nodes.values() if node.get("plugin") == "aws_bedrock_prompt_shield"}
+        safeties = {node["id"]: node for node in nodes.values() if node.get("plugin") == "aws_bedrock_content_safety"}
+        assert len(shields) == len(safeties) == 2
+        for llm in llms:
+            shield = shields[f"shield_{llm['id']}"]
+            safety = safeties[f"screen_{llm['id']}"]
+            assert llm["input"] == shield["on_success"]
+            assert set(shield["options"]["fields"]) == {"ticket_id", "body"}
+            assert safety["input"] == llm["on_success"]
+            assert safety["options"]["fields"] == [llm["options"]["response_field"]]
+            assert safety["on_success"] in coalesce["branches"].values()
         cleanup = next(node for node in nodes.values() if node.get("plugin") == "field_mapper")
-        assert cleanup["input"] == safety["on_success"]
+        assert cleanup["input"] == coalesce["id"]
 
         # Operator-owned bindings stay behind the alias — never modelled inline.
-        for control in (shield, safety):
+        for control in (*shields.values(), *safeties.values()):
             assert control["options"]["profile"] in {"prompt-approved", "content-approved"}
             assert "guardrail_identifier" not in control["options"]
             assert "guardrail_version" not in control["options"]
 
     def test_forked_exemplar_passes_required_control_coverage_at_completion(self, tmp_path: Path) -> None:
-        """The accepted exemplar must clear the completion-validation coverage gate.
-
-        ``build_set_pipeline_candidate`` does not run required-control
-        coverage — completion validation does. The exemplar's
-        one-shield-above-the-fork placement is only teachable if that gate
-        accepts a shield dominating both branches through the fan-out gate.
-        """
+        """The accepted exemplar clears completion validation with local controls."""
         (tmp_path / "outputs").mkdir(exist_ok=True)
         view, snapshot = _guardrail_profile_view(tmp_path)
         args = fork_coalesce_exemplar_args(view)
@@ -902,8 +898,6 @@ class TestForkCoalesceExemplar:
         assert coverage == [], [finding.message for finding in coverage]
 
     def test_recommended_controls_remain_advisory_and_do_not_mutate_the_exemplar(self, tmp_path: Path) -> None:
-        from elspeth.web.interpretation_state import PROMPT_SHIELD_AVAILABLE_DRAFT
-
         view, _snapshot = _guardrail_profile_view(tmp_path, control_mode="recommend")
         args = fork_coalesce_exemplar_args(view)
         assert args is not None
@@ -914,7 +908,8 @@ class TestForkCoalesceExemplar:
 
         aids = build_planner_authoring_aids(view)
         rendered = "\n".join(aids["prompt_shield"]["rules"])
-        assert PROMPT_SHIELD_AVAILABLE_DRAFT in rendered
+        assert "Put aws_bedrock_prompt_shield directly before each llm" in rendered
+        assert "without asking" in rendered
         assert "required, not advisory" not in rendered
         assert "content_safety" not in aids
 
@@ -934,24 +929,21 @@ class TestForkCoalesceExemplar:
         assert args is not None
 
         nodes = {node["id"]: node for node in args["nodes"]}
-        shield = next(node for node in nodes.values() if node.get("plugin") == "azure_prompt_shield")
-        safety = next(node for node in nodes.values() if node.get("plugin") == "azure_content_safety")
-        gate = next(node for node in nodes.values() if node["node_type"] == "gate")
-        coalesce = next(node for node in nodes.values() if node["node_type"] == "coalesce")
+        llms = [node for node in nodes.values() if node.get("plugin") == "llm"]
+        shields = {node["id"]: node for node in nodes.values() if node.get("plugin") == "azure_prompt_shield"}
+        safeties = {node["id"]: node for node in nodes.values() if node.get("plugin") == "azure_content_safety"}
+        assert len(llms) == len(shields) == len(safeties) == 2
+        for llm in llms:
+            assert llm["input"] == shields[f"shield_{llm['id']}"]["on_success"]
+            assert safeties[f"screen_{llm['id']}"]["input"] == llm["on_success"]
 
-        # Same dominance wiring as the profiled variant.
-        assert shield["input"] == args["source"]["on_success"]
-        assert gate["input"] == shield["on_success"]
-        assert safety["input"] == coalesce["id"]
-
-        for control in (shield, safety):
+        for control in (*shields.values(), *safeties.values()):
             assert "profile" not in control["options"]
             assert "endpoint" not in control["options"]
             assert control["options"]["fields"]
             assert control["options"]["api_key"] == {"secret_ref": "AZURE_CONTENT_SAFETY_KEY"}
         # Effective blocking posture — all-6 thresholds are a coverage no-op.
-        thresholds = safety["options"]["thresholds"]
-        assert any(value < 6 for value in thresholds.values())
+        assert all(any(value < 6 for value in safety["options"]["thresholds"].values()) for safety in safeties.values())
 
 
 class TestGateRoutingExemplar:
@@ -1016,6 +1008,8 @@ class TestGateRoutingExemplar:
         assert candidate.acceptable is True, f"discard route rejected: {rejection}"
         rendered = " ".join(planner_authoring_aids._GATE_ROUTING_RULES)
         assert "a sink_name, a downstream node's input connection, fork, or discard" in rendered
+        assert "For text, use the returned labels" in rendered
+        assert "Supply fork_to with all branch names exactly when a route targets fork" in rendered
 
     @pytest.mark.parametrize("generated", [True, False])
     def test_an_authored_invented_source_row_is_replaced_only_on_generated_rows(self, tmp_path: Path, generated: bool) -> None:
@@ -1160,12 +1154,13 @@ class TestForkRowUnionExemplar:
         candidate = build_set_pipeline_candidate(args, _empty_state(), context)
         assert candidate.acceptable is False
         option_errors = [error for error in candidate.result.validation.errors if error.error_code == "plugin_options_invalid"]
-        assert len(option_errors) == 2
+        assert len(option_errors) == 4
         assert all(error.component == "rejected_mutation" for error in option_errors)
         assert all("endpoint: Field required" in error.message for error in option_errors)
-        assert all(name in " ".join(error.message for error in option_errors) for name in ("shield_ticket_text", "screen_assessments")), [
-            (error.component, error.error_code, error.message) for error in candidate.result.validation.errors
-        ]
+        assert all(
+            name in " ".join(error.message for error in option_errors)
+            for name in ("shield_assess_sentiment", "screen_assess_sentiment", "shield_assess_urgency", "screen_assess_urgency")
+        ), [(error.component, error.error_code, error.message) for error in candidate.result.validation.errors]
 
         for node in args["nodes"]:
             if node.get("plugin") in {"azure_prompt_shield", "azure_content_safety"}:
@@ -1766,9 +1761,8 @@ class TestDiscoveryDigest:
         # closed either way — a supplied catalog is the same policy-projected
         # fact list_models returns, so pre-supplying it removes a discovery
         # turn without widening where an identifier may come from.
-        assert (
-            "Model identifiers come from the supplied model catalog where the request provides one, and otherwise only from `list_models`"
-        ) in core_flat
+        assert "Web LLMs require an offered `options.profile`" in core_flat
+        assert "For local MCP model IDs use the supplied catalog or `list_models`" in core_flat
         assert "list_secret_refs" in core
 
     def test_payload_carries_digest_with_discovery_short_circuit_guidance(self) -> None:
@@ -2004,7 +1998,8 @@ class TestModelCatalogAid:
         view, _snapshot = _trained_view()
 
         guidance = build_planner_authoring_aids(view)["discovery_digest"]["guidance"]
-        assert "Literal model identifiers come only from a fresh list_models result, never from training" in guidance
+        assert "Web LLMs require options.profile." in guidance
+        assert "On local MCP, literal model identifiers come only from a fresh list_models result, never from training" in guidance
         assert "Usable operator-profile aliases are already listed for each plugin" in guidance
         assert "profile-bound authoring needs no model-catalog lookup" in guidance
 
@@ -2183,21 +2178,11 @@ class TestAuthoringAidsPayload:
 
 
 class TestPromptShieldRules:
-    """The aids teach shield-staging with the registered constants verbatim.
-
-    Tutorial finalizer battery (dim_c under-flag): the replan planner
-    non-deterministically omitted the ADVISORY prompt_injection_shield
-    review row on the scrape→summarize llm node. The omission carries no
-    rejection code (the shield review is advisory — warnings only, excluded
-    from the blocking contract), so the authoring aids are the ONLY teaching
-    lever. Following the 52322ebe1 discipline, the rule must quote the
-    registered user_term and the deployment-honest draft constant verbatim —
-    imported constants, so the aids can never drift from the contract.
-    """
+    """A selected shield is attached by the model. A human decides whether to proceed without coverage."""
 
     def test_selected_recommended_shield_stays_an_advisory(self) -> None:
         from elspeth.contracts.plugin_capabilities import PluginCapability
-        from elspeth.web.interpretation_state import PROMPT_SHIELD_AVAILABLE_DRAFT
+        from elspeth.web.interpretation_state import PROMPT_SHIELD_USER_TERM
 
         view, snapshot = _trained_view()
         selected = dict(snapshot.selected).get(PluginCapability.PROMPT_SHIELD)
@@ -2205,15 +2190,16 @@ class TestPromptShieldRules:
 
         rendered = "\n".join(build_planner_authoring_aids(view)["prompt_shield"]["rules"])
         assert selected.name in rendered
-        assert PROMPT_SHIELD_AVAILABLE_DRAFT in rendered
+        assert PROMPT_SHIELD_USER_TERM in rendered
+        assert f"Put {selected.name} directly before each llm" in rendered
+        assert "Respect explicit refusal or removal" in rendered
         assert "required, not advisory" not in rendered
 
-    def test_shieldless_view_quotes_the_warning_draft_verbatim(self) -> None:
+    def test_shieldless_view_requires_a_specific_risk_draft(self) -> None:
         from unittest.mock import MagicMock
 
         from elspeth.contracts.plugin_capabilities import PluginCapability
         from elspeth.web.interpretation_state import (
-            PROMPT_SHIELD_AVAILABLE_DRAFT,
             PROMPT_SHIELD_USER_TERM,
             PROMPT_SHIELD_WARNING_DRAFT,
         )
@@ -2241,8 +2227,10 @@ class TestPromptShieldRules:
         rules = aids["prompt_shield"]["rules"]
         rendered = "\n".join(rules)
         assert PROMPT_SHIELD_USER_TERM in rendered
-        assert PROMPT_SHIELD_WARNING_DRAFT in rendered
-        assert PROMPT_SHIELD_AVAILABLE_DRAFT not in rendered
+        assert PROMPT_SHIELD_WARNING_DRAFT not in rendered
+        assert "No prompt shield is selected" in rendered
+        assert "steer the model" in rendered and "A person must acknowledge" in rendered
+        assert "consider the available shield" not in rendered
 
     def test_rules_name_the_untrusted_producer_and_the_llm_attachment_point(self) -> None:
         """Both regimes name the untrusted producer and the llm attachment point.
@@ -2259,7 +2247,7 @@ class TestPromptShieldRules:
         # Shielded deployment: the attachment point is the wiring, not a card.
         # Producer-neutral wording applies equally to fetched, generated,
         # retrieved, and document-extracted untrusted content.
-        assert "between that producer node and" in rendered
+        assert "directly before each llm you add or feed, without asking" in rendered
 
         from elspeth.web.composer.planner_authoring_aids import _prompt_shield_rules
 
@@ -2313,13 +2301,7 @@ class TestPromptShieldRules:
         assert "aws_textract_document_analysis" not in cleanup_rules
 
     def test_recommend_mode_draft_names_the_selected_shield_not_azure(self) -> None:
-        """A selected non-Azure shield's audit card must not claim azure_prompt_shield.
-
-        ``PROMPT_SHIELD_AVAILABLE_DRAFT`` used to hardcode "azure_prompt_shield"
-        in its text, and the planner is told to copy that draft verbatim into
-        the authored review row — so a deployment that selected a different
-        shield implementation got a review card recording the wrong control.
-        """
+        """Planner guidance must name only the selected shield."""
         from elspeth.web.composer.planner_authoring_aids import _prompt_shield_rules
 
         rendered = "\n".join(_prompt_shield_rules(shield_plugin="aws_bedrock_prompt_shield", untrusted_producers=("web_scrape",)))
@@ -2351,7 +2333,10 @@ class TestRequiredControlAuthoringAids:
         assert aids["prompt_shield"]["rules"][0] == required_control_authoring_instruction(view, PluginCapability.PROMPT_SHIELD)
         assert aids["content_safety"]["rules"][0] == required_control_authoring_instruction(view, PluginCapability.CONTENT_SAFETY)
         # The selected shield takes a list of names only, so the aid names the way that works with one.
-        assert "declare every field the prompt reads and name those fields in the control" in aids["prompt_shield"]["rules"][0]
+        shield_rule = aids["prompt_shield"]["rules"][0]
+        assert "Name every row field each LLM prompt reads in required_input_fields" in shield_rule
+        assert "consecutive prompt shield steps" in shield_rule
+        assert "fields: 'all'" not in shield_rule
         assert aids["review_registry"]["registered_pipeline_decision_user_terms"] == sorted(REGISTERED_PIPELINE_DECISION_USER_TERMS)
         assert "required_control_auto_wired" not in aids["review_registry"]["registered_pipeline_decision_user_terms"]
         # An aliased control is configured through its profile alone.
@@ -2381,6 +2366,10 @@ class TestRequiredControlAuthoringAids:
             assert aids[capability.value]["direct_options"] == expected_options[capability]
             assert aids[capability.value]["deployment_fields"] == ["endpoint"]
             assert set(aids[capability.value]) == {"rules", "direct_options", "deployment_fields"}
+        shield_rule = aids["prompt_shield"]["rules"][0]
+        assert "Name every row field each LLM prompt reads in required_input_fields" in shield_rule
+        assert "fields: 'all'" in shield_rule
+        assert "consecutive prompt shield steps" not in shield_rule
 
     def test_direct_control_rules_do_not_depend_on_option_values(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Option values travel only in the typed keys: changing them leaves every rule as it was."""
@@ -2546,6 +2535,8 @@ class TestModelCustody:
         assert "options.profile" in rules
         assert "llm_model_choice" in rules
         assert "list_models" in rules
+        assert "Web LLM nodes require options.profile" in rules
+        assert "either options.profile or" not in rules
 
     def test_model_custody_without_a_profile_teaches_discovery_only(self) -> None:
         # The trained fixture serves no llm operator profile: the section must
@@ -2555,6 +2546,8 @@ class TestModelCustody:
         rules = " ".join(build_planner_authoring_aids(view)["model_custody"]["rules"])
         assert "No llm operator profile" in rules
         assert "list_models" in rules
+        assert "In Web Composer, report the missing profile." in rules
+        assert "Only on local MCP, where the schema allows options.model, use a fresh list_models result" in rules
 
     def test_llm_output_contract_blesses_one_string_and_multi_query_only(self) -> None:
         view, _snapshot = _trained_view()
@@ -2562,7 +2555,7 @@ class TestModelCustody:
         rules = " ".join(build_planner_authoring_aids(view)["llm_output_contract"]["rules"])
         assert "response_field" in rules
         assert "llm_response" in rules
-        assert "multi_query" in rules
+        assert "queries mechanism with per-query output_fields" in rules
         assert "does NOT create row fields" in rules
 
     def test_known_business_columns_are_declared_at_the_sink_not_left_to_row_one(self) -> None:
@@ -2711,15 +2704,13 @@ class TestReviewRegistry:
         assert "user_term gate_condition_authored ON THAT GATE NODE." in rules
         assert "ON THAT GATE NODE and call request_interpretation_review" not in rules
         assert "The row is valid only on a gate node" in rules
-        for phrase in (
-            "Where your palette carries",
-            (
-                "the staged requirement rides in that gate node's own options inside the terminal "
-                "proposal and its review card is surfaced from the sealed proposal"
-            ),
-        ):
-            assert phrase in rules, f"review-registry rule lacks shared phrase: {phrase!r}"
-            assert phrase in core_flat, f"capability core lacks shared phrase: {phrase!r}"
+        staging = "the staged requirement rides in that gate node's own options."
+        assert f"Where your palette carries request_interpretation_review, also call it for that row; where it does not, {staging}" in rules
+        assert f"{staging} Review may be automatic or deferred." in rules
+        assert (
+            "Where your palette carries `request_interpretation_review`, also call it with "
+            f'`kind="pipeline_decision"`; where it does not, {staging} Acceptance raises its card.'
+        ) in core_flat
 
 
 class TestOwnershipAlignedExemplars:
@@ -2804,10 +2795,7 @@ class TestRun2PackEdits:
         assert "input_fields" in rendered  # G2: REQUIRED per-query mapping
         assert "'template'" in rendered or '"template"' in rendered  # G2: per-query key is template
         assert "prompt_template" in rendered  # G2: top-level still required
-        assert "max_capacity_retry_seconds" in rendered  # G9: web retry cap
-        from elspeth.web.provider_config_policy import WEB_LLM_SEQUENTIAL_MULTI_QUERY_MAX_RETRY_SECONDS
-
-        assert str(WEB_LLM_SEQUENTIAL_MULTI_QUERY_MAX_RETRY_SECONDS) in rendered
+        assert "pool_size and max_capacity_retry_seconds are operator-private" in rendered
 
     def test_custody_rules_name_the_discovered_path_binding_slot(self) -> None:
         view, _snapshot = _trained_view()
@@ -2851,23 +2839,22 @@ class TestRun2PackEdits:
         from elspeth.web.composer.skills import load_skill
 
         skill = " ".join(load_skill("pipeline_composer").split())
-        assert (
-            "Where the control takes only a list of names, declare every field the prompt reads and name the same fields in the control."
-        ) in skill
+        assert "Name every row field each model prompt reads in `required_input_fields`" in skill
+        assert "put the same fields into the prompt shield directly before it" in skill
+        assert "A shield that accepts `fields: 'all'` can use that instead" in skill
+        assert "use consecutive prompt shield steps directly before the model" in skill
 
 
 class TestRun3PackEdits:
     """Pack pressure-suite run-3 closures (P2-rule, E1/E2/E3/E4/E6), pinned."""
 
     def test_retry_rule_is_profile_form_conditional(self) -> None:
-        # run-3 P2: the unconditional retry rule steered profile-bound
-        # authors into operator-private options; profile lowering injects
-        # the bound itself.
         view, _snapshot = _trained_view()
         rendered = "\n".join(build_planner_authoring_aids(view)["llm_output_contract"]["rules"])
         assert "PROFILE-bound llm node" in rendered
         assert "operator-private" in rendered
-        assert "Only a provider-form llm node" in rendered
+        assert "never author pacing or retry options" in rendered
+        assert "max_capacity_retry_seconds <=" not in rendered
 
     def test_shape_selection_rule_replaces_the_fork_preference(self) -> None:
         view, _snapshot = _trained_view()
@@ -3150,7 +3137,7 @@ def test_content_safety_reuses_complete_controlled_error_contract(tmp_path: Path
     assert all(rule in rules for rule in common)
     assert planner_authoring_aids._LLM_ON_ERROR_QUARANTINE_RULE not in rules
     rendered = "\n".join(rules)
-    assert "enclosing closer" in rendered and "required-control coverage" in rendered
+    assert "name the step that closes it to count the row as lost" in rendered and "required-control coverage" in rendered
     assert "Never relax the control or switch execution surfaces" in rendered
     assert REQUIRED_CONTROL_MODE_FACT in rendered
     assert "on_error on a transform, on_validation_failure on a source" in rendered

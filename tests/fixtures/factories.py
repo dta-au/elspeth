@@ -182,9 +182,13 @@ def make_context(
         token = make_token_info()
 
     if landscape is None:
+        from functools import partial
+
         from elspeth.contracts.audit_protocols import PluginAuditWriter
+        from tests.fixtures.call_dispatch import begin_recording
 
         landscape = Mock(spec=PluginAuditWriter)
+        landscape.begin_call.side_effect = partial(begin_recording, landscape)
         # Configure get_node_state() to return a mock with matching token_id
         # so that PluginContext.record_call() token consistency checks pass.
         landscape.get_node_state.return_value = SimpleNamespace(token_id=token.token_id)

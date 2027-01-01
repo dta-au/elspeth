@@ -107,7 +107,7 @@ class TestCLIIntegration:
         result = runner.invoke(app, ["run", "-s", str(pipeline_config), "--execute"])
         assert result.exit_code == 0
         assert "completed" in result.stdout.lower()
-        assert result.stdout.splitlines().count("Rate limits: 60/min default, no wait cap; 0 services configured") == 1
+        assert result.stdout.splitlines().count("Rate limits: 200/min default, no wait cap; 0 services configured") == 1
 
         # Step 3: Check output exists and is valid
         output_file = tmp_path / "output.json"
@@ -209,6 +209,74 @@ class TestCLIIntegration:
         assert explain_result.exit_code == 0, explain_result.output
         assert "Payload Available: True" in explain_result.output
         assert "alice" in explain_result.output
+
+    @pytest.mark.parametrize("mode", ["--json", "--no-tui"])
+    @pytest.mark.parametrize("missing", [False, True])
+    def test_explain_unchecked_payload(self, pipeline_config: Path, tmp_path: Path, mode: str, missing: bool) -> None:
+        from elspeth.cli import app
+        from elspeth.core.landscape import LandscapeDB
+        from elspeth.core.landscape.factory import RecorderFactory
+
+        run = runner.invoke(app, ["run", "-s", str(pipeline_config), "--execute"])
+        assert run.exit_code == 0, run.output
+        path = tmp_path / "landscape.db"
+        with LandscapeDB.from_url(f"sqlite:///{path}", create_tables=False) as db:
+            repo = RecorderFactory.read_only(db)
+            row = repo.query.get_rows(repo.run_lifecycle.list_runs()[0].run_id)[0]
+        args = ["explain", "--database", str(path), "--run", "latest", "--row", row.row_id, mode]
+        if missing:
+            args.extend(["--settings", str(tmp_path / "missing.yaml")])
+        result = runner.invoke(app, args)
+        if missing:
+            assert result.exit_code == 1, result.output
+            assert "missing.yaml" in (json.loads(result.stdout)["error"] if mode == "--json" else result.stderr)
+        else:
+            assert result.exit_code == 0, result.output
+            assert "not checked" in result.stdout and "--settings" in result.stdout, result.stdout
+            if mode == "--json":
+                assert json.loads(result.stdout)["source_row"]["payload_available"] is None
+            else:
+                assert "Payload Available: False" not in result.stdout
+
+    @pytest.mark.parametrize("surface", ["explain", "diagnostics"])
+    def test_input_position_after_discard(self, pipeline_config: Path, tmp_path: Path, surface: str) -> None:
+        from elspeth.cli import app
+        from elspeth.core.landscape import LandscapeDB
+        from elspeth.core.landscape.factory import RecorderFactory
+        from elspeth.web.execution.diagnostics import load_run_diagnostics_from_db
+
+        config = yaml.safe_load(pipeline_config.read_text())
+        other = tmp_path / "other.jsonl"
+        other.write_text('invalid\n{"name":"dana"}\n')
+        config["sources"]["second"] = {
+            "plugin": "json",
+            "on_success": "other_output",
+            "options": {"path": str(other), "on_validation_failure": "discard", "schema": {"mode": "observed"}},
+        }
+        config["sinks"]["other_output"] = {
+            "plugin": "json",
+            "on_write_failure": "discard",
+            "options": {"path": str(tmp_path / "other.json"), "schema": {"mode": "observed"}},
+        }
+        pipeline_config.write_text(yaml.safe_dump(config))
+        run = runner.invoke(app, ["run", "-s", str(pipeline_config), "--execute"])
+        assert run.exit_code == 0, run.output
+        path = tmp_path / "landscape.db"
+        with LandscapeDB.from_url(f"sqlite:///{path}", create_tables=False) as db:
+            repo = RecorderFactory.read_only(db)
+            run_id = repo.run_lifecycle.list_runs()[0].run_id
+            rows = sorted(repo.query.get_rows(run_id), key=lambda row: row.ingest_sequence)
+            assert [row.source_row_index for row in rows] == [0, 1, 2, 1]
+            target = rows[-1]
+            assert target.row_index == 0 and target.source_node_id != rows[0].source_node_id
+            if surface == "diagnostics":
+                preview = load_run_diagnostics_from_db(db, run_id=run_id, landscape_run_id=run_id, run_status="completed")
+                assert [(t.row_id, t.row_index) for t in preview.tokens] == [(r.row_id, r.source_row_index) for r in rows]
+                assert preview.tokens[-1].source_node_id == target.source_node_id
+                return
+        result = runner.invoke(app, ["explain", "--database", str(path), "--run", run_id, "--row", target.row_id, "--no-tui"])
+        assert result.exit_code == 0, result.output
+        assert "Source row index: 1" in result.stdout and target.source_node_id in result.stdout, result.stdout
 
     def test_plugins_list_shows_all_types(self) -> None:
         """plugins list shows sources and sinks."""

@@ -124,20 +124,24 @@ def _compile_postgres_sha256_content_ref(element: _Sha256ContentRefCheck, _compi
     return f"{element.reference_column}::text = ('sha256:'::text || {element.hash_column}::text)"
 
 
-class _LimiterWaitCheck(ColumnElement[bool]):
+class _NonnegativeFloatCheck(ColumnElement[bool]):
     """PostgreSQL reflects the zero bound in the column's comparison type."""
 
-    inherit_cache = True
+    inherit_cache = False
+
+    def __init__(self, column: str) -> None:
+        super().__init__()
+        self.column = column
 
 
-@compiles(_LimiterWaitCheck, "sqlite")
-def _compile_sqlite_limiter_wait(_element: _LimiterWaitCheck, _compiler: SQLCompiler, **_kw: object) -> str:
-    return "limiter_wait_ms IS NULL OR limiter_wait_ms >= 0"
+@compiles(_NonnegativeFloatCheck, "sqlite")
+def _compile_sqlite_nonnegative_float(element: _NonnegativeFloatCheck, _compiler: SQLCompiler, **_kw: object) -> str:
+    return f"{element.column} IS NULL OR {element.column} >= 0"
 
 
-@compiles(_LimiterWaitCheck, "postgresql")
-def _compile_postgres_limiter_wait(_element: _LimiterWaitCheck, _compiler: SQLCompiler, **_kw: object) -> str:
-    return "limiter_wait_ms IS NULL OR limiter_wait_ms >= 0::double precision"
+@compiles(_NonnegativeFloatCheck, "postgresql")
+def _compile_postgres_nonnegative_float(element: _NonnegativeFloatCheck, _compiler: SQLCompiler, **_kw: object) -> str:
+    return f"{element.column} IS NULL OR {element.column} >= 0::double precision"
 
 
 class _SignedManifestSizeCheck(ColumnElement[bool]):
@@ -529,7 +533,10 @@ def _optional_enum_in_check(column_name: str, enum_type: type[StrEnum]) -> str:
 #        the validation error that says why. The state ``loaded``, which no
 #        path wrote, is gone. An earlier store says ``exhausted`` for both.
 #   57 → Immutable payload uses, row refusals and missing or damaged file events. Requires newly paired stores.
-SQLITE_SCHEMA_EPOCH = 57
+#   58 → The work journal records insertion order across claims and lease recovery.
+#   59 → Secret accesses have a committed begin and exactly one terminal settlement.
+#        Calls record the admitted request, its effect and the time of settlement.
+SQLITE_SCHEMA_EPOCH = 59
 
 schema_identity_table = create_schema_identity_table(metadata)
 
@@ -1355,7 +1362,11 @@ Index(
 token_work_items_table = Table(
     "token_work_items",
     metadata,
-    Column("work_item_id", String(64), primary_key=True),
+    # Children are inserted in emission order. This key belongs to the row
+    # for its lifetime, even when a new attempt changes work_item_id.
+    # SQLite needs the exact INTEGER spelling for its 64-bit rowid.
+    Column("creation_seq", BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True),
+    Column("work_item_id", String(64), nullable=False, unique=True),
     Column("run_id", String(64), nullable=False, index=True),
     Column("token_id", String(64), nullable=False),
     Column("row_id", String(64), nullable=False),
@@ -1455,8 +1466,7 @@ for _status, _name in _CLAIM_INDEXES.items():
         token_work_items_table.c.run_id,
         token_work_items_table.c.ingest_sequence,
         token_work_items_table.c.step_index,
-        token_work_items_table.c.created_at,
-        token_work_items_table.c.work_item_id,
+        token_work_items_table.c.creation_seq,
         sqlite_where=waiting_work_clause(_status),
         postgresql_where=waiting_work_clause(_status),
     )
@@ -1724,7 +1734,8 @@ Index(
     token_work_items_table.c.run_id,
     token_work_items_table.c.barrier_key,
     token_work_items_table.c.ingest_sequence,
-    token_work_items_table.c.work_item_id,
+    token_work_items_table.c.step_index,
+    token_work_items_table.c.creation_seq,
     sqlite_where=_awaiting_intake,
     postgresql_where=_awaiting_intake,
 )
@@ -2903,12 +2914,6 @@ for _trigger_ddl in _POSTGRES_AUDIT_EXPORT_TRIGGER_DDL:
         DDL(_trigger_ddl).execute_if(dialect="postgresql"),  # type: ignore[no-untyped-call]
     )
 
-# Every PostgreSQL plpgsql trigger DDL the Landscape emits. The MCP audit
-# profile derives each admitted trigger function's canonical body from here.
-POSTGRES_LANDSCAPE_TRIGGER_DDL: tuple[str, ...] = (
-    _POSTGRES_RUN_PROMPT_INPUT_TRIGGER_DDL + _POSTGRES_AUDIT_EXPORT_TRIGGER_DDL + _POSTGRES_PAYLOAD_TRIGGER_DDL + _POSTGRES_RUN_PAYLOAD_DDL
-)
-
 # === Operations (Source/Sink I/O) ===
 # Operations are the source/sink equivalent of node_states - they provide
 # a parent context for external calls made during source.load() or sink.write().
@@ -3005,7 +3010,18 @@ calls_table = Table(
     Column("error_json", Text),
     Column("latency_ms", Float),
     Column("limiter_wait_ms", Float, nullable=True),
-    CheckConstraint(_LimiterWaitCheck(), name="calls_limiter_wait_nonnegative"),
+    CheckConstraint(_NonnegativeFloatCheck("limiter_wait_ms"), name="calls_limiter_wait_nonnegative"),
+    Column("effect_class", String(16), nullable=False),
+    Column("settled_at", DateTime(timezone=True)),
+    CheckConstraint("effect_class IN ('reads','changes','paid')", name="calls_effect_class"),
+    CheckConstraint(
+        "(status IN ('success','error') AND settled_at IS NOT NULL) OR "
+        "(status = 'sent' AND settled_at IS NULL AND response_hash IS NULL AND response_ref IS NULL "
+        "AND error_json IS NULL AND source_call_id IS NULL AND latency_ms IS NULL AND limiter_wait_ms IS NULL "
+        "AND prompt_tokens IS NULL AND completion_tokens IS NULL AND cached_prompt_tokens IS NULL "
+        "AND reasoning_tokens IS NULL AND returned_model IS NULL)",
+        name="calls_settlement",
+    ),
     Column("created_at", DateTime(timezone=True), nullable=False),
     # XOR constraint: exactly one parent (state OR operation)
     CheckConstraint(
@@ -3470,28 +3486,118 @@ Index(
     unique=True,
 )
 
-# === Secret Resolutions (P2-10: Key Vault Secret Audit Trail) ===
-# Records which secrets were loaded from where during pipeline startup.
-# NOTE: Records are inserted AFTER run is created, though secrets load before.
-# Allows auditors to answer: "Which Key Vault did this secret come from?"
-# without exposing actual secret values (stores fingerprint only).
+# === Secret Resolutions ===
+# One row per declared access. The pending INSERT commits before lookup and a
+# later compare-and-set UPDATE writes the sole terminal outcome.
 
 secret_resolutions_table = Table(
     "secret_resolutions",
     metadata,
     Column("resolution_id", String(64), primary_key=True),
-    Column("run_id", String(64), ForeignKey("runs.run_id"), nullable=False, index=True),
-    Column("timestamp", Float, nullable=False),  # When secret was loaded (before run)
-    Column("env_var_name", String(256), nullable=False),  # Target environment variable
-    Column("source", String(32), nullable=False),  # 'keyvault' (env source doesn't record)
-    Column("vault_url", Text, nullable=True),  # Key Vault URL (NULL if source != keyvault)
-    Column("secret_name", String(256), nullable=True),  # Secret name in vault
-    Column("fingerprint", String(64), nullable=False),  # HMAC fingerprint of secret value
-    Column("resolution_latency_ms", Float, nullable=True),  # Time to fetch from vault
+    Column("occurrence_id", String(64), nullable=False),
+    Column("occurrence_kind", String(32), nullable=False),
+    Column("run_id", String(64), ForeignKey("runs.run_id"), nullable=True),
+    Column("timestamp", Float, nullable=False),
+    Column("settled_at", Float, nullable=True),
+    Column("env_var_name", String(256), nullable=False),
+    Column("principal_id", String(256), nullable=True),
+    Column("source", String(32), nullable=True),
+    Column("vault_url", Text, nullable=True),
+    Column("secret_name", String(256), nullable=True),
+    Column("outcome", String(16), nullable=False),
+    Column("failure_class", String(32), nullable=True),
+    Column("fingerprint", String(64), nullable=True),
+    Column("resolution_latency_ms", Float, nullable=True),
+    CheckConstraint(
+        "length(occurrence_id) > 0 AND length(env_var_name) > 0 AND (principal_id IS NULL OR length(principal_id) > 0)",
+        name="ck_secret_resolutions_names_nonempty",
+    ),
+    CheckConstraint(
+        "occurrence_kind IN ('run','validate','explain','resume','export_resume','abandon','join','web_validate','web_launch','web_worker','enroll')",
+        name="ck_secret_resolutions_occurrence_kind",
+    ),
+    CheckConstraint("source IS NULL OR source IN ('env','keyvault','user')", name="ck_secret_resolutions_source"),
+    CheckConstraint("outcome IN ('pending','success','failure')", name="ck_secret_resolutions_outcome"),
+    CheckConstraint(
+        "failure_class IS NULL OR failure_class IN ('not_found','access_refused','transport_error','invalid_response')",
+        name="ck_secret_resolutions_failure_class",
+    ),
+    CheckConstraint(
+        "(source = 'keyvault' AND vault_url IS NOT NULL AND length(vault_url) > 0 AND secret_name IS NOT NULL AND length(secret_name) > 0) "
+        "OR (source IS NOT NULL AND source <> 'keyvault' AND vault_url IS NULL AND secret_name IS NULL) "
+        "OR (source IS NULL AND vault_url IS NULL AND secret_name IS NULL)",
+        name="ck_secret_resolutions_source_fields",
+    ),
+    CheckConstraint(
+        "(outcome = 'pending' AND settled_at IS NULL AND failure_class IS NULL AND fingerprint IS NULL AND resolution_latency_ms IS NULL) "
+        "OR (outcome = 'success' AND settled_at IS NOT NULL AND source IS NOT NULL AND failure_class IS NULL) "
+        "OR (outcome = 'failure' AND settled_at IS NOT NULL AND failure_class IS NOT NULL AND fingerprint IS NULL)",
+        name="ck_secret_resolutions_lifecycle",
+    ),
+    CheckConstraint(_NonnegativeFloatCheck("resolution_latency_ms"), name="ck_secret_resolutions_latency"),
     CheckConstraint(_LowerHex64Check("fingerprint"), name="ck_secret_resolutions_fingerprint_hex"),
 )
 
-Index("ix_secret_resolutions_run", secret_resolutions_table.c.run_id)
+Index("ix_secret_resolutions_run", secret_resolutions_table.c.run_id, secret_resolutions_table.c.timestamp)
+Index("ix_secret_resolutions_occurrence", secret_resolutions_table.c.occurrence_id, secret_resolutions_table.c.timestamp)
+
+_secret_settlement_retention = _retain_columns(
+    secret_resolutions_table,
+    changing=frozenset({"source", "outcome", "failure_class", "fingerprint", "settled_at", "resolution_latency_ms"}),
+)
+_secret_run_link_retention = _retain_columns(secret_resolutions_table, changing=frozenset({"run_id"}))
+_secret_update_allowed = (
+    f"((OLD.outcome = 'pending' AND NEW.outcome IN ('success','failure') AND {_secret_settlement_retention}) "
+    f"OR (OLD.run_id IS NULL AND NEW.run_id IS NOT NULL AND {_secret_run_link_retention}))"
+)
+_secret_guard_ddl = cast(Callable[[str], DDL], DDL)
+for _secret_sqlite_ddl in (
+    "CREATE TRIGGER trg_secret_resolutions_insert BEFORE INSERT ON secret_resolutions "
+    "WHEN NEW.outcome <> 'pending' OR NEW.settled_at IS NOT NULL OR NEW.failure_class IS NOT NULL "
+    "OR NEW.fingerprint IS NOT NULL OR NEW.resolution_latency_ms IS NOT NULL "
+    "OR EXISTS (SELECT 1 FROM secret_resolutions WHERE resolution_id = NEW.resolution_id) "
+    "BEGIN SELECT RAISE(ABORT, 'Secret access begins as one new pending record'); END",
+    f"CREATE TRIGGER trg_secret_resolutions_update BEFORE UPDATE ON secret_resolutions WHEN NOT {_secret_update_allowed} "
+    "BEGIN SELECT RAISE(ABORT, 'Secret access permits one settlement and one run link'); END",
+    "CREATE TRIGGER trg_secret_resolutions_delete BEFORE DELETE ON secret_resolutions "
+    "BEGIN SELECT RAISE(ABORT, 'Secret access records are immutable'); END",
+):
+    event.listen(secret_resolutions_table, "after_create", _secret_guard_ddl(_secret_sqlite_ddl).execute_if(dialect="sqlite"))
+
+_POSTGRES_SECRET_RESOLUTION_TRIGGER_DDL: tuple[str, ...] = (
+    "CREATE FUNCTION fn_secret_resolutions_insert_guard() RETURNS trigger AS $$ "
+    "BEGIN IF NEW.outcome <> 'pending' OR NEW.settled_at IS NOT NULL OR NEW.failure_class IS NOT NULL "
+    "OR NEW.fingerprint IS NOT NULL OR NEW.resolution_latency_ms IS NOT NULL "
+    "OR EXISTS (SELECT 1 FROM secret_resolutions WHERE resolution_id = NEW.resolution_id) "
+    "THEN RAISE EXCEPTION 'Secret access begins as one new pending record' USING ERRCODE = '23000'; END IF; "
+    "RETURN NEW; END; $$ LANGUAGE plpgsql",
+    "CREATE TRIGGER trg_secret_resolutions_insert BEFORE INSERT ON secret_resolutions "
+    "FOR EACH ROW EXECUTE FUNCTION fn_secret_resolutions_insert_guard()",
+    "CREATE FUNCTION fn_secret_resolutions_guard() RETURNS trigger AS $$ "
+    "BEGIN IF TG_OP = 'DELETE' THEN RAISE EXCEPTION 'Secret access records are immutable' USING ERRCODE = '23000'; END IF; "
+    f"IF {_secret_update_allowed} THEN RETURN NEW; END IF; "
+    "RAISE EXCEPTION 'Secret access permits one settlement and one run link' USING ERRCODE = '23000'; END; $$ LANGUAGE plpgsql",
+    "CREATE TRIGGER trg_secret_resolutions_update BEFORE UPDATE ON secret_resolutions "
+    "FOR EACH ROW EXECUTE FUNCTION fn_secret_resolutions_guard()",
+    "CREATE TRIGGER trg_secret_resolutions_delete BEFORE DELETE ON secret_resolutions "
+    "FOR EACH ROW EXECUTE FUNCTION fn_secret_resolutions_guard()",
+)
+for _secret_postgres_ddl in _POSTGRES_SECRET_RESOLUTION_TRIGGER_DDL:
+    event.listen(
+        secret_resolutions_table,
+        "after_create",
+        _secret_guard_ddl(_secret_postgres_ddl).execute_if(dialect="postgresql"),
+    )
+
+# Every PostgreSQL plpgsql trigger DDL the Landscape emits. The MCP audit
+# profile derives each admitted trigger function's canonical body from here.
+POSTGRES_LANDSCAPE_TRIGGER_DDL: tuple[str, ...] = (
+    _POSTGRES_RUN_PROMPT_INPUT_TRIGGER_DDL
+    + _POSTGRES_AUDIT_EXPORT_TRIGGER_DDL
+    + _POSTGRES_PAYLOAD_TRIGGER_DDL
+    + _POSTGRES_RUN_PAYLOAD_DDL
+    + _POSTGRES_SECRET_RESOLUTION_TRIGGER_DDL
+)
 
 
 # === Web Auth Events ===

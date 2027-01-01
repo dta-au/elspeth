@@ -4,7 +4,7 @@ Diagnose and recover from durable-scheduler lease and run-coordination
 incidents in the ELSPETH token scheduler (ADR-026 durable scheduler; ADR-030
 multi-worker deployment shape).
 
-Current for 0.8.21. This runbook assumes familiarity with the
+Current for 0.8.22. This runbook assumes familiarity with the
 [Landscape schema](../architecture/landscape.md) — in particular the
 `token_work_items` table and, for N>1 deployments, the `run_coordination`,
 `run_workers`, and `run_coordination_events` coordination tables — and with
@@ -34,7 +34,7 @@ For N>1 deployments, additionally:
 
 - A run is `running` but its leader seat has expired — the leader process died, was SIGSTOPped, OS-wedged, or locked out of the DB (the previously-wedged "RUNNING with a dead leader" state, now recoverable).
 - `elspeth resume` reports a wait for the SQLite write lock. A writer may be holding an open transaction.
-- `elspeth join` raises `JoinRefusedError` — admission was refused (run terminal, config-hash mismatch, no live leader, or a filesystem-writability preflight failure).
+- `elspeth join` raises `JoinRefusedError` — admission was refused (run terminal, single worker required, config-hash mismatch, no live leader, or a filesystem-writability preflight failure).
 - A follower exits with `RunWorkerEvictedError` or `FollowerSeatDeadError`.
 - The coordination ledger shows `fence_refusal` / `leadership_lost` events, or `heartbeat_degraded` events.
 
@@ -119,7 +119,7 @@ The run waits for at most 285 s for an output write that a worker which may have
 ```
 
 In N>1, `recover_expired_leases` is **leader-only and epoch-fenced**
-(`scheduler/leases.py:560`, reached through the `scheduler_repository.py:374`
+(`scheduler/leases.py`, reached through the `scheduler_repository.py`
 facade): only the elected leader reaps, which gives
 every attempt rotation a single attributable author and avoids an
 O(workers²) sweep storm.
@@ -329,24 +329,29 @@ such a row back at the end of its input. Causes:
   in-memory state.
 - The in-memory state was carried across a database swap.
 
-**Do not** restart the worker and hope. Capture:
+**Do not** restart the worker and hope. Keep the worker's stderr in restricted
+storage. Set `EVIDENCE_DIR` to an approved private directory and capture work
+status and the latest transitions there. These queries omit row content.
+Share row data only through a channel approved for it.
 
 ```bash
-sqlite3 <DB> "
-  SELECT *
-  FROM token_work_items
-  WHERE run_id = '<RUN_ID>'
-  ORDER BY ingest_sequence, step_index;
-" > /tmp/scheduler-state-<RUN_ID>.txt
-```
-
-…the worker's stderr (the SCREAM message lists the `len(pending_items)` and
-the offending run_id), and the latest scheduler transitions:
-
-```bash
-sqlite3 <DB> "
-  SELECT * FROM scheduler_events WHERE run_id = '<RUN_ID>' ORDER BY seq DESC LIMIT 20;
-"
+(
+  set -eu
+  umask 077
+  evidence=$(mktemp -d "${EVIDENCE_DIR:?}/scheduler.XXXXXXXX")
+  sqlite3 -readonly -header -csv "<DB>" "
+    SELECT work_item_id, token_id, row_id, node_id, step_index, ingest_sequence,
+           status, attempt, lease_owner, lease_expires_at, available_at,
+           barrier_key, pending_sink_name, updated_at
+    FROM token_work_items WHERE run_id = '<RUN_ID>'
+    ORDER BY ingest_sequence, step_index;
+  " > "$evidence/work.csv"
+  sqlite3 -readonly -header -csv "<DB>" "
+    SELECT seq, work_item_id, event_type, from_status, to_status, recorded_at
+    FROM scheduler_events WHERE run_id = '<RUN_ID>' ORDER BY seq DESC LIMIT 20;
+  " > "$evidence/transitions.csv"
+  printf 'Evidence directory: %s\n' "$evidence"
+)
 ```
 
 Escalate per your team's Tier-1 incident process. The run is unsafe to
@@ -513,7 +518,7 @@ workers are operator-spawned.
 
 ### Inspect coordination state
 
-Three tables carry the run's coordination state (Landscape epoch 57):
+Three tables carry the run's coordination state (Landscape epoch 59):
 
 **The leader seat (`run_coordination`)** — exactly one row per run. The seat
 is **live** for admission if it has a leader and `leader_heartbeat_expires_at >= now`:
@@ -600,7 +605,9 @@ continues it by itself; start the web server again if none runs. `elspeth
 resume --execute` refuses such a run with the reason
 `run_owned_by_admitting_service` and writes nothing. The dry runs of `resume`
 and `abandon` and the hint that a follower prints say the same. To take the run
-over from the command line, end it first:
+over from the command line, stop Web recovery and
+[check the abandonment preview](resume-failed-run.md#this-run-was-started-by-the-web-service-and-is-still-running-there)
+before ending it:
 
 ```bash
 elspeth abandon <RUN_ID> --execute   # Takes the expired seat; the run becomes interrupted
@@ -608,7 +615,7 @@ elspeth resume <RUN_ID> --execute
 ```
 
 The first durable act of `resume()` is the seat-acquisition CAS
-(`acquire_run_leadership`, `resume.py:868`), in one `BEGIN IMMEDIATE`
+(`acquire_run_leadership`, `resume.py`), in one `BEGIN IMMEDIATE`
 transaction:
 
 - the seat CAS bumps `leader_epoch` and installs the new leader;
@@ -634,7 +641,7 @@ shared resume gates and prints the suggested command: `elspeth resume
 <run_id> --execute` when the run is resumable, `elspeth abandon` and then
 `elspeth resume` for a run that a web server started, otherwise the refuse
 reason and `elspeth abandon <run_id> --execute` (elspeth-5dd23f4df9 — a leader that dies
-before its source is recorded `exhausted` leaves a run resume must refuse;
+before every source is recorded as `exhausted` or `cut_short` leaves a run resume must refuse;
 `abandon` takes the dead seat and finalizes it INTERRUPTED, recording the
 undecided tokens ABANDONED per ADR-038). Takeover requires the full resume
 reconstruction, which only `elspeth resume` performs.
@@ -662,7 +669,7 @@ first durable act is a write that the frozen holder is blocking.
 write lock until it is released or the command is stopped. It logs the
 wait again about once a minute. Stopping before takeover exits with code 3.
 If a coordination write reaches its lock timeout, **`WriteLockHeldError`**
-(`contracts/errors.py:1458`) begins:
+(`contracts/errors.py`) begins:
 
 ```
 The audit database write lock prevented a coordination write for run '<RUN_ID>'.
@@ -736,9 +743,9 @@ read its exit code and the ledger:
 
 - **Finalize-departure** — the run reached a terminal state and the follower
   departed cleanly: `run_workers.status='departed'`, `worker_depart` event,
-  CLI **exit 0** (`cli.py:5210–5231`). Expected; no action.
+  CLI **exit 0** (`cli.py`). Expected; no action.
 - **Eviction while still RUNNING** — the follower was CAS-evicted mid-run:
-  `RunWorkerEvictedError`, CLI **exit 3** (`cli.py:5110–5113`). The follower
+  `RunWorkerEvictedError`, CLI **exit 3** (`cli.py`). The follower
   abandoned in-flight work without emitting (the lease-lost discipline). Its
   identity is spent; re-admit a fresh one if you want the capacity back.
 - **An error in a row** — a step raised an unexpected error in the follower:
@@ -755,6 +762,19 @@ seat while the run is still running, check resume eligibility; SIGINT is **exit 
 audit-integrity / framework error is **exit 4**.)
 
 ### Attach a follower (`elspeth join`)
+
+> **Not yet met in 0.8.22.** A second worker can change which rows go into a
+> group, their order, or which branches reach a merge first. `elspeth join`
+> refuses runs with a count trigger (including a condition that reads
+> `batch_count`), an aggregation or collector fed by a split, one aggregation
+> feeding another, or a merge that can finish without all branches.
+> It also refuses runs where a split, a fork or a step after a split,
+> fork or group sends ordinary rows to a local CSV output with an
+> observed or flexible schema, even in append mode.
+> To use several workers, declare all the output fields in a fixed schema.
+> See [which runs can take another
+> worker](../guides/user-manual.md#adding-a-worker). Let the running worker finish
+> alone. If it has stopped, use `elspeth resume <run_id> --settings <settings_file>` to check how to continue.
 
 ```bash
 elspeth join <RUN_ID> --settings <SETTINGS_FILE>
@@ -806,15 +826,15 @@ departure failure on its own line. Tier-1 errors exit with code 4.
 A **filesystem-writability preflight runs first** (before the registry is
 touched): the follower verifies write access to the DB file, its directory,
 and any `-wal`/`-shm` sidecars. A failure raises `JoinRefusedError` naming the
-path and the required permission (`contracts/errors.py:1379`,
-`cli.py:4980`). See the [shared group setup](#shared-group--group-writable-state-dir--umask)
+path and the required permission (`contracts/errors.py`,
+`cli.py`). See the [shared group setup](#shared-group--group-writable-state-dir--umask)
 below.
 
 **Exit codes:** 0 = clean departure (the message names the terminal status
 or says the run is no longer recorded); 1 = admission refusal, setup or
 payload error, including `RunTakenOverError`; 2 = `FollowerSeatDeadError`
 (check resume eligibility); 3 = `RunWorkerEvictedError` or SIGINT;
-4 = Tier-1 or unexpected error (`cli.py:5110–5277`).
+4 = Tier-1 or unexpected error (`cli.py`).
 
 ---
 
@@ -830,7 +850,7 @@ the engine assumes them and will fail (sometimes loudly, sometimes as
 The run-liveness window must be sized against worst-case **write-lock
 occupancy**, not against the longest LLM call (that is the whole point of the
 separate heartbeat thread — a slow LLM call does not make a worker look dead).
-The rule (`contracts/coordination.py:56–67`):
+The rule (`contracts/coordination.py`):
 
 ```
 run_liveness_window  >=  4 × (run_heartbeat_seconds + busy_timeout)
@@ -840,7 +860,7 @@ run_liveness_window  >=  4 × (run_heartbeat_seconds + busy_timeout)
 - `run_heartbeat_seconds = 15` and `run_liveness_window = 80` are the defaults
   (engine parameters, not YAML settings).
 - `busy_timeout` is the probe-pinned SQLite setting, **5000 ms**
-  (`database.py:134`) — a polling retry with **no fairness guarantee**.
+  (`database.py`) — a polling retry with **no fairness guarantee**.
 - The seat expires **80 s after the last renewal**. Takeover requires the
   deadline to have passed.
 
@@ -905,7 +925,7 @@ the follower **fails at first write — or worse, hits
 
 `elspeth join`'s filesystem preflight catches most of this at admission and
 refuses with `JoinRefusedError` naming the path and permission
-(`contracts/errors.py:1379`). Practical setup:
+(`contracts/errors.py`). Practical setup:
 
 ```bash
 chgrp <shared-group> <state-dir> <state-dir>/audit.db    # shared group
@@ -924,7 +944,7 @@ ELSPETH creates private files there and refuses a group-writable payload root.
 
 SQLCipher is structurally SQLite (ADR-030; design §0). If the audit DB is
 encrypted, **every follower must hold the passphrase**
-(`cli.py:4854–4862`, ADR-030 D6). Without it the follower cannot open the DB
+(`cli.py`, ADR-030 D6). Without it the follower cannot open the DB
 and fails immediately. Provision the passphrase to every pack member the same
 way you provision it to the leader (e.g. the same Key Vault reference in each
 worker's settings/environment).
@@ -950,7 +970,7 @@ What skew still affects is **forensics, not correctness**. Some `run_coordinatio
 
 **`sink_effect_attempts` has no such sequence column.** Its primary key is a
 hash, both readers order by `started_at`
-(`sink_effect_lifecycle.py:848`, `sink_effect_diagnostics.py:59`), and attempts
+(`sink_effect_lifecycle.py`, `sink_effect_diagnostics.py`), and attempts
 change hands between workers whenever a lease is taken over. Skew can therefore
 misorder attempts *across generations* when you reconstruct a sink-effect
 timeline. Order by `generation` first and then by `started_at`, as in

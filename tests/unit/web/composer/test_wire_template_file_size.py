@@ -84,8 +84,8 @@ def test_a_file_over_the_template_bound_is_refused_naming_position_and_step(blob
     first = result.validation.errors[0]
     assert first.error_code == "plugin_options_invalid"
     assert first.message == (
-        f"{position} on step classify is {size} bytes; the limit for one prompt template is {LIMIT} bytes. "
-        "Shorten it, or move reference text into a file_inject step and read it from the row."
+        f"Prompt file for node:classify.options.{position} is {size} bytes. The limit for one prompt template is "
+        f"{LIMIT} bytes and the per-file limit is 262144 bytes (256 KiB). Shorten this file to {LIMIT} bytes or less."
     )
     assert result.updated_state == state
     assert type(_bound_value(result.updated_state, position)) is str

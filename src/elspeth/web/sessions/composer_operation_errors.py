@@ -17,7 +17,7 @@ from elspeth.web.async_workers import AsyncWorkerAdmissionTimeoutError
 from elspeth.web.composer.prompt_guard import PromptGuardRefused
 from elspeth.web.coordination.contracts import SessionOperationFenceLost
 from elspeth.web.coordination.repository import SessionOperationConflictError, SessionOperationRecordDamagedError
-from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
+from elspeth.web.interpretation_state import InconsistentSessionDataError
 from elspeth.web.required_executor import RequiredGenerationUnavailable
 from elspeth.web.sessions.composer_operations import CONTEXT_BUDGET_FAILURE_CODE, ComposerOperationError, ComposerRequiredRecoveryFailure
 from elspeth.web.sessions.protocol import (
@@ -150,7 +150,7 @@ def _leaves(exc: BaseException) -> tuple[BaseException, ...]:
                 leaf,
                 (
                     AuditIntegrityError,
-                    EarlierReleaseStoredDataError,
+                    InconsistentSessionDataError,
                     SQLAlchemyError,
                     AsyncWorkerAdmissionTimeoutError,
                     RequiredGenerationUnavailable,
@@ -247,6 +247,8 @@ def project_composer_operation_error(
     if isinstance(leaf, SessionOperationRecordDamagedError):
         return _http_error(409, {"detail": DAMAGED_SESSION_DETAIL})
     if isinstance(leaf, SessionOperationConflictError):
+        if leaf.run_detail is not None:
+            return _http_error(409, {"detail": leaf.run_detail, "error_type": "session_run_active"}, "session_run_active")
         return _http_error(409, {"detail": "Session operation is already active"})
     if isinstance(leaf, StaleComposeStateError):
         return _http_error(
@@ -258,7 +260,7 @@ def project_composer_operation_error(
             },
             "stale_compose_state",
         )
-    if isinstance(leaf, EarlierReleaseStoredDataError):
+    if isinstance(leaf, InconsistentSessionDataError):
         # The same nested 409 body the earlier-release conversation refusal
         # answers on the messages route, so the client recognises its code.
         return _http_error(409, {"detail": {**leaf.http_detail(), "request_id": request_id}}, leaf.code)

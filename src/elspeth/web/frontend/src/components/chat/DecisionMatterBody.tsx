@@ -8,7 +8,10 @@ const FACT_NAMES: Readonly<Record<DecisionFact["name"], string>> = {
   abuse_contact: "Contact address sent with each request",
   scraping_reason: "Reason sent with each request",
   allowed_hosts: "Allowed hosts",
-  llm_step: "Runs without a prompt shield",
+  llm_step: "Model step",
+  shield_risk: "Risk",
+  whole_row: "Whole row",
+  model_input: "Model input",
   step_before: "Step before it",
   shield_before: "Prompt shield before it",
   shield_field: "Field checked by the prompt shield",
@@ -21,6 +24,7 @@ const FACT_NAMES: Readonly<Record<DecisionFact["name"], string>> = {
 };
 
 function factName(fact: DecisionFact): string {
+  if (fact.name === "model_input") return `${fact.label} field`;
   if (fact.name === "mapping" && fact.label !== null) return `Save ${fact.label} as`;
   if (fact.name === "route") return `When ${fact.label ?? "(unnamed)"}, rows go to`;
   if (fact.name === "shield_field" && fact.label !== null) return `Field checked by prompt shield ${JSON.stringify(fact.label)}`;
@@ -30,8 +34,8 @@ function factName(fact: DecisionFact): string {
 }
 
 function factValue(fact: DecisionFact): string {
-  if (fact.name === "on_error" && fact.value === "discard") return "no output (discard)";
-  if (fact.name === "llm_step" || fact.name === "shield_field") return JSON.stringify(fact.value);
+  if (fact.name === "on_error" && fact.value === "discard") return "no output (discard). These rows are dropped and only recorded in the audit trail.";
+  if (fact.name === "llm_step" || fact.name === "model_input" || fact.name === "shield_field") return JSON.stringify(fact.value);
   if (fact.name === "step_before" || fact.name === "shield_before") {
     const step = JSON.stringify(fact.value);
     const plugin = fact.label === null ? "" : ` (${JSON.stringify(fact.label)})`;
@@ -63,7 +67,7 @@ export function DecisionMatterBody({ matter, llmText, byLlm }: { matter: Decisio
         ))}
       </dl>
       {matter.facts.some((fact) => fact.name === "llm_step") && (
-        <p className="ack-card-decision-scope">This decision covers these steps and links, not their options.</p>
+        <p className="ack-card-decision-scope">This decision covers these steps, links and the text, query, image and document fields the step reads. Other settings of these steps are not covered.</p>
       )}
       <p className="ack-card-decision">
         {matter.llm_gave_text && llmText

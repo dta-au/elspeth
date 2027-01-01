@@ -19,7 +19,7 @@ import pytest
 from sqlalchemy import update
 
 from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
-from elspeth.web.composer.protocol import ComposerConvergenceError
+from elspeth.web.composer.protocol import ComposerConvergenceError, ToolCallCapEvidence
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.sessions.models import sessions_table
@@ -79,7 +79,7 @@ async def test_proposal_cap_after_a_discovery_turn_reports_turns_used_and_failed
         )
 
     caught = raised.value
-    assert dict(caught.evidence) == {"observed": 11, "cap": 10, "cap_kind": "pending_proposals"}
+    assert caught.evidence == ToolCallCapEvidence(observed=11, cap=10, cap_kind="pending_proposals")
     # One discovery turn completed before the capped batch.
     assert caught.max_turns == 1
     assert str(caught).startswith("Composer did not converge within 1 turns")

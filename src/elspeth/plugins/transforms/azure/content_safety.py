@@ -66,8 +66,8 @@ class AzureContentSafetyConfig(BaseAzureSafetyConfig):
         endpoint: Azure Content Safety endpoint URL
         api_key: Azure Content Safety API key
         fields: Field name(s) to analyze, or 'all' for all text in the row,
-            including keys and text inside objects and lists. A text over
-            10,000 characters fails its row.
+            including keys and text inside objects and lists. Longer text is
+            checked in overlapping parts, and every part must pass.
         thresholds: Per-category severity thresholds (0-6)
         schema: Schema configuration
 
@@ -168,14 +168,14 @@ class AzureContentSafety(BaseAzureSafetyTransform):
 
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:c41bf6e2e91d8ba4"
+    source_file_hash: str | None = "sha256:eaca3ca8a831d624"
     config_model = AzureContentSafetyConfig
     passes_through_input = True
     capability_tags: tuple[str, ...] = ("azure", "content-safety", "moderation")
 
     usage_when_to_use = (
         "Use for Azure harmful-content moderation with explicit hate, violence, sexual, and self-harm "
-        "category threshold values from 0 through 6."
+        "category threshold values from 0 through 6. Long text is checked in overlapping parts."
     )
     usage_when_not_to_use = (
         "Not for jailbreak or prompt-injection detection; use azure_prompt_shield for those attacks. "
@@ -397,6 +397,10 @@ class AzureContentSafety(BaseAzureSafetyTransform):
                     ),
                     ComposerHint(
                         "Every category threshold (hate, violence, sexual, self_harm) is required, with no default — set each one from the audit policy. Lower values are stricter.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "For a required output control, put this step directly after the model and scan its raw response plus every structured text field.",
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(

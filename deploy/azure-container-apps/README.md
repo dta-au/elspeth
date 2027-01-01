@@ -14,7 +14,7 @@ the operator procedures are the three runbooks
 > **Status.** Implemented; desktop acceptance closed `elspeth-5ec3befc1a` on
 > 2026-09-10 under the operator's desktop-analysis ruling. No live cloud
 > acceptance is claimed. A future operator run may produce the sanitized receipt
-> at `docs/operator/evidence/azure-container-apps/0.8.21.json`; that receipt is
+> at `docs/operator/evidence/azure-container-apps/0.8.22.json`; that receipt is
 > no longer a tracker closure or documentation-promotion condition.
 
 The supported operating configuration is `Single` revision mode, `sticky`
@@ -26,8 +26,8 @@ Composer/execution work. An interrupted provider request is not automatically
 resumed. Automatic run handoff is implemented for durable admission,
 permit-bound PREPARED initialization and eligible checkpoint resume, with
 fresh web and Landscape authority and explicit `recovery_required` exclusions.
-Integrated verification is recorded in the
-[ACA plan](https://github.com/dta-au/elspeth/blob/58b25d524d9c5a2550b0f895ea8f70e1dea9ea51/docs/plans/2026-09-10-aca-pivot-and-replica-residuals.md#final-verification); see the
+Local PostgreSQL tests cover run handoff in
+`tests/testcontainer/web/test_cross_process_engine_handoff_postgres.py`. See the
 [handoff contract](../../docs/reference/deployment-platforms.md#durable-run-handoff).
 
 Verification is limited to local PostgreSQL mechanism and integration evidence;
@@ -76,7 +76,7 @@ keys from the runtime vault; web replicas cannot access owner credentials.
 The root `provision-storage` Job has no managed identity. The required
 `identityClientId` sets web `AZURE_CLIENT_ID` for Azure plugin authentication;
 `schemaOwnerIdentityResourceId` selects the schema-init Job identity.
-Only fresh stores are supported in 0.8.21. Leave existing installations
+Only fresh stores are supported in 0.8.22. Leave existing installations
 unchanged while the deployment hold in the redeploy runbook applies.
 
 Acceptance parameters carry both roles in `acceptanceRuntimeSecretUrls`:

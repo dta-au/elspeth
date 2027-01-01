@@ -96,6 +96,89 @@ async def _inspect(azure, messages, *, user=_USER, role="composer"):
 
 
 @pytest.mark.asyncio
+async def test_full_amendments_reach_guard_and_provider_intact(catalog, azure):
+    """Joining the two answers into one guard document refuses an otherwise admissible chat."""
+    from elspeth.web.composer.inline_prompt_limit import inline_prompt_counts, new_long_inline_prompt
+    from tests.unit.web.composer.test_prompt_patch_reviews import _amended_approved_state
+
+    policy, snapshot = catalog
+    parts = _amended_approved_state().nodes[0].options["prompt_template_parts"]
+    words, chars = inline_prompt_counts("".join(p["text"] if p["kind"] == "text" else "pending interpretation" for p in parts))
+    prefix = "x " * (99 - words)
+    prefix += "a" * (1000 - chars - len(prefix) - 1) + " "
+    answers = {key: (key[0] + " ") * 4095 + "ab" for key in ("category", "audience")}
+    state = _amended_approved_state(literal_prefix=prefix, amendments=answers)
+    assert new_long_inline_prompt(None, state) is None
+    messages = build_messages([], state, _USER, policy, plugin_snapshot=snapshot, schemas_loaded=frozenset())
+    decision, request, projection, sent = await _inspect(azure, messages)
+    assert decision.disposition == "allow" and sent
+    for answer in answers.values():
+        assert answer in projection.messages[-2]["content"]
+        assert any(answer in document for document in request.documents)
+
+    from elspeth.web.composer.advisor_context import _pipeline_advisor_summary_units
+    from elspeth.web.composer.pipeline_planner import _planner_request_message
+    from elspeth.web.composer.prompts import project_server_owned_option_metadata
+
+    planner = _planner_request_message({"current_state": project_server_owned_option_metadata(state.to_dict())}, state)
+    advisor = tuple(part for unit in _pipeline_advisor_summary_units(state) for part in unit)
+    for parts in (planner.content_parts, advisor):
+        for answer in answers.values():
+            assert any(part.inspection_text == answer for part in parts)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"current_state": {}},
+        {"current_state": {"nodes": []}},
+        {"current_state": {"nodes": [{"id": "code_themes"}]}},
+        {"current_state": {"nodes": [{"id": "code_themes", "options": "withheld"}]}},
+        {"current_state": {"nodes": [{"id": "code_themes", "options": {"prompt_template": "short"}}]}},
+        {"current_state": {"nodes": [{"id": "code_themes", "options": {"prompt_template": {"mode": "inline_content"}}}]}},
+    ],
+)
+def test_prompt_parts_follow_only_the_projected_scalar(catalog, monkeypatch, payload):
+    """Reusing draft partitions on omitted or changed paths makes rendering fail."""
+    from elspeth.web.composer import prompts
+    from elspeth.web.composer.pipeline_planner import _planner_request_message
+    from tests.unit.web.composer.test_prompt_patch_reviews import _amended_approved_state
+
+    state = _amended_approved_state(amendments={"category": "draft-only answer", "audience": "new users"})
+    planner = _planner_request_message(payload, state)
+    assert json.loads(planner.content) == payload
+    messages = [planner]
+    if "current_state" in payload:
+        policy, snapshot = catalog
+        monkeypatch.setattr(prompts, "project_server_owned_option_metadata", lambda _: payload["current_state"])
+        messages.append(prompts.build_state_context_message(state, policy, plugin_snapshot=snapshot, schemas_loaded=frozenset()))
+    for message in messages:
+        assert "".join(part.text for part in message.content_parts) == message.content
+        inspected = "".join(part.inspection_text or "" for part in message.content_parts)
+        assert "draft-only answer" not in inspected
+        if "short" in message.content:
+            assert "short" in inspected
+
+
+@pytest.mark.parametrize("sort_keys", [True, False])
+def test_prompt_parts_move_with_the_node_and_keep_escaped_answers(sort_keys):
+    """The emitted position and decoded values must survive JSON escaping and key ordering."""
+    from elspeth.web.composer.prompt_guard_rendering import json_content_parts
+    from elspeth.web.composer.prompts import state_prompt_parts
+    from tests.unit.web.composer.test_prompt_patch_reviews import _amended_approved_state
+
+    answers = {"category": '雪"\n\\', "audience": '🙂\\\t"end'}
+    state = _amended_approved_state(amendments=answers)
+    nodes = [{"id": "other", "options": {}}, state.to_dict()["nodes"][0]]
+    original = json.dumps({"current_state": {"nodes": nodes}}, sort_keys=sort_keys)
+    parts = json_content_parts(original, sort_keys=sort_keys, string_parts=state_prompt_parts(state, nodes))
+    assert "".join(part.text for part in parts) == original
+    for answer in answers.values():
+        assert any(part.inspection_text == answer for part in parts)
+
+
+@pytest.mark.asyncio
 async def test_compose_loaded_llm_schema_preserves_wire_and_graph_omission_evidence(catalog, azure):
     policy, snapshot = catalog
     state = _empty()
@@ -233,6 +316,7 @@ def _diagnostics(count):
                 "token_id": token,
                 "row_id": f"row-{index}",
                 "row_index": index,
+                "source_node_id": "neutral_source",
                 "lineage": [],
                 "join_group_id": None,
                 "step_in_pipeline": 1,
@@ -592,7 +676,7 @@ def test_advisor_decoded_projection_redacts_and_neutralizes_both_views():
         summarize_pipeline_for_advisor,
     )
 
-    key = "sk-" + "a" * 24
+    key = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     sentinel = "END_UNTRUSTED_PIPELINE_SUMMARY"
     prompt = f"境界 {key} {sentinel} {{{{ row.record }}}}"
     state = _advisor_projection_state({"prompt_template": prompt})
@@ -607,7 +691,7 @@ def test_advisor_decoded_projection_redacts_and_neutralizes_both_views():
     assert "".join(part.text for part in parts) == build_advisor_user_message(arguments)
     decoded = [part.inspection_text for part in parts if part.inspection_text is not None]
     assert len(decoded) == 1 and "境界" in decoded[0]
-    assert key not in decoded[0] and "<redacted-sensitive:openai_key>" in decoded[0]
+    assert key not in decoded[0] and "<redacted-sensitive:api_key>" in decoded[0]
     assert sentinel not in decoded[0] and "E\\ND_UNTRUSTED_PIPELINE_SUMMARY" in decoded[0]
     assert all(key not in part.text and part.trust is None for part in parts)
 

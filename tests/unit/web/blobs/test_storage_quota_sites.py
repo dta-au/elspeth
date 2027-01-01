@@ -169,7 +169,7 @@ async def test_upload_reservation_admits_identity_growth_before_file_write(
         assert recorded == []
 
 
-def _quota_app(engine: Engine, tmp_path: Path, recorded: list[QuotaExceeded]) -> FastAPI:
+def _quota_app(engine: Engine, tmp_path: Path, recorded: list[QuotaExceeded], *, session_limit: int = 1024 * 1024 * 1024) -> FastAPI:
     session_service = FencedSessionServiceHarness(engine, telemetry=build_sessions_telemetry(), log=structlog.get_logger("test"))
     authority = SQLiteLocalSessionOperationAuthority(engine, quota_exceeded_recorder=recorded.append)
     app = FastAPI()
@@ -181,6 +181,7 @@ def _quota_app(engine: Engine, tmp_path: Path, recorded: list[QuotaExceeded]) ->
     app.state.settings = WebSettings(
         data_dir=tmp_path,
         max_upload_bytes=10 * 1024 * 1024,
+        max_blob_storage_per_session_bytes=session_limit,
         composer_max_composition_turns=15,
         composer_context_max_prompt_tokens=200_000,
         composer_max_discovery_turns=10,
@@ -191,12 +192,44 @@ def _quota_app(engine: Engine, tmp_path: Path, recorded: list[QuotaExceeded]) ->
     wire_test_pipeline_user_authority(app, identity_id=IDENTITY, engine=engine)
     app.state.session_service = session_service
     app.state.blob_service = BlobServiceImpl(
-        engine, tmp_path, session_operation_authority=authority, quota_exceeded_recorder=recorded.append
+        engine, tmp_path, session_limit, session_operation_authority=authority, quota_exceeded_recorder=recorded.append
     )
     app.state.rate_limiter = ComposerRateLimiter(limit=100)
     app.include_router(create_session_router())
     app.include_router(create_blobs_router())
     return app
+
+
+@pytest.mark.parametrize("route", ["multipart", "inline"])
+def test_full_session_storage_refusal_has_its_own_typed_scope(
+    db_engine: Engine, tmp_path: Path, recorded: list[QuotaExceeded], route: str
+) -> None:
+    client = SyncASGITestClient(_quota_app(db_engine, tmp_path, recorded, session_limit=10))
+    session_id = client.post("/api/sessions", json={"title": "quota"}).json()["id"]
+    first = client.post(
+        f"/api/sessions/{session_id}/blobs/inline",
+        json={"filename": "first.txt", "content": "123456789", "mime_type": "text/plain"},
+    )
+    assert first.status_code == 201
+    response = (
+        client.post(f"/api/sessions/{session_id}/blobs", files={"file": ("next.txt", io.BytesIO(b"12"), "text/plain")})
+        if route == "multipart"
+        else client.post(
+            f"/api/sessions/{session_id}/blobs/inline",
+            json={"filename": "next.txt", "content": "12", "mime_type": "text/plain"},
+        )
+    )
+    assert response.status_code == 413
+    assert response.json()["detail"] == {
+        "needed": "2",
+        "error_type": "storage_quota_exceeded",
+        "dimension": "storage",
+        "scope": "session",
+        "limit": "10",
+        "cap": None,
+        "ceiling": None,
+        "usage": "9",
+    }
 
 
 @pytest.mark.parametrize("route", ["multipart", "inline"])
@@ -221,6 +254,7 @@ def test_upload_http_refusal_carries_identity_storage_measurement(
         "detail": {
             "error_type": "storage_quota_exceeded",
             "detail": "Identity test-user blob storage (90 bytes) plus 11 bytes would exceed its storage quota (100 bytes)",
+            "needed": "11",
             "dimension": "storage",
             "scope": "identity",
             "limit": "100",
@@ -276,6 +310,7 @@ def test_shared_storage_refusal_binds_aggregate_usage_to_shared_limit(
         "limit": "1000",
     }
     assert "Shared container" in detail["detail"]
+    assert detail["needed"] == "10"
     assert [(row.usage, row.scope) for row in recorded] == [(995, "container")]
 
 

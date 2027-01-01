@@ -27,6 +27,7 @@ from pydantic import BaseModel
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.pipeline_custody import prompt_call_arguments_hash
 from elspeth.web.composer.prompts import build_system_prompt
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.redaction import MANIFEST
 from elspeth.web.composer.tool_admission import admit_intercepted
 from elspeth.web.composer.tools._common import _validate_mutation_arguments
@@ -94,6 +95,37 @@ def _input_expression(node: ast.expr, parameter: str) -> bool:
     return isinstance(node, ast.Name) and node.id == parameter
 
 
+def _takes_received(function: FunctionType, parameter: str) -> bool:
+    """Whether the parameter is declared as the frozen, unadmitted arguments themselves."""
+    declared = inspect.signature(function, eval_str=True).parameters[parameter].annotation
+    return declared is ReceivedToolArguments
+
+
+def _is_plain_copy(node: ast.AST, parameter: str) -> bool:
+    """``parameter.to_wire()``: a fresh copy of everything that was received."""
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "to_wire"
+        and _input_expression(node.func.value, parameter)
+        and not node.args
+        and not node.keywords
+    )
+
+
+class _NamePlainCopy(ast.NodeTransformer):
+    """Replace each complete plain copy of ``parameter`` by one name, so that every other use stays visible."""
+
+    def __init__(self, parameter: str, name: str) -> None:
+        self.parameter = parameter
+        self.name = name
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        if _is_plain_copy(node, self.parameter):
+            return ast.copy_location(ast.Name(id=self.name, ctx=ast.Load()), node)
+        return self.generic_visit(node)
+
+
 def _mentions_input(node: ast.AST, parameter: str) -> bool:
     return any(isinstance(part, ast.Name) and part.id == parameter for part in ast.walk(node))
 
@@ -158,6 +190,8 @@ def _model_for_handler(handler: FunctionType, *, input_parameter: str | None = N
         definition = tree.body[0]
         if not isinstance(definition, ast.FunctionDef | ast.AsyncFunctionDef):
             raise CensusError(f"{function.__qualname__}: unsupported handler syntax")
+        if _takes_received(function, parameter):
+            definition = _NamePlainCopy(parameter, parameter).visit(definition)
         nodes = _body_nodes(definition)
         awaited_calls = {id(node.value) for node in nodes if isinstance(node, ast.Await)}
         nested_functions = {node.name: node for node in nodes if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)}
@@ -526,6 +560,11 @@ def _reads_for_handler(
         if closure is None:
             lines, start = inspect.getsourcelines(function)
             definition = ast.parse(textwrap.dedent("".join(lines))).body[0]
+            if binding is None:
+                for name in [name for name, origin in origins.items() if origin == _ReadOrigin(kind="received")]:
+                    plain = f"{name}.to_wire()"
+                    definition = _NamePlainCopy(name, plain).visit(definition)
+                    origins = {**origins, plain: _ReadOrigin()}
         else:
             assert source_start is not None
             start = source_start
@@ -915,7 +954,8 @@ def _reads_for_handler(
 
     parameters = tuple(inspect.signature(handler).parameters.values())
     if binding is None:
-        scan(handler, {input_parameter or parameters[0].name: _ReadOrigin()}, ())
+        name = input_parameter or parameters[0].name
+        scan(handler, {name: _ReadOrigin(kind="received" if _takes_received(handler, name) else "input")}, ())
     else:
         positional = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
         count = 4 if binding.takes_received else 3

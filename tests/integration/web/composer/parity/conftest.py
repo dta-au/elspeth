@@ -46,6 +46,7 @@ from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
 from tests.fixtures.identities import wire_test_pipeline_user_authority
 from tests.helpers.composer_operations import install_composer_async_worker
 from tests.helpers.tool_calls import execute_tool
+from tests.helpers.web_sources import upload_source
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 # --------------------------------------------------------------------------- #
@@ -142,7 +143,6 @@ def load_parity_fixtures() -> list[dict[str, Any]]:
 
 
 PARITY_FIXTURES = load_parity_fixtures()
-_REFERENCE_SESSION_ID = "00000000-0000-4000-8000-000000000001"
 
 
 def rewrite_source_paths(args: Mapping[str, Any], data_dir: Path, session_id: str) -> dict[str, Any]:
@@ -173,6 +173,7 @@ def _empty_state() -> CompositionState:
 # --------------------------------------------------------------------------- #
 
 _PARITY_ALLOWLIST = (
+    "source:aws_s3",
     "transform:passthrough",
     "transform:type_coerce",
     "transform:batch_stats",
@@ -210,7 +211,16 @@ class ParityEnv:
         self.monkeypatch.setattr("litellm.acompletion", completion)
         return pipeline
 
-    def reference_state(self, fixture: Mapping[str, Any]) -> CompositionState:
+    async def connected_arguments(self, fixture: Mapping[str, Any], session_id: UUID, content: bytes = b"value\n1\n") -> dict[str, Any]:
+        pipeline = rewrite_source_paths(fixture["canonical_arguments"], self.data_dir, str(session_id))
+        if "source" in pipeline:
+            source = pipeline["source"]
+            filename = Path(source["options"].pop("path")).name
+            blob = await upload_source(self.app.state.session_engine, self.data_dir, session_id, content, filename=filename)
+            source["blob_id"] = str(blob.id)
+        return pipeline
+
+    def reference_state(self, fixture: Mapping[str, Any], session_id: UUID, pipeline: dict[str, Any]) -> CompositionState:
         """Ground-truth committed graph: fixture args through set_pipeline directly.
 
         Built by dispatching ``set_pipeline`` with the fixture's canonical
@@ -219,7 +229,6 @@ class ParityEnv:
         alias — resolves identically). Each surface's real-path committed graph
         must be isomorphic to this reference.
         """
-        pipeline = rewrite_source_paths(fixture["canonical_arguments"], self.data_dir, _REFERENCE_SESSION_ID)
         user = UserIdentity(user_id="alice", username="alice")
         snapshot = self.app.state.plugin_snapshot_factory(user)
         policy = PolicyCatalogView(
@@ -234,7 +243,7 @@ class ParityEnv:
             policy,
             plugin_snapshot=snapshot,
             data_dir=str(self.data_dir),
-            session_id=_REFERENCE_SESSION_ID,
+            session_id=str(session_id),
             session_engine=self.app.state.session_engine,
             secret_service=None,
             user_id="alice",
@@ -250,7 +259,7 @@ class ParityEnv:
             raise AssertionError("no committed composition state after acceptance")
         return _state_from_record(record)
 
-    async def drive_freeform(self, fixture: Mapping[str, Any]) -> CompositionState:
+    async def drive_freeform(self, fixture: Mapping[str, Any]) -> tuple[CompositionState, CompositionState]:
         """Freeform: real ``compose()`` empty-build path → proposal → accept.
 
         The reworded imperative intent trips ``_user_request_expects_pipeline_mutation``
@@ -260,7 +269,9 @@ class ParityEnv:
         route.
         """
         session = await self.sessions.create_session("alice", "Alice", "local")
-        self._script(fixture, str(session.id))
+        pipeline = await self.connected_arguments(fixture, session.id)
+        reference = self.reference_state(fixture, session.id, copy.deepcopy(pipeline))
+        self.monkeypatch.setattr("litellm.acompletion", _ScriptedCompletion(emit_proposal_response(pipeline)))
         await self.sessions.update_composer_preferences(
             session.id,
             trust_mode="explicit_approve",
@@ -298,7 +309,7 @@ class ParityEnv:
             )
         if response.status_code != 200:
             raise AssertionError(f"freeform accept failed ({response.status_code}): {response.text}")
-        return await self._committed_state(session.id)
+        return reference, await self._committed_state(session.id)
 
 
 def _build_settings(data_dir: Path) -> WebSettings:
@@ -314,6 +325,8 @@ def _build_settings(data_dir: Path) -> WebSettings:
         composer_rate_limit_per_minute=100,
         shareable_link_signing_key=b"\x00" * 32,
         plugin_allowlist=_PARITY_ALLOWLIST,
+        deployment_aws_region="ap-southeast-2",
+        aws_s3_source_profiles=({"alias": "example-inputs", "bucket": "example-inputs", "prefix": "incoming"},),
         llm_profiles={
             "task-role": {
                 "provider": "bedrock",

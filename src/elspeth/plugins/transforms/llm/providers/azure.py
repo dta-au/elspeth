@@ -135,7 +135,7 @@ class AzureOpenAIConfig(LLMConfig):
 
     deployment_name: str = Field(..., description="Azure deployment name")
     endpoint: str = Field(..., description="Azure OpenAI endpoint URL", repr=False)
-    api_key: str = Field(..., description="Azure OpenAI API key", repr=False)
+    api_key: str = Field(..., description="Azure OpenAI API key", repr=False, json_schema_extra={"elspeth_secret_config": True})
     api_version: str = Field(default="2024-10-21", description="Azure API version")
 
     # Tier 2: Plugin-internal tracing (optional)
@@ -144,6 +144,7 @@ class AzureOpenAIConfig(LLMConfig):
         default=None,
         description="Tier 2 tracing configuration (azure_ai, langfuse, or none)",
         repr=False,
+        json_schema_extra={"elspeth_secret_config": ["connection_string", "public_key", "secret_key"]},
     )
 
     @field_validator("api_key")
@@ -389,7 +390,7 @@ class AzureLLMProvider:
                 else:
                     self._sdk_header_refused = False
                 http_client = deadline_bound_client(
-                    timeout=DEFAULT_TIMEOUT, limits=DEFAULT_CONNECTION_LIMITS, follow_redirects=True, scoped=False
+                    timeout=DEFAULT_TIMEOUT, limits=DEFAULT_CONNECTION_LIMITS, follow_redirects=False, scoped=False
                 )
                 try:
                     self._underlying_client = AzureOpenAI(

@@ -42,8 +42,10 @@ _CREDENTIAL_TEXTS = {
     "query": f"GET https://{_HOST}?token={_VALUE} answered 403",
 }
 _UNREADABLE_ADDRESS = "GET http://[bad/x could not be parsed"
-_HIDDEN_TEXTS = {**_CREDENTIAL_TEXTS, "unreadable-address": _UNREADABLE_ADDRESS}
+_ERROR_TEXTS = {**_CREDENTIAL_TEXTS, "unreadable-address": _UNREADABLE_ADDRESS}
 _ORDINARY = "The upstream service answered 503."
+_ORDINARY_COVERAGE_VALUE = "textCharacters"
+_ORDINARY_ERROR_TOKEN = "ordinary-transform-token"
 _MODES = [("include_error_reason", "error_reason"), ("include_disposition_reason", "disposition_reason")]
 
 
@@ -62,14 +64,15 @@ def _retention(target: Path, option: str) -> CSVSink:
     )
 
 
-def _reject_rows(monkeypatch: pytest.MonkeyPatch, errors: dict[str, str]) -> None:
+def _reject_rows(monkeypatch: pytest.MonkeyPatch, errors: dict[str, str | dict[str, Any]]) -> None:
     """Let the real passthrough step fail the named rows with the text a provider or driver gave it."""
     accept = PassThrough.process
 
     def process(self: PassThrough, row: Any, ctx: Any) -> TransformResult:
         name = row["id"]
         if name in errors:
-            return TransformResult.error({"reason": "api_error", "error": errors[name]})
+            error = errors[name]
+            return TransformResult.error(error if isinstance(error, dict) else {"reason": "api_error", "error": error})
         return accept(self, row, ctx)
 
     monkeypatch.setattr(PassThrough, "process", process)
@@ -133,8 +136,8 @@ def _stored_texts(db: LandscapeDB, *, prefix: str = "") -> list[str]:
 
 
 @pytest.mark.parametrize(("option", "column"), _MODES)
-@pytest.mark.parametrize("reason", _HIDDEN_TEXTS.values(), ids=_HIDDEN_TEXTS)
-def test_source_error_text_hidden_by_the_scrub_keeps_the_row_and_the_run(
+@pytest.mark.parametrize("reason", _ERROR_TEXTS.values(), ids=_ERROR_TEXTS)
+def test_source_and_step_errors_hide_credentials_and_keep_ordinary_addresses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str, option: str, column: str
 ) -> None:
     _reject_rows(monkeypatch, {"failed-step": reason})
@@ -149,13 +152,17 @@ def test_source_error_text_hidden_by_the_scrub_keeps_the_row_and_the_run(
     records = _records(target)
     assert set(records) == {"failed-step", "before", "hidden", "after"}
     assert records["before"][column] == records["after"][column] == _ORDINARY
-    assert records["hidden"][column] == REDACTED_SECRET_TEXT
+    expected = reason if reason == _UNREADABLE_ADDRESS else REDACTED_SECRET_TEXT
+    assert records["hidden"][column] == expected
     assert (records["hidden"]["outcome"], records["hidden"]["path"]) == ("failure", "quarantined_at_source")
     assert records["hidden"]["error_hash"] == compute_error_hash(reason)
-    assert json.loads(records["failed-step"][column]) == {"error": REDACTED_SECRET_TEXT, "reason": "api_error"}
+    assert json.loads(records["failed-step"][column]) == {"error": expected, "reason": "api_error"}
     assert restored == {name: record[column] for name, record in records.items()}
-    assert reason.encode() not in target.read_bytes() and _VALUE.encode() not in target.read_bytes()
-    assert ledger and not [value for value in ledger if _VALUE in value or reason in value]
+    assert _VALUE.encode() not in target.read_bytes()
+    assert ledger and not [value for value in ledger if _VALUE in value]
+    if reason != _UNREADABLE_ADDRESS:
+        assert reason.encode() not in target.read_bytes()
+        assert not [value for value in ledger if reason in value]
 
 
 @pytest.mark.parametrize("name", _CREDENTIAL_TEXTS)
@@ -184,6 +191,27 @@ def test_a_credential_in_a_step_error_is_in_neither_the_output_nor_the_audit_sto
     assert not [path for path in files if _VALUE.encode() in path.read_bytes()]
 
 
+def test_step_error_keeps_ordinary_values_under_secret_like_field_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    reason = {
+        "reason": "guardrail_partial_coverage",
+        "coverage_key": _ORDINARY_COVERAGE_VALUE,
+        "token": _ORDINARY_ERROR_TOKEN,
+    }
+    _reject_rows(monkeypatch, {"failed-step": reason})
+    target = tmp_path / "rows.csv"
+    with LandscapeDB(f"sqlite:///{tmp_path / 'audit.db'}") as db:
+        result, delivered = _run(
+            _source(["kept", "failed-step"], []), _retention(target, "include_error_reason"), db, tmp_path / "payloads"
+        )
+        stored = "\n".join(_stored_texts(db))
+    recorded = json.loads(_records(target)["failed-step"]["error_reason"])
+    assert result.status is RunStatus.COMPLETED_WITH_FAILURES
+    assert delivered.results == [{"id": "kept"}]
+    for field, value in (("coverage_key", _ORDINARY_COVERAGE_VALUE), ("token", _ORDINARY_ERROR_TOKEN)):
+        assert recorded[field] == value
+        assert value in stored
+
+
 @pytest.mark.parametrize("recorded", [REDACTED_SECRET_TEXT, "{'_redaction_status': 'credential_scrub_failure'}"])
 def test_a_reason_recorded_as_redacted_is_written_as_recorded(tmp_path: Path, recorded: str) -> None:
     target = tmp_path / "failed.csv"
@@ -209,10 +237,7 @@ def test_a_cut_of_a_long_reason_never_ends_the_run(tmp_path: Path, monkeypatch: 
     assert result.status is RunStatus.COMPLETED_WITH_FAILURES
     assert delivered.results == [{"id": "good"}]
     shown = _records(target)["bad"]["error_reason"]
-    if cut_in_address:
-        assert shown == REDACTED_SECRET_TEXT
-    else:
-        assert shown == (prefix + reason)[:2036] + " [truncated]"
+    assert shown == (prefix + reason)[:2036] + " [truncated]"
 
 
 def _write_settings(tmp_path: Path, db_url: str) -> Path:

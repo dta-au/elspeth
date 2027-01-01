@@ -13,8 +13,8 @@ Two disciplines are pinned here:
   real pydantic ``extra="allow"`` vendor object fails, so a green suite over
   fakes is not evidence the boundary admits real traffic.
 - **End-to-end to storage.** A field on the dataclass is worthless if the
-  persistence projection drops it. ``_LLM_CALL_PUBLIC_AUDIT_FIELDS`` in
-  ``web/composer/audit.py`` is an explicit whitelist, so the envelope every
+  persistence projection drops it. ``LLMCallPublicRecord`` names
+  every persisted field, so the envelope every
   drain site persists through is asserted directly.
 """
 
@@ -182,7 +182,7 @@ def _llm_call(
 
 
 class TestSurvivesToThePersistedProjection:
-    """``_LLM_CALL_PUBLIC_AUDIT_FIELDS`` is an explicit whitelist.
+    """``LLMCallPublicRecord`` names every persisted field.
 
     Every remaining drain site — ``routes/_helpers._persist_llm_calls``
     and ``composer/service`` — persists through

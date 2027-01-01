@@ -181,6 +181,10 @@ def test_reject_malformed_interpretation_requirements_passes_staged_rows() -> No
                 "user_term": "llm_prompt_template:score",
                 "status": "pending",
                 "draft": "Score this: {{ row.value }}",
+                "event_id": None,
+                "accepted_value": None,
+                "accepted_artifact_hash": None,
+                "resolved_prompt_template_hash": None,
             }
         ]
     )

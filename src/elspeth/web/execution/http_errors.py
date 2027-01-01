@@ -50,9 +50,7 @@ def interpretation_review_http_exception(
         status_code=status_code,
         detail={
             "error_type": error_type,
-            "kind": error_type,
             "detail": message,
-            "message": message,
             "component_id": exc.component_id,
             "component_type": exc.component_type,
             "review_kind": exc.kind.value,
@@ -67,7 +65,6 @@ def pipeline_validation_http_exception(exc: PipelineValidationError) -> HTTPExce
         detail={
             "error_type": "pipeline_validation_failure",
             "detail": str(exc),
-            "kind": "pipeline_validation_failure",
             "errors": [
                 {
                     "component_id": err.component_id,

@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from hashlib import sha256
-from typing import TYPE_CHECKING, Any, Literal, overload
+from typing import TYPE_CHECKING, Any, Literal, Unpack, overload
 
 from sqlalchemy import select
 from sqlalchemy.engine import Connection
@@ -36,6 +36,7 @@ from elspeth.contracts import (
     BatchMember,
     BatchStatus,
     Call,
+    CallEffect,
     CallStatus,
     CallType,
     CoalesceFailureReason,
@@ -59,6 +60,7 @@ from elspeth.contracts import (
 )
 from elspeth.contracts.audit import FIRST_NODE_ATTEMPT, CallVerification, NodeAttempt, TokenRef
 from elspeth.contracts.call_data import CallPayload
+from elspeth.contracts.call_dispatch import CallAdmission, PendingCall
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import CollectorGroupFailureReason
 from elspeth.contracts.errors import AuditIntegrityError, ExecutionError, RecordedReason, TransformErrorReason
@@ -615,6 +617,9 @@ class ExecutionRepository:
         """Allocate next call index for a state_id (thread-safe)."""
         return self.calls.allocate_call_index(state_id, member_token=member_token, work_item=work_item)
 
+    def begin_call(self, **admission: Unpack[CallAdmission]) -> PendingCall:
+        return self.calls.begin_call(**admission)
+
     def record_call(
         self,
         state_id: str,
@@ -626,6 +631,7 @@ class ExecutionRepository:
         error: CallPayload | None = None,
         latency_ms: float | None = None,
         *,
+        effect_class: CallEffect | None = None,
         limiter_wait_ms: float | None = None,
         member_token: WorkerMembershipToken,
         work_item: TokenWorkItem,
@@ -647,6 +653,7 @@ class ExecutionRepository:
             response_data,
             error,
             latency_ms=latency_ms,
+            effect_class=effect_class,
             limiter_wait_ms=limiter_wait_ms,
             member_token=member_token,
             work_item=work_item,
@@ -713,6 +720,7 @@ class ExecutionRepository:
         error: CallPayload | None = None,
         latency_ms: float | None = None,
         *,
+        effect_class: CallEffect | None = None,
         limiter_wait_ms: float | None = None,
         coordination_token: CoordinationToken,
         call_index: int | None = None,
@@ -733,6 +741,7 @@ class ExecutionRepository:
             response_data,
             error,
             latency_ms=latency_ms,
+            effect_class=effect_class,
             limiter_wait_ms=limiter_wait_ms,
             coordination_token=coordination_token,
             call_index=call_index,

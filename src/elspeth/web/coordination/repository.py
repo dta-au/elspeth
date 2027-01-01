@@ -34,6 +34,7 @@ from elspeth.contracts.blobs import (
     BlobAtomicDeletionObligation,
     BlobCreationObligation,
     BlobDeletionPlan,
+    BlobForkPlanEntry,
     BlobInProgressForkError,
     BlobMutationObservation,
     BlobPendingProposalError,
@@ -43,6 +44,7 @@ from elspeth.contracts.blobs import (
     BlobRunLinkRecord,
     BlobStateError,
     blob_record_snapshot_hash,
+    fork_blob_id,
     names_same_blob,
 )
 from elspeth.contracts.blobs_inline import ResolvedBlobContent
@@ -69,9 +71,10 @@ from elspeth.contracts.composer_interpretation import (
 )
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.freeze import deep_freeze, deep_thaw
 from elspeth.contracts.hashing import is_lower_sha256_hex, stable_hash
 from elspeth.core.landscape.database import sqlite_result_code
+from elspeth.web.composer_metadata import read_composer_metadata
 from elspeth.web.coordination import mutation_connection_registry as _mutation_connection_registry
 from elspeth.web.coordination.approval_authority import (
     ApprovalGateInputs,
@@ -127,6 +130,8 @@ from elspeth.web.sessions.composer_operations import (
     ComposerOperationPreconditionRefused,
 )
 from elspeth.web.sessions.converters import pipeline_dict_from_record
+from elspeth.web.sessions.current_state import current_state_id as selected_state_id
+from elspeth.web.sessions.current_state import in_composer_turn, publish_state
 from elspeth.web.sessions.locking import locked_session_transaction, process_session_lock, transaction_session_lock
 from elspeth.web.sessions.models import (
     approvals_table,
@@ -167,6 +172,7 @@ from elspeth.web.sessions.protocol import (
     SESSION_RUN_EVENT_TYPE_VALUES,
     SESSION_RUN_STATUS_VALUES,
     SESSION_TERMINAL_RUN_STATUS_VALUES,
+    ChatMessageRecord,
     CompositionStateRecord,
     IllegalRunTransitionError,
     OperationReceiptFence,
@@ -369,8 +375,14 @@ class SessionOperationConflictError(RuntimeError):
     server's next recovery pass releases it.
     """
 
-    def __init__(self, *, session_of_ended_run_lease: str | None = None) -> None:
+    active_run_detail = "A run is active in this session. Wait for it to finish or stop it, then try again."
+    recovering_detail = "The last run in this session was interrupted and is being recovered. Try again shortly."
+
+    def __init__(self, holder: SessionOperationKind | None = None, *, session_of_ended_run_lease: str | None = None) -> None:
         super().__init__("session operation is already active")
+        self.holder = SessionOperationKind.EXECUTE if session_of_ended_run_lease is not None else holder
+        detail = self.recovering_detail if session_of_ended_run_lease is not None else self.active_run_detail
+        self.run_detail = detail if self.holder is SessionOperationKind.EXECUTE else None
         self.session_of_ended_run_lease = session_of_ended_run_lease
 
 
@@ -466,6 +478,15 @@ def read_lease_row(conn: Connection, session_id: str, *, for_update: bool = Fals
     statement = select(session_operation_fences_table).where(session_operation_fences_table.c.session_id == session_id)
     with _lease_row_read(conn.dialect, session_id):
         return _lease_row_as_written(conn.execute(statement.with_for_update() if for_update else statement).one_or_none())
+
+
+def run_has_ended(conn: Connection, lease: Row[Any]) -> bool:
+    """Admission and recovery bind the run to this session's exact fence epoch."""
+    runs = runs_table.c
+    query = select(runs.status).where(
+        runs.session_id == lease.session_id, runs.owner_instance_id == lease.owner_instance_id, runs.owner_epoch == lease.operation_epoch
+    )
+    return conn.execute(query).scalar_one_or_none() in SESSION_TERMINAL_RUN_STATUS_VALUES
 
 
 def _report_damaged_record(session_id: str, error_type: str) -> None:
@@ -582,8 +603,8 @@ def _active_run_state_record(active_run: Any) -> CompositionStateRecord:
         validation_errors=decode_stored_composition_validation_errors(active_run.validation_errors),
         created_at=active_run.created_at,
         derived_from_state_id=(UUID(str(active_run.derived_from_state_id)) if active_run.derived_from_state_id is not None else None),
-        composer_meta=unwrap_state_column(active_run.composer_meta),
-    )
+        composer_meta=read_composer_metadata(active_run.composer_meta),
+    ).admitted()
 
 
 def _option_value_references_blob(value: Any, blob_id: str, storage_path: str) -> bool:
@@ -1067,7 +1088,7 @@ class _RepositoryCompositionStateMutations:
             head = connection.execute(
                 select(composition_states_table.c.id)
                 .where(composition_states_table.c.session_id == state._session_id)
-                .order_by(composition_states_table.c.version.desc())
+                .where(composition_states_table.c.id == selected_state_id(state._session_id, context))
                 .limit(1)
                 .with_for_update()
             ).scalar_one_or_none()
@@ -1130,6 +1151,9 @@ class _RepositoryCompositionStateMutations:
             derived_from_state_id=derived_from_state_id,
             composer_meta=data.composer_meta,
         )
+        if in_composer_turn(connection, context):
+            return record
+        publish_state(connection, state._session_id, str(record.id))
         # The locked session head owns supersession authority, so a head that
         # extinguishes a review site must retire that review in THIS
         # transaction. ``SessionServiceImpl._insert_composition_state`` runs the
@@ -1212,8 +1236,8 @@ class _RepositoryInterpretationMutations:
             validation_errors=decode_stored_composition_validation_errors(row.validation_errors),
             created_at=_ensure_utc(row.created_at),
             derived_from_state_id=(UUID(row.derived_from_state_id) if row.derived_from_state_id is not None else None),
-            composer_meta=cls._state_column(row.composer_meta),
-        )
+            composer_meta=read_composer_metadata(row.composer_meta),
+        ).admitted()
 
     def _verified_state(self, state_id: str, *, lock: bool) -> CompositionStateRecord | None:
         """Read one same-session state row once per transaction, decoded once.
@@ -1381,6 +1405,7 @@ class _RepositoryInterpretationMutations:
         self._require_pending_creation_authority()
         if type(command) is not SessionPendingInterpretationCommand:
             raise TypeError("pending interpretation command must be exact")
+        from elspeth.web.sessions.dead_site_supersession import review_anchor_fence
         from elspeth.web.sessions.pending_interpretation import (
             _SessionPendingInterpretationPlanner,
             _SessionPendingInterpretationValidator,
@@ -1399,7 +1424,7 @@ class _RepositoryInterpretationMutations:
         live_state_id = connection.execute(
             select(composition_states_table.c.id)
             .where(composition_states_table.c.session_id == state._session_id)
-            .order_by(composition_states_table.c.version.desc())
+            .where(composition_states_table.c.id == selected_state_id(state._session_id, state._operation_context))
             .limit(1)
             .with_for_update()
         ).scalar_one()
@@ -1407,7 +1432,7 @@ class _RepositoryInterpretationMutations:
         if live_state is None:
             raise AuditIntegrityError("create_pending_interpretation_event: locked session head row disappeared")
         pending_rows = connection.execute(
-            select(interpretation_events_table)
+            select(interpretation_events_table, review_anchor_fence().label("anchor_fence"))
             .where(
                 interpretation_events_table.c.session_id == state._session_id,
                 interpretation_events_table.c.affected_node_id == command.affected_node_id,
@@ -1525,6 +1550,16 @@ class _RepositoryInterpretationMutations:
         }
         if not set(decision.superseded_event_ids).issubset(matching_term_ids):
             raise SessionDerivedCustodyError
+        if (
+            decision.superseded_event_ids
+            and state._operation_context is not None
+            and in_composer_turn(connection, state._operation_context)
+        ):
+            # Replace cards on this turn's own revisions immediately. Keep
+            # published cards until the reply transaction publishes the edit.
+            fence = state._operation_context.fence.operation_id
+            staged = {UUID(row.id) for row in pending_rows if row.anchor_fence == fence}
+            decision = replace(decision, superseded_event_ids=tuple(eid for eid in decision.superseded_event_ids if eid in staged))
         # Every prompt card stores the surface it shows (an inline one with no
         # bindings), so the resolve can require the approval to name this
         # snapshot's anchor. Derive it before this method's first write (the
@@ -1618,6 +1653,18 @@ class _RepositoryInterpretationMutations:
                     raise SessionDerivedCustodyError
             elif decision.approved_prompt_artifact_hash is not None:
                 raise SessionDerivedCustodyError
+            expected_meta = snapshot.reviewed_live_state.composer_meta
+            if command.kind is InterpretationKind.SOURCE_DATA_CONTRACT:
+                from elspeth.web.composer.implicit_decisions import merge_implicit_decisions_meta
+                from elspeth.web.sessions.converters import state_from_record
+
+                # Only the projection of the newly stamped fields may change.
+                expected_meta = deep_freeze(
+                    merge_implicit_decisions_meta(
+                        expected_meta,
+                        state_from_record(replace(snapshot.live_state, source=None, sources=appended_state.data.sources)),
+                    )
+                )
             if (
                 appended_state.derived_from_state_id != snapshot.live_state.id
                 or appended_state.provenance != "interpretation_resolve"
@@ -1625,7 +1672,7 @@ class _RepositoryInterpretationMutations:
                 or appended_state.data.edges != snapshot.live_state.edges
                 or appended_state.data.outputs != snapshot.live_state.outputs
                 or appended_state.data.metadata_ != snapshot.live_state.metadata_
-                or appended_state.data.composer_meta != snapshot.reviewed_live_state.composer_meta
+                or appended_state.data.composer_meta != expected_meta
             ):
                 raise SessionDerivedCustodyError
         else:
@@ -1715,9 +1762,7 @@ class _RepositoryInterpretationMutations:
                 ).scalar_one()
             )
             data = appended_state.data
-            # This append is a genuine session HEAD (version MAX+1, derived_from
-            # set), so retire pending reviews whose site the new head extinguished
-            # in this transaction.
+            # An automatic decision can be private to a composing turn.
             connection.execute(
                 insert(composition_states_table).values(
                     id=str(appended_state.id),
@@ -1756,18 +1801,20 @@ class _RepositoryInterpretationMutations:
                 derived_from_state_id=appended_state.derived_from_state_id,
                 composer_meta=data.composer_meta,
             )
-            supersede_dead_site_pending_interpretation_events(
-                connection,
-                session_id=state._session_id,
-                build_state_record=lambda: appended_record,
-                now=state._database_now,
-            )
-            supersede_open_approvals(
-                connection,
-                session_id=state._session_id,
-                now=state._database_now,
-                record=state._approval_supersession_recorder,
-            )
+            if not in_composer_turn(connection, state._operation_context):
+                publish_state(connection, state._session_id, str(appended_state.id))
+                supersede_dead_site_pending_interpretation_events(
+                    connection,
+                    session_id=state._session_id,
+                    build_state_record=lambda: appended_record,
+                    now=state._database_now,
+                )
+                supersede_open_approvals(
+                    connection,
+                    session_id=state._session_id,
+                    now=state._database_now,
+                    record=state._approval_supersession_recorder,
+                )
         row = connection.execute(select(interpretation_events_table).where(interpretation_events_table.c.id == str(command.event_id))).one()
         return PendingInterpretationCreationResult(
             event=self._event_record(row),
@@ -2374,21 +2421,13 @@ class _RepositoryRunMutations:
 
     @staticmethod
     def _event_record(row: Row[Any]) -> RunEventRecord:
-        if type(row.sequence) is not int or row.sequence < 1:
-            raise AuditIntegrityError("Tier 1: run_events.sequence must be a positive exact integer")
-        if row.event_type not in SESSION_RUN_EVENT_TYPE_VALUES:
-            raise AuditIntegrityError(
-                f"Tier 1: run_events.event_type is {row.event_type!r}, expected one of {sorted(SESSION_RUN_EVENT_TYPE_VALUES)}"
-            )
-        if not isinstance(row.data, Mapping):
-            raise AuditIntegrityError("Tier 1: run_events.data is not a JSON object")
         return RunEventRecord(
             id=UUID(row.id),
             run_id=UUID(row.run_id),
             sequence=row.sequence,
             timestamp=_ensure_utc(row.timestamp),
-            event_type=cast(SessionRunEventType, row.event_type),
-            data=cast(Mapping[str, Any], row.data),
+            event_type=row.event_type,
+            data=row.data,
         )
 
     def append_terminal_run_event_once(
@@ -2441,8 +2480,6 @@ class _RepositoryRunMutations:
         timestamp = timestamp.astimezone(UTC)
         event_type = self._validate_event_type(event_type)
         payload = deep_thaw(data)
-        if type(payload) is not dict:
-            raise TypeError("data must thaw to an exact dictionary")
         run_id_text = str(run_id)
         sequence = (
             int(
@@ -2453,6 +2490,14 @@ class _RepositoryRunMutations:
             + 1
         )
         event_id = uuid4()
+        record = RunEventRecord(
+            id=event_id,
+            run_id=run_id,
+            sequence=sequence,
+            timestamp=timestamp,
+            event_type=event_type,
+            data=payload,
+        )
         _resolve_mutation_connection(state._connection_token).execute(
             insert(run_events_table).values(
                 id=str(event_id),
@@ -2463,14 +2508,7 @@ class _RepositoryRunMutations:
                 data=payload,
             )
         )
-        return RunEventRecord(
-            id=event_id,
-            run_id=run_id,
-            sequence=sequence,
-            timestamp=timestamp,
-            event_type=event_type,
-            data=cast(Mapping[str, Any], payload),
-        )
+        return record
 
     def list_run_events_after(
         self,
@@ -3726,6 +3764,22 @@ class _RepositoryBlobMutations:
         if fork_operation_id is not None:
             raise BlobInProgressForkError(blob_id, operation_id=fork_operation_id)
 
+        if in_composer_turn(connection, state._operation_context):
+            from elspeth.web.composer.tools.blobs import _state_references_blob
+            from elspeth.web.sessions.converters import composition_record_from_row, state_from_committed_record
+
+            # Without the writer context the selector reads the published version, even mid-turn.
+            states = composition_states_table
+            head = connection.execute(
+                select(states).where(states.c.session_id == state._session_id, states.c.id == selected_state_id(state._session_id))
+            ).one_or_none()
+            if head is not None and _state_references_blob(
+                state_from_committed_record(composition_record_from_row(head)), blob_id, blob.storage_path
+            ):
+                raise BlobStateError(
+                    blob_id, message="The saved pipeline uses this file. Use create_blob for the new content and connect the new file."
+                )
+
         proposal_id = pending_proposal_reference_id(
             connection,
             session_id=state._session_id,
@@ -4862,6 +4916,8 @@ class _ForkChildSessionMutations:
             )
         )
 
+        publish_state(connection, self.__child_session_id, str(creation.id))
+
     def append_child_messages(
         self,
         messages: tuple[SessionForkChildMessageCreation, ...],
@@ -4884,7 +4940,7 @@ class _ForkChildSessionMutations:
                 "role": message.role,
                 "content": message.content,
                 "raw_content": message.raw_content,
-                "tool_calls": normalize_untyped_chat_tool_calls(message.tool_calls),
+                "tool_calls": normalize_untyped_chat_tool_calls(message.tool_calls, role=message.role),
                 "tool_call_id": message.tool_call_id,
                 "parent_assistant_id": (str(message.parent_assistant_id) if message.parent_assistant_id is not None else None),
                 "writer_principal": message.writer_principal,
@@ -5181,14 +5237,13 @@ class _ForkCreationTransaction:
             .one_or_none()
         )
 
-    def read_parent_ready_blobs(self) -> tuple[Any, ...]:
+    def read_parent_ready_blobs(self) -> tuple[BlobForkPlanEntry, ...]:
         self._require_active()
-        return tuple(
+        rows = (
             _resolve_mutation_connection(self.__connection_token)
             .execute(
                 select(
                     blobs_table.c.id,
-                    blobs_table.c.storage_path,
                     blobs_table.c.content_hash,
                     blobs_table.c.size_bytes,
                 )
@@ -5200,6 +5255,24 @@ class _ForkCreationTransaction:
             )
             .all()
         )
+        child_id = UUID(self.__child_session_id)
+        entries: list[BlobForkPlanEntry] = []
+        for row in rows:
+            try:
+                if type(row.id) is not str:
+                    raise TypeError("Expected a stored blob id")
+                source_id = UUID(row.id)
+                entries.append(
+                    BlobForkPlanEntry(
+                        source_blob_id=source_id,
+                        target_blob_id=fork_blob_id(target_session_id=child_id, source_blob_id=source_id),
+                        content_hash=row.content_hash,
+                        size_bytes=row.size_bytes,
+                    )
+                )
+            except (TypeError, ValueError) as exc:
+                raise AuditIntegrityError("Invalid ready blob in source session fork plan") from exc
+        return tuple(entries)
 
     def read_parent_blob_custody(self) -> tuple[Any, ...]:
         """Read every parent blob's id and storage path, at ANY status.
@@ -5256,33 +5329,6 @@ class _ForkCreationTransaction:
             .all()
         )
 
-    def read_parent_proposal_rebase_events(
-        self,
-        proposal_id: UUID,
-    ) -> tuple[Any, ...]:
-        """Read the appended ``proposal.rebased`` hops for one parent proposal.
-
-        The fork transaction's reader set is closed, so without this accessor
-        ``sessions/service.py::_effective_pipeline_proposal_base`` could not
-        run on the fork path and the anchor was held at the immutable creation
-        base — which refuses a parent whose pending proposal has been rebased,
-        the ordinary outcome of a local replan.
-        Scoped and shaped exactly like its ``proposal.created`` sibling.
-        """
-        self._require_active()
-        proposal_id_str = self._require_uuid(proposal_id, field_name="proposal_id")
-        return tuple(
-            _resolve_mutation_connection(self.__connection_token)
-            .execute(
-                select(proposal_events_table).where(
-                    proposal_events_table.c.session_id == self.__parent_session_id,
-                    proposal_events_table.c.proposal_id == proposal_id_str,
-                    proposal_events_table.c.event_type == "proposal.rebased",
-                )
-            )
-            .all()
-        )
-
     def count_parent_proposal_terminal_events(self, proposal_id: UUID) -> int:
         self._require_active()
         proposal_id_str = self._require_uuid(proposal_id, field_name="proposal_id")
@@ -5302,21 +5348,24 @@ class _ForkCreationTransaction:
 
     def read_child_snapshot(
         self,
-    ) -> tuple[Any | None, tuple[Any, ...], Any | None]:
+    ) -> tuple[Any | None, tuple[ChatMessageRecord, ...], Any | None]:
+        from elspeth.web.sessions.transcript_reads import chat_message_from_row
+
         self._require_active()
         connection = _resolve_mutation_connection(self.__connection_token)
         child = connection.execute(select(sessions_table).where(sessions_table.c.id == self.__child_session_id)).one_or_none()
         messages = tuple(
-            connection.execute(
+            chat_message_from_row(row)
+            for row in connection.execute(
                 select(chat_messages_table)
                 .where(chat_messages_table.c.session_id == self.__child_session_id)
                 .order_by(chat_messages_table.c.sequence_no)
-            ).all()
+            ).mappings()
         )
         state = connection.execute(
             select(composition_states_table)
             .where(composition_states_table.c.session_id == self.__child_session_id)
-            .order_by(composition_states_table.c.version.desc())
+            .where(composition_states_table.c.id == selected_state_id(self.__child_session_id))
             .limit(1)
         ).one_or_none()
         return child, messages, state
@@ -5780,6 +5829,7 @@ class _SessionOperationAuthorityRepository:
         owner_instance_id: str,
         lease_seconds: int,
         identity: OperationIdentity | None = None,
+        composer_job: bool = False,
     ) -> SessionOperationContext:
         session_row = conn.execute(
             select(sessions_table.c.archived_at).where(sessions_table.c.id == session_id_text).with_for_update()
@@ -5794,7 +5844,7 @@ class _SessionOperationAuthorityRepository:
         lease_expires_at = _ensure_utc(row.lease_expires_at)
         if session_row.archived_at is not None:
             if released_at is None and lease_expires_at > database_now:
-                raise SessionOperationConflictError
+                raise SessionOperationConflictError(SessionOperationKind(row.operation_kind))
             raise SessionOperationFenceLost(FenceLossReason.OWNER_INACTIVE)
         if released_at is None:
             if lease_expires_at > database_now:
@@ -5828,7 +5878,10 @@ class _SessionOperationAuthorityRepository:
                         ),
                         operation_kind=operation_kind,
                     )
-                raise SessionOperationConflictError
+                if composer_job and row.operation_kind == SessionOperationKind.EXECUTE.value and run_has_ended(conn, row):
+                    # Keep the job queued like any other busy writer until release.
+                    raise SessionOperationConflictError()
+                raise SessionOperationConflictError(SessionOperationKind(row.operation_kind))
             if not self._expired_owner_allows_takeover(
                 conn,
                 owner_instance_id=row.owner_instance_id,
@@ -5911,6 +5964,7 @@ class _SessionOperationAuthorityRepository:
                 operation_kind=SessionOperationKind.COMPOSE,
                 owner_instance_id=owner_instance_id,
                 lease_seconds=lease_seconds,
+                composer_job=True,
             )
             user_message_id = check_composer_operation_preconditions_on_connection(conn, job, auth_provider_type=auth_provider_type)
             start_composer_operation_on_connection(conn, claim, context=context, user_message_id=user_message_id)
@@ -6979,9 +7033,9 @@ class _RepositoryComposerCompletionMutations:
             latest_id = connection.execute(
                 select(composition_states_table.c.id)
                 .where(composition_states_table.c.session_id == state._session_id)
-                .order_by(composition_states_table.c.version.desc())
+                .where(composition_states_table.c.id == selected_state_id(state._session_id))
                 .limit(1)
-            ).scalar_one()
+            ).scalar_one_or_none()
             if latest_id != str(composition_state_id):
                 raise SessionDerivedCustodyError
 

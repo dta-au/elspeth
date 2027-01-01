@@ -96,7 +96,6 @@ __all__ = [
     "SourceLifecycleResumeGate",
     "UnsatisfiableGroupMember",
     "check_group_satisfiability_resumable",
-    "check_http_effects_resumable",
     "check_recorded_work_resumable",
     "check_run_canonical_version_resumable",
     "check_run_engine_version_resumable",
@@ -106,32 +105,6 @@ __all__ = [
     "group_binding_view_from_bindings",
     "group_binding_view_from_graph",
 ]
-
-
-def check_http_effects_resumable(graph: ExecutionGraph) -> ResumeCheck:
-    """Refuse automatic re-dispatch of a web search POST after interruption.
-
-    The HTTP call is recorded after network dispatch. A process can die after
-    the remote server accepts a POST but before its call reaches Landscape;
-    scheduler recovery cannot distinguish that state from an unsent request.
-    Until a pre-dispatch reservation and reconciliation record exist, even a
-    read-only POST search must be resumed by an operator, not automatically.
-    The same pure gate serves advisory and enforcing resume admission.
-    """
-    for node in graph.get_nodes():
-        if node.plugin_name != "web_scrape":
-            continue
-        method = node.config.get("method", "GET")
-        if method != "GET":
-            return ResumeCheck(
-                can_resume=False,
-                reason=(
-                    f"web_scrape method {method!r} has no pre-dispatch effect reservation; "
-                    "a prior request may have reached the remote service without an audit call"
-                ),
-                cause=ResumeRefusalCause.UNCERTAIN_REMOTE_EFFECT,
-            )
-    return ResumeCheck(can_resume=True)
 
 
 # TIER-2: Operator-interpretable refuse signal — the audit DB is intact and
@@ -229,7 +202,7 @@ def check_run_status_resumable(
             reason = (
                 f"Run is in progress under live leader {leader.leader_worker_id!r} "
                 f"(seat expires {leader.leader_heartbeat_expires_at.isoformat()}) — "
-                "use `elspeth join` to attach as a follower"
+                f"use `elspeth join {run_id} --settings <settings_file>` to attach as a follower, or wait for the seat to lapse"
             )
             return run_status, ResumeCheck(can_resume=False, reason=reason, cause=ResumeRefusalCause.LEADER_LIVE)
     if rate_limit_policy is not None:
@@ -304,34 +277,30 @@ def check_run_engine_version_resumable(db: LandscapeDB, run_id: str) -> ResumeCh
     # Only an intact registry envelope can establish release drift. The
     # orchestrator compares the full registry contents before taking over.
     if (
-        manifest.keys() - {"engine_version"} != {"declaration_contracts", "expected_contract_sites", "tier_1_errors"}
+        manifest.keys() != {"engine_version", "declaration_contracts", "expected_contract_sites", "tier_1_errors"}
         or type(manifest["declaration_contracts"]) is not list
         or type(manifest["expected_contract_sites"]) is not dict
         or type(manifest["tier_1_errors"]) is not list
     ):
         raise CheckpointCorruptionError(f"Run {run_id} runtime VAL manifest has invalid registry fields")
 
-    if "engine_version" not in manifest:
-        recorded_release = "an earlier release"
-    else:
-        version = manifest["engine_version"]
-        if type(version) is not str or not version or not version.isprintable() or any(char.isspace() for char in version):
-            raise CheckpointCorruptionError(f"Run {run_id} runtime VAL manifest has an invalid engine_version")
-        if UNINSTALLED_VERSION in (version, ENGINE_VERSION):
-            return ResumeCheck(
-                can_resume=False,
-                cause=ResumeRefusalCause.ENGINE_VERSION_CHANGED,
-                reason="The ELSPETH release is unknown for this run or installation. Restart the pipeline with an installed release.",
-            )
-        if version == ENGINE_VERSION:
-            return ResumeCheck(can_resume=True)
-        recorded_release = f"ELSPETH {version}"
+    version = manifest["engine_version"]
+    if type(version) is not str or not version or not version.isprintable() or any(char.isspace() for char in version):
+        raise CheckpointCorruptionError(f"Run {run_id} runtime VAL manifest has an invalid engine_version")
+    if UNINSTALLED_VERSION in (version, ENGINE_VERSION):
+        return ResumeCheck(
+            can_resume=False,
+            cause=ResumeRefusalCause.ENGINE_VERSION_CHANGED,
+            reason="The ELSPETH release is unknown for this run or installation. Restart the pipeline with an installed release.",
+        )
+    if version == ENGINE_VERSION:
+        return ResumeCheck(can_resume=True)
 
     return ResumeCheck(
         can_resume=False,
         cause=ResumeRefusalCause.ENGINE_VERSION_CHANGED,
         reason=(
-            f"Checkpoints cannot be resumed across releases. This run was recorded by {recorded_release}. "
+            f"Checkpoints cannot be resumed across releases. This run was recorded by ELSPETH {version}. "
             f"This is ELSPETH {ENGINE_VERSION}. Restart the pipeline from the beginning."
         ),
     )
@@ -914,10 +883,6 @@ class RecoveryManager:
         if not topology_check.can_resume:
             return topology_check
 
-        effect_check = check_http_effects_resumable(graph)
-        if not effect_check.can_resume:
-            return effect_check
-
         # Source-lifecycle completeness (elspeth-1f5b83cd28): the same shared
         # gate resume() enforces via IncompleteSourceResumeError. A clean,
         # interpretable refuse, so it precedes the contract-corruption raise.
@@ -941,7 +906,6 @@ class RecoveryManager:
         # Verify schema contract integrity (Tier 1 - raises on corruption)
         # This must happen AFTER topology validation passes, as contract
         # corruption is a more serious failure than config mismatch.
-        # Note: Returns None if no contract stored (valid for legacy runs)
         self.verify_contract_integrity(run_id)
 
         return ResumeCheck(can_resume=True)

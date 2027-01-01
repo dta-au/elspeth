@@ -20,18 +20,29 @@ COMPLETE = "complete_composer_async_operation"
 FAIL = "fail_composer_async_operation"
 GRAMMARS = {
     TERMINAL: "4d6310fd50f9e4cd7604f330198ae271af46fa9ee003787ce5fd4b0261c9b57a",
-    COMPLETE: "deb4e5322cb0c8ca9370073946ea2fb9e19286676a745696773099fe32d42637",
-    FAIL: "2e35cdd2fb84d6663d9a376cdb46849f9e4838c5692c7c13b0ebc7a90237e1fc",
+    # The terminal step reports the omitted proposal count once after confirmed completion.
+    # Its proposal read leaves out committed and rejected rows; it writes nothing.
+    COMPLETE: "b3874a770f0e594edb3c1ff90197adb724a9599d9800f443e96b361c38285b73",
+    FAIL: "c5ef59d9df22213fd351578f763a987a062ae998541457a71ad30d8420556855",
 }
 # Binds every SessionServiceImpl declaration header, with function bodies inert.
 # _effective_gates_meta_of_head: two reads on the caller's connection, under the
 # caller's lock; it writes nothing and an unreadable review ends the batch.
-# _with_owed_decisions_of_head: one read of the head's metadata on the caller's
-# connection, under the caller's lock; it writes nothing, and a head without
-# readable metadata leaves the picked draft as it is.
+# _with_owed_decisions_from_left_version reads only the specified version's
+# metadata under the caller's lock on its connection. It writes nothing and
+# returns None for unreadable metadata so recovery can explain the omission.
 # _listed_session: the condition of list_sessions as a function; it executes nothing.
 # list_user_blob_content_hashes: one read on its own connection; it writes nothing.
-NAMESPACE_GRAMMAR = "b537cec1aef9ec1c58f50ecade68d27baba5e3e83e8e3ae49ded981233430b81"
+# Graph recovery returns the proposal notice with the state ID and passes it to the receipt writer.
+# fork_term_answers reads the owner's fork point and its user resolutions.
+# _prepare_inline_blob_snapshot takes a flag for a pending review of a stored draft; it reads files and writes nothing.
+# Stored drafts are read as typed records; no statement, lease or lock changed.
+# Stored calls, proposals and events have typed readers; no statement, lease or lock changed.
+# Reviewed: stored proposals, messages and versions are read through their checked decoders, and the restore and fork writers may add the shield review to a version's steps. The terminal step lists readable proposals only.
+# The proposal reader takes a status condition in place of one status; no statement, lease or lock changed.
+# The approval reader takes the event ids a state carries; it only reads, and no statement, lease or lock changed.
+# get_messages can end at a message in the same session. It still reads on its own connection.
+NAMESPACE_GRAMMAR = "ed8401314aaeea0a3cb03f8d94431067e2383b274c9192d8fe44c6bac2674d49"
 MASK = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR | inspect.CO_ITERABLE_COROUTINE
 SUPPLIERS = (
     ("RequiredWorkCoordinator", "elspeth.web.required_work", REQUIRED),
@@ -462,7 +473,7 @@ def terminal_sql_local_contracts(units):
     loop = terminal.body[4]
     witnessed = loop.body[3]
     callbacks = [(TERMINAL, terminal, witnessed)]
-    for name, positions in ((COMPLETE, (12, 13)), (FAIL, (11, 12))):
+    for name, positions in ((COMPLETE, (13, 14)), (FAIL, (11, 12))):
         callbacks.extend((name, selected[name], selected[name].body[pos]) for pos in positions)
     for name, method, callback in callbacks:
         code, reason = code_for(tree, [cls, method, callback])
@@ -517,7 +528,7 @@ def terminal_sql_local_contracts(units):
             "unknown_writer_read_raise": _id(loop.body[9].handlers[0].body[8].handlers[0].body[2]),
         }
     )
-    for name, statement in ((COMPLETE, selected[COMPLETE].body[-1]), (FAIL, selected[FAIL].body[-1].body[0])):
+    for name, statement in ((COMPLETE, selected[COMPLETE].body[-3]), (FAIL, selected[FAIL].body[-1].body[0])):
         method = selected[name]
         call = statement.value.value
         kw = _keyword(call, "required_work")
@@ -532,7 +543,7 @@ def terminal_sql_local_contracts(units):
             "member": _id(call.func),
             "receiver": _id(call.func.value),
             "await": _id(statement.value),
-            "return": _id(statement),
+            "return": _id(method.body[-1] if name == COMPLETE else statement),
             "required_work_formal": _id(next(a for a in method.args.kwonlyargs if a.arg == "required_work")),
             "required_work_keyword": _id(kw),
             "required_work_value": _id(kw.value),

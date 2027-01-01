@@ -49,6 +49,7 @@ from elspeth.contracts.audit import (
 from elspeth.contracts.call_data import LLMCallError
 from elspeth.contracts.enums import (
     BatchStatus,
+    CallEffect,
     CallStatus,
     CallType,
     Determinism,
@@ -56,6 +57,7 @@ from elspeth.contracts.enums import (
     NodeType,
     ReproducibilityGrade,
     RoutingMode,
+    RunMode,
     RunStatus,
     TerminalOutcome,
     TerminalPath,
@@ -162,14 +164,20 @@ _TOKEN_PARENT = TokenParent(
 
 _SECRET = SecretResolution(
     resolution_id="sec-1",
+    occurrence_id="occ-1",
+    occurrence_kind="run",
     run_id="run-1",
     timestamp=1705320000.0,
+    settled_at=1705320000.15,
     env_var_name="API_KEY",
     source="keyvault",
+    outcome="success",
+    failure_class=None,
     fingerprint="a" * 64,
     vault_url="https://vault.example.com",
     secret_name="api-key",
     resolution_latency_ms=150.0,
+    principal_id="user-17",
 )
 
 _OPERATION = Operation(
@@ -189,6 +197,8 @@ _OPERATION = Operation(
 )
 
 _OP_CALL = Call(
+    effect_class=CallEffect.READS,
+    settled_at=_DT,
     call_id="call-op-1",
     call_index=0,
     call_type=CallType.HTTP,
@@ -205,6 +215,8 @@ _OP_CALL = Call(
 )
 
 _STATE_CALL = Call(
+    effect_class=CallEffect.PAID,
+    settled_at=_DT,
     call_id="call-st-1",
     call_index=0,
     call_type=CallType.LLM,
@@ -845,6 +857,8 @@ class TestConstructor:
             {
                 "record_type": "run",
                 "run_id": "run-1",
+                "run_mode": "live",
+                "replay_from_run_id": None,
                 "status": "completed",
                 "started_at": _DT.isoformat(),
                 "completed_at": _DT2.isoformat(),
@@ -856,7 +870,7 @@ class TestConstructor:
                 "rate_limit_policy": {
                     "version": 1,
                     "enabled": False,
-                    "default_requests_per_minute": 60,
+                    "default_requests_per_minute": 200,
                     "default_limiter_wait_seconds": None,
                     "persistence_enabled": False,
                     "services": [],
@@ -950,6 +964,40 @@ class TestExportRunUnsigned:
         assert records[0]["record_type"] == "run"
         assert records[0]["run_id"] == "run-1"
         assert records[0]["status"] == "completed"
+
+    @pytest.mark.parametrize("mode", [RunMode.LIVE, RunMode.REPLAY, RunMode.VERIFY])
+    @pytest.mark.parametrize("signed", [False, True])
+    @pytest.mark.parametrize("export_format", ["json", "csv"])
+    def test_portable_run_and_call_origins(self, mode: RunMode, signed: bool, export_format: str) -> None:
+        import json
+
+        parent = None if mode is RunMode.LIVE else "source-run"
+        op_parent = "original-op" if parent else None
+        state_parent = "original-state" if mode is RunMode.REPLAY else None
+        exporter = _make_exporter(
+            signing_key=b"test-key" if signed else None,
+            run=replace(_RUN, run_mode=mode, replay_from_run_id=parent),
+            operations=[_OPERATION],
+            operation_calls=[replace(_OP_CALL, source_call_id=op_parent)],
+            rows=[_ROW],
+            tokens=[_TOKEN],
+            node_states=[_NODE_STATE_COMPLETED],
+            state_calls=[replace(_STATE_CALL, source_call_id=state_parent)],
+        )
+        config = replace(exporter.derive_run_bundle("run-1", sign=signed).config, export_format=export_format)
+        bundle = exporter.derive_run_bundle("run-1", sign=signed, derivation_config=config)
+        records = [json.loads(line) for chunk in bundle.chunk_bytes for line in chunk.splitlines()]
+        assert records[0]["run_mode"] == mode.value
+        assert records[0]["replay_from_run_id"] == parent
+        assert {r["call_id"]: r["source_call_id"] for r in records if r["record_type"] == "call"} == {
+            "call-op-1": op_parent,
+            "call-st-1": state_parent,
+        }
+        if signed:
+            for record in records:
+                if record["record_type"] in ("run", "call"):
+                    signature = record.pop("signature")
+                    assert signature == exporter._sign_record(record)
 
     def test_run_record_contains_settings(self) -> None:
         exporter = _make_exporter()
@@ -1639,10 +1687,40 @@ class TestSecretResolutionRecords:
         assert len(sec) == 1
         assert sec[0]["resolution_id"] == "sec-1"
         assert sec[0]["env_var_name"] == "API_KEY"
+        assert sec[0]["principal_id"] == "user-17"
         assert sec[0]["source"] == "keyvault"
         assert sec[0]["vault_url"] == "https://vault.example.com"
         assert sec[0]["fingerprint"] == "a" * 64
         assert sec[0]["resolution_latency_ms"] == 150.0
+
+    def test_each_lifecycle_outcome_is_explicit(self) -> None:
+        pending = replace(
+            _SECRET,
+            resolution_id="sec-pending",
+            occurrence_id="occ-pending",
+            settled_at=None,
+            outcome="pending",
+            fingerprint=None,
+            resolution_latency_ms=None,
+        )
+        failure = replace(
+            _SECRET,
+            resolution_id="sec-failure",
+            occurrence_id="occ-failure",
+            settled_at=1705320000.25,
+            outcome="failure",
+            failure_class="transport_error",
+            fingerprint=None,
+        )
+        records = list(_make_exporter(secret_resolutions=[pending, _SECRET, failure]).export_run("run-1"))
+
+        by_id = {record["resolution_id"]: record for record in records if record["record_type"] == "secret_resolution"}
+        assert by_id["sec-pending"]["outcome"] == "pending"
+        assert by_id["sec-pending"]["settled_at"] is None
+        assert by_id["sec-1"]["outcome"] == "success"
+        assert by_id["sec-1"]["failure_class"] is None
+        assert by_id["sec-failure"]["outcome"] == "failure"
+        assert by_id["sec-failure"]["failure_class"] == "transport_error"
 
 
 class TestNodeRecords:
@@ -2768,3 +2846,42 @@ class TestExportReadsStoredCanonicalJson:
         assert records[-1]["record_type"] == "manifest"
         assert all("signature" in record for record in records)
         assert records[0]["settings"]["threshold"] == self._BIG
+
+
+class TestExportReadsFingerprintedTelemetrySettings:
+    def test_run_settings_and_export_hold_nested_header_fingerprints(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from elspeth.contracts.hashing import canonical_json_loads
+        from elspeth.core.config import ElspethSettings, resolve_config
+        from tests.fixtures.landscape import leader_coordination_token, make_factory, make_landscape_db
+
+        values = ("invented-route-value", "invented-workload-value")
+        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-key")
+        settings = ElspethSettings.model_validate(
+            {
+                "sources": {"primary": {"plugin": "csv_source", "on_success": "output"}},
+                "sinks": {"output": {"plugin": "csv_sink", "on_write_failure": "discard"}},
+                "telemetry": {
+                    "exporters": [
+                        {
+                            "name": "otlp",
+                            "options": {
+                                "endpoint": "https://telemetry.example.test:4317",
+                                "headers": {"x-invented-route": values[0], "x-invented-workload": values[1]},
+                            },
+                        }
+                    ]
+                },
+            }
+        )
+        resolved = resolve_config(settings)
+        db = make_landscape_db()
+        factory = make_factory(db)
+        run = factory.run_lifecycle.begin_run(config=resolved, canonical_version="v1", run_id="run-1")
+        stored = canonical_json_loads(run.settings_json)
+        factory.run_lifecycle.complete_run(RunStatus.COMPLETED, coordination_token=leader_coordination_token(factory, "run-1"))
+        exported = next(LandscapeExporter(db, compartment_id="test-compartment").export_run("run-1"))["settings"]
+
+        for recorded in (resolved, stored, exported):
+            headers = recorded["telemetry"]["exporters"][0]["options"]["headers"]
+            assert set(headers) == {"x-invented-route_fingerprint", "x-invented-workload_fingerprint"}
+            assert all(value not in repr(recorded) for value in values)

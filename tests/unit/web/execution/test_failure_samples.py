@@ -19,7 +19,7 @@ from sqlalchemy import select
 from elspeth.contracts import NodeType
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.enums import TerminalOutcome, TerminalPath
-from elspeth.contracts.errors import AuditIntegrityError, EarlierReleaseTransformVerdictError
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
@@ -415,8 +415,8 @@ class TestLoadTopFailureCategories:
             pytest.param('{"reason":"decode_failed","__non_canonical__":false}', AuditIntegrityError, id="invalid-envelope"),
             pytest.param(
                 json.dumps({"__non_canonical__": True, "repr": CANARY_ROW, "serialization_error": CANARY_PROVIDER}),
-                EarlierReleaseTransformVerdictError,
-                id="retired-envelope",
+                AuditIntegrityError,
+                id="unexpected-repr",
             ),
             pytest.param(
                 '{"reason":"decode_failed","detail":{"__evidence_redacted__":"width","path":"wrong"}}',

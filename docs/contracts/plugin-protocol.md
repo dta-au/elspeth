@@ -1,6 +1,6 @@
 # ELSPETH Plugin Protocol Contract
 
-> **Status:** ELSPETH 0.8.21
+> **Status:** ELSPETH 0.8.22
 > **Last Updated:** 2026-12-28
 > **Authority:** This document is the master reference for all plugin interactions.
 
@@ -208,6 +208,10 @@ If a transform receives `"42"` when its `input_schema` says `int`, the row is re
 | **Our Code** | Internal state causes error | Let it crash | Record in audit, halt pipeline |
 | **Lifecycle** | `on_start`/`on_complete`/`close` fails | Let it crash | Halt pipeline (config/code bug) |
 
+**Not yet met in 0.8.22.** If rows reach one step with different types
+for the same field, the run can stop. The field can come from two
+sources or from a CSV document in `blob_csv_expand`.
+
 **Rules:**
 - Plugins MUST wrap operations on row values and return error results on failure
 - Sources MAY coerce source input; transforms MAY coerce fresh external responses they fetch; transforms and sinks MUST NOT coerce already-validated pipeline rows
@@ -215,11 +219,15 @@ If a transform receives `"42"` when its `input_schema` says `int`, the row is re
 - If you're tempted to add `try/except` around your own logic, you have a bug to fix
 - If a transform receives a wrong type, fix the upstream plugin or schema, never the value: do not coerce it. Reject that row by RETURNING an error. Never raise a bare `TypeError` (or any exception the engine does not convert): it escapes `process()` and aborts the whole run instead of routing one row ([ADR-008](../architecture/adr/008-runtime-contract-cross-check.md) §"TIER_1 registration is load-bearing"). `tests/unit/plugins/test_process_path_type_error_gate.py` refuses an explicit `raise TypeError` that a plugin class's own `process` reaches through its methods, same-module bases and module functions. It does not follow composed helper objects or code in another module, and it does not root a class that inherits `process` from another module, so passing it does not prove a transform cannot abort ([CONTRIBUTING](../../CONTRIBUTING.md#gate-no-bare-typeerror-on-a-plugin-process-path) lists its blind spots).
 
-### 4. Forced Pass for Lifecycle Hooks
+### 4. Lifecycle Hooks
 
-All lifecycle hooks are REQUIRED in the protocol, even if implementation is `pass`.
+The protocol requires all lifecycle hooks. Inherit the base hooks unless
+the plugin needs setup or cleanup. An empty `on_start()` override skips
+the base setup.
 
-**Why:** The audit trail records every lifecycle event. Even an empty `on_start()` produces an audit record: "plugin started at timestamp X". This is defensible under audit.
+**Not yet met in 0.8.22:** The audit trail records every lifecycle event. Even an empty `on_start()` produces an audit record: "plugin started at timestamp X". This is defensible under audit.
+
+Today the engine calls the hooks without writing a separate audit record for each call.
 
 For plugins whose `on_start()` succeeded, the engine calls `on_complete()` during cleanup even on error, then `close()`. Overrides must call `super().on_start(ctx)` and `super().on_complete(ctx)` respectively. Resume and replay skip source lifecycle hooks, and only live runs start sinks.
 
@@ -359,7 +367,7 @@ def close(self) -> None:
     """
 ```
 
-#### Required Lifecycle Hooks
+#### Lifecycle Hooks
 
 ```python
 def on_start(self, ctx: LifecycleContext) -> None:
@@ -865,7 +873,7 @@ def close(self) -> None:
     """Release resources."""
 ```
 
-#### Required Lifecycle Hooks
+#### Lifecycle Hooks
 
 ```python
 def runtime_preflight(self, ctx: LifecycleContext) -> None:
@@ -1088,19 +1096,19 @@ def close(self) -> None:
     """
 ```
 
-`write()` and `flush()` remain on the base compatibility interface for plugin
-construction and older tests. They are not the production publication path and
-do not provide recovery authority. Pipeline preflight rejects a sink unless its
-class declares the exact `sink-effect-v1` version, a non-empty exact frozenset
-of modes, the required input kind, and callable implementations of all four
-effect methods. Third-party sinks fail closed until they implement that whole
-contract.
+`BaseSink` also requires `write(rows, ctx)` and `flush()`. Refuse direct
+publication in `write()`. `flush()` can do nothing if effect commit owns all
+handles. Neither method establishes whether a write succeeded during recovery.
+Publish and reconcile through the four effect methods. Preflight refuses a sink
+unless all four methods are callable and its class declares the exact
+`sink-effect-v1` version, a nonempty `frozenset` of modes and the required
+input kind.
 
 `SinkEffectInputKind.PIPELINE_MEMBERS` carries ordered pipeline rows.
 `SinkEffectInputKind.AUDIT_EXPORT_SNAPSHOT` carries a restricted, sealed audit
 snapshot reader. An adapter must declare each kind it actually supports.
 
-#### Required Lifecycle Hooks
+#### Lifecycle Hooks
 
 ```python
 def on_start(self, ctx: LifecycleContext) -> None:
@@ -1126,9 +1134,9 @@ ordinals. Reconciliation returns a value from a closed result set:
 
 | Result | Meaning | Coordinator action |
 |---|---|---|
-| `NOT_APPLIED` | The exact plan is proven absent. | Commit once, then finalize the returned descriptor. |
+| `NOT_APPLIED` | The target proves the exact plan is absent. | Commit once only if the recorded history also permits it, then finalize the returned descriptor. |
 | `APPLIED_WITH_EXACT_DESCRIPTOR` | The exact plan is proven applied. | Finalize from that descriptor without committing again. |
-| `UNKNOWN` | Exact absence and exact application are both unprovable. | Stop; keep the effect and successors blocked for operator diagnosis. |
+| `UNKNOWN` | Exact absence and exact application are both unprovable. | Hold that write and its successors. Continue independent outputs and other members of a row-by-row write. |
 
 `NO_INSPECTION_REQUIRED` is an inspection mode, not a reconcile result. It is
 valid only where the adapter does not need target state to prepare an exact
@@ -1192,9 +1200,9 @@ acquire lease               ← IN_FLIGHT, generation-fenced
     │
     ▼
 reconcile_effect()
-    ├── NOT_APPLIED ───────► commit_effect()
+    ├── NOT_APPLIED ───────► commit_effect() only with proof
     ├── APPLIED_WITH_EXACT_DESCRIPTOR ──► finalize
-    └── UNKNOWN ───────────► stop; no speculative commit
+    └── UNKNOWN ───────────► hold this write, continue independent work
     │
     ▼
 finalize                    ← Artifact + member outcomes, FINALIZED
@@ -1209,13 +1217,18 @@ close()                     ← Release resources
 The durable sequence is `RESERVED -> PREPARED -> IN_FLIGHT -> FINALIZED`.
 Every inspect, commit, and reconcile call records intent before external I/O.
 After a response-lost commit or expired-lease takeover, recovery reuses the
-stored plan and reconciles before it may commit.
+stored plan and reconciles before it may commit. A whole-file or batch write
+cannot be split. Direct writes and diversions to the same output share one
+order. A held fallback delays the rows that need it. The primary continues
+its other groups.
 
 Sinks with `MemberSinkEffectCapability` reconcile and commit each member
 separately. For sinks that also opt into `FreshMemberReconcileCapability`, the
 coordinator calls `reconcile_fresh_member_effect()` instead of
 `reconcile_member_effect()` for a member with no recorded commit attempt and no
-recorded reconcile verdict; a recorded verdict is reused as it stands. The
+recorded reconcile verdict. An exact result is reused. A pipeline resume
+asks again after `UNKNOWN`, using ordinary reconciliation for that member
+even when no commit was attempted. The
 fresh method returns `NOT_APPLIED` for a single differing record to permit the
 declared first write, returns `APPLIED_WITH_EXACT_DESCRIPTOR` for an exact
 match, and leaves two matching records `UNKNOWN`. An answer that says nothing
@@ -1223,7 +1236,7 @@ about the member raises `SinkEffectTargetUnavailableError` with `answer`, the
 adapter's own name for it; the next resume asks again. Once a commit
 attempt is recorded, the coordinator uses ordinary member reconciliation when
 a new lookup is needed, with one exception: the record proves that no attempt
-was applied. For that, every commit attempt of the member must either have sent
+was applied and no lookup contradicted the plan. For that, every commit attempt of the member must either have sent
 nothing or have an HTTP error answer for every request it sent, and
 `write_was_refused(statuses)` of the adapter must confirm that these answers
 mean nothing was applied. The default says no. Confirm only statuses with which
@@ -1240,8 +1253,13 @@ timeout, no access, a busy or locked target), reconciliation raises
 target was reached but answered with an error that says nothing about the write
 (no such table, no right to read), it adds `answer`. The
 coordinator records the attempt as `response-lost`, the run ends resumable, and
-the next resume asks again. `UNKNOWN` is for an answer that contradicts the plan;
-it is kept.
+the next resume asks again. `UNKNOWN` records a contradiction for this plan.
+After a commit attempt, a missing file, ledger entry or Dataverse record
+alone cannot settle it. Exact proof can. Power Automate can also prove safe
+absence or durable rejection for the same delivery ID. A first replacing
+file write proven unpublished can be planned again against changed contents.
+Audit export recovery retains a recorded `UNKNOWN` and does not repeat
+publication.
 
 #### Effect identity and target authority
 
@@ -1359,10 +1377,7 @@ gates:
 # Multiple conditions
 "row['status'] == 'active' and row['balance'] > 0"
 
-# Field existence check
-"'optional_field' in row"
-
-# Null handling
+# Check for a non-null value
 "row.get('nullable_field') is not None"
 ```
 
@@ -1673,7 +1688,7 @@ and [Collector Group Failures](execution-graph.md#collector-group-failures).
 
 Multiple triggers can be combined (first one to fire wins).
 
-**Not yet met in 0.8.21:** a `condition` can read `row['batch_count']` and `row['batch_age_seconds']` only, not the fields of the arriving row.
+**Not yet met in 0.8.22:** a `condition` can read `row['batch_count']` and `row['batch_age_seconds']` only, not the fields of the arriving row.
 
 #### How It Works (Engine-Level)
 
@@ -1800,8 +1815,8 @@ class Determinism(StrEnum):
 
 **Implications:**
 - `DETERMINISTIC`: Safe to replay; verify can recompute and compare.
-  **Not yet met in 0.8.21:** verify reruns the computation and compares calls, source evidence and the rows that
-  reach the outputs. It does not compare the results of the steps in between.
+  Verify compares the status and ordered output of each deterministic step. It skips this comparison for all other determinism classes.
+  **Not yet met in 0.8.22** with several workers: parts of split rows can arrive in a different order when the run is repeated.
 - `SEEDED`: Capture and replay with same seed
 - `IO_READ`: Capture what was read (inputs/metadata) for replay/verify
 - `IO_WRITE`: Side effects; replay requires care and idempotency. An item-lease

@@ -91,6 +91,7 @@ from elspeth.web.composer.turn_effects import AdvisorPublicationReview, TurnEvid
 from elspeth.web.execution.schemas import ValidationReadiness, ValidationResult
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
+    PROMPT_SHIELD_USER_TERM,
     PROMPT_TEMPLATE_PARTS_KEY,
     SOURCE_AUTHORING_KEY,
     InterpretationReviewPending,
@@ -1001,7 +1002,7 @@ async def test_provider_receives_bounded_review_limit_and_recovers_exact_staged_
     assert len(error_messages) == 1
     payload = json.loads(error_messages[0]["content"])
     assert "8192" in payload["repair_instruction"]
-    assert "Omit llm_draft to use the exact staged draft" in payload["repair_instruction"]
+    assert "Omit llm_draft to use the exact staged draft (pass null if the schema requires the key)" in payload["repair_instruction"]
     assert draft not in json.dumps(payload)
     events = await sessions_service.list_interpretation_events(session_id, status="pending")
     assert len(events) == 1
@@ -1872,12 +1873,12 @@ async def test_staged_review_over_unwired_draft_adds_only_reply_turn(
 
 
 @pytest.mark.asyncio
-async def test_staged_review_with_spent_budget_withholds_cards_for_invalid_graph(
+async def test_staged_review_with_spent_budget_shows_cards_beside_graph_findings(
     tmp_path: Path,
     sessions_service: SessionServiceImpl,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A spent repair budget cannot turn a broken graph into review cards."""
+    """The saved draft gets its cards while the structural finding blocks handoff."""
     from elspeth.web.composer import composer_preflight as preflight_module
     from elspeth.web.composer import composition_completion as completion_module
 
@@ -1899,7 +1900,19 @@ async def test_staged_review_with_spent_budget_withholds_cards_for_invalid_graph
 
     assert _HANDOFF_SUFFIX not in result.assistant_message
     assert "producer emits 'Any'" in result.assistant_message
-    assert await sessions_service.list_interpretation_events(session_id, status="pending") == []
+    current = await sessions_service.get_current_state(session_id)
+    assert current is not None
+    events = await sessions_service.list_interpretation_events(session_id, status="pending")
+    assert len(events) == 3
+    assert all(event.composition_state_id == current.id and event.affected_node_id == "rate_node" for event in events)
+    assert {event.kind: event.llm_draft for event in events} == {
+        InterpretationKind.LLM_MODEL_CHOICE: "openai/gpt-4o",
+        InterpretationKind.LLM_PROMPT_TEMPLATE: "Rate how {{interpretation:cool}} this row is.",
+        InterpretationKind.PIPELINE_DECISION: (
+            "Whoever writes the text could steer the model toward a decision that benefits them. You can go on."
+        ),
+    }
+    assert all(event.tool_call_id.startswith("backend_auto_surface:") for event in events)
 
 
 @pytest.mark.asyncio
@@ -3094,6 +3107,10 @@ def test_has_pending_prompt_template_requirement_false_on_duplicate() -> None:
                 "user_term": "llm_prompt_template:rate_node",
                 "status": "pending",
                 "draft": "Rate {{ row.html }}.",
+                "event_id": None,
+                "accepted_value": None,
+                "accepted_artifact_hash": None,
+                "resolved_prompt_template_hash": None,
             },
             {
                 "id": "prompt_template_review_2",
@@ -3101,6 +3118,10 @@ def test_has_pending_prompt_template_requirement_false_on_duplicate() -> None:
                 "user_term": "llm_prompt_template:rate_node",
                 "status": "pending",
                 "draft": "Rate {{ row.html }}.",
+                "event_id": None,
+                "accepted_value": None,
+                "accepted_artifact_hash": None,
+                "resolved_prompt_template_hash": None,
             },
         ],
     }
@@ -3119,7 +3140,19 @@ def test_has_pending_prompt_template_requirement_rejects_malformed_present_requi
 
     options = {
         "prompt_template": "Rate {{ row.html }}.",
-        INTERPRETATION_REQUIREMENTS_KEY: [{"kind": InterpretationKind.LLM_PROMPT_TEMPLATE.value, "status": "pending", "user_term": 123}],
+        INTERPRETATION_REQUIREMENTS_KEY: [
+            {
+                "id": "r",
+                "kind": InterpretationKind.LLM_PROMPT_TEMPLATE.value,
+                "status": "pending",
+                "user_term": 123,
+                "draft": "Rate",
+                "event_id": None,
+                "accepted_value": None,
+                "accepted_artifact_hash": None,
+                "resolved_prompt_template_hash": None,
+            }
+        ],
     }
 
     with pytest.raises(InvariantError, match="user_term"):
@@ -3185,6 +3218,7 @@ def test_pending_interpretation_repair_message_requires_one_call_per_site() -> N
     assert "checking their staging prerequisites" in message
     assert "author exactly the public shell fields kind, user_term, and draft" in message
     assert "status is 'pending'" not in message
+    assert PROMPT_SHIELD_USER_TERM not in message
 
 
 def test_pending_vague_term_repair_message_requires_structured_wiring() -> None:

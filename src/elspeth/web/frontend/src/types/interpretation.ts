@@ -189,6 +189,9 @@ export type DecisionFact = {
         | "scraping_reason"
         | "allowed_hosts"
         | "llm_step"
+        | "shield_risk"
+        | "whole_row"
+        | "model_input"
         | "shield_field"
         | "shield_scope"
         | "source_before"
@@ -229,6 +232,7 @@ export interface InterpretationEvent {
   // specific surfaced assumption.
   kind: InterpretationKind | null;
   llm_draft: string | null;
+  earlier_answer?: string | null;
   // Every open pipeline_decision from the list response carries it. One
   // without it is a decision the server does not know, and offers no
   // acknowledgement. The server always sends the key; it is optional here
@@ -283,6 +287,7 @@ export interface InterpretationEvent {
  */
 export interface ListInterpretationEventsResponse {
   events: InterpretationEvent[];
+  omitted_ids: string[];
 }
 
 /**
@@ -359,6 +364,7 @@ export interface InterpretationOptOutResponse {
  */
 export interface OptOutSummaryResponse {
   events: InterpretationEvent[];
+  omitted_ids: string[];
 }
 
 /**

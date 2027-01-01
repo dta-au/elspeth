@@ -64,11 +64,13 @@ from elspeth.web.sessions.protocol import (
     TrustModeAutoCommitRevokedError,
 )
 from elspeth.web.sessions.routes._helpers import _persist_tool_invocations
+from elspeth.web.sessions.schemas import SendMessageRequest
 from tests.fixtures import composer_operation_store
 from tests.fixtures.identities import grant_test_pipeline_user
 from tests.helpers.proposal_admission import admitted, current_staged_admission
 from tests.helpers.tool_calls import begin_dispatch
-from tests.unit.web.coordination.test_composer_operation_authority import failed, start
+from tests.unit.web.coordination.test_composer_operation_authority import failed, response, start
+from tests.unit.web.coordination.test_graph_recovery_persistence import begin, finish
 from tests.unit.web.sessions.test_interpretation_events_service import _llm_node
 from tests.unit.web.sessions.test_token_usage_adapters import _call
 
@@ -696,33 +698,19 @@ async def test_sealed_revocation_rechecks_actual_authority_after_eligibility_cap
 
 
 async def _prepared_pipeline(store, *, with_review=False, opted_out=False, older_review=False, deadline_seconds=180.0):
-    _engine, _repository, _authority, service, sid = store
-    record, running = start(store, deadline_seconds=deadline_seconds)
-    if opted_out:
-        await service.record_session_interpretation_opt_out(
-            session_id=sid,
-            actor="user:alice",
-            session_operation_context=running.session_operation_context,
-        )
-    user = await service.add_message_with_transcript(
-        sid,
-        "user",
-        "Build",
-        operation_id=UUID(record.operation_id),
-        requested_state_id=None,
-        writer_principal="route_user_message",
-        session_operation_context=running.session_operation_context,
-        running=running,
-    )
+    _engine, repository, _authority, service, sid = store
     state = CompositionStateData(
         sources={}, nodes=[_llm_node()] if with_review else [], edges=[], outputs=[], metadata_={"name": "Atomic review", "description": ""}
     )
     pipeline = deep_thaw({"sources": state.sources, "nodes": state.nodes, "edges": state.edges, "outputs": state.outputs})
     base: AbsentBase | PresentBase = AbsentBase()
+    base_id = None
     if older_review:
+        previous, _ = await begin(store)
         old_state = await service.save_composition_state(
-            sid, state, provenance="tool_call", session_operation_context=running.session_operation_context
+            sid, state, provenance="tool_call", session_operation_context=previous.session_operation_context
         )
+        base_id = old_state.id
         base = PresentBase(old_state.id, _composition_state_data_content_hash(state))
         await service.create_pending_interpretation_event(
             session_id=sid,
@@ -736,8 +724,28 @@ async def _prepared_pipeline(store, *, with_review=False, opted_out=False, older
             model_version="version",
             provider="test",
             composer_skill_hash=stable_hash("skill"),
+            session_operation_context=previous.session_operation_context,
+        )
+        assert (await finish(store, previous, None)).status == "completed"
+        repository.release(previous.session_operation_context)
+    request = SendMessageRequest(operation_id=str(uuid4()), content="Build", state_id=base_id)
+    record, running = start(store, request, deadline_seconds=deadline_seconds)
+    if opted_out:
+        await service.record_session_interpretation_opt_out(
+            session_id=sid,
+            actor="user:alice",
             session_operation_context=running.session_operation_context,
         )
+    user = await service.add_message_with_transcript(
+        sid,
+        "user",
+        "Build",
+        operation_id=UUID(record.operation_id),
+        requested_state_id=base_id,
+        writer_principal="route_user_message",
+        session_operation_context=running.session_operation_context,
+        running=running,
+    )
     proposal = PipelineProposal.create(pipeline=pipeline, base=base, repair_count=0, skill_hash=stable_hash("skill"))
     plan = PipelinePlanResult(
         proposal=proposal,
@@ -1051,7 +1059,8 @@ async def test_state_checkpoint_required_ticket_observes_actual_completion(opera
         required_work=ticket,
     )
     assert state.session_id == sid and ticket.complete and ticket.receipts() == ()
-    assert (await service.get_current_state(sid)).id == state.id
+    assert await service.get_current_state(sid) is None
+    assert (await service.get_state_in_session(state.id, sid)).id == state.id
     repository.release(running.session_operation_context)
 
 
@@ -1107,6 +1116,18 @@ async def test_atomic_candidate_supersedes_older_identical_pending_review(operat
     _row, arguments, drafts, _record, running = await _prepared_pipeline(operation_store, with_review=True, older_review=True)
     (old,) = await service.list_interpretation_events(sid)
     result = await service.settle_pipeline_composition_proposal(**arguments)
+    assert (await service.get_composition_head(sid)).state_id == old.composition_state_id
+    assert await service.list_interpretation_events(sid, status="pending", published_only=True) == [old]
+    terminal = await service.complete_composer_async_operation(
+        running,
+        assistant=None,
+        assistant_record=result.transition_message,
+        audit_cohort=(),
+        audit_composition_state_id=result.state.id,
+        build_response=response,
+    )
+    assert terminal.status == "completed"
+    assert (await service.get_composition_head(sid)).state_id == result.state.id
     events = await service.list_interpretation_events(sid)
     retired = next(item for item in events if item.id == old.id)
     assert retired.choice.value == "superseded" and retired.resolved_at is not None
@@ -1116,6 +1137,7 @@ async def test_atomic_candidate_supersedes_older_identical_pending_review(operat
     (pending,) = await service.list_interpretation_events(sid, status="pending")
     assert pending.id == drafts[0].event_id and pending.id != old.id
     assert pending.composition_state_id == result.accepted_state.id
+    assert await service.list_interpretation_events(sid, status="pending", published_only=True) == [pending]
     repository.release(running.session_operation_context)
 
 

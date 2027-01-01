@@ -179,7 +179,7 @@ class TestCSVSinkHeaderModeInteraction:
                 {
                     "path": str(output_path),
                     "schema": STRICT_SCHEMA,
-                    "headers": {"amount_usd": "AMOUNT"},
+                    "headers": {"amount_usd": "AMOUNT", "customer_id": "CUSTOMER"},
                 }
             )
         )

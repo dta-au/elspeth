@@ -10,16 +10,18 @@ from unittest.mock import Mock, patch
 import httpx
 import pytest
 
-from elspeth.contracts import CallStatus, limiter_wait
+from elspeth.contracts import CallStatus, TokenInfo, TransformResult, limiter_wait
 from elspeth.contracts.config import RuntimeRetryConfig
 from elspeth.contracts.contexts import LimiterProtocol, RateLimitRegistryProtocol
 from elspeth.contracts.errors import LimiterWaitExceeded, LimiterWaitInterrupted, MaxRetriesExceeded
+from elspeth.contracts.limiter_wait import LimiterWaitClock
+from elspeth.engine.batch_adapter import SharedBatchAdapter
 from elspeth.engine.retry import RetryManager
 from elspeth.plugins.infrastructure.clients import base as client_base
 from elspeth.plugins.infrastructure.clients.retrieval.base import RetrievalError
 from elspeth.plugins.transforms.azure import analyze_lro, base
 from elspeth.plugins.transforms.azure.ai_search import AzureAISearchTransform
-from elspeth.plugins.transforms.azure.base import _AZURE_HTTP_TIMEOUT_SECONDS
+from elspeth.plugins.transforms.azure.base import _AZURE_HTTP_TIMEOUT_SECONDS, _HTTP_TIMEOUT_HEADROOM_SECONDS
 from elspeth.testing import make_pipeline_row
 from tests.fixtures.factories import make_context
 from tests.unit.plugins.infrastructure.clients.retrieval.test_azure_search import _PUBLIC_ADDRINFO
@@ -129,7 +131,35 @@ def test_poll_transport_backoff_cannot_send_after_deadline(clock: _Clock, monkey
 
 def test_safety_batch_wait_has_one_provider_timeout() -> None:
     with closing(_safety_transform(batch_wait_timeout_seconds=1, max_capacity_retry_seconds=10)) as transform:
-        assert transform._effective_batch_wait_timeout_seconds == 10 + _AZURE_HTTP_TIMEOUT_SECONDS
+        assert transform._effective_batch_wait_timeout_seconds == (10 + _AZURE_HTTP_TIMEOUT_SECONDS + _HTTP_TIMEOUT_HEADROOM_SECONDS)
+
+
+def test_safety_batch_wait_reserves_publication_after_exact_worker_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    retry_budget = 10.0
+    worker_limit = retry_budget + _AZURE_HTTP_TIMEOUT_SECONDS
+    with closing(_safety_transform(batch_wait_timeout_seconds=1, max_capacity_retry_seconds=int(retry_budget))) as transform:
+        adapter = SharedBatchAdapter()
+        waiter = adapter.register("token", "attempt")
+        row = make_pipeline_row({"content": "clean"})
+        token = TokenInfo(token_id="token", row_id="row", row_data=row)
+        result = TransformResult.success(row, success_reason={"action": "validated"})
+
+        class ExactWorkerLimitClock(LimiterWaitClock):
+            reads = 0
+
+            def monotonic(self) -> float:
+                self.reads += 1
+                # The waiting side reads first at the instant the final request
+                # reaches its maximum duration; publication follows that read.
+                return 0.0 if self.reads == 1 else worker_limit
+
+        def publish_after_waiter_read(timeout: float | None = None) -> bool:
+            assert timeout == pytest.approx(0.05)
+            adapter.emit(token, result, "attempt")
+            return True
+
+        monkeypatch.setattr(waiter._event, "wait", publish_after_waiter_read)
+        assert waiter.wait(timeout=transform._effective_batch_wait_timeout_seconds, waits=ExactWorkerLimitClock()) is result
 
 
 @pytest.mark.parametrize(("delay", "expected"), [(0.0, "success"), (1.0, "error")])

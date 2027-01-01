@@ -259,6 +259,19 @@ settings.load_profile(os.getenv("HYPOTHESIS_PROFILE", "ci"))
 
 
 @pytest.fixture(autouse=True)
+def _no_run_marks_the_test_thread() -> Iterator[None]:
+    """Take back the mark of a run whose pipeline a test drove in its own thread.
+
+    A pipeline thread keeps its mark because it runs pipelines only. The test
+    thread would hand it on to every later async test in the process.
+    """
+    yield
+    module = sys.modules.get("elspeth.web.execution.service")
+    if module is not None:
+        module._BRIDGED_RUN.set(None)
+
+
+@pytest.fixture(autouse=True)
 def _allow_raw_secrets_in_tests(monkeypatch: pytest.MonkeyPatch) -> None:
     """Allow raw secrets in all tests — CI has no .env file.
 

@@ -57,6 +57,7 @@ from elspeth.web.sessions.models import (
 )
 from elspeth.web.sessions.protocol import CompositionStateData
 from tests.helpers.recovered_run_app import pass_often
+from tests.helpers.web_sources import connected_draft
 from tests.integration.web.conftest import _save_composition_state_with_compose_authority
 from tests.integration.web.test_execute_terminal_write_held import _SCHEMA, TEST_CSV, _bounded, _HeldRun, _run_with_a_held_write
 from tests.integration.web.test_run_outcome_follows_the_audit_record import (
@@ -157,7 +158,7 @@ async def _queue_a_second_run(run: _HeldRun, pipeline: Callable[[Path, Path], Co
     if pipeline is not None:
         declared = pipeline(blobs, output_file.parent)
         output_file = Path(declared.outputs[0].options["path"])
-    state = declared.to_dict()
+    state = await connected_draft(run.session_engine, run.settings.data_dir, session_id, declared)
     await _save_composition_state_with_compose_authority(
         run.app.state.session_service,
         UUID(session_id),

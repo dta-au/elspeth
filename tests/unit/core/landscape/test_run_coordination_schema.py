@@ -210,7 +210,7 @@ class TestRunCoordinationEvents:
         ],
     )
     def test_every_event_type_is_accepted(self, engine: Engine, event_type: str) -> None:
-        """The CHECK accepts each coordination event through epoch 57."""
+        """The CHECK accepts each coordination event in the current epoch."""
         self._insert_event(engine, event_id=f"ev-{event_type}", event_type=event_type)
 
     def test_unknown_event_type_is_rejected(self, engine: Engine) -> None:

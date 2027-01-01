@@ -39,13 +39,23 @@ from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.contracts.composer_effect_receipts import ComposerToolCall, ProposalAcceptance
 from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
-from elspeth.contracts.composer_state import CompositionEdgePayload, CompositionJsonObject, CompositionMetadataPayload, NodeType
+from elspeth.contracts.composer_state import (
+    CompositionEdgePayload,
+    CompositionJsonObject,
+    CompositionMetadataPayload,
+    CompositionNodePayload,
+    CompositionOutputPayload,
+    CompositionSourcePayload,
+    NodeType,
+    ReviewedSourceRecord,
+)
 from elspeth.contracts.emitted_option import emitted_option_values, env_placeholders_in
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import canonical_json, stable_hash
+from elspeth.contracts.http_header_values import is_admissible_http_header_value
+from elspeth.contracts.open_mappings import PluginOptions
 from elspeth.contracts.plugin_assistance import ComposerHint, ComposerHintWire
-from elspeth.contracts.plugin_capabilities import PluginCapability
 from elspeth.contracts.plugin_protocols import PluginConfigProtocol
 from elspeth.contracts.plugin_semantics import SemanticEdgeContract
 from elspeth.contracts.secrets import DeferredSecretValueValidation, WebSecretResolver
@@ -115,8 +125,10 @@ from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.interpretation_state import (
     DISPLAY_TITLE_MAX_LENGTH,
     INTERPRETATION_REQUIREMENTS_KEY,
+    PENDING_INTERPRETATION_AUTHORING_TEXT,
     SOURCE_AUTHORING_KEY,
     SOURCE_COMPONENT_ID,
+    AuthoredReviewRow,
     InterpretationRequirement,
     UnknownInterpretationRequirementError,
     composer_pipeline_decision_user_term_error,
@@ -124,11 +136,10 @@ from elspeth.web.interpretation_state import (
     parse_interpretation_requirements,
     project_planner_context_interpretation_requirement,
     prompt_review_draft_from_options,
-    refuse_unregistered_stored_decision_review_refs,
+    refuse_unregistered_stored_decision_review,
     resolved_review_evidence_is_coherent,
     serialize_authoring_review_options,
     source_name_from_component_id,
-    stored_decision_review_refs,
     strip_authoring_options,
 )
 from elspeth.web.paths import (
@@ -141,10 +152,9 @@ from elspeth.web.paths import (
     require_mcp_root_context,
     resolve_data_path,
     resolve_sink_data_path,
+    source_file_lacks_binding,
 )
-from elspeth.web.plugin_policy.coverage import transform_plugin_has_capability
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
-from elspeth.web.provider_config_policy import web_llm_retry_budget_policy_error
 from elspeth.web.secrets.ref_policy import (
     allowed_secret_ref_fields,
     allowed_secret_ref_fields_text,
@@ -184,6 +194,7 @@ _RESOLVER_OWNED_INTERPRETATION_REQUIREMENT_FIELDS: Final[frozenset[str]] = froze
         "accepted_value",
         "accepted_artifact_hash",
         "resolved_prompt_template_hash",
+        "settled_by_opt_out",
     }
 )
 _AUTHOR_OWNED_INTERPRETATION_REQUIREMENT_FIELD_ORDER: Final[tuple[str, ...]] = (
@@ -192,6 +203,21 @@ _AUTHOR_OWNED_INTERPRETATION_REQUIREMENT_FIELD_ORDER: Final[tuple[str, ...]] = (
     "draft",
 )
 _AUTHOR_OWNED_INTERPRETATION_REQUIREMENT_FIELDS: Final[frozenset[str]] = frozenset(_AUTHOR_OWNED_INTERPRETATION_REQUIREMENT_FIELD_ORDER)
+_SOURCE_INTERPRETATION_KINDS: Final = frozenset({InterpretationKind.INVENTED_SOURCE, InterpretationKind.SOURCE_DATA_CONTRACT})
+
+
+def _source_review_owner_error(tool_name: str, index: int, kind: InterpretationKind) -> str:
+    repair = (
+        "Remove this row. The server adds it when applicable."
+        if kind in (InterpretationKind.LLM_PROMPT_TEMPLATE, InterpretationKind.LLM_MODEL_CHOICE)
+        else "Move this row to its owning node and retry."
+    )
+    return (
+        f"{tool_name} options.interpretation_requirements[{index}] kind {kind.value} is owned by a node. "
+        f"Source review rows may only be invented_source or source_data_contract. {repair}"
+    )
+
+
 _AUTHOR_OWNED_INTERPRETATION_REQUIREMENT_FIELDS_TEXT: Final[str] = (
     ", ".join(
         (
@@ -203,7 +229,7 @@ _AUTHOR_OWNED_INTERPRETATION_REQUIREMENT_FIELDS_TEXT: Final[str] = (
 )
 _INTERPRETATION_REVIEW_FOLLOWUP: Final[str] = (
     "Author only vague_term and registered pipeline_decision rows; never author invented_source, "
-    "llm_prompt_template, llm_model_choice or source_data_contract rows, which the server stages. "
+    "llm_prompt_template, llm_model_choice or source_data_contract rows. Remove any such row; the server owns it and adds it when applicable. "
     "Where request_interpretation_review is offered, call it as the review ownership rules direct; on a "
     "proposal-only surface the rows you author ride in the proposal and there is no review call."
 )
@@ -214,7 +240,7 @@ _INTERPRETATION_REQUIREMENTS_OWNERSHIP_SCHEMA_NOTE: Final[str] = (
     "Resolver-owned fields are not settable: "
     + ", ".join(sorted(_RESOLVER_OWNED_INTERPRETATION_REQUIREMENT_FIELDS))
     + ". Omit those fields. Author only vague_term and registered pipeline_decision rows; never author "
-    "invented_source, llm_prompt_template, llm_model_choice or source_data_contract rows, which the server stages. "
+    "invented_source, llm_prompt_template, llm_model_choice or source_data_contract rows. Remove any such row; the server owns it and adds it when applicable. "
     "Where request_interpretation_review is offered, call it as the review ownership rules direct; on a "
     "proposal-only surface the rows you author ride in the proposal and there is no review call."
 )
@@ -237,19 +263,6 @@ _BLOB_INLINE_REF_OWNERSHIP_SCHEMA_NOTE: Final[str] = (
 _OUTPUT_OPTIONS_OWNERSHIP_SCHEMA_NOTE: Final[str] = (
     f" The {INTERPRETATION_REQUIREMENTS_KEY} option root is not settable on outputs. "
     "Stage an authorable review on its source or node instead."
-)
-_CANONICAL_INTERPRETATION_REQUIREMENT_FIELDS: Final[frozenset[str]] = frozenset(
-    {
-        "id",
-        "kind",
-        "user_term",
-        "draft",
-        "status",
-        "event_id",
-        "accepted_value",
-        "accepted_artifact_hash",
-        "resolved_prompt_template_hash",
-    }
 )
 
 
@@ -356,7 +369,7 @@ def _trusted_requirement_id_for_kind(
 def _options_with_pending_requirement(
     options: Mapping[str, Any],
     *,
-    requirement: Mapping[str, Any],
+    requirement: InterpretationRequirement,
     replace_kind: InterpretationKind | None = None,
     current_field_value: str | None = None,
     existing_options: Mapping[str, Any] | None = None,
@@ -385,12 +398,12 @@ def _options_with_pending_requirement(
             stored_requirements = None if existing_options is None else parse_interpretation_requirements(existing_options)
             stored_position = [stored["id"] for stored in stored_requirements or ()].index(trusted_id)
 
-    requirements: list[Any] = list(requirements_value or ())
+    requirements: list[object] = list(requirements_value or ())
     if replace_kind is not None:
-        next_requirements: list[Any] = []
+        next_requirements: list[object] = []
         replaced = False
         for existing in requirements:
-            if not isinstance(existing, Mapping) or existing.get("kind", InterpretationKind.VAGUE_TERM.value) != replace_kind.value:
+            if not isinstance(existing, Mapping) or "kind" not in existing or existing["kind"] != replace_kind.value:
                 next_requirements.append(existing)
                 continue
             if current_field_value is not None and _requirement_matches_field_value(existing, current_field_value):
@@ -529,14 +542,11 @@ def _options_with_default_model_choice_review(
     )
 
 
-# Typographic punctuation an LLM routinely emits, mapped to its ASCII equivalent.
-# web_scrape's ``http.scraping_reason`` / ``http.abuse_contact`` are sent verbatim
-# as the X-Scraping-Reason / X-Abuse-Contact request headers, which must be
-# ASCII-encodable (WebScrapeHTTPConfig). Folding the common typographic cases here
-# lets composer-built pipelines (the first-run tutorial) round-trip; characters
-# with no ASCII mapping are left untouched so the WebScrapeHTTPConfig validator
-# still rejects them as a configuration error on hand-authored / YAML configs.
-_TYPOGRAPHIC_TO_ASCII = {
+# Keep header advice intact when it passes through the YAML import error envelope.
+MAX_IMPORT_ERROR_CHARS = 2_000
+
+# Suggestions for the author. Only an explicit retry supplies new values.
+_PLAIN_HEADER_SUGGESTIONS = {
     "\u2010": "-",  # hyphen
     "\u2011": "-",  # non-breaking hyphen
     "\u2012": "-",  # figure dash
@@ -557,55 +567,96 @@ _TYPOGRAPHIC_TO_ASCII = {
     "\u00a0": " ",  # no-break space
     "\u2009": " ",  # thin space
     "\u202f": " ",  # narrow no-break space
+    # Latin letters without an ASCII decomposition in Unicode.
+    "ß": "ss",
+    "ẞ": "SS",
+    "æ": "ae",
+    "Æ": "AE",
+    "œ": "oe",
+    "Œ": "OE",
+    "ø": "o",
+    "Ø": "O",
+    "ð": "d",
+    "Ð": "D",
+    "þ": "th",
+    "Þ": "TH",
+    "\N{LATIN SMALL LETTER DOTLESS I}": "i",
+    "ŋ": "ng",
+    "Ŋ": "NG",
 }
-_TYPOGRAPHIC_TRANSLATION = str.maketrans(_TYPOGRAPHIC_TO_ASCII)
-
-_WIRE_VISIBLE_SCRAPE_HEADER_FIELDS = ("scraping_reason", "abuse_contact")
 
 
-@observation_boundary(
-    tier=3,
-    source="composer/LLM-authored node options mapping (Tier-3) whose nested http block and header "
-    "field values are untyped: an untrusted upsert_node / patch_node_options payload, a YAML import, "
-    "or a sessions.db round-trip",
-    source_param="options",
-    suppresses=("R1", "R5"),
-    invariant="returns the input mapping unchanged or a shallow copy with folded header strings; every "
-    "malformed-shape branch abstains and returns the input, never raises",
-)
-def _options_with_ascii_safe_scrape_headers(
-    *,
-    plugin: str | None,
-    options: Mapping[str, Any],
-) -> Mapping[str, Any]:
-    """Fold common typographic punctuation to ASCII in web_scrape header fields.
+def _plain_header_suggestion(char: str) -> str:
+    if char in _PLAIN_HEADER_SUGGESTIONS:
+        return _PLAIN_HEADER_SUGGESTIONS[char]
+    if char.isspace():
+        return " "
+    if unicodedata.category(char) == "Cf" or unicodedata.category(char).startswith("M"):
+        return ""
+    if char.isalpha():
+        letters = "".join(
+            _PLAIN_HEADER_SUGGESTIONS.get(base, base)
+            for base in unicodedata.normalize("NFKD", char)
+            if not unicodedata.category(base).startswith("M")
+        )
+        if letters.isascii() and letters.isalpha():
+            return letters
+        # Unicode names a base for e.g. LATIN SMALL LETTER L WITH STROKE
+        # even though the character has no Unicode decomposition.
+        name = unicodedata.name(char, "")
+        for prefix in ("LATIN SMALL LETTER ", "LATIN CAPITAL LETTER "):
+            if name.startswith(prefix):
+                base, separator, _ = name.removeprefix(prefix).partition(" WITH ")
+                if separator and len(base) == 1 and base.isalpha():
+                    return base.lower() if prefix == "LATIN SMALL LETTER " else base
+    return "-"
 
-    No-op unless ``plugin == "web_scrape"`` and a header value actually changes,
-    so it is safe to compose for every node. Only the wire-visible header fields
-    are touched (a scrape node's prompt-like fields, and every other plugin's
-    body text, are left alone). Characters with no ASCII mapping are preserved —
-    the ``WebScrapeHTTPConfig`` validator rejects those as a configuration error.
-    """
-    if plugin != "web_scrape":
-        return options
-    http = options.get("http")
+
+def scrape_header_refusal(node_id: str, plugin: str | None, options: PluginOptions) -> str | None:
+    """Explain invalid header text without quoting the submitted value."""
+    if plugin != "web_scrape" or "http" not in options:
+        return None
+    http = options["http"]
     if not isinstance(http, Mapping):
-        return options
-    folded_http: dict[str, Any] | None = None
-    for header_field in _WIRE_VISIBLE_SCRAPE_HEADER_FIELDS:
-        value = http.get(header_field)
-        if not isinstance(value, str):
+        return None
+    fields: list[str] = []
+    problems: list[str] = []
+    prefix = f"Step {node_id} (web_scrape) needs visible ASCII in HTTP headers. "
+    suffix = " Remove leading and trailing spaces and retry."
+    # Stop accumulating details once even the substitutions alone won't fit.
+    # Still check both fields so the short rule names every field to correct.
+    suggestion_chars = 0
+    for header in ("scraping_reason", "abuse_contact"):
+        if header not in http:
             continue
-        folded = value.translate(_TYPOGRAPHIC_TRANSLATION)
-        if folded != value:
-            if folded_http is None:
-                folded_http = dict(http)
-            folded_http[header_field] = folded
-    if folded_http is None:
-        return options
-    new_options = dict(options)
-    new_options["http"] = folded_http
-    return new_options
+        value = http[header]
+        if type(value) is not str or is_admissible_http_header_value(value):
+            continue
+        fields.append(f"http.{header}")
+        if suggestion_chars > MAX_IMPORT_ERROR_CHARS:
+            continue
+        changes: dict[str, str] = {}
+        for char in value:
+            if " " <= char <= "~" or char in changes:
+                continue
+            replacement = _plain_header_suggestion(char)
+            suggestion = f"U+{ord(char):04X} with {replacement!r}"
+            suggestion_chars += len(suggestion)
+            if suggestion_chars > MAX_IMPORT_ERROR_CHARS:
+                break
+            changes[char] = suggestion
+        advice = ", ".join(changes.values())
+        problems.append(f"http.{header}: replace {advice}." if advice else f"http.{header}: remove surrounding spaces.")
+    if not fields:
+        return None
+    message = prefix + " ".join(problems) + suffix
+    if suggestion_chars > MAX_IMPORT_ERROR_CHARS or len(message) > MAX_IMPORT_ERROR_CHARS:
+        return (
+            prefix + "In " + " and ".join(fields) + ", use plain letters wherever possible (replace U+00E9 with 'e', U+00DF with 'ss'). "
+            "Remove format characters and combining marks. Replace tabs and other whitespace with plain spaces. "
+            "Use plain ASCII punctuation and replace remaining non-ASCII or control characters with '-'." + suffix
+        )
+    return message
 
 
 def _options_with_default_llm_reviews(
@@ -617,11 +668,7 @@ def _options_with_default_llm_reviews(
 ) -> Mapping[str, Any]:
     """Apply every default review auto-stager for an LLM node, in order.
 
-    Composes the per-field auto-stagers (prompt template, model choice) plus the
-    web_scrape wire-visible-header ASCII fold, so call sites do not have to
-    remember the full set. Each individual helper is a no-op when its trigger
-    condition doesn't hold (non-llm plugin, missing field, non-scrape plugin), so
-    the composition is safe for non-llm nodes and for partial node options.
+    Prompt and model review staging leave other plugins' options unchanged.
 
     Adding a new default auto-stager here is the canonical extension point —
     callers stay on the composite and acquire the new gate automatically.
@@ -638,7 +685,6 @@ def _options_with_default_llm_reviews(
         options=staged,
         existing_options=existing_options,
     )
-    staged = _options_with_ascii_safe_scrape_headers(plugin=plugin, options=staged)
     return staged
 
 
@@ -677,6 +723,12 @@ class _DiagnosticSourceStatePayload(TypedDict):
     options: CompositionJsonObject
     on_validation_failure: str
     description: str | None
+
+
+class _SetPipelineSourcePayload(_DiagnosticSourceStatePayload):
+    """A source of the exact ``set_pipeline`` arguments. A blob-backed one names its blob instead of a path."""
+
+    blob_id: NotRequired[str]
 
 
 class _DiagnosticOutputStatePayload(TypedDict):
@@ -858,6 +910,23 @@ _DATA_CONTAINER_TYPES: Final[tuple[type, ...]] = (dict, MappingProxyType, list, 
 _MAPPING_TYPES: Final[tuple[type, ...]] = (dict, MappingProxyType)
 
 
+class _SetPipelineArgumentsPayload(TypedDict):
+    """The exact ``set_pipeline`` arguments of one graph: ``source`` for the default source alone, else ``sources``."""
+
+    nodes: list[_SetPipelineNodePayload]
+    edges: list[CompositionEdgePayload]
+    outputs: list[_DiagnosticOutputStatePayload]
+    metadata: CompositionMetadataPayload
+    source: NotRequired[_SetPipelineSourcePayload]
+    sources: NotRequired[dict[str, _SetPipelineSourcePayload]]
+
+
+class PromptReviewIdentity(TypedDict):
+    node_id: str
+    kind: str
+    user_term: str
+
+
 class AppliedComponentEcho(TypedDict, total=False):
     """The post-change components a successful incremental mutation echoes (``_applied_component_echo``).
 
@@ -865,11 +934,12 @@ class AppliedComponentEcho(TypedDict, total=False):
     registry's ``APPLIED_COMPONENT_KEYS`` and the constructor refuses any other.
     """
 
-    source: dict[str, JsonValue]
-    sources: dict[str, dict[str, JsonValue]]
+    source: _SetPipelineSourcePayload
+    sources: dict[str, _SetPipelineSourcePayload]
     nodes: list[_SetPipelineNodePayload]
-    outputs: list[dict[str, JsonValue]]
-    edges: list[dict[str, JsonValue]]
+    outputs: list[_DiagnosticOutputStatePayload]
+    edges: list[CompositionEdgePayload]
+    prompt_reviews: list[PromptReviewIdentity]
 
 
 type _RuntimePreflightValue = None | bool | str | tuple[str, ...] | list[_RuntimePreflightValue] | dict[str, _RuntimePreflightValue]
@@ -903,6 +973,7 @@ class ToolResultAugmentations(TypedDict):
     plugin_schemas: NotRequired[dict[str, dict[str, JsonValue]]]
     validation_guidance: NotRequired[ValidationGuidance]
     applied_component: NotRequired[AppliedComponentEcho]
+    draft_changes: NotRequired[list[str]]
 
 
 class ToolResultPayload(_ToolResultFraming, _ToolResultDataField, ToolResultAugmentations):
@@ -1022,6 +1093,7 @@ class ToolResult:
     plugin_schemas: Mapping[str, Mapping[str, JsonValue]] | None = None
     validation_guidance: ValidationGuidance | None = None
     applied_component: AppliedComponentEcho | None = None
+    draft_changes: tuple[str, ...] | None = None
     # Present only for a returned admission refusal. Its ordered public
     # payload is in data. The category is a Python and audit fact.
     argument_error_category: ToolArgumentErrorCategory | None = None
@@ -1055,6 +1127,10 @@ class ToolResult:
         _require_plugin_schemas(self.plugin_schemas)
         _require_validation_guidance(self.validation_guidance)
         _require_applied_component(self.applied_component)
+        if self.draft_changes is not None and (
+            type(self.draft_changes) is not tuple or any(type(s) is not str for s in self.draft_changes)
+        ):
+            raise AuditIntegrityError("ToolResult.draft_changes requires a tuple of strings")
         validate_hint_requirements(self.post_call_hints)
         freeze_fields(self, "affected_nodes", "post_call_hints", "approval_notes")
         if self.data is not None:
@@ -1117,6 +1193,8 @@ class ToolResult:
 
         if self.applied_component:
             result["applied_component"] = deep_thaw(self.applied_component)
+        if self.draft_changes is not None:
+            result["draft_changes"] = list(self.draft_changes)
 
         return result
 
@@ -1145,7 +1223,11 @@ class _StateDiffPayload(_StateDiffBody):
     total_changes: int
 
 
-def _differs[Component](old: Component, new: Component, serialize: Callable[[Component], object]) -> bool:
+def _differs[Component](
+    old: Component,
+    new: Component,
+    serialize: Callable[[Component], CompositionSourcePayload | CompositionNodePayload | CompositionEdgePayload | CompositionOutputPayload],
+) -> bool:
     """Whether two components differ; an edit keeps the components that it does not touch."""
     return old is not new and not same_value(serialize(old), serialize(new))
 
@@ -1787,6 +1869,7 @@ def _mutation_result(
     post_call_hints: tuple[ComposerHint, ...] = (),
     full_replacement: bool = False,
     component_echo: bool = True,
+    edge_origins: tuple[str, ...] = (),
     catalog: PolicyCatalogView | None = None,
 ) -> ToolResult:
     """Build a ToolResult for a successful mutation.
@@ -1832,9 +1915,9 @@ def _mutation_result(
     else:
         validation = catalog.validate_composition_state(new_state).validation
         validation_snapshot_hash = catalog.snapshot.snapshot_hash
-    echo = None if full_replacement or not component_echo else _applied_component_echo(new_state, affected)
-    if echo == ECHO_OMITTED_NO_EXACT_FORM:
-        # The graph has no exact set_pipeline form, so no mutation on it can echo.
+    echo = None if full_replacement or not component_echo else _applied_component_echo(new_state, affected, edge_origins)
+    if echo == ECHO_OMITTED:
+        # The graph has no exact set_pipeline form, or the component is over the ceiling.
         echo = None
         post_call_hints = (*post_call_hints, _ECHO_OMITTED_HINT)
     return ToolResult(
@@ -1917,7 +2000,6 @@ def _serialize_node(node: NodeSpec) -> _SetPipelineNodePayload:
     call site.
     """
     stored = _serialize_composition_node(node)
-    # Keep the diagnostic treatment of empty optional containers as null.
     return {
         "id": stored["id"],
         "node_type": stored["node_type"],
@@ -1927,12 +2009,12 @@ def _serialize_node(node: NodeSpec) -> _SetPipelineNodePayload:
         "on_error": stored["on_error"],
         "options": stored["options"],
         "condition": stored["condition"] if "condition" in stored else None,
-        "routes": stored["routes"] if "routes" in stored and stored["routes"] else None,
-        "fork_to": stored["fork_to"] if "fork_to" in stored and stored["fork_to"] else None,
-        "branches": stored["branches"] if "branches" in stored and stored["branches"] else None,
+        "routes": stored["routes"] if "routes" in stored else None,
+        "fork_to": stored["fork_to"] if "fork_to" in stored else None,
+        "branches": stored["branches"] if "branches" in stored else None,
         "policy": stored["policy"] if "policy" in stored else None,
         "merge": stored["merge"] if "merge" in stored else None,
-        "trigger": stored["trigger"] if "trigger" in stored and stored["trigger"] else None,
+        "trigger": stored["trigger"] if "trigger" in stored else None,
         "output_mode": stored["output_mode"] if "output_mode" in stored else None,
         "expected_output_count": stored["expected_output_count"] if "expected_output_count" in stored else None,
         "timeout_seconds": stored["timeout_seconds"] if "timeout_seconds" in stored else None,
@@ -2067,8 +2149,11 @@ def resolve_failure_route_choice(
             f"{field} requires an explicit non-empty failure choice. "
             "Supply 'discard' or an eligible named route; null and empty values are not choices."
         )
-    destination = route.strip()
-    return DiscardFailureRoute() if destination == "discard" else NamedFailureRoute(destination)
+    if route != route.strip():
+        raise FailureRouteChoiceError(
+            f"{field} has leading or trailing whitespace. Remove it and retry with 'discard' or an eligible named route."
+        )
+    return DiscardFailureRoute() if route == "discard" else NamedFailureRoute(route)
 
 
 def _build_credential_wiring_contract_failure(
@@ -2311,10 +2396,10 @@ _STRUCTURAL_NODE_TYPE_GUIDANCE: Final[dict[str, str]] = {
     ),
     "gate": (
         "'gate' is not a plugin — it is a built-in node_type that needs no plugin. Wire it as a node "
-        "with node_type='gate', plugin=null, a `condition` row expression and routes={'true': ..., "
-        "'false': ...}; route to 'fork' with fork_to=[...] to fan a row out to several branches. "
-        "Set the required node-level `on_error` to a declared sink or 'discard' for rows the gate cannot route. "
-        "Inside a valid bound region an eligible enclosing closer may receive loss diversion. "
+        "with node_type='gate', plugin=null, a `condition` row expression and routes for both 'true' and 'false' "
+        "or for the returned text labels. Route to 'fork' with fork_to=[...] to fan a row out to several branches. "
+        "Set node-level `on_error` to a declared sink or 'discard' for unroutable rows. "
+        "In a group, you can name the step that closes it to count the row as lost. "
         "Required-control coverage still applies. Never author on_error as an edge."
     ),
     "row_union": (
@@ -2337,7 +2422,7 @@ _STRUCTURAL_NODE_TYPE_GUIDANCE: Final[dict[str, str]] = {
 def _plugin_selection_violation(
     context: ToolContext,
     plugin_type: PluginKind,
-    name: object,
+    name: str,
 ) -> PluginPolicyViolation | None:
     """Validate a new plugin selection against one request policy view.
 
@@ -2379,7 +2464,7 @@ class ComposerCatalogInternalError(RuntimeError):
 def _validate_plugin_name(
     context: ToolContext,
     plugin_type: PluginKind,
-    name: object,
+    name: str,
 ) -> PluginPolicyViolation | None:
     """Legacy selection plus schema probe for producer families not yet migrated."""
     violation = _plugin_selection_violation(context, plugin_type, name)
@@ -2466,6 +2551,12 @@ def _path_policy_refusal_message(context: ToolContext, web_message: str) -> str:
     return web_message
 
 
+_WEB_SOURCE_FILE_BINDING_MESSAGE = (
+    "Source file path options (path or file) cannot be used in Composer. Use set_source_from_blob; "
+    "upload the file first if it is not already in this session's files."
+)
+
+
 def _validate_source_path(
     options: Mapping[str, Any],
     data_dir: str | None,
@@ -2480,6 +2571,8 @@ def _validate_source_path(
     Uses Path.resolve() + is_relative_to() to defeat ../ traversal.
     """
     require_mcp_root_context(mcp_root_authority, data_dir=data_dir, session_id=session_id)
+    if session_id is not None and mcp_root_authority is None and source_file_lacks_binding(options):
+        return _WEB_SOURCE_FILE_BINDING_MESSAGE
     if mcp_root_authority is None and data_dir is None and not require_data_dir:
         # No confinement applies on this route, so the lexical path gate has
         # nothing to protect; plugin option validation owns malformed values and
@@ -2613,13 +2706,6 @@ def _validate_transform_provider_config_path(
                 f"Transform provider paths must be under this session's "
                 f"{data_dir}/outputs/<session>/ or {data_dir}/blobs/<session>/ subtree."
             )
-    return None
-
-
-def _validate_transform_provider_config_policy(options: Mapping[str, Any], *, plugin: str | None = None) -> str | None:
-    """Validate non-path web transform configuration policy constraints."""
-    if transform_plugin_has_capability(plugin, PluginCapability.LLM):
-        return web_llm_retry_budget_policy_error(options)
     return None
 
 
@@ -2926,7 +3012,7 @@ def _mask_pending_interpretation_placeholders_for_authoring_validation(
     if not isinstance(prompt_template, str):
         return
     options["prompt_template"] = INTERPRETATION_PLACEHOLDER_RE.sub(
-        "pending interpretation",
+        PENDING_INTERPRETATION_AUTHORING_TEXT,
         prompt_template,
     )
 
@@ -3002,17 +3088,14 @@ def _normalize_echoed_interpretation_requirements(
     if INTERPRETATION_REQUIREMENTS_KEY not in stored_options:
         return options, False
     supplied_rows = options[INTERPRETATION_REQUIREMENTS_KEY]
-    stored_rows = stored_options[INTERPRETATION_REQUIREMENTS_KEY]
-    if type(supplied_rows) is not list or type(stored_rows) not in (list, tuple):
+    if type(supplied_rows) is not list:
         return options, False
     shells_by_echo_hash: dict[str, dict[str, Any]] = {}
-    for stored in stored_rows:
-        if not isinstance(stored, Mapping):
-            continue
-        kind = stored["kind"] if "kind" in stored else None
-        user_term = stored["user_term"] if "user_term" in stored else None
-        draft = stored["draft"] if "draft" in stored else None
-        if type(kind) is not str or type(user_term) is not str or type(draft) is not str:
+    for stored in parse_interpretation_requirements(stored_options) or ():
+        kind = stored["kind"]
+        user_term = stored["user_term"]
+        draft = stored["draft"]
+        if draft is None:
             continue
         shell = {"kind": kind, "user_term": user_term, "draft": draft}
         if "display_title" in stored:
@@ -3021,7 +3104,7 @@ def _normalize_echoed_interpretation_requirements(
         shells_by_echo_hash[stable_hash(project_planner_context_interpretation_requirement(stored))] = shell
     if not shells_by_echo_hash:
         return options, False
-    normalized_rows: list[Any] = []
+    normalized_rows: list[object] = []
     normalized_any = False
     for supplied in supplied_rows:
         if isinstance(supplied, Mapping):
@@ -3054,22 +3137,14 @@ def _server_staged_requirement_boundary(
         return options, None
     if INTERPRETATION_REQUIREMENTS_KEY not in stored_options:
         return options, None
-    stored_rows = stored_options[INTERPRETATION_REQUIREMENTS_KEY]
-    if not isinstance(stored_rows, (list, tuple)):
-        raise AuditIntegrityError(f"Stored interpretation requirements for node {node_id!r} are not rows", damaged_session_state=True)
-    # A stored decision review whose term this release does not register is
-    # not server-staged here, so the loop below would skip it and the model's
-    # rows would replace it unseen. Refuse the session instead.
-    refuse_unregistered_stored_decision_review_refs(stored_decision_review_refs(stored_options, component_id=node_id))
+    try:
+        stored_rows = parse_interpretation_requirements(stored_options)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise AuditIntegrityError(f"Malformed stored review on node {node_id!r}", damaged_session_state=True) from exc
     echoes: dict[str, str] = {}
-    for stored in stored_rows:
-        if not isinstance(stored, Mapping):
-            raise AuditIntegrityError(f"Stored interpretation requirement for node {node_id!r} is not a row", damaged_session_state=True)
+    for stored in stored_rows or ():
         term = stored["user_term"]
-        if not isinstance(term, str):
-            raise AuditIntegrityError(
-                f"Stored interpretation requirement for node {node_id!r} has no valid user term", damaged_session_state=True
-            )
+        refuse_unregistered_stored_decision_review(kind=InterpretationKind(stored["kind"]), component_id=node_id, user_term=term)
         if not is_server_staged_review(stored["kind"], term):
             continue
         shell = {
@@ -3218,6 +3293,7 @@ def _resolver_owned_interpretation_requirement_error(
     seen_kind_terms: set[tuple[str, str]] = set()
     seen_normalized_user_terms: set[str] = set()
     seen_projected_ids: set[str] = set()
+    owner_error: str | None = None
     collision_error = (
         f"{tool_name} options.{INTERPRETATION_REQUIREMENTS_KEY} contains duplicate or "
         "colliding interpretation requirement identities. Each authored row must "
@@ -3270,6 +3346,8 @@ def _resolver_owned_interpretation_requirement_error(
             parsed_kind = InterpretationKind(kind)
         except ValueError:
             return malformed_error
+        if source and parsed_kind not in (*_SOURCE_INTERPRETATION_KINDS, InterpretationKind.PIPELINE_DECISION) and owner_error is None:
+            owner_error = _source_review_owner_error(tool_name, index, parsed_kind)
         if parsed_kind is InterpretationKind.VAGUE_TERM:
             try:
                 _validate_accepted_value_content(draft)
@@ -3305,7 +3383,7 @@ def _resolver_owned_interpretation_requirement_error(
             if projected_id in seen_projected_ids:
                 return collision_error
             seen_projected_ids.add(projected_id)
-    return registration_error
+    return registration_error or owner_error
 
 
 @observation_boundary(
@@ -3322,6 +3400,7 @@ def _canonical_interpretation_requirement_error(
     options: Mapping[str, Any],
     *,
     tool_name: str,
+    source: bool = False,
 ) -> str | None:
     """Enforce the canonical per-component interpretation-review invariant.
 
@@ -3334,36 +3413,6 @@ def _canonical_interpretation_requirement_error(
         return None
 
     error = f"{tool_name}: interpretation_requirements_invalid: canonical interpretation requirements failed invariant validation."
-    requirements_value = options[INTERPRETATION_REQUIREMENTS_KEY]
-    if type(requirements_value) not in (list, tuple):
-        return error
-
-    for requirement in requirements_value:
-        if not isinstance(requirement, Mapping):
-            return error
-        if set(requirement) - {"display_title"} != _CANONICAL_INTERPRETATION_REQUIREMENT_FIELDS:
-            return error
-        if type(requirement["id"]) is not str or not requirement["id"].strip():
-            return error
-        if type(requirement["kind"]) is not str:
-            return error
-        if type(requirement["user_term"]) is not str or not requirement["user_term"].strip():
-            return error
-        if type(requirement["status"]) is not str:
-            return error
-        draft = requirement["draft"]
-        if draft is not None and type(draft) is not str:
-            return error
-        for field_name in (
-            "event_id",
-            "accepted_value",
-            "accepted_artifact_hash",
-            "resolved_prompt_template_hash",
-        ):
-            field_value = requirement[field_name]
-            if field_value is not None and type(field_value) is not str:
-                return error
-
     try:
         requirements = parse_interpretation_requirements(options)
     except (KeyError, TypeError, ValueError):
@@ -3373,13 +3422,17 @@ def _canonical_interpretation_requirement_error(
 
     seen_ids: set[str] = set()
     seen_kind_terms: set[tuple[str, str]] = set()
-    for requirement in requirements:
+    owner_error: str | None = None
+    for index, requirement in enumerate(requirements):
         requirement_id = requirement["id"]
-        kind_term = (requirement["kind"], requirement["user_term"].strip())
+        kind = InterpretationKind(requirement["kind"])
+        kind_term = (kind.value, requirement["user_term"].strip())
         if requirement_id in seen_ids or kind_term in seen_kind_terms:
             return error
         seen_ids.add(requirement_id)
         seen_kind_terms.add(kind_term)
+        if source and kind not in (*_SOURCE_INTERPRETATION_KINDS, InterpretationKind.PIPELINE_DECISION) and owner_error is None:
+            owner_error = _source_review_owner_error(tool_name, index, kind)
 
         if requirement["status"] == "pending":
             if type(requirement["draft"]) is not str or not requirement["draft"].strip():
@@ -3397,10 +3450,10 @@ def _canonical_interpretation_requirement_error(
             return error
         if type(requirement["accepted_value"]) is not str:
             return error
-        if not resolved_review_evidence_is_coherent(requirement, InterpretationKind(requirement["kind"])):
+        if not resolved_review_evidence_is_coherent(requirement, kind):
             return error
 
-    return None
+    return owner_error
 
 
 def _composition_canonical_interpretation_requirement_error(
@@ -3413,6 +3466,7 @@ def _composition_canonical_interpretation_requirement_error(
         error = _canonical_interpretation_requirement_error(
             source.options,
             tool_name=tool_name,
+            source=True,
         )
         if error is not None:
             return error
@@ -3427,54 +3481,6 @@ def _composition_canonical_interpretation_requirement_error(
         if INTERPRETATION_REQUIREMENTS_KEY in output.options:
             return f"{tool_name}: interpretation_requirements_invalid: canonical interpretation requirements failed invariant validation."
     return None
-
-
-@observation_boundary(
-    tier=3,
-    source="a trusted-path component options mapping (Tier-3 by shape) whose "
-    "interpretation_requirements rows may still carry the historical pre-canonical field set, "
-    "re-read from sessions.db storage or a YAML import",
-    source_param="options",
-    suppresses=("R1", "R5"),
-    invariant="returns options unchanged for every row shape outside the eligible legacy subset "
-    "(including a parse failure, which is swallowed so unconditional invariant B rejects the row); "
-    "never raises",
-)
-def _normalize_trusted_legacy_interpretation_requirements(
-    options: Mapping[str, Any],
-) -> Mapping[str, Any]:
-    """Expand trusted legacy pending rows to the exact canonical shape once.
-
-    Only rows whose keys are a strict subset of the canonical schema and that
-    already carry the five historical identity/state fields are eligible.
-    Public input never reaches this helper. Any unknown field or parse failure
-    is preserved unchanged so unconditional invariant B rejects it.
-    """
-    if INTERPRETATION_REQUIREMENTS_KEY not in options:
-        return options
-    requirements_value = options[INTERPRETATION_REQUIREMENTS_KEY]
-    if type(requirements_value) not in (list, tuple):
-        return options
-    required_legacy_fields = {"id", "kind", "user_term", "draft", "status"}
-    needs_normalization = False
-    for requirement in requirements_value:
-        if not isinstance(requirement, Mapping):
-            return options
-        fields = set(requirement)
-        if not required_legacy_fields <= fields or not fields <= _CANONICAL_INTERPRETATION_REQUIREMENT_FIELDS | {"display_title"}:
-            return options
-        needs_normalization = needs_normalization or fields != _CANONICAL_INTERPRETATION_REQUIREMENT_FIELDS
-    if not needs_normalization:
-        return options
-    try:
-        requirements = parse_interpretation_requirements(options)
-    except (KeyError, TypeError, ValueError):
-        return options
-    if requirements is None:
-        return options
-    normalized = dict(options)
-    normalized[INTERPRETATION_REQUIREMENTS_KEY] = [dict(requirement) for requirement in requirements]
-    return normalized
 
 
 @observation_boundary(
@@ -3928,7 +3934,7 @@ class ReviewedSourceAuthority:
 
     session_id: str
     reviewed_anchor_hash: str
-    reviewed_sources: Mapping[str, Any]
+    reviewed_sources: Mapping[str, ReviewedSourceRecord]
     verified_blob_paths: Mapping[str, str]
 
     def __post_init__(self) -> None:
@@ -4195,27 +4201,26 @@ def _serialize_authoring_options(options: Mapping[str, Any]) -> CompositionJsonO
     row gives the model nothing to act on. A step without parts keeps the row.
     Stored state is never built from this projection.
     """
-    serialized = project_composition_json_object(serialize_authoring_review_options(options), "authoring options")
+    serialized = serialize_authoring_review_options(options)
     if INTERPRETATION_REQUIREMENTS_KEY in serialized:
-        requirements = serialized[INTERPRETATION_REQUIREMENTS_KEY]
-        if type(requirements) is not list:
+        requirements = parse_interpretation_requirements(options)
+        if requirements is None:
             raise TypeError("Authoring interpretation requirements must be an array")
         server_derives_prompt = "prompt_template_parts" in serialized and serialized["prompt_template_parts"] is not None
-        shells: list[JsonValue] = []
+        shells: list[AuthoredReviewRow] = []
         for requirement in requirements:
-            if type(requirement) is not dict:
-                raise TypeError("An authoring interpretation requirement must be an object")
-            if not (server_derives_prompt and requirement["kind"] == InterpretationKind.LLM_PROMPT_TEMPLATE.value):
-                shells.append(
-                    {
-                        "kind": requirement["kind"],
-                        "user_term": requirement["user_term"],
-                        "draft": requirement["draft"],
-                        **({"display_title": requirement["display_title"]} if "display_title" in requirement else {}),
-                    }
-                )
+            if server_derives_prompt and requirement["kind"] == InterpretationKind.LLM_PROMPT_TEMPLATE.value:
+                continue
+            shell: AuthoredReviewRow = {
+                "kind": requirement["kind"],
+                "user_term": requirement["user_term"],
+                "draft": requirement["draft"],
+            }
+            if "display_title" in requirement:
+                shell["display_title"] = requirement["display_title"]
+            shells.append(shell)
         serialized[INTERPRETATION_REQUIREMENTS_KEY] = shells
-    return serialized
+    return project_composition_json_object(serialized, "authoring options")
 
 
 def _serialize_set_pipeline_node(node: NodeSpec) -> _SetPipelineNodePayload:
@@ -4321,7 +4326,7 @@ def _serialize_set_pipeline_source(
     source: SourceSpec,
     *,
     allow_blob_binding: bool,
-) -> tuple[dict[str, Any] | None, str | None]:
+) -> tuple[_SetPipelineSourcePayload | None, str | None]:
     options = _serialize_authoring_options(source.options)
     blob_ref = source.options["blob_ref"] if "blob_ref" in source.options else None
     if blob_ref is not None:
@@ -4363,10 +4368,10 @@ def _serialize_set_pipeline_source(
     )
 
 
-def _serialize_set_pipeline_arguments(state: CompositionState) -> tuple[dict[str, Any] | None, str | None]:
+def _serialize_set_pipeline_arguments(state: CompositionState) -> tuple[_SetPipelineArgumentsPayload | None, str | None]:
     """Build the exact public authoring payload accepted by set_pipeline."""
     try:
-        payload: dict[str, Any] = {
+        payload: _SetPipelineArgumentsPayload = {
             "nodes": [_serialize_set_pipeline_node(node) for node in state.nodes],
             "edges": [_serialize_edge(edge) for edge in state.edges],
             "outputs": [
@@ -4394,7 +4399,7 @@ def _serialize_set_pipeline_arguments(state: CompositionState) -> tuple[dict[str
         payload["source"] = source_payload
         return payload, None
 
-    serialized_sources: dict[str, dict[str, Any]] = {}
+    serialized_sources: dict[str, _SetPipelineSourcePayload] = {}
     for source_name, source in state.sources.items():
         try:
             source_payload, error = _serialize_set_pipeline_source(
@@ -4419,7 +4424,7 @@ def _serialize_set_pipeline_arguments(state: CompositionState) -> tuple[dict[str
 # WHOLE state in the wider diagnostic serialization, so the cap bounds a
 # pathological single response — it is not a parsimony budget.
 _APPLIED_COMPONENT_ECHO_MAX_CANONICAL_BYTES: Final[int] = 16 * 1024
-ECHO_OMITTED_NO_EXACT_FORM: Final = "no_exact_form"
+ECHO_OMITTED: Final = "omitted"
 _ECHO_OMITTED_HINT: Final = ComposerHint(
     "The applied_component echo is omitted for this graph; get_pipeline_state for the component shows what was stored.",
     requires_tools=frozenset({"get_pipeline_state"}),
@@ -4429,10 +4434,11 @@ _ECHO_OMITTED_HINT: Final = ComposerHint(
 def _applied_component_echo(
     state: CompositionState,
     affected: tuple[str, ...],
-) -> AppliedComponentEcho | Literal["no_exact_form"] | None:
+    edge_origins: tuple[str, ...],
+) -> AppliedComponentEcho | Literal["omitted"] | None:
     """Project the components a successful mutation applied, post-finalizer.
 
-    The echo is the exact ``set_pipeline`` arguments that
+    Alongside identities of structured prompt reviews, the echo gives the exact ``set_pipeline`` arguments that
     ``get_pipeline_state(component="set_pipeline_arguments")`` already serves
     to this same surface, narrowed to the components named in ``affected``
     plus the edges on their endpoints. After a successful mutation the model
@@ -4449,11 +4455,10 @@ def _applied_component_echo(
     exists to avoid.
 
     Returns ``None`` when nothing resolves (a removal whose subject is gone
-    from the new state) or when the canonical projection exceeds
-    ``_APPLIED_COMPONENT_ECHO_MAX_CANONICAL_BYTES``, and
-    ``ECHO_OMITTED_NO_EXACT_FORM`` when a component resolves but the state
-    cannot be represented as exact ``set_pipeline`` arguments (the caller
-    says so in one hint line). An oversized echo is dropped WHOLE, never
+    from the new state), and ``ECHO_OMITTED`` when a component resolves but the
+    state cannot be represented as exact ``set_pipeline`` arguments or the
+    canonical projection exceeds ``_APPLIED_COMPONENT_ECHO_MAX_CANONICAL_BYTES``
+    (the caller says so in one hint line). An oversized echo is dropped WHOLE, never
     truncated: half a component reads as a complete one and would author a
     wrong repair.
     """
@@ -4473,6 +4478,9 @@ def _applied_component_echo(
             if source_name in state.sources and source_name not in source_names:
                 source_names.append(source_name)
             continue
+        # A drawn edge names a source by its plain key. A step of the same name is shown beside it.
+        if component in edge_origins and component in state.sources and component not in source_names:
+            source_names.append(component)
         if component in state_node_ids:
             node_ids.add(component)
         elif component in state_output_names:
@@ -4486,19 +4494,19 @@ def _applied_component_echo(
         # The public authoring payload is unavailable for this state; the
         # model can still get the diagnostic view (and the exact reason) from
         # get_pipeline_state. An echo is never worth a second projection.
-        return ECHO_OMITTED_NO_EXACT_FORM
+        return ECHO_OMITTED
     assert payload is not None
     # Storage-path redaction runs on the full authoring payload before the echo
     # is narrowed: same bytes redacted, and the echo is then assembled directly
     # in its closed shape (AppliedComponentEcho) with no round-trip through an
     # open dict.
-    payload = redact_source_storage_path(payload)
+    redacted = redact_source_storage_path(dict(payload))
 
     echo: AppliedComponentEcho = {}
-    if "source" in payload and SOURCE_COMPONENT_ID in source_names:
-        echo["source"] = payload["source"]
-    if "sources" in payload:
-        serialized_sources = payload["sources"]
+    if "source" in redacted and SOURCE_COMPONENT_ID in source_names:
+        echo["source"] = redacted["source"]
+    if "sources" in redacted:
+        serialized_sources = redacted["sources"]
         selected = {name: serialized_sources[name] for name in source_names if name in serialized_sources}
         if selected:
             echo["sources"] = selected
@@ -4517,9 +4525,20 @@ def _applied_component_echo(
     edges = [edge for edge in payload["edges"] if edge["from_node"] in edge_endpoints or edge["to_node"] in edge_endpoints]
     if edges:
         echo["edges"] = edges
+    # Keep the identity alongside the writable fields. A staged draft may
+    # predate a term amendment and must never be offered for write-back.
+    reviews = [
+        PromptReviewIdentity(node_id=node.id, kind=row["kind"], user_term=row["user_term"])
+        for node in state.nodes
+        if node.id in node_ids and "prompt_template_parts" in node.options and node.options["prompt_template_parts"] is not None
+        for row in parse_interpretation_requirements(node.options) or ()
+        if row["kind"] == InterpretationKind.LLM_PROMPT_TEMPLATE.value
+    ]
+    if reviews:
+        echo["prompt_reviews"] = reviews
     if not echo:
         return None
 
     if len(canonical_json(echo).encode("utf-8")) > _APPLIED_COMPONENT_ECHO_MAX_CANONICAL_BYTES:
-        return None
+        return ECHO_OMITTED
     return echo

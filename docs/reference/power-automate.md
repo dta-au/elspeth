@@ -80,6 +80,8 @@ admits the tenant rather than the intended principal. ELSPETH uses
 
 ### User-assigned managed identity
 
+Set `ELSPETH_FINGERPRINT_KEY` on the execution host.
+
 ```yaml
 auth:
   method: managed_identity
@@ -104,14 +106,14 @@ Configured principal admission remains the flow owner's responsibility.
 
 ### Secrets, rotation and Web Composer
 
-Secret-bearing live configurations require the existing
+Every live configuration, including managed identity, requires
 `ELSPETH_FINGERPRINT_KEY`. Supply it through the operator-managed secret
 facility and retain it across the supported recovery window. Audit-safe
 configuration stores HMAC fingerprints in place of signed URLs/client
 secrets, even when the global development raw-secret switch is enabled.
 Keep secret values and fingerprint keys out of committed YAML, logs and
 support reports. Retained bounded response evidence can contain business
-data. Restrict access to the payload store. ELSPETH 0.8.21 does not delete
+data. Restrict access to the payload store. ELSPETH 0.8.22 does not delete
 stored payload files.
 
 Changing the configured URL, secret, identity or other durable options

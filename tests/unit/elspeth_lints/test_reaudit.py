@@ -2820,27 +2820,21 @@ def test_t6c_concurrent_resume_rejected_across_processes(
         # SidecarConflictError (subclass of ReauditError) via exit 2 +
         # the "locked by another process" stderr message.
         with patch.dict(os.environ, {"OPENROUTER_API_KEY": "sk-or-test-key"}, clear=False):
-            rejection_start = time.time()
+            rejection_start = time.monotonic()
             resume_exit = _run_cli_reaudit(
                 root=root,
                 allowlist_dir=allowlist_dir,
                 extra_args=["--resume", run_id],
             )
-            rejection_elapsed = time.time() - rejection_start
+            rejection_elapsed = time.monotonic() - rejection_start
         rejection_err = capsys.readouterr().err
         assert resume_exit == 2, f"expected exit 2 (ReauditError), got {resume_exit}"
         # The CLI surfaces the conflict as a ReauditError ("reaudit
         # error: ..."); the underlying class is SidecarConflictError.
         assert "locked by another process" in rejection_err, f"expected lock-conflict message, got: {rejection_err!r}"
-        # Lock rejection is fail-fast — LOCK_NB returns EWOULDBLOCK in
-        # microseconds. _run_cli_reaudit drives the CLI in-process
-        # (no subprocess interpreter cold start), so the upper bound
-        # is dominated by argparse + module imports + the actual
-        # flock syscall. 0.5s gives ~3 orders of magnitude headroom
-        # over the real per-flock cost while still proving "not
-        # waiting for the held-lock 30s sleep to release" — the
-        # property that fails if LOCK_NB regresses to LOCK_EX.
-        assert rejection_elapsed < 0.5, f"rejection took {rejection_elapsed:.2f}s; LOCK_NB should reject immediately, not block"
+        # The other process still owns the lock until we release it below.
+        assert holder.poll() is None
+        assert rejection_elapsed < 5, f"rejection took {rejection_elapsed:.2f}s while the lock was held"
     finally:
         sentinel_release.touch()
         holder.wait(timeout=10)

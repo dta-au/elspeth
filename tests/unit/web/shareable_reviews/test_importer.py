@@ -54,10 +54,12 @@ from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from elspeth.web.shareable_reviews import importer as importer_module
 from elspeth.web.shareable_reviews.routes import create_shareable_reviews_router
 from elspeth.web.shareable_reviews.signer import ShareTokenSigner
+from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
 from tests.fixtures.identities import wire_test_pipeline_user_authority
 from tests.helpers.declared_order import OTHER_SCRIPTS, lost_orders, reversed_names
 from tests.integration.web.conftest import _lifespan_test_client, _save_composition_state_with_compose_authority
 from tests.unit.web._sync_asgi_client import SyncASGITestClient
+from tests.unit.web.sessions.routes.composer.test_protection_route_import import _runtime_yaml
 
 _TOM = "alice"
 _CHRIS = "bob"
@@ -415,6 +417,28 @@ def test_import_openapi_declares_optional_uuid_header_for_recovery() -> None:
     assert {"201", "409", "410", "422"} <= operation["responses"].keys()
 
 
+def test_shared_import_rechecks_content_protection_routes(
+    client: SyncASGITestClient,
+    actor: _Actor,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shared = _tom_shares(client, actor)
+    seed = client.app.state.library_state_seeder
+    snapshot = PluginAvailabilitySnapshot.for_trained_operator(client.app.state.catalog_service)
+
+    async def seed_with_shared_route(**kwargs: Any) -> Any:
+        kwargs["body"] = kwargs["body"].model_copy(update={"yaml": _runtime_yaml(on_error="main")})
+        return await seed(**kwargs)
+
+    monkeypatch.setattr(client.app.state, "plugin_snapshot_factory", StaticPluginSnapshotFactory(snapshot))
+    monkeypatch.setattr(client.app.state, "library_state_seeder", seed_with_shared_route)
+
+    response = _import(client, actor, shared.token)
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"]["error_code"] == "content_protection_error_route_shares_output"
+
+
 def test_keyed_receipt_replays_only_for_exact_recipient_and_preserves_fresh_posts(client: SyncASGITestClient, actor: _Actor) -> None:
     shared = _tom_shares(client, actor)
     key = str(uuid4())
@@ -660,7 +684,10 @@ def test_import_rebases_sink_paths_under_the_recipients_session(client: SyncASGI
         "/etc/passwd",
         "",
         "nested/../../x",
-        pytest.param("sk-" + "a" * 24 + ".jsonl", id="credential-shaped"),
+        pytest.param(
+            "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20 + ".jsonl",
+            id="credential-shaped",
+        ),
         pytest.param("a\nINFO fake log line.jsonl", id="control-character"),
         pytest.param("a" * 1025, id="longer-than-1024"),
     ],
@@ -892,6 +919,29 @@ def test_shared_import_keeps_one_emoji_in_the_opened_draft(client: SyncASGITestC
     assert opened.json()["outputs"][0]["options"]["note"] == "😀"
 
 
+def test_long_prompt_can_be_read_but_import_names_the_sharers_file_remedy(
+    client: SyncASGITestClient, actor: _Actor, created_sessions: list[UUID]
+) -> None:
+    from elspeth.web.composer.yaml_generator import generate_public_composition_dict
+    from tests.unit.web.composer.test_prompt_patch_reviews import _amended_approved_state
+
+    shared = _tom_shares(client, actor)
+    saved = _snapshot(client, shared)
+    state = _amended_approved_state(amendments={"category": "many words " * 60, "audience": "new users"})
+    (review_node,) = generate_public_composition_dict(state)["nodes"]
+    nodes = saved["composition_snapshot"]["nodes"]
+    nodes[0]["on_success"] = review_node["input"]
+    nodes.append(review_node)
+    token = _issue_snapshot(client, shared, saved)
+    created_sessions.clear()
+    response = _import(client, actor, token)
+    assert response.status_code == 400, response.text
+    detail = response.json()["detail"]
+    assert all(word in detail for word in ("code_themes", "prompt_template", "person who shared it", "UTF-8 text file", "bind"))
+    assert "inline_blob_bindings" not in detail and created_sessions == []
+    assert client.get(f"/api/sessions/shared/{token}").status_code == 200
+
+
 def test_a_shared_pipeline_that_could_not_be_opened_is_refused_and_creates_nothing(
     client: SyncASGITestClient, actor: _Actor, created_sessions: list[UUID]
 ) -> None:
@@ -978,6 +1028,18 @@ def test_import_over_quota_archives_the_new_session(
     response = _import(client, actor, shared.token)
 
     assert response.status_code == 413, response.text
+    detail = response.json()["detail"]
+    assert UUID(detail.pop("request_id"))
+    assert detail == {
+        "error_type": "storage_quota_exceeded",
+        "dimension": "storage",
+        "scope": "session",
+        "limit": "1",
+        "cap": None,
+        "ceiling": None,
+        "usage": "0",
+    }
+    assert str(created_sessions[0]) not in response.text
     _assert_one_session_created_and_archived(client, actor, created_sessions, listed_before=listed_before)
     with client.app.state.session_engine.connect() as conn:
         archived = conn.execute(select(shared_imports_table)).one()

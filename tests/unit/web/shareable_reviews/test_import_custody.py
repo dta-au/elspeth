@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from threading import Barrier
+from typing import Literal
 from uuid import UUID, uuid4
 
 import pytest
@@ -134,7 +135,14 @@ def _copy_state(conn: Connection, manifest: CopyManifest, session_id: UUID, *, w
     return CompositionStateData(composer_meta={"shared_import": meta})
 
 
-def _seed(sessions: Engine, manifest: CopyManifest | None, session_id: UUID, *, wrong_digest: bool = False) -> UUID:
+def _seed(
+    sessions: Engine,
+    manifest: CopyManifest | None,
+    session_id: UUID,
+    *,
+    wrong_digest: bool = False,
+    omit: Literal["column", "record"] | None = None,
+) -> UUID:
     """Keep the copy, checkpoint and publication atomic. A plain seed leaves the draft unpublished."""
     service = SessionServiceImpl(sessions, telemetry=build_sessions_telemetry(), log=structlog.get_logger())
     sid = str(session_id)
@@ -144,6 +152,8 @@ def _seed(sessions: Engine, manifest: CopyManifest | None, session_id: UUID, *, 
         service._session_write_lock(conn, sid),
     ):
         state = CompositionStateData() if manifest is None else _copy_state(conn, manifest, session_id, wrong_digest=wrong_digest)
+        if omit is not None:
+            state = replace(state, composer_meta=None if omit == "column" else {})
         state_id = service._insert_composition_checkpoint(
             conn,
             session_id=sid,
@@ -461,6 +471,10 @@ class ImportCustodyCases:
             shared_imports.attach_import_on(conn, accepted, session_id=second)
         with pytest.raises(AuditIntegrityError, match="Shared import provenance differs"):
             _seed(sessions, manifest, first, wrong_digest=True)
+        with pytest.raises(AuditIntegrityError, match="Shared import provenance differs"):
+            _seed(sessions, manifest, first, omit="column")
+        with pytest.raises(AuditIntegrityError, match="Shared import provenance differs"):
+            _seed(sessions, manifest, first, omit="record")
         assert repository.lookup(manifest.request) == accepted
         assert repository.read_copy(manifest) == copy
         state_id = _seed(sessions, manifest, first)
@@ -646,7 +660,7 @@ class ImportCustodyCases:
     def test_current_store_has_independent_custody_and_a_bounded_cleanup_index(self, sessions: Engine) -> None:
         schema = inspect(sessions)
         assert {"shared_imports", "shared_import_files", "shared_import_attempts"} <= set(schema.get_table_names())
-        assert SESSION_SCHEMA_EPOCH == 85
+        assert SESSION_SCHEMA_EPOCH == 89
         assert {fk["referred_table"] for fk in schema.get_foreign_keys("shared_imports")} == {"identities"}
         assert {fk["referred_table"] for fk in schema.get_foreign_keys("shared_import_files")} == {"shared_imports"}
         assert {fk["referred_table"] for fk in schema.get_foreign_keys("shared_import_attempts")} == {"shared_imports", "sessions"}

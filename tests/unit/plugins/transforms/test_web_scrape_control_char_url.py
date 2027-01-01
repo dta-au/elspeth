@@ -20,11 +20,13 @@ import respx
 
 from elspeth.contracts import CallStatus, CallType
 from elspeth.contracts.audit import Call
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.plugins.infrastructure.clients.fingerprinting import row_url_fingerprint_refusal
 from elspeth.plugins.transforms.blob_fetch import BlobFetch
 from elspeth.plugins.transforms.web_scrape import WebScrapeTransform
 from elspeth.testing import make_pipeline_row
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.mock_audit import mock_item_audit_authority
 from tests.unit.plugins.transforms.test_blob_fetch import _config as blob_config
 
@@ -48,9 +50,13 @@ class _Recorder:
     def allocate_call_index(self, *_args: Any, **_kwargs: Any) -> int:
         return self.count
 
+    begin_call = begin_recording
+
     def record_call(self, *_args: Any, **_kwargs: Any) -> Call:
         self.count += 1
         return Call(
+            effect_class=CallEffect.READS,
+            settled_at=datetime.now(UTC),
             call_id=f"call-{self.count}",
             call_index=self.count - 1,
             call_type=CallType.HTTP,
@@ -163,7 +169,7 @@ def test_row_needing_a_fingerprint_is_refused_before_dns(context: PluginContext,
         del options["url_field"]
         options.update(url="https://example.com/private", query_fields={"code": "country"})
         transform = WebScrapeTransform(options)
-        row = {"country": "aB3-" * 13 + "xy=="}
+        row = {"country": "aB3-" * 11 + "AzFu" + "b1234Q=="}
     else:
         transform = BlobFetch(blob_config()) if source == "blob" else _transform(None)
         row = {"url": "https://example.com/private?%73ig=hidden"}
@@ -207,7 +213,7 @@ def test_oversized_query_withheld_as_a_whole_needs_no_fingerprint(context: Plugi
     options.update(query_fields={"code": "country", "q": "text"})
     transform = WebScrapeTransform(options)
     route = respx.get().respond(200, headers={"content-type": "text/html"}, text="<p>hi</p>")
-    row = {"url": "https://example.com/start", "country": "aB3-" * 13 + "xy==", "text": "x" * 4097}
+    row = {"url": "https://example.com/start", "country": "aB3-" * 11 + "AzFu" + "b1234Q==", "text": "x" * 4097}
     assert context.landscape is not None
     with (
         patch("socket.getaddrinfo", side_effect=_dns),

@@ -2,11 +2,16 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
+from pydantic import ValidationError
+
+from elspeth.contracts.composer_interpretation import InterpretationEventRecord, InterpretationKind
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.sessions.http_group_reduction import http_route_template, route_session_operation
+from elspeth.web.sessions.interpretation_rows import PublishedInterpretations
 from elspeth.web.sessions.prompt_file_approval import PromptFileApprovalStale
 from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale
+from elspeth.web.sessions.schemas import DecisionMatterResponse
 
 from ._helpers import (
     UUID,
@@ -44,6 +49,21 @@ from ._helpers import (
     _verify_session_ownership,
     require_pipeline_user,
 )
+
+
+def _display_events(
+    events: list[InterpretationEventRecord], matters: dict[UUID, DecisionMatterResponse]
+) -> ListInterpretationEventsResponse:
+    assert isinstance(events, PublishedInterpretations)
+    cards = []
+    for event in events:
+        try:
+            cards.append(_interpretation_event_response(event, matters[event.id] if event.id in matters else None))
+        except ValidationError:
+            if event.choice is InterpretationChoice.PENDING:
+                raise
+            events.omitted_ids.append(str(event.id))
+    return ListInterpretationEventsResponse(events=cards, omitted_ids=events.omitted_ids)
 
 
 def register_interpretation_routes(router: APIRouter) -> None:
@@ -133,13 +153,14 @@ def register_interpretation_routes(router: APIRouter) -> None:
         interpretation_events = await service.list_interpretation_events(session_id, status="all")
         pending_event = next((e for e in interpretation_events if e.id == event_id), None)
         affected_node_id = pending_event.affected_node_id if pending_event is not None else None
-        current_state = await service.get_current_state(session_id)
-        if current_state is None:
-            runtime_model_identifier, runtime_model_version = None, None
-        else:
-            runtime_model_identifier, runtime_model_version = _extract_runtime_model_snapshot(current_state, affected_node_id)
-
         try:
+            # Hydrating the snapshot can itself detect a damaged checkpoint.
+            current_state = await service.get_current_state(session_id)
+            if current_state is None:
+                runtime_model_identifier, runtime_model_version = None, None
+            else:
+                runtime_model_identifier, runtime_model_version = _extract_runtime_model_snapshot(current_state, affected_node_id)
+
             compose_lock = await _get_session_compose_lock_registry(raw_request).get_lock(str(session_id))
             async with (
                 compose_lock,
@@ -322,13 +343,27 @@ def register_interpretation_routes(router: APIRouter) -> None:
         Used by the frontend on session reload to rehydrate pending
         review affordances, and by the audit-readiness panel for counts.
         """
-        await _verify_session_ownership(session_id, user, raw_request)  # 404 on IDOR
+        session = await _verify_session_ownership(session_id, user, raw_request)  # 404 on IDOR
         service: SessionServiceProtocol = raw_request.app.state.session_service
-        events = await service.list_interpretation_events(session_id, status=status)
+        events = await service.list_interpretation_events(session_id, status=status, published_only=True)
         matters = await _open_decision_matters(service, session_id, events)
-        return ListInterpretationEventsResponse(
-            events=[_interpretation_event_response(e, matters[e.id] if e.id in matters else None) for e in events],
-        )
+        display = _display_events(events, matters)
+        if session.forked_from_session_id is not None and any(
+            e.choice is InterpretationChoice.PENDING and e.kind is InterpretationKind.VAGUE_TERM for e in events
+        ):
+            answers = await service.fork_term_answers(session)
+            for index, event in enumerate(display.events):
+                if (
+                    event.choice is InterpretationChoice.PENDING
+                    and event.kind is InterpretationKind.VAGUE_TERM
+                    and event.affected_node_id is not None
+                    and event.user_term is not None
+                    and event.llm_draft is not None
+                ):
+                    key = (event.affected_node_id, event.user_term, event.llm_draft)
+                    if key in answers:
+                        display.events[index] = event.model_copy(update={"earlier_answer": answers[key]})
+        return display
 
     @router.post(
         "/{session_id}/interpretations/opt_out",
@@ -419,11 +454,11 @@ def register_interpretation_routes(router: APIRouter) -> None:
         service: SessionServiceProtocol = raw_request.app.state.session_service
         events = await service.list_interpretation_events(
             session_id,
+            published_only=True,
             sources=(
                 InterpretationSource.AUTO_INTERPRETED_OPT_OUT,
                 InterpretationSource.AUTO_INTERPRETED_NO_SURFACES,
             ),
         )
-        return OptOutSummaryResponse(
-            events=[_interpretation_event_response(e) for e in events],
-        )
+        display = _display_events(events, {})
+        return OptOutSummaryResponse(events=display.events, omitted_ids=display.omitted_ids)

@@ -51,7 +51,7 @@ def test_changelog_describes_release_boundaries_precisely() -> None:
 
 def test_changelog_preserves_historical_epochs_and_documents_current_compatibility() -> None:
     changelog = _text(ROOT / "CHANGELOG.md")
-    candidate = changelog.split(f"\n## {CURRENT_VERSION} - ", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
+    candidate = changelog.split("\n## 0.8.21 - ", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
     upgrade = " ".join(candidate.split("### Upgrade notes", maxsplit=1)[1].split("\n### ", maxsplit=1)[0].split())
     assert "With the original release and settings, preview any interrupted work" in upgrade
     assert "Leave unfinished work in the old store" in upgrade
@@ -60,14 +60,8 @@ def test_changelog_preserves_historical_epochs_and_documents_current_compatibili
         in upgrade
     )
     assert "There is no automatic migration. Do not restamp a store or open the new stores with an earlier release" in upgrade
-    assert (
-        f"From 0.8.20 replace **Sessions epoch 79 with {SESSION_SCHEMA_EPOCH}** and **Landscape epoch 51 with {SQLITE_SCHEMA_EPOCH}**"
-        in upgrade
-    )
-    assert (
-        f"Replace Landscape epochs 52\u2013{SQLITE_SCHEMA_EPOCH - 1}, the payload folder and Sessions epochs 80\u2013{SESSION_SCHEMA_EPOCH} together"
-        in upgrade
-    )
+    assert "From 0.8.20 replace **Sessions epoch 79 with 85** and **Landscape epoch 51 with 57**" in upgrade
+    assert "Replace Landscape epochs 52\u201356, the payload folder and Sessions epochs 80\u201385 together" in upgrade
     assert "Choose empty stores and a separate empty or absent payload directory for each Landscape database" in upgrade
     assert "Remove `landscape.export.serialization_version` or set it to `audit-export-v4`" in upgrade
     assert "`default_requests_per_minute`" in upgrade
@@ -98,13 +92,24 @@ def test_changelog_preserves_historical_epochs_and_documents_current_compatibili
     current_text = " ".join(current_release.split())
     release_date = current_release.splitlines()[0].strip()
     assert date.fromisoformat(release_date).isoformat() == release_date
-    assert "Upgrading from 0.8.20 requires new databases and a new payload directory" in current_text
-    assert "`composer.private-tool-evidence.v2`" in current_text
-    assert "`admission_reference`" in current_text
+    assert release_date == "2027-01-02"
+    assert "The last published version was 0.8.19" in current_text
+    assert "[0.8.20](#0820---2026-12-01) and [0.8.21](#0821---2026-12-28)" in current_text
+    assert "Runs cannot be continued across the upgrade" in current_text
+    assert f"Provision a new Landscape database (epoch {SQLITE_SCHEMA_EPOCH}), an empty payload directory" in current_text
+    assert f"for the Web, a new Sessions database (epoch {SESSION_SCHEMA_EPOCH})" in current_text
+    assert "Earlier stores are refused, and there is no migration" in current_text
+    assert "`declared_order` on states, `is_unfinished` on versions, `omitted_ids` on reviews and `model_wait`" in current_text
+
+    text_0821 = " ".join(candidate.split())
+    assert candidate.splitlines()[0].strip() == "2026-12-28"
+    assert "Upgrading from 0.8.20 requires new databases and a new payload directory" in text_0821
+    assert "`composer.private-tool-evidence.v2`" in text_0821
+    assert "`admission_reference`" in text_0821
     assert "CREATE INDEX " not in upgrade
-    assert "If coming from 0.8.19 or earlier, follow the intervening upgrade notes first" in current_text
-    assert "Automatic image publication from main remains on hold" in current_text
-    assert "Tagging and publication follow required checks and the protected merge" in current_text
+    assert "If coming from 0.8.19 or earlier, follow the intervening upgrade notes first" in text_0821
+    assert "Automatic image publication from main remains on hold" in text_0821
+    assert "Tagging and publication follow required checks and the protected merge" in text_0821
     # 0.8.20 is history, pinned against its own section.
     text_0820 = " ".join(release_0820.split())
     assert release_0820.splitlines()[0].strip() == "2026-12-01"
@@ -331,24 +336,31 @@ def test_get_started_has_runnable_cli_and_complete_composer_paths() -> None:
     assert "ELSPETH_WEB__SECRET_KEY" in html
     assert "elspeth composer users add" in html and "--password" in html
     soup = _soup("get-started.html")
-    current = soup.select(f'[data-release="{CURRENT_VERSION}"]')
+    assert len(soup.select(f'[data-release="{CURRENT_VERSION}"]')) == 1
+    [candidate] = soup.select('[data-release="0.8.22"]')
+    assert (
+        "Before upgrading to 0.8.22, finish or abandon open runs, export pipelines and save uploaded files. "
+        f"Preserve the old installation and its files. Provision a fresh Sessions store at epoch {SESSION_SCHEMA_EPOCH}, "
+        f"a fresh Landscape database at epoch {SQLITE_SCHEMA_EPOCH} and an empty payload folder together. There is no migration."
+    ) == candidate.get_text(" ", strip=True)
+    current = soup.select('[data-release="0.8.21"]')
     assert len(current) == 1
     current_text = current[0].get_text(" ", strip=True)
-    assert f"From 0.8.0 to {CURRENT_VERSION}" in current_text
+    assert "From 0.8.0 to 0.8.21" in current_text
     assert "Before upgrading to 0.8.21, use the earlier application to finish interrupted runs and export what you need" in current_text
     assert "refuses Sessions stores from earlier releases on open" in current_text
     assert "Preserve the old store" in current_text
     assert "There is no migration" in current_text
-    assert f"Sessions epoch {SESSION_SCHEMA_EPOCH} records the version of the credential check as 3" in current_text
+    assert "Sessions epoch 85 records the version of the credential check as 3" in current_text
     assert "Epoch 84 introduced a record of the operation that every completed web Composer tool call was admitted as" in current_text
     assert "Epoch 83 introduced a record of the tools required by each post-call hint" in current_text
     assert "Epoch 82 introduced records of shared pipeline imports, their files and publication attempts" in current_text
     assert "two indexed keys for replaying private Composer evidence introduced in epoch 81" in current_text
     assert "retains the Composer tool effect receipt table introduced in epoch 80" in current_text
     assert "refuses epoch-80, epoch-81, epoch-82, epoch-83 and epoch-84 stores from earlier 0.8.21 builds" in current_text
-    assert f"Landscape epoch {SQLITE_SCHEMA_EPOCH}" in current_text
+    assert "Landscape epoch 57" in current_text
     assert "Qualification uses explicitly new compatible stores" in current_text
-    assert f"explicitly new epoch-{SQLITE_SCHEMA_EPOCH} Landscape target" in current_text
+    assert "explicitly new epoch-57 Landscape target" in current_text
     assert "epoch-51 Landscape stores" in current_text
     assert "audit-export-v4" in current_text
     assert "epoch-50 Landscape stores with compatible prior application access" in current_text
@@ -358,7 +370,7 @@ def test_get_started_has_runnable_cli_and_complete_composer_paths() -> None:
     assert "ordinary freeform composition" in current_text
     assert "older readers ignored those completion blockers" in current_text
     assert "Preserve epoch-75 stores" in current_text
-    assert f"explicitly new epoch-{SESSION_SCHEMA_EPOCH} target" in current_text
+    assert "explicitly new epoch-85 target" in current_text
     assert "both distinct epoch-76 contracts" in current_text
     assert "Quota API quantities are exact signed-64-bit decimal strings" in current_text
     assert "Proxy deployments must explicitly configure their trusted forwarding peers" in current_text

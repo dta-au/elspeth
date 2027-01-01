@@ -36,7 +36,6 @@ from elspeth.contracts.errors import (
     BatchDeliveryTimeout,
     BucketRegionRetryableError,
     BucketRegionVerificationEvidence,
-    EarlierReleaseTransformVerdictError,
     FrameworkBugError,
     LimiterWaitExceeded,
     PluginRetryableError,
@@ -149,6 +148,7 @@ class AWSTextractDocumentAnalysisConfig(TransformDataConfig):
         max_length=256,
         repr=False,
         description="Resolved AWS access-key identifier; accepted only with auth_mode secret_refs.",
+        json_schema_extra={"elspeth_secret_config": True},
     )
     aws_secret_access_key: str | None = Field(
         default=None,
@@ -156,6 +156,7 @@ class AWSTextractDocumentAnalysisConfig(TransformDataConfig):
         max_length=4096,
         repr=False,
         description="Resolved AWS secret access key; accepted only with auth_mode secret_refs.",
+        json_schema_extra={"elspeth_secret_config": True},
     )
     aws_session_token: str | None = Field(
         default=None,
@@ -163,6 +164,7 @@ class AWSTextractDocumentAnalysisConfig(TransformDataConfig):
         max_length=16384,
         repr=False,
         description="Optional resolved AWS session token for temporary secret_refs credentials.",
+        json_schema_extra={"elspeth_secret_config": True},
     )
 
     bucket: str | None = Field(
@@ -366,7 +368,7 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
     declares_all_new_fields = True
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:0d2d16188d950615"
+    source_file_hash: str | None = "sha256:846576eb98cee9b2"
     config_model = AWSTextractDocumentAnalysisConfig
     passes_through_input = True
     content_trust = ContentTrust.UNTRUSTED
@@ -948,8 +950,6 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
         elif type(state) is NodeStateFailed and state.error_json is not None:
             try:
                 reason = read_node_error(state.error_json)
-            except EarlierReleaseTransformVerdictError:
-                raise
             except AuditIntegrityError as error:
                 raise AuditIntegrityError("Source Textract flight binding is malformed") from error
         else:

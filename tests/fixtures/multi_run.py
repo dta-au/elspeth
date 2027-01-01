@@ -34,6 +34,7 @@ from elspeth.contracts import (
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.execution.batches import add_batch_member_guarded
@@ -216,6 +217,7 @@ def _build_multi_run_landscape() -> MultiRunFixture:
                 # Record an external call on first token's state
                 call_obj = factory.execution.record_call(
                     state_id,
+                    effect_class=CallEffect.READS,
                     call_index=0,
                     call_type=CallType.HTTP,
                     status=CallStatus.SUCCESS,

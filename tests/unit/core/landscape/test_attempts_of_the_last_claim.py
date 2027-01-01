@@ -117,6 +117,8 @@ def _call(factory: RecorderFactory, state_id: str) -> None:
     with factory._db.write_connection() as conn:
         conn.execute(
             insert(calls_table).values(
+                effect_class="reads",
+                settled_at=datetime.now(UTC),
                 call_id=f"call-of-{state_id}",
                 state_id=state_id,
                 call_index=0,
@@ -379,6 +381,8 @@ def _check(
             conn.execute(update(operations_table).where(operations_table.c.operation_id == operation_id).values(ended))
         conn.execute(
             insert(calls_table).values(
+                effect_class="reads",
+                settled_at=datetime.now(UTC),
                 call_id=call_id,
                 operation_id=operation_id,
                 call_index=0,

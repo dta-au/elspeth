@@ -48,7 +48,8 @@ Expectation forms (exactly one operator key each):
 * ``{"new_node": ID, "fields": {...}, "one_of": {...}, "option_keys": [...]}`` -- a node
   that did not exist, with the listed fields, each ``one_of`` field one of the listed
   values, only the listed option keys, and every other field unset except a
-  ``description``, which is allowed and reported (``new_component_notes``)
+  ``description``, which is allowed and reported (``new_component_notes``); a queue
+  keeps its description in its options
 * ``{"new_output": NAME, "fields": {...}, "one_of": {...}, "options": {...}, "option_keys": [...]}``
   -- the same for an output; ``options`` maps a key to ``{"equals": V}``,
   ``{"ends_with": S}`` or ``{"one_of": [...]}`` (``new_node`` and ``new_source`` take it too)
@@ -1184,7 +1185,7 @@ def _new_component_ok(expectation: Mapping[str, Any], operator: str, before: Map
     server_keys = {"nodes": SERVER_NODE_OPTION_KEYS, "outputs": ("interpretation_requirements",), "sources": SERVER_SOURCE_OPTION_KEYS}[
         collection
     ]
-    if not set(item["options"]) <= {*expectation["option_keys"], *server_keys}:
+    if not set(item["options"]) <= {*expectation["option_keys"], *server_keys, *_description_option(collection, item)}:
         return False
     rules: Mapping[str, Mapping[str, Any]] = expectation["options"] if "options" in expectation else {}
     for key, rule in rules.items():
@@ -1198,6 +1199,11 @@ def _new_component_ok(expectation: Mapping[str, Any], operator: str, before: Map
         if "one_of" in rule and current not in rule["one_of"]:
             return False
     return True
+
+
+def _description_option(collection: str, item: Mapping[str, Any]) -> tuple[str, ...]:
+    """The option that holds a component's own description: a queue keeps it there, every other kind in its own field."""
+    return ("description",) if collection == "nodes" and item["node_type"] == "queue" else ()
 
 
 def new_component_notes(edit: Mapping[str, Any], before: Mapping[str, Any], after: Mapping[str, Any]) -> list[str]:
@@ -1220,6 +1226,9 @@ def new_component_notes(edit: Mapping[str, Any], before: Mapping[str, Any], afte
         pointer = f"/{collection}/{escape(name)}"
         if "description" not in expectation["fields"] and "description" in item and not _empty(item["description"]):
             notes.append(f"new_component_described:{pointer}/description")
+        for key in _description_option(collection, item):
+            if key in item["options"] and not _empty(item["options"][key]):
+                notes.append(f"new_component_described:{pointer}/options/{key}")
         rules: Mapping[str, Mapping[str, Any]] = expectation["options"] if "options" in expectation else {}
         placed = "path" in rules and "ends_with" in rules["path"] and "path" in item["options"]
         if placed and item["options"]["path"] != rules["path"]["ends_with"]:

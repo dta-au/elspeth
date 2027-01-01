@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from elspeth.contracts.payload_policy import RunPayloadPolicy
-    from elspeth.core.config import ElspethSettings, PayloadStoreSettings
+    from elspeth.core.config import ElspethSettings, LandscapeSettings, PayloadStoreSettings
     from elspeth.core.landscape.database import LandscapeDB
     from elspeth.core.payload_store import FilesystemPayloadStore
 
@@ -61,10 +61,26 @@ def ready_binding(db: LandscapeDB, settings: PayloadStoreSettings) -> PayloadBin
 
 def check_live_destination(config: ElspethSettings, *, passphrase: str | None) -> None:
     """Refuse a wrong root before dependencies, probes or directory creation."""
+    check_store_destination(
+        config.landscape,
+        config.payload_store,
+        database_url=config.landscape.url,
+        passphrase=passphrase,
+    )
+
+
+def check_store_destination(
+    landscape: LandscapeSettings,
+    payload_store: PayloadStoreSettings,
+    *,
+    database_url: str,
+    passphrase: str | None,
+) -> None:
+    """Check the literal store destination before a command opens Landscape."""
     from elspeth.core.landscape.database import LandscapeDB
 
-    root = _root(config.payload_store)
-    with LandscapeDB.checked_existing_or_empty(config.landscape.url, passphrase=passphrase) as existing:
+    root = _root(payload_store)
+    with LandscapeDB.checked_existing_or_empty(database_url, passphrase=passphrase) as existing:
         preflight_payload_root(existing, root)
 
 

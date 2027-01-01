@@ -38,8 +38,6 @@ from elspeth.plugins.llm.config_validation import (
     BEDROCK_SECRET_ACCESS_KEY_MAX_LENGTH,
     BEDROCK_SESSION_TOKEN_MAX_LENGTH,
     BEDROCK_VALUE_SOURCES,
-    GATEWAY_MAX_TOKENS_LIMIT,
-    GATEWAY_MAX_TOKENS_MIN_EXCLUSIVE,
     GATEWAY_MODEL_MAX_LENGTH,
     GATEWAY_MODEL_MIN_LENGTH,
     GATEWAY_TIMEOUT_MAX_SECONDS,
@@ -47,6 +45,8 @@ from elspeth.plugins.llm.config_validation import (
     GATEWAY_VALUE_SOURCES,
     OPENROUTER_BASE_URL,
     OPENROUTER_MODEL_VALUE_SOURCES,
+    GatewayMaxTokens,
+    MaxTokens,
     derive_azure_model,
     validate_azure_api_version,
     validate_azure_endpoint,
@@ -93,7 +93,7 @@ class LLMSourceConfig(DataPluginConfig):
             "the provider, model and reasoning mode; check the provider's documentation before setting an explicit value."
         ),
     )
-    max_tokens: int | None = Field(default=None, gt=0, description="Maximum tokens in response")
+    max_tokens: MaxTokens | None = Field(default=None, description="Maximum tokens in response")
     response_field: str = Field(default="llm_response", description="Field name for LLM response in output")
 
     # Top-level structured output — the same pair the single-prompt LLM
@@ -221,9 +221,14 @@ class AzureOpenAILLMSourceConfig(LLMSourceConfig):
     )
     deployment_name: str = Field(..., description="Azure deployment name")
     endpoint: str = Field(..., description="Azure OpenAI endpoint URL", repr=False)
-    api_key: str = Field(..., description="Azure OpenAI API key", repr=False)
+    api_key: str = Field(..., description="Azure OpenAI API key", repr=False, json_schema_extra={"elspeth_secret_config": True})
     api_version: str = Field(default="2024-10-21", description="Azure API version")
-    tracing: dict[str, Any] | None = Field(default=None, description="Tier 2 tracing configuration", repr=False)
+    tracing: dict[str, Any] | None = Field(
+        default=None,
+        description="Tier 2 tracing configuration",
+        repr=False,
+        json_schema_extra={"elspeth_secret_config": ["connection_string", "public_key", "secret_key"]},
+    )
 
     @field_validator("api_key")
     @classmethod
@@ -255,7 +260,7 @@ class OpenRouterLLMSourceConfig(LLMSourceConfig):
 
     provider: Literal["openrouter"] = Field(default="openrouter", description="LLM provider")
     model: str = Field(..., description="Model identifier")
-    api_key: str = Field(..., description="OpenRouter API key", repr=False)
+    api_key: str = Field(..., description="OpenRouter API key", repr=False, json_schema_extra={"elspeth_secret_config": True})
     base_url: str = Field(default=OPENROUTER_BASE_URL, description="OpenRouter API base URL", repr=False)
     timeout_seconds: float = Field(
         default=60.0,
@@ -266,7 +271,12 @@ class OpenRouterLLMSourceConfig(LLMSourceConfig):
             "These waits have no time limit unless the operator sets a default or per-service cap."
         ),
     )
-    tracing: dict[str, Any] | None = Field(default=None, description="Tier 2 tracing configuration", repr=False)
+    tracing: dict[str, Any] | None = Field(
+        default=None,
+        description="Tier 2 tracing configuration",
+        repr=False,
+        json_schema_extra={"elspeth_secret_config": ["connection_string", "public_key", "secret_key"]},
+    )
 
     @field_validator("api_key")
     @classmethod
@@ -304,6 +314,7 @@ class BedrockLLMSourceConfig(LLMSourceConfig):
         min_length=BEDROCK_CREDENTIAL_MIN_LENGTH,
         max_length=BEDROCK_API_KEY_MAX_LENGTH,
         repr=False,
+        json_schema_extra={"elspeth_secret_config": True},
         description="Optional resolved Amazon Bedrock API key (bearer token); mutually exclusive with the static AWS credential pair.",
     )
     aws_access_key_id: str | None = Field(
@@ -311,6 +322,7 @@ class BedrockLLMSourceConfig(LLMSourceConfig):
         min_length=BEDROCK_CREDENTIAL_MIN_LENGTH,
         max_length=BEDROCK_ACCESS_KEY_ID_MAX_LENGTH,
         repr=False,
+        json_schema_extra={"elspeth_secret_config": True},
         description="Optional resolved AWS access-key identifier; required together with aws_secret_access_key.",
     )
     aws_secret_access_key: str | None = Field(
@@ -318,6 +330,7 @@ class BedrockLLMSourceConfig(LLMSourceConfig):
         min_length=BEDROCK_CREDENTIAL_MIN_LENGTH,
         max_length=BEDROCK_SECRET_ACCESS_KEY_MAX_LENGTH,
         repr=False,
+        json_schema_extra={"elspeth_secret_config": True},
         description="Optional resolved AWS secret access key; required together with aws_access_key_id.",
     )
     aws_session_token: str | None = Field(
@@ -325,9 +338,15 @@ class BedrockLLMSourceConfig(LLMSourceConfig):
         min_length=BEDROCK_CREDENTIAL_MIN_LENGTH,
         max_length=BEDROCK_SESSION_TOKEN_MAX_LENGTH,
         repr=False,
+        json_schema_extra={"elspeth_secret_config": True},
         description="Optional resolved AWS session token for temporary static credentials.",
     )
-    tracing: dict[str, Any] | None = Field(default=None, description="Tier 2 tracing configuration", repr=False)
+    tracing: dict[str, Any] | None = Field(
+        default=None,
+        description="Tier 2 tracing configuration",
+        repr=False,
+        json_schema_extra={"elspeth_secret_config": ["connection_string", "public_key", "secret_key"]},
+    )
 
     @field_validator("model")
     @classmethod
@@ -358,7 +377,12 @@ class GatewayLLMSourceConfig(LLMSourceConfig):
         description="Logical model alias",
     )
     endpoint: str = Field(..., description="Gateway base URL ending in '/v1'", repr=False)
-    api_key: str = Field(..., description="Resolved gateway bearer credential", repr=False)
+    api_key: str = Field(
+        ...,
+        description="Resolved gateway bearer credential",
+        repr=False,
+        json_schema_extra={"elspeth_secret_config": True},
+    )
     contract_major: int = Field(default=1, description="Gateway contract major version")
     required_capabilities: tuple[str, ...] = Field(default=(), description="Required gateway capabilities")
     timeout_seconds: float = Field(
@@ -371,13 +395,13 @@ class GatewayLLMSourceConfig(LLMSourceConfig):
             "These waits have no time limit unless the operator sets a default or per-service cap."
         ),
     )
-    max_tokens: int | None = Field(
+    max_tokens: GatewayMaxTokens | None = Field(default=None, description="Maximum tokens in response")
+    tracing: dict[str, Any] | None = Field(
         default=None,
-        gt=GATEWAY_MAX_TOKENS_MIN_EXCLUSIVE,
-        le=GATEWAY_MAX_TOKENS_LIMIT,
-        description="Maximum tokens in response",
+        description="Tier 2 tracing configuration",
+        repr=False,
+        json_schema_extra={"elspeth_secret_config": ["connection_string", "public_key", "secret_key"]},
     )
-    tracing: dict[str, Any] | None = Field(default=None, description="Tier 2 tracing configuration", repr=False)
 
     @field_validator("api_key")
     @classmethod

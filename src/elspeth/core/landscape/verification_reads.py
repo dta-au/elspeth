@@ -11,7 +11,7 @@ from sqlalchemy.types import NullType
 
 from elspeth.contracts import CallType
 from elspeth.contracts.audit import CallVerification
-from elspeth.contracts.enums import RunMode
+from elspeth.contracts.enums import CallStatus, RunMode
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
@@ -41,6 +41,7 @@ def _verification_query() -> Select[Any]:
             calls_table.c.state_id,
             calls_table.c.operation_id,
             calls_table.c.call_type,
+            calls_table.c.status.label("current_call_status"),
             node_states_table.c.run_id.label("state_run_id"),
             operations_table.c.run_id.label("operation_run_id"),
             runs_table.c.run_mode,
@@ -49,6 +50,7 @@ def _verification_query() -> Select[Any]:
             source_calls.c.state_id.label("source_state_id"),
             source_calls.c.operation_id.label("source_operation_id"),
             source_calls.c.call_type.label("source_call_type"),
+            source_calls.c.status.label("source_call_status"),
             source_states.c.run_id.label("source_state_run_id"),
             source_operations.c.run_id.label("source_operation_run_id"),
         )
@@ -72,6 +74,7 @@ def _call_owner(
     state_run_id: str | None,
     operation_run_id: str | None,
     call_type: str | None,
+    status: str | None,
 ) -> tuple[str, CallType]:
     if (state_id is None) == (operation_id is None):
         raise AuditIntegrityError(f"verification call {call_id!r} is missing or has invalid parents")
@@ -80,6 +83,8 @@ def _call_owner(
         raise AuditIntegrityError(f"verification call {call_id!r} has no owning run")
     if type(call_type) is not str:
         raise AuditIntegrityError(f"verification call {call_id!r} has an invalid call type")
+    if status not in (CallStatus.SUCCESS, CallStatus.ERROR):
+        raise AuditIntegrityError(f"verification call {call_id!r} is unsettled or has invalid status")
     try:
         parsed_type = CallType(call_type)
     except ValueError as exc:
@@ -121,6 +126,7 @@ def _load(conn: Connection, row: Row[Any]) -> CallVerification:
         state_run_id=row.state_run_id,
         operation_run_id=row.operation_run_id,
         call_type=row.call_type,
+        status=row.current_call_status,
     )
     if current[0] != row.current_run_id:
         raise AuditIntegrityError("verification current call belongs to another run")
@@ -132,6 +138,7 @@ def _load(conn: Connection, row: Row[Any]) -> CallVerification:
             state_run_id=row.source_state_run_id,
             operation_run_id=row.source_operation_run_id,
             call_type=row.source_call_type,
+            status=row.source_call_status,
         )
         if source[0] != row.source_run_id or source[1] is not current[1]:
             raise AuditIntegrityError("verification source call belongs to another run or has another type")

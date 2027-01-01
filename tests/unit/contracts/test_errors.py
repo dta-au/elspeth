@@ -94,7 +94,7 @@ class TestExecutionError:
         """Freeform exception text must not persist secret-bearing messages."""
         from elspeth.contracts import ExecutionError
 
-        secret = "sk-" + ("a" * 32)
+        secret = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
         error = ExecutionError(
             exception=f"provider failed with Authorization: Bearer {secret}",
             exception_type="RuntimeError",
@@ -107,7 +107,7 @@ class TestExecutionError:
         """Structured context must be self-scrubbed by the DTO."""
         from elspeth.contracts import ExecutionError
 
-        secret = "sk-" + ("a" * 32)
+        secret = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
         error = ExecutionError(
             exception="boom",
             exception_type="RuntimeError",
@@ -139,7 +139,7 @@ class TestExecutionError:
         from elspeth.contracts import ExecutionError
 
         secret = "ghp_" + "a" * 36
-        external = mapping_type({"password": "low-entropy-secret", "ordinary": secret, "safe": "stable"})
+        external = mapping_type({"password": secret, "ordinary": secret, "safe": "stable"})
         context: Mapping[str, object] = {"nested": external, "outer": "stable"} if nested else external
 
         error = ExecutionError(
@@ -158,7 +158,7 @@ class TestExecutionError:
             "ordinary": "<redacted-secret>",
             "safe": "stable",
         }
-        assert external["password"] == "low-entropy-secret"
+        assert external["password"] == secret
         assert secret not in repr(audit)
 
     @pytest.mark.parametrize("container_kind", ["namedtuple", "list", "set", "str"])
@@ -208,7 +208,7 @@ class TestExecutionError:
         """Traceback scrubbing preserves safe frame diagnostics around a secret line."""
         from elspeth.contracts import ExecutionError
 
-        secret = "sk-" + ("a" * 32)
+        secret = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
         traceback = (
             "Traceback (most recent call last):\n"
             '  File "worker.py", line 10, in run\n'
@@ -239,7 +239,7 @@ class TestExecutionError:
         """Traceback text must not persist secret-bearing messages in audit payloads."""
         from elspeth.contracts import ExecutionError
 
-        secret = "sk-" + ("a" * 32)
+        secret = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
         error = ExecutionError(
             exception="boom",
             exception_type="RuntimeError",
@@ -325,7 +325,7 @@ class TestRuntimePreflightFailedError:
     def test_to_audit_dict_scrubs_external_provider_exception_message(self) -> None:
         from elspeth.contracts.errors import RuntimePreflightFailedError
 
-        secret = "sk-" + ("a" * 32)
+        secret = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
         err = RuntimePreflightFailedError(
             plugin_name="llm_transform",
             provider="openrouter",

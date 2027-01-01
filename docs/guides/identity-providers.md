@@ -43,10 +43,9 @@ Use **local authentication** when:
 - The deployment is a single-operator instance where a directory would be
   ceremony rather than control.
 
-Local authentication is fully supported, not a degraded mode. It is also the
-only mode in which `dev_admin_user` may be set: that setting names the one
-local user who gets the in-app user-management surface, and it is refused
-outright on any provider deployment.
+Local authentication is fully supported.
+Only local authentication accepts `dev_admin_user`. It lets one named user
+manage local accounts. Active administrators retain that access without it.
 
 Use a **provider** when:
 
@@ -85,7 +84,8 @@ three consequences worth understanding before you register anything.
    which lives only in the server's memory, and the PKCE verifier, which lives
    only in a sealed cookie belonging to that one login attempt. An attacker who
    captures a callback URL from a log, a proxy, or a shoulder-surfed address
-   bar holds a code they cannot spend.
+   bar holds a code they cannot spend. If you enable load-balancer access
+   logs, set a short retention period and approve who may read them.
 2. **Provider tokens never reach the browser.** The ID token is verified
    server-side and discarded. What the browser receives is a single-use handoff
    code delivered in the URL *fragment* — which browsers do not transmit, so it
@@ -446,8 +446,10 @@ elspeth composer users bootstrap-admin "$ELSPETH_WEB__AUTH_PROVIDER" "$SUBJECT" 
 The command creates or binds the identity row, activates it, grants a
 deployment-wide `admin` and records the
 activation in Landscape. Supply both quota flags to set the initial allowance.
-The command does not read the web quota defaults itself. Prefer this: it leaves
-nothing behind in your configuration.
+The command does not read the web quota defaults or require a seed entry
+in the deployment configuration. An administrator
+cannot also hold `user`. In **People & access**, admit a separate account with
+the `user` role to build and run pipelines.
 
 **The seed list.** Set `sso_admin_subjects` to a JSON array containing that same
 subject, deploy, and have that person log in. An unused seed activates them as
@@ -568,8 +570,7 @@ override past the check.
 
 **What you give up, and why these are not a tuning knob.** Setting the trio
 does not merely skip a fetch. Discovery is where the provider's document is
-checked to declare the issuer you configured — the `discovery document failed
-the exact issuer check` refusal described above. With the overrides set, that
+checked to declare the issuer you configured — see [startup failures](#the-task-starts-and-immediately-exits). With the overrides set, that
 document is never fetched, so that check never runs, and the only remaining
 tie between your configured issuer and the endpoints in use is the origin
 policy. The pinned `sso_jwks_uri` is the sharper cost: signing keys are then
@@ -610,9 +611,9 @@ operations require a live deployment-wide `user` grant on an active human
 identity from the configured browser provider. The check is repeated at each
 route and again at durable execution and WebSocket-consumption boundaries.
 `auditor` and `oversight` remain reserved role values and authorize no Web API
-route in 0.8.21.
+route in 0.8.22.
 
-Machine-to-Web-API authentication is reserved and unavailable in 0.8.21.
+Machine-to-Web-API authentication is reserved and unavailable in 0.8.22.
 `service` remains a storage discriminator for the future organisation-console
 contract; there is no service credential issuer or service-authenticated Web
 router in this release. A human browser bearer token must never be stored,
@@ -642,10 +643,11 @@ ABN from userinfo.
 
 ### The task starts and immediately exits
 
-These are settings-load refusals. The message names the setting.
+Check the startup log for settings and discovery errors.
 
 | Message | Cause | Fix |
 | ------- | ----- | --- |
+| `FATAL: SSO discovery failed (SsoDiscoveryFailed)` | Discovery failed at startup. | Check provider availability and match `sso_issuer` exactly to the published issuer, including any trailing slash. |
 | `auth_provider='<name>' requires: <settings>` | Not every required setting is configured. An empty string counts as absent. | Supply all of the profile's settings in one revision. |
 | `auth_provider='<name>' does not use: <setting>` | A setting belonging to a different profile is configured. | Remove it. `sso_issuer` on `entra` or `google`, `entra_tenant_id` or `google_hosted_domain` on anything else, `sso_endpoint_origins` on anything but `oidc`. |
 | `must not be blank (omit the field or set to a non-empty value)` | An environment variable is set to an empty string. | Unset it, or give it a value. |
@@ -658,20 +660,30 @@ These are settings-load refusals. The message names the setting.
 
 ### Sign-in fails in the browser
 
-| Symptom | Cause |
-| ------- | ----- |
-| `/api/auth/sso/start` returns 404, and no sign-in button appears | `auth_provider=local`. The single sign-on routes do not exist on a local deployment. |
-| The sign-in page shows `Single sign-on is not configured on this deployment` instead of a sign-in button | No start URL was published for the selected provider. A provider whose single sign-on runtime cannot be built refuses to start — the log names `<provider> is not wired for single sign-on: missing <settings>` — so this banner should not appear on a deployment that is serving at all. |
-| The provider refuses before ELSPETH is reached, citing the redirect URI | The registered URI must match `public_base_url` without a trailing slash plus `/api/auth/sso/callback`. |
-| `discovery document failed the exact issuer check` | `sso_issuer` does not exactly match the `issuer` in the provider's discovery document. Trailing slashes matter. |
-| `Your access is awaiting approval by an administrator.` | Expected on a first login without prior admission or an applicable seed. The identity is pending until an administrator **activates** it, through the admin API. That is the design, not a fault. If this is the first person on a new deployment and there is no administrator yet to activate them, see [Admitting the first person](#admitting-the-first-person) — that is the step, and it is the one most often missed. |
-| `This account has been disabled` | The person authenticated; the identity is disabled here. Either an administrator disabled it, or ELSPETH did over a rebound — see the `This account needs an administrator's attention` row, whose later sign-in attempts arrive as this message. |
-| `This account needs an administrator's attention before you can sign in` | The email address behind this provider subject is not the one first seen for it. ELSPETH refuses the login and disables the identity itself, recording the reason as `rebound` and no disabling administrator; the refusal deliberately names neither address. An administrator re-enabling a rebound-disabled identity rebases the baseline to the new address. The last active human administrator is the one exception: that identity is refused the login but is *not* disabled, so the deployment is not locked out. |
-| `This sign-in link has already been used or has expired` | The handoff code is single-use and short-lived, and it completes in the browser that started the sign-in, which must accept cookies from ELSPETH. Start the login again. |
-| `Entra ID token was issued by a different tenant`, or `is missing the required claim 'tid'` | The sign-in came from a directory other than `entra_tenant_id`. |
-| `Google ID token is missing the required claim 'hd'` | A personal Google account, which carries no hosted domain. Only Workspace accounts in the configured domain can sign in. |
-| `Google ID token is from a different hosted domain` | A Workspace account in a domain other than `google_hosted_domain`. |
-| `Google ID token does not assert a verified email` | The account's email is not verified. |
+If the browser says `Single sign-on failed. Please try again.`, start again
+in the same browser with cookies enabled. For failures during the provider
+callback or sign-in completion, check `failure_category` on the `auth_failure`
+event in the
+[authentication audit record](../security-assurance/06-identity-and-access.md#16-recording-authentication-events)
+in Landscape’s `auth_events` table.
+
+| Condition | Administrator action |
+| --------- | -------------------- |
+| `/api/auth/sso/start` returns 404, and no sign-in button appears | Check `auth_provider`. Local sign-in has no single sign-on routes. |
+| The sign-in page shows `Single sign-on is not configured on this deployment` instead of a sign-in button | Check `sso_start_url` in `/api/auth/config`. The banner means the provider has no published start URL. An incomplete provider setup normally stops startup, so check the log for `<provider> is not wired for single sign-on: missing <settings>`. |
+| The provider refuses before ELSPETH is reached, citing the redirect URI | Register `public_base_url` without a trailing slash plus `/api/auth/sso/callback`. |
+| First sign-in without prior admission or an applicable administrator seed | The account stays pending until an administrator activates it. Verify the person and choose **Approve access** in **People & access**. If there is no administrator, see [Admitting the first person](#admitting-the-first-person). |
+| Disabled account | Check the reason in the audit history. Confirm the person still needs access before choosing **Enable access**. |
+| The provider reports a different email address for the same subject | ELSPETH refuses sign-in and automatically disables the account (`rebound`). Verify the change with the provider before re-enabling the account, which accepts the new address as the baseline. For the last active human administrator, ELSPETH refuses sign-in but leaves the account active. |
+| Entra tenant check failed | Check that the token includes `tid` and that it matches `entra_tenant_id`. Ask the person to use the configured directory. |
+| Google domain or email check failed | Check that the person uses a Workspace account in `google_hosted_domain` with a verified email address. Personal accounts, other domains and unverified addresses are refused. |
+| Provider reports an error | Check the provider’s sign-in log and the application registration, including the redirect URI. |
+| Provider unavailable | Check service status and connectivity from the Web host to the provider, then retry when service returns. |
+| Sign-in handoff failed | The handoff code is short-lived and single-use. Ask the person to start again in the same browser with cookies enabled. If the problem persists, check the provider configuration and [admission](#admitting-the-first-person). |
+
+For API admission, page through `GET /api/auth/admin/identities?access_state=pending`
+with `limit` and `offset`. For each approved person, send `role` and `note`
+to `POST /api/auth/admin/identities/{identity_id}/activate`.
 
 ### If you are upgrading
 

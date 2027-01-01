@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import threading
-from unittest.mock import patch
+from inspect import Parameter, signature
+from unittest.mock import create_autospec, patch
 
 import pytest
 import sqlalchemy as sa
@@ -17,11 +17,12 @@ from elspeth.contracts.secrets import (
 )
 from elspeth.core.security.secret_loader import SecretNotFoundError
 from elspeth.web.secrets.server_store import ServerSecretStore
-from elspeth.web.secrets.service import UserSecretsDisabledError, WebSecretService
+from elspeth.web.secrets.service import ScopedSecretResolver, UserSecretsDisabledError, WebSecretService
 from elspeth.web.secrets.user_store import UserSecretStore
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.secret_audit import recorded_scoped_secret_accesses
 
 
 @pytest.fixture(autouse=True)
@@ -57,6 +58,24 @@ def server_store(monkeypatch: pytest.MonkeyPatch) -> ServerSecretStore:
 @pytest.fixture()
 def service(user_store: UserSecretStore, server_store: ServerSecretStore) -> WebSecretService:
     return WebSecretService(user_store=user_store, server_store=server_store)
+
+
+def test_scoped_factory_is_required_for_value_resolution() -> None:
+    for method_name in ("list_refs", "has_ref", "has_ref_scoped", "check_user_ref_resolvable"):
+        assert "recorder" not in signature(vars(WebSecretService)[method_name]).parameters
+    factory = signature(ScopedSecretResolver).parameters["secret_recorder_factory"]
+    assert factory.default is Parameter.empty
+
+
+def test_availability_checks_do_not_open_access_recorder(service: WebSecretService) -> None:
+    recorder_factory = create_autospec(
+        recorded_scoped_secret_accesses, side_effect=AssertionError("availability checks must not open an access recorder")
+    )
+    resolver = ScopedSecretResolver(service, "local", secret_recorder_factory=recorder_factory)
+    assert resolver.list_refs("user-1")
+    assert resolver.has_ref("user-1", "TEST_KEY") is True
+    assert resolver.has_ref_scoped("user-1", "TEST_KEY", "server") is True
+    recorder_factory.assert_not_called()
 
 
 class TestResolve:
@@ -333,7 +352,11 @@ class TestScopedSecretResolver:
         from elspeth.contracts.secrets import WebSecretResolver
         from elspeth.web.secrets.service import ScopedSecretResolver
 
-        resolver = ScopedSecretResolver(service, auth_provider_type="local")
+        resolver = ScopedSecretResolver(
+            service,
+            auth_provider_type="local",
+            secret_recorder_factory=recorded_scoped_secret_accesses,
+        )
         assert isinstance(resolver, WebSecretResolver)
 
     def test_binds_auth_provider_for_has_ref(
@@ -345,8 +368,16 @@ class TestScopedSecretResolver:
         from elspeth.web.secrets.service import ScopedSecretResolver
 
         user_store.set_secret("KEY", value="val", user_id="u1", auth_provider_type="oidc")
-        oidc_resolver = ScopedSecretResolver(service, auth_provider_type="oidc")
-        local_resolver = ScopedSecretResolver(service, auth_provider_type="local")
+        oidc_resolver = ScopedSecretResolver(
+            service,
+            auth_provider_type="oidc",
+            secret_recorder_factory=recorded_scoped_secret_accesses,
+        )
+        local_resolver = ScopedSecretResolver(
+            service,
+            auth_provider_type="local",
+            secret_recorder_factory=recorded_scoped_secret_accesses,
+        )
 
         assert oidc_resolver.has_ref("u1", "KEY") is True
         assert local_resolver.has_ref("u1", "KEY") is False
@@ -360,8 +391,16 @@ class TestScopedSecretResolver:
         from elspeth.web.secrets.service import ScopedSecretResolver
 
         user_store.set_secret("KEY", value="secret-val", user_id="u1", auth_provider_type="oidc")
-        oidc_resolver = ScopedSecretResolver(service, auth_provider_type="oidc")
-        local_resolver = ScopedSecretResolver(service, auth_provider_type="local")
+        oidc_resolver = ScopedSecretResolver(
+            service,
+            auth_provider_type="oidc",
+            secret_recorder_factory=recorded_scoped_secret_accesses,
+        )
+        local_resolver = ScopedSecretResolver(
+            service,
+            auth_provider_type="local",
+            secret_recorder_factory=recorded_scoped_secret_accesses,
+        )
 
         result = oidc_resolver.resolve("u1", "KEY")
         assert result is not None
@@ -379,7 +418,11 @@ class TestScopedSecretResolver:
 
         user_store.set_secret("A", value="v", user_id="u1", auth_provider_type="local")
         user_store.set_secret("B", value="v", user_id="u1", auth_provider_type="oidc")
-        local_resolver = ScopedSecretResolver(service, auth_provider_type="local")
+        local_resolver = ScopedSecretResolver(
+            service,
+            auth_provider_type="local",
+            secret_recorder_factory=recorded_scoped_secret_accesses,
+        )
 
         refs = local_resolver.list_refs("u1")
         user_names = [r.name for r in refs if r.scope == "user"]
@@ -440,216 +483,47 @@ class TestHasRefResolveInvariant:
         result = service.resolve("u1", "NONEXISTENT", auth_provider_type="local")
         assert result is None
 
-    def test_resolve_returns_none_when_user_secret_exists_but_fingerprint_key_missing(
+    def test_resolve_propagates_when_user_secret_exists_but_fingerprint_key_missing(
         self,
         service: WebSecretService,
         user_store: UserSecretStore,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """resolve() must return None (not crash) when fingerprint key is missing.
-
-        Regression: get_secret() used to raise RuntimeError via
-        _compute_fingerprint() — resolve() only caught SecretNotFoundError,
-        so the RuntimeError propagated uncaught through the pipeline.
-        """
+        """The access boundary classifies an owned fingerprint failure."""
         user_store.set_secret("KEY", value="val", user_id="u1", auth_provider_type="local")
         monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY")
 
         assert service.has_ref("u1", "KEY", auth_provider_type="local") is False
-        result = service.resolve("u1", "KEY", auth_provider_type="local")
-        assert result is None
+        with pytest.raises(FingerprintKeyMissingError):
+            service.resolve("u1", "KEY", auth_provider_type="local")
 
-    def test_resolve_returns_none_when_server_secret_exists_but_fingerprint_key_missing(
+    def test_resolve_propagates_when_server_secret_exists_but_fingerprint_key_missing(
         self,
         service: WebSecretService,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Server-scope resolve() must also return None when fingerprint key is missing."""
+        """Server resolution exposes the same owned failure to its recorder."""
         monkeypatch.setenv("TEST_KEY", "env-value")
         monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY")
 
         assert service.has_ref("u1", "TEST_KEY", auth_provider_type="local") is False
-        result = service.resolve("u1", "TEST_KEY", auth_provider_type="local")
-        assert result is None
+        with pytest.raises(FingerprintKeyMissingError):
+            service.resolve("u1", "TEST_KEY", auth_provider_type="local")
 
-    def test_resolve_re_emits_after_rate_limit_window_when_fingerprint_key_missing(
-        self,
-        service: WebSecretService,
-        user_store: UserSecretStore,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """A missing fingerprint key must re-emit after the cooldown window.
-
-        The resolve path still cannot raise, but operators tailing logs
-        after the first failure need a periodic breadcrumb that the
-        deployment is still unhealthy.
-        """
-        from elspeth.web.secrets import service as service_module
-
-        user_store.set_secret("KEY", value="val", user_id="u1", auth_provider_type="local")
-        monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY")
-        monkeypatch.setattr(service_module, "_fingerprint_missing_last_logged_at", None)
-        monkeypatch.setattr(service_module, "_fingerprint_missing_suppressed", 0)
-        monotonic_values = iter((100.0, 100.0, 161.0))
-        monkeypatch.setattr(service_module, "_rate_limit_monotonic", lambda: next(monotonic_values))
-
-        with patch.object(service_module, "_slog") as mock_slog:
-            service.resolve("u1", "KEY", auth_provider_type="local")
-            service.resolve("u1", "KEY", auth_provider_type="local")
-            service.resolve("u1", "KEY", auth_provider_type="local")
-
-        assert mock_slog.error.call_count == 2
-        args, kwargs = mock_slog.error.call_args_list[0]
-        assert args[0] == "secret_resolve_fingerprint_key_missing"
-        assert "ELSPETH_FINGERPRINT_KEY" in kwargs["detail"]
-        assert kwargs["suppressed_since_last_emit"] == 0
-
-        args, kwargs = mock_slog.error.call_args_list[1]
-        assert args[0] == "secret_resolve_fingerprint_key_missing"
-        assert kwargs["suppressed_since_last_emit"] == 1
-
-    def test_resolve_suppresses_repeated_logs_within_rate_limit_window(
-        self,
-        service: WebSecretService,
-        user_store: UserSecretStore,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Repeated misses inside the cooldown window must not flood logs."""
-        from elspeth.web.secrets import service as service_module
-
-        user_store.set_secret("KEY", value="val", user_id="u1", auth_provider_type="local")
-        monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY")
-        monkeypatch.setattr(service_module, "_fingerprint_missing_last_logged_at", None)
-        monkeypatch.setattr(service_module, "_fingerprint_missing_suppressed", 0)
-        monkeypatch.setattr(service_module, "_rate_limit_monotonic", lambda: 100.0)
-
-        with patch.object(service_module, "_slog") as mock_slog:
-            service.resolve("u1", "KEY", auth_provider_type="local")
-            service.resolve("u1", "KEY", auth_provider_type="local")
-            service.resolve("u1", "OTHER", auth_provider_type="local")
-
-        assert mock_slog.error.call_count == 1
-        assert service_module._fingerprint_missing_suppressed == 2
-
-    def test_resolve_emits_breadcrumb_only_for_fingerprint_missing_not_generic_miss(
-        self,
-        service: WebSecretService,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """A plain SecretNotFoundError on resolve must NOT fire the
-        fingerprint-key breadcrumb.  The breadcrumb is specific to a
-        deployment-error class; confusing it with a genuine cache miss
-        would cause operators to chase ghost misconfigurations every
-        time a pipeline references an unknown secret.
-        """
-        from elspeth.web.secrets import service as service_module
-
-        # Fingerprint key IS set (the autouse fixture provides it).  The
-        # lookup just misses — this is a normal validation condition.
-        monkeypatch.setattr(service_module, "_fingerprint_missing_last_logged_at", None)
-        monkeypatch.setattr(service_module, "_fingerprint_missing_suppressed", 0)
-
-        with patch.object(service_module, "_slog") as mock_slog:
-            result = service.resolve("u1", "NONEXISTENT", auth_provider_type="local")
-
-        assert result is None
-        assert mock_slog.error.call_count == 0
-
-    def test_resolve_re_emits_after_rate_limit_window_when_secret_cannot_be_decrypted(
+    def test_resolve_propagates_secret_decryption_failure(
         self,
         engine: sa.engine.Engine,
-        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """A swallowed SecretDecryptionError must emit a periodic breadcrumb."""
-        from elspeth.web.secrets import service as service_module
-
+        """The access boundary records an owned decryption failure."""
         writer_store = UserSecretStore(engine=engine, master_key="test-master-key-32chars-minimum!")
         writer_store.set_secret("ROT", value="user-val", user_id="u1", auth_provider_type="local")
-
         rotated_user_store = UserSecretStore(engine=engine, master_key="rotated-master-key")
         rotated_service = WebSecretService(
             user_store=rotated_user_store,
             server_store=ServerSecretStore(()),
         )
-
-        monkeypatch.setattr(service_module, "_secret_decryption_last_logged_at", None, raising=False)
-        monkeypatch.setattr(service_module, "_secret_decryption_suppressed", 0, raising=False)
-        monotonic_values = iter((100.0, 100.0, 161.0))
-        monkeypatch.setattr(service_module, "_rate_limit_monotonic", lambda: next(monotonic_values))
-
-        with patch.object(service_module, "_slog") as mock_slog:
-            assert rotated_service.resolve("u1", "ROT", auth_provider_type="local") is None
-            assert rotated_service.resolve("u1", "ROT", auth_provider_type="local") is None
-            assert rotated_service.resolve("u1", "ROT", auth_provider_type="local") is None
-
-        assert mock_slog.error.call_count == 2
-        args, kwargs = mock_slog.error.call_args_list[0]
-        assert args[0] == "secret_resolve_decryption_failed"
-        assert "cannot be decrypted" in kwargs["detail"]
-        assert kwargs["suppressed_since_last_emit"] == 0
-
-        args, kwargs = mock_slog.error.call_args_list[1]
-        assert args[0] == "secret_resolve_decryption_failed"
-        assert kwargs["suppressed_since_last_emit"] == 1
-
-    def test_resolve_emits_decryption_breadcrumb_only_for_secret_decryption_error(
-        self,
-        service: WebSecretService,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """A plain SecretNotFoundError must not emit the decryption breadcrumb."""
-        from elspeth.web.secrets import service as service_module
-
-        monkeypatch.setattr(service_module, "_secret_decryption_last_logged_at", None, raising=False)
-        monkeypatch.setattr(service_module, "_secret_decryption_suppressed", 0, raising=False)
-
-        with patch.object(service_module, "_slog") as mock_slog:
-            result = service.resolve("u1", "NONEXISTENT", auth_provider_type="local")
-
-        assert result is None
-        assert mock_slog.error.call_count == 0
-
-    def test_fingerprint_missing_breadcrumb_counts_all_suppressed_calls_under_concurrency(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Concurrent suppressed calls must not lose count updates."""
-        import time as stdlib_time
-
-        from elspeth.web.secrets import service as service_module
-
-        class _SlowCounter(int):
-            _delay_seconds: float
-
-            def __new__(cls, value: int, delay_seconds: float):
-                obj = int.__new__(cls, value)
-                obj._delay_seconds = delay_seconds
-                return obj
-
-            def __add__(self, other: int) -> int:
-                stdlib_time.sleep(self._delay_seconds)
-                return int(self) + other
-
-        monkeypatch.setattr(service_module, "_fingerprint_missing_last_logged_at", 100.0)
-        monkeypatch.setattr(service_module, "_fingerprint_missing_suppressed", _SlowCounter(0, 0.05))
-        monkeypatch.setattr(service_module, "_rate_limit_monotonic", lambda: 100.0)
-
-        start = threading.Barrier(6)
-
-        def _worker() -> None:
-            start.wait()
-            service_module._log_fingerprint_missing_rate_limited()
-
-        with patch.object(service_module, "_slog") as mock_slog:
-            threads = [threading.Thread(target=_worker) for _ in range(5)]
-            for thread in threads:
-                thread.start()
-            start.wait()
-            for thread in threads:
-                thread.join()
-
-        assert mock_slog.error.call_count == 0
-        assert service_module._fingerprint_missing_suppressed == 5
+        with pytest.raises(SecretDecryptionError):
+            rotated_service.resolve("u1", "ROT", auth_provider_type="local")
 
     def test_has_ref_returns_false_for_reserved_name_when_user_has_no_row(
         self,
@@ -702,23 +576,13 @@ class TestHasRefResolveInvariant:
         assert service.has_ref("u1", "ELSPETH_FINGERPRINT_KEY", auth_provider_type="local") is False
         assert service.resolve("u1", "ELSPETH_FINGERPRINT_KEY", auth_provider_type="local") is None
 
-    def test_has_ref_reserved_name_with_user_row_but_fingerprint_unset(
+    def test_user_row_resolution_reports_missing_fingerprint_key(
         self,
         service: WebSecretService,
         user_store: UserSecretStore,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Closes the 3x2 matrix corner: user *has* a reserved-name row
-        stored, but ELSPETH_FINGERPRINT_KEY becomes unset at probe time.
-
-        user_store.has_secret's fingerprint-key gate fires first
-        (returns False regardless of the stored row — audit trail is
-        broken without the key).  The OR must then fall through to
-        server_store.has_secret, which must return False (not raise)
-        for the reserved name.  This locks in that the fingerprint gate
-        is independent of the server store's reserved-name branch —
-        neither is allowed to shortcut the other into an exception.
-        """
+        """Availability stays metadata-only; value resolution reports its owned key state."""
         user_store.set_secret(
             "ELSPETH_FOO",
             value="user-val",
@@ -728,7 +592,8 @@ class TestHasRefResolveInvariant:
         monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY")
 
         assert service.has_ref("u1", "ELSPETH_FOO", auth_provider_type="local") is False
-        assert service.resolve("u1", "ELSPETH_FOO", auth_provider_type="local") is None
+        with pytest.raises(FingerprintKeyMissingError):
+            service.resolve("u1", "ELSPETH_FOO", auth_provider_type="local")
 
     def test_resolve_returns_none_when_user_secret_deleted_between_has_and_get(
         self,
@@ -789,18 +654,12 @@ class TestHasRefResolveInvariant:
         monkeypatch.delenv("TEST_KEY", raising=False)
         assert service.resolve("u1", "TEST_KEY", auth_provider_type="local") is None
 
-    def test_unresolvable_user_secret_shadows_server_secret_of_same_name(
+    def test_user_secret_decryption_outcome_does_not_select_the_server_value(
         self,
         engine: sa.engine.Engine,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """A broken user-scoped row must not fall through to a server-scoped secret.
-
-        list_refs() lets user scope win on name clashes but is intentionally
-        metadata-only; has_ref() and resolve() must keep the same shadowing
-        rule when the user copy becomes undecryptable after a web secret_key
-        rotation.
-        """
+        """The declared user scope remains selected when its value cannot be decrypted."""
         monkeypatch.setenv("TEST_KEY", "server-val")
         writer_store = UserSecretStore(engine=engine, master_key="test-master-key-32chars-minimum!")
         writer_store.set_secret("TEST_KEY", value="user-val", user_id="u1", auth_provider_type="local")
@@ -817,32 +676,14 @@ class TestHasRefResolveInvariant:
         assert item.available is True
         assert item.reason is None
         assert service.has_ref("u1", "TEST_KEY", auth_provider_type="local") is False
-        assert service.resolve("u1", "TEST_KEY", auth_provider_type="local") is None
+        with pytest.raises(SecretDecryptionError):
+            service.resolve("u1", "TEST_KEY", auth_provider_type="local")
 
 
 class TestResolveScoped:
-    """``resolve_scoped`` reads exactly one store and shares ``resolve``'s
-    miss contract.
-
-    Every unresolvable condition collapses to ``None`` so that
-    ``resolve_secret_refs`` (core/secrets.py) can bucket all misses into one
-    ``SecretResolutionError`` — but the three conditions must stay
-    distinguishable to an operator: a missing fingerprint key and an
-    undecryptable row each emit their own rate-limited breadcrumb
-    (``_log_fingerprint_missing_rate_limited`` /
-    ``_log_secret_decryption_rate_limited``), while genuine absence emits
-    nothing.  None of them may ever surface as a success, and no scope may
-    fall through to another store.
+    """``resolve_scoped`` reads one selected store and exposes owned failures
+    to the access boundary that records their closed failure class.
     """
-
-    @staticmethod
-    def _reset_breadcrumb_state(monkeypatch: pytest.MonkeyPatch) -> None:
-        from elspeth.web.secrets import service as service_module
-
-        monkeypatch.setattr(service_module, "_fingerprint_missing_last_logged_at", None)
-        monkeypatch.setattr(service_module, "_fingerprint_missing_suppressed", 0)
-        monkeypatch.setattr(service_module, "_secret_decryption_last_logged_at", None)
-        monkeypatch.setattr(service_module, "_secret_decryption_suppressed", 0)
 
     def test_each_scope_reads_only_its_own_store(
         self,
@@ -871,18 +712,11 @@ class TestResolveScoped:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """A user-only secret asked for as server (and vice versa) is absent, not borrowed."""
-        from elspeth.web.secrets import service as service_module
-
-        self._reset_breadcrumb_state(monkeypatch)
         user_store.set_secret("USER_ONLY", value="user-val", user_id="u1", auth_provider_type="local")
         monkeypatch.setenv("TEST_KEY", "server-val")
 
-        with patch.object(service_module, "_slog") as mock_slog:
-            assert service.resolve_scoped("u1", "USER_ONLY", "server", auth_provider_type="local") is None
-            assert service.resolve_scoped("u1", "TEST_KEY", "user", auth_provider_type="local") is None
-
-        # Absence is absence: no deployment-error breadcrumb for a plain miss.
-        assert mock_slog.error.call_count == 0
+        assert service.resolve_scoped("u1", "USER_ONLY", "server", auth_provider_type="local") is None
+        assert service.resolve_scoped("u1", "TEST_KEY", "user", auth_provider_type="local") is None
 
     def test_org_scope_has_no_store_and_never_resolves(
         self,
@@ -891,67 +725,41 @@ class TestResolveScoped:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """``org`` is a declared SecretScope with no backing store: absent in both."""
-        from elspeth.web.secrets import service as service_module
-
-        self._reset_breadcrumb_state(monkeypatch)
         monkeypatch.setenv("TEST_KEY", "server-val")
         user_store.set_secret("TEST_KEY", value="user-val", user_id="u1", auth_provider_type="local")
 
-        with patch.object(service_module, "_slog") as mock_slog:
-            assert service.resolve_scoped("u1", "TEST_KEY", "org", auth_provider_type="local") is None
+        assert service.resolve_scoped("u1", "TEST_KEY", "org", auth_provider_type="local") is None
 
-        assert mock_slog.error.call_count == 0
-
-    def test_absent_secret_returns_none_with_no_breadcrumb(
+    def test_absent_secret_returns_none(
         self,
         service: WebSecretService,
-        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """SecretNotFoundError from either store is the honest 'absent' outcome."""
-        from elspeth.web.secrets import service as service_module
-
-        self._reset_breadcrumb_state(monkeypatch)
-
-        with patch.object(service_module, "_slog") as mock_slog:
-            assert service.resolve_scoped("u1", "NONEXISTENT", "user", auth_provider_type="local") is None
-            assert service.resolve_scoped("u1", "NONEXISTENT", "server", auth_provider_type="local") is None
-
-        assert mock_slog.error.call_count == 0
+        assert service.resolve_scoped("u1", "NONEXISTENT", "user", auth_provider_type="local") is None
+        assert service.resolve_scoped("u1", "NONEXISTENT", "server", auth_provider_type="local") is None
 
     @pytest.mark.parametrize("scope", ["user", "server"])
-    def test_missing_fingerprint_key_returns_none_and_emits_fingerprint_breadcrumb(
+    def test_missing_fingerprint_key_propagates_to_access_boundary(
         self,
         service: WebSecretService,
         user_store: UserSecretStore,
         monkeypatch: pytest.MonkeyPatch,
-        scope: str,
+        scope: SecretScope,
     ) -> None:
         """FingerprintKeyMissingError is recorded distinctly from absence and decryption failure."""
-        from elspeth.web.secrets import service as service_module
-
-        self._reset_breadcrumb_state(monkeypatch)
         monkeypatch.setenv("TEST_KEY", "server-val")
         user_store.set_secret("TEST_KEY", value="user-val", user_id="u1", auth_provider_type="local")
         monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY")
 
-        with patch.object(service_module, "_slog") as mock_slog:
-            result = service.resolve_scoped("u1", "TEST_KEY", scope, auth_provider_type="local")  # type: ignore[arg-type]
+        with pytest.raises(FingerprintKeyMissingError):
+            service.resolve_scoped("u1", "TEST_KEY", scope, auth_provider_type="local")
 
-        assert result is None
-        assert mock_slog.error.call_count == 1
-        args, kwargs = mock_slog.error.call_args_list[0]
-        assert args[0] == "secret_resolve_fingerprint_key_missing"
-        assert "ELSPETH_FINGERPRINT_KEY" in kwargs["detail"]
-
-    def test_undecryptable_user_row_returns_none_and_emits_decryption_breadcrumb(
+    def test_undecryptable_user_row_propagates_without_server_fallback(
         self,
         engine: sa.engine.Engine,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """SecretDecryptionError is recorded distinctly, and a same-named server secret is NOT substituted."""
-        from elspeth.web.secrets import service as service_module
-
-        self._reset_breadcrumb_state(monkeypatch)
         monkeypatch.setenv("TEST_KEY", "server-val")
         writer_store = UserSecretStore(engine=engine, master_key="test-master-key-32chars-minimum!")
         writer_store.set_secret("TEST_KEY", value="user-val", user_id="u1", auth_provider_type="local")
@@ -961,14 +769,8 @@ class TestResolveScoped:
             server_store=ServerSecretStore(allowlist=("TEST_KEY",)),
         )
 
-        with patch.object(service_module, "_slog") as mock_slog:
-            result = rotated_service.resolve_scoped("u1", "TEST_KEY", "user", auth_provider_type="local")
-
-        assert result is None
-        assert mock_slog.error.call_count == 1
-        args, kwargs = mock_slog.error.call_args_list[0]
-        assert args[0] == "secret_resolve_decryption_failed"
-        assert "cannot be decrypted" in kwargs["detail"]
+        with pytest.raises(SecretDecryptionError):
+            rotated_service.resolve_scoped("u1", "TEST_KEY", "user", auth_provider_type="local")
 
     def test_binds_auth_provider_for_resolve_scoped(
         self,
@@ -979,8 +781,16 @@ class TestResolveScoped:
         from elspeth.web.secrets.service import ScopedSecretResolver
 
         user_store.set_secret("KEY", value="secret-val", user_id="u1", auth_provider_type="oidc")
-        oidc_resolver = ScopedSecretResolver(service, auth_provider_type="oidc")
-        local_resolver = ScopedSecretResolver(service, auth_provider_type="local")
+        oidc_resolver = ScopedSecretResolver(
+            service,
+            auth_provider_type="oidc",
+            secret_recorder_factory=recorded_scoped_secret_accesses,
+        )
+        local_resolver = ScopedSecretResolver(
+            service,
+            auth_provider_type="local",
+            secret_recorder_factory=recorded_scoped_secret_accesses,
+        )
 
         result = oidc_resolver.resolve_scoped("u1", "KEY", "user")
         assert result is not None
@@ -1037,7 +847,7 @@ class TestHasRefScoped:
         assert self._answers(service, "TEST_KEY", "org") == (False, False)
 
     @pytest.mark.parametrize("scope", ["user", "server"])
-    def test_missing_fingerprint_key_is_absent(
+    def test_missing_fingerprint_key_is_reported_at_resolution(
         self,
         service: WebSecretService,
         user_store: UserSecretStore,
@@ -1050,9 +860,11 @@ class TestHasRefScoped:
 
         monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY")
 
-        assert self._answers(service, "TEST_KEY", scope) == (False, False)
+        assert service.has_ref_scoped("u1", "TEST_KEY", scope, auth_provider_type="local") is False
+        with pytest.raises(FingerprintKeyMissingError):
+            service.resolve_scoped("u1", "TEST_KEY", scope, auth_provider_type="local")
 
-    def test_undecryptable_user_row_is_absent_without_server_fallback(
+    def test_undecryptable_user_row_propagates_without_server_fallback(
         self, engine: sa.engine.Engine, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("TEST_KEY", "server-val")
@@ -1064,7 +876,9 @@ class TestHasRefScoped:
             server_store=ServerSecretStore(allowlist=("TEST_KEY",)),
         )
 
-        assert self._answers(rotated, "TEST_KEY", "user") == (False, False)
+        assert rotated.has_ref_scoped("u1", "TEST_KEY", "user", auth_provider_type="local") is False
+        with pytest.raises(SecretDecryptionError):
+            rotated.resolve_scoped("u1", "TEST_KEY", "user", auth_provider_type="local")
         assert self._answers(rotated, "TEST_KEY", "server") == (True, True)
 
     def test_user_scope_is_absent_in_server_only_mode(
@@ -1084,8 +898,22 @@ class TestHasRefScoped:
 
         user_store.set_secret("KEY", value="secret-val", user_id="u1", auth_provider_type="oidc")
 
-        assert ScopedSecretResolver(service, auth_provider_type="oidc").has_ref_scoped("u1", "KEY", "user") is True
-        assert ScopedSecretResolver(service, auth_provider_type="local").has_ref_scoped("u1", "KEY", "user") is False
+        assert (
+            ScopedSecretResolver(
+                service,
+                auth_provider_type="oidc",
+                secret_recorder_factory=recorded_scoped_secret_accesses,
+            ).has_ref_scoped("u1", "KEY", "user")
+            is True
+        )
+        assert (
+            ScopedSecretResolver(
+                service,
+                auth_provider_type="local",
+                secret_recorder_factory=recorded_scoped_secret_accesses,
+            ).has_ref_scoped("u1", "KEY", "user")
+            is False
+        )
 
 
 class TestServerOnlyMode:

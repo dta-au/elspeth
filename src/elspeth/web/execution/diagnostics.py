@@ -8,23 +8,27 @@ JSON; those are audit/debug payloads, not safe default UI material.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Final, Literal, get_args
+from typing import Any, Final, Literal
 
-from pydantic import JsonValue
+from pydantic import ValidationError
 from sqlalchemy import and_, func, select
 from sqlalchemy.engine import Connection
 
 from elspeth.contracts.database_url import database_url_location
-from elspeth.contracts.errors import TransformActionCategory, TransformErrorCategory
-from elspeth.contracts.hashing import canonical_json_loads
+from elspeth.contracts.errors import AuditIntegrityError, TransformSuccessReason
 from elspeth.contracts.identifiers import is_valid_field_name
+from elspeth.contracts.recorded_error import (
+    RecordedNodeError,
+    decode_recorded_json,
+    is_recorded_execution,
+    is_recorded_transform,
+    node_error_variant,
+)
 from elspeth.contracts.results import require_recorded_database_location
 from elspeth.contracts.secret_scrub import REDACTED_SECRET_TEXT
-from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.index_use import checked_only
-from elspeth.core.landscape.data_flow.serialization import InvalidRecordedSyntaxError, read_node_error
+from elspeth.core.landscape.data_flow.serialization import read_node_error
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.export_mappers import artifact_producer_kind, validate_artifact_publication_projection
 from elspeth.core.landscape.lineage_frames import load_lineage_frame
@@ -52,7 +56,7 @@ from elspeth.web.execution.schemas import (
     RunDiagnosticSummary,
     RunDiagnosticToken,
 )
-from elspeth.web.sessions.protocol import SessionRunStatus
+from elspeth.web.sessions.protocol import DamagedRunRecordError, SessionRunStatus
 from elspeth.web.sessions.time_normalization import restore_utc
 
 _DEFAULT_DIAGNOSTIC_LIMIT = 50
@@ -91,7 +95,6 @@ _SafeFailureClassification = Literal[
     "source_object_unreadable",
     "timeout",
 ]
-_SAFE_TRANSFORM_ERROR_REASONS: Final[frozenset[object]] = frozenset(get_args(TransformErrorCategory))
 _PROVIDER_FAILURE_CLASSIFICATIONS: Final[dict[tuple[str, str, str], _SafeFailureClassification]] = {
     ("submit_failed", "service_error", "AccessDeniedException"): "authorization_denied",
     ("submit_failed", "service_error", "ThrottlingException"): "rate_limited",
@@ -117,14 +120,6 @@ _STATUS_FAILURE_CLASSIFICATIONS: Final[dict[int, _SafeFailureClassification]] = 
     403: "authorization_denied",
     408: "timeout",
     429: "rate_limited",
-}
-_JSON_PAYLOAD_TYPE_NAMES: Final[dict[type[object], str]] = {
-    bool: "bool",
-    dict: "dict",
-    float: "float",
-    int: "int",
-    list: "list",
-    str: "str",
 }
 
 
@@ -156,11 +151,11 @@ def llm_safe_diagnostics_snapshot(diagnostics: RunDiagnosticsResponse) -> dict[s
     replaced with generated summaries before prompt construction.
     """
     snapshot = diagnostics.model_dump(mode="json")
-    for token in snapshot["tokens"]:
-        for state in token["states"]:
-            state["error"] = _summarize_error_payload_for_llm(state["error"])
-            if (reason := state["success_reason"]) is not None:
-                state["success_reason"] = _summarize_success_for_llm(reason)
+    for token, row in zip(diagnostics.tokens, snapshot["tokens"], strict=True):
+        for state, rendered in zip(token.states, row["states"], strict=True):
+            rendered["error"] = _summarize_error_payload_for_llm(state.error)
+            if state.success_reason is not None:
+                rendered["success_reason"] = _summarize_success_for_llm(state.success_reason)
     for operation in snapshot["operations"]:
         operation["error_message"] = _redacted_error_message_for_llm(operation["error_message"])
     for discard in snapshot["discards"]:
@@ -171,25 +166,23 @@ def llm_safe_diagnostics_snapshot(diagnostics: RunDiagnosticsResponse) -> dict[s
     return snapshot
 
 
-def _summarize_success_for_llm(reason: JsonValue) -> dict[str, bool | int | str | list[str] | dict[str, int | str]]:
-    summary: dict[str, bool | int | str | list[str] | dict[str, int | str]] = {"redacted": True}
-    if type(reason) is not dict:
-        return summary
-    for key, value in reason.items():
-        if key == "action" and type(value) is str and value in get_args(TransformActionCategory):
-            summary[key] = value
-        elif key in ("fields_added", "fields_modified", "fields_removed") and type(value) is list:
-            summary[key] = [name for name in value if is_valid_field_name(name)]
-        elif key == "queries_completed" and type(value) is int and value >= 0:
-            summary[key] = value
-        elif key == "validation_warnings" and type(value) is list:
-            summary["validation_warning_count"] = len(value)
-        elif key == "metadata" and type(value) is dict:
-            counts = ("row_count", "page_count", "block_count", "warning_count", "chunk_count", "skipped_count", "quarantined_count")
-            codes = (("result_status", "succeeded"), ("finish_reason", "stop"))
-            summary["metadata_count"] = len(value)
-            counted: dict[str, int | str] = {k: v for k, v in value.items() if k in counts and type(v) is int and v >= 0}
-            summary[key] = counted | {k: code for k, code in codes if k in value and value[k] == code}
+def _summarize_success_for_llm(reason: TransformSuccessReason) -> dict[str, bool | int | str | list[str] | dict[str, int | str]]:
+    summary: dict[str, bool | int | str | list[str] | dict[str, int | str]] = {"redacted": True, "action": reason["action"]}
+    key: Literal["fields_added", "fields_modified", "fields_removed"]
+    for key in ("fields_added", "fields_modified", "fields_removed"):
+        if key in reason:
+            summary[key] = [name for name in reason[key] if is_valid_field_name(name)]
+    if "queries_completed" in reason:
+        summary["queries_completed"] = reason["queries_completed"]
+    if "validation_warnings" in reason:
+        summary["validation_warning_count"] = len(reason["validation_warnings"])
+    if "metadata" in reason:
+        value = reason["metadata"]
+        counts = ("row_count", "page_count", "block_count", "warning_count", "chunk_count", "skipped_count", "quarantined_count")
+        codes = (("result_status", "succeeded"), ("finish_reason", "stop"))
+        summary["metadata_count"] = len(value)
+        counted: dict[str, int | str] = {k: v for k, v in value.items() if k in counts and type(v) is int and v >= 0}
+        summary["metadata"] = counted | {k: code for k, code in codes if k in value and value[k] == code}
     return summary
 
 
@@ -199,67 +192,45 @@ def _redacted_error_message_for_llm(error_message: str | None) -> str | None:
     return f"[diagnostic error text redacted before LLM prompt; chars={len(error_message)}; lines={len(error_message.splitlines()) or 1}]"
 
 
-@trust_boundary(
-    tier=3,
-    source="RunDiagnosticNodeState.error (typed Any) — the JSON-decoded node_states.error_json audit column, "
-    "whose body is an ExecutionError envelope carrying provider/runtime error bodies and arbitrary exception "
-    "to_audit_dict() content; no first-party contract guarantees its keys or their value types",
-    source_param="error_payload",
-    suppresses=("R1",),
-    invariant="never raises on error_payload shape; returns None only for an absent payload, and otherwise a "
-    "fixed-key summary envelope that emits reason/status/classification/remediation only for values passing "
-    "their own exact-type and membership checks, so an unrecognised or malformed payload degrades to the "
-    "redacted shape-only summary rather than leaking payload text",
-    non_raising=True,
-)
-def _summarize_error_payload_for_llm(error_payload: Any | None) -> dict[str, object] | None:
+def _summarize_error_payload_for_llm(error_payload: RecordedNodeError | None) -> dict[str, bool | int | str] | None:
     if error_payload is None:
         return None
-    try:
-        serialized_chars = len(json.dumps(error_payload, sort_keys=True, allow_nan=False))
-    except (RecursionError, TypeError, UnicodeError, ValueError):
-        serialized_chars = None
-    summary: dict[str, object] = {
+    summary: dict[str, bool | int | str] = {
         "redacted": True,
-        "payload_type": _JSON_PAYLOAD_TYPE_NAMES.get(type(error_payload), "unknown"),
-        "serialized_chars": serialized_chars,
+        "payload_type": "dict",
+        "serialized_chars": len(json.dumps(error_payload, sort_keys=True, allow_nan=False)),
     }
-    if type(error_payload) is dict:
-        reason = error_payload.get("reason")
-        if type(reason) is str and reason in _SAFE_TRANSFORM_ERROR_REASONS:
-            summary["reason"] = reason
-
+    classification: _SafeFailureClassification | None = None
+    if is_recorded_execution(error_payload):
+        classification = _EXCEPTION_FAILURE_CLASSIFICATIONS.get(error_payload["type"])
+    elif is_recorded_transform(error_payload):
+        reason = error_payload["reason"]
+        summary["reason"] = reason
+        # Individual plugin details may carry omission markers. Only exact
+        # scalars from the closed presentation vocabulary become model facts.
         valid_statuses: list[int] = []
-        for field_name in ("status_code", "http_status"):
-            status = error_payload.get(field_name)
+        name: Literal["status_code", "http_status"]
+        for name in ("status_code", "http_status"):
+            status = error_payload[name] if name in error_payload else None
             if type(status) is int and 100 <= status <= 599:
-                summary[field_name] = status
+                summary[name] = status
                 valid_statuses.append(status)
-
-        classification: _SafeFailureClassification | None = None
-        remediation: str | None = None
-        error_type = error_payload.get("error_type")
-        code = error_payload.get("code")
-        cause = error_payload.get("cause")
-        if type(reason) is str and type(error_type) is str and type(code) is str:
-            if type(cause) is str and (reason, error_type, code, cause) == _TEXTRACT_OBJECT_UNREADABLE_TUPLE:
+        provider = error_payload["error_type"] if "error_type" in error_payload else None
+        code = error_payload["code"] if "code" in error_payload else None
+        cause = error_payload["cause"] if "cause" in error_payload else None
+        if type(provider) is str and type(code) is str:
+            if type(cause) is str and (reason, provider, code, cause) == _TEXTRACT_OBJECT_UNREADABLE_TUPLE:
                 classification = "source_object_unreadable"
-                remediation = _TEXTRACT_OBJECT_UNREADABLE_REMEDIATION
+                summary["remediation"] = _TEXTRACT_OBJECT_UNREADABLE_REMEDIATION
             else:
-                classification = _PROVIDER_FAILURE_CLASSIFICATIONS.get((reason, error_type, code))
-        if classification is None and "reason" not in error_payload:
-            exception_type = error_payload.get("type")
-            if type(exception_type) is str and type(error_payload.get("exception")) is str:
-                classification = _EXCEPTION_FAILURE_CLASSIFICATIONS.get(exception_type)
+                classification = _PROVIDER_FAILURE_CLASSIFICATIONS.get((reason, provider, code))
         if classification is None and valid_statuses and all(status == valid_statuses[0] for status in valid_statuses):
             status = valid_statuses[0]
             classification = _STATUS_FAILURE_CLASSIFICATIONS.get(status)
             if classification is None and 500 <= status <= 599:
                 classification = "provider_unavailable"
-        if classification is not None:
-            summary["failure_classification"] = classification
-            if remediation is not None:
-                summary["remediation"] = remediation
+    if classification is not None:
+        summary["failure_classification"] = classification
     return summary
 
 
@@ -267,64 +238,6 @@ def _bounded_limit(limit: int) -> int:
     if limit < 1:
         raise ValueError("diagnostics limit must be >= 1")
     return min(limit, _MAX_DIAGNOSTIC_LIMIT)
-
-
-def _decode_json(value: str | None) -> Any | None:
-    if value is None:
-        return None
-    return canonical_json_loads(value)
-
-
-@dataclass(frozen=True, slots=True)
-class _NodeStateErrorEnvelope:
-    """The two correlation-relevant fields of one decoded ``node_states.error_json`` value.
-
-    An ELSPETH-owned projection of a Tier-3 envelope, constructed only by
-    :func:`_node_state_error_envelope`. Both fields are normalised to "a
-    non-blank ``str``, or ``None``" so the correlation policy that consumes
-    them reads owned attributes nominally instead of re-checking payload
-    shapes — and so ``error_type`` is always hashable, which a raw
-    ``payload["type"]`` is not (a list or mapping there would raise
-    ``TypeError`` on the ``_DIVERSION_ERROR_TYPES`` membership test).
-    """
-
-    error_type: str | None
-    exception_text: str | None
-
-
-@trust_boundary(
-    tier=3,
-    source="the JSON-decoded body of node_states.error_json — a Landscape Text column holding a serialised "
-    "ExecutionError envelope whose shape is not schema-enforced, predates the current envelope guarantees, "
-    "and carries exception text originating in third-party driver and provider exceptions",
-    source_param="payload",
-    suppresses=("R1", "R5"),
-    invariant="never raises on payload shape; returns None for any non-mapping payload and otherwise a "
-    "_NodeStateErrorEnvelope whose every field is a non-blank str or None, so an unrecognised envelope "
-    "degrades to 'this state does not correlate' rather than propagating an unvalidated value",
-    non_raising=True,
-)
-def _node_state_error_envelope(payload: Any | None) -> _NodeStateErrorEnvelope | None:
-    """Project a decoded error envelope onto the fields correlation reads.
-
-    ``exception`` is the field to key on — ``ExecutionError`` requires it
-    non-empty, whereas ``context`` is an optional structured payload only
-    populated for exceptions exposing ``to_audit_dict()``. It is read as a
-    fallback for envelopes predating that guarantee.
-    """
-    if not isinstance(payload, dict):
-        return None
-    error_type = payload.get("type")
-    exception_text = payload.get("exception")
-    if not isinstance(exception_text, str) or not exception_text.strip():
-        context = payload.get("context")
-        exception_text = context.get("message") if isinstance(context, dict) else None
-    if not isinstance(exception_text, str) or not exception_text.strip():
-        exception_text = None
-    return _NodeStateErrorEnvelope(
-        error_type=error_type if isinstance(error_type, str) else None,
-        exception_text=exception_text,
-    )
 
 
 def _node_state_error_correlating_exception(error_json: str | None, operation_error_message: str | None) -> str | None:
@@ -345,32 +258,12 @@ def _node_state_error_correlating_exception(error_json: str | None, operation_er
     not decide attribution on its own: several states can correlate to one
     operation, and the caller ranks them by how specifically each matches.
 
-    Envelope shape is not this function's problem:
-    :func:`_node_state_error_envelope` is the Tier-3 boundary that parses the
-    decoded payload into an owned ``_NodeStateErrorEnvelope``, so everything
-    below reads normalised owned attributes.
-
-    Returns None for an absent, syntactically undecodable, or unrecognised
-    exception envelope, an empty message that would match
-    indiscriminately, or a fragment too short to identify a failure. A false
-    negative costs scope-owner attribution (the prior behaviour); a false
-    positive names an unrelated node, which is the defect this exists to
-    prevent.
+    Only an execution error can identify the operation's exception.
     """
-    if error_json is None:
+    envelope = node_error_variant(read_node_error(error_json))
+    if not operation_error_message or not is_recorded_execution(envelope):
         return None
-    try:
-        payload = read_node_error(error_json)
-    except InvalidRecordedSyntaxError:
-        # Only this optional attribution scan may skip undecodable text.
-        # Duplicate fields, retired verdicts and damaged evidence still fail.
-        return None
-    if not operation_error_message:
-        return None
-    envelope = _node_state_error_envelope(payload)
-    if envelope is None:
-        return None
-    if envelope.error_type in _DIVERSION_ERROR_TYPES:
+    if envelope["type"] in _DIVERSION_ERROR_TYPES:
         # A diverted row is never the cause of a failed operation: its batch
         # effect published, and the operation that failed is a different one.
         # This was structurally unreachable while these states recorded only
@@ -382,8 +275,8 @@ def _node_state_error_correlating_exception(error_json: str | None, operation_er
         # rather than left to the substring gate, because the kind is exactly
         # what makes it a non-cause.
         return None
-    candidate = envelope.exception_text
-    if candidate is None:
+    candidate = envelope["exception"]
+    if not candidate.strip():
         return None
     if candidate == REDACTED_SECRET_TEXT:
         # The scrubber replaces a whole secret-bearing message with one
@@ -514,7 +407,8 @@ def load_run_diagnostics_from_db(
             select(
                 tokens_table.c.token_id,
                 tokens_table.c.row_id,
-                rows_table.c.row_index,
+                rows_table.c.source_node_id,
+                rows_table.c.source_row_index,
                 tokens_table.c.join_group_id,
                 tokens_table.c.step_in_pipeline,
                 tokens_table.c.created_at,
@@ -537,7 +431,7 @@ def load_run_diagnostics_from_db(
                 )
             )
             .where(tokens_table.c.run_id == landscape_run_id)
-            .order_by(rows_table.c.row_index.asc(), tokens_table.c.created_at.asc(), tokens_table.c.token_id.asc())
+            .order_by(rows_table.c.ingest_sequence.asc(), tokens_table.c.created_at.asc(), tokens_table.c.token_id.asc())
             .limit(preview_limit)
         )
         token_rows = list(conn.execute(token_stmt))
@@ -593,21 +487,31 @@ def load_run_diagnostics_from_db(
                 )
             )
             for row in conn.execute(state_stmt):
-                states_by_token[row.token_id].append(
-                    RunDiagnosticNodeState(
-                        state_id=row.state_id,
-                        token_id=row.token_id,
-                        node_id=row.node_id,
-                        step_index=row.step_index,
-                        attempt=row.attempt,
-                        status=row.status,
-                        duration_ms=row.duration_ms,
-                        started_at=restore_utc(row.started_at),
-                        completed_at=None if row.completed_at is None else restore_utc(row.completed_at),
-                        error=read_node_error(row.error_json) if row.error_json is not None or row.status == "failed" else None,
-                        success_reason=_decode_json(row.success_reason_json),
+                try:
+                    state = RunDiagnosticNodeState.model_validate(
+                        {
+                            "state_id": row.state_id,
+                            "token_id": row.token_id,
+                            "node_id": row.node_id,
+                            "step_index": row.step_index,
+                            "attempt": row.attempt,
+                            "status": row.status,
+                            "duration_ms": row.duration_ms,
+                            "started_at": restore_utc(row.started_at),
+                            "completed_at": None if row.completed_at is None else restore_utc(row.completed_at),
+                            "error": read_node_error(row.error_json) if row.error_json is not None or row.status == "failed" else None,
+                            "success_reason": decode_recorded_json(row.success_reason_json, success=True)
+                            if row.success_reason_json is not None
+                            else None,
+                        }
                     )
-                )
+                    if (state.error is not None and state.status != "failed") or (
+                        state.success_reason is not None and state.status != "completed"
+                    ):
+                        raise AuditIntegrityError("Node state evidence contradicts its status")
+                except (AuditIntegrityError, ValidationError) as exc:
+                    raise DamagedRunRecordError(run_id, error_type=type(exc).__name__) from None
+                states_by_token[row.token_id].append(state)
 
         operation_stmt = (
             select(
@@ -738,7 +642,10 @@ def load_run_diagnostics_from_db(
             correlated_state = None
             correlated_rank: tuple[bool, bool, int] | None = None
             for failed_state_row in conn.execute(failed_state_stmt):
-                candidate = _node_state_error_correlating_exception(failed_state_row.error_json, failure_row.error_message)
+                try:
+                    candidate = _node_state_error_correlating_exception(failed_state_row.error_json, failure_row.error_message)
+                except AuditIntegrityError as exc:
+                    raise DamagedRunRecordError(run_id, error_type=type(exc).__name__) from None
                 if candidate is None:
                     continue
                 rank = (
@@ -885,7 +792,8 @@ def load_run_diagnostics_from_db(
             RunDiagnosticToken(
                 token_id=row.token_id,
                 row_id=row.row_id,
-                row_index=row.row_index,
+                source_node_id=row.source_node_id,
+                row_index=row.source_row_index,
                 lineage=lineage_by_token[row.token_id],
                 join_group_id=row.join_group_id,
                 step_in_pipeline=row.step_in_pipeline,

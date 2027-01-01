@@ -332,7 +332,7 @@ _TOOLS: dict[str, _ToolDef] = {
         },
     ),
     "get_errors": _ToolDef(
-        description="Get validation and/or transform errors for a run",
+        description="Get counts and samples of validation errors and transform attempts, including recovered errors. Each sample includes the reason, row ID if recorded, and destination.",
         args=_ArgSpec(
             required_str=("run_id",),
             optional_str_defaults=(("error_type", "all"),),
@@ -388,10 +388,7 @@ _TOOLS: dict[str, _ToolDef] = {
         },
     ),
     "list_collisions": _ToolDef(
-        description=(
-            "List coalesce collision events with field, contributing-branch, and winner provenance; "
-            "historical records may also expose their legacy value fingerprints"
-        ),
+        description="List coalesce collisions by field and contributing branches. Failed merges have no winner.",
         args=_ArgSpec(
             required_str=("run_id",),
             optional_int=(("limit", 100),),
@@ -456,10 +453,10 @@ _TOOLS: dict[str, _ToolDef] = {
     ),
     "get_error_analysis": _ToolDef(
         description=(
-            "Analyze errors: grouped by type, by node, with sample data for pattern matching. "
-            "transform_errors.total and by_transform count terminally failed tokens; "
-            "transform_errors.sample_details are raw transform-error ATTEMPT records, which include "
-            "attempts a later retry recovered, so they are never a failure count; "
+            "Analyze errors by type and node with samples. Validation and transform counts group by plugin. "
+            f"Each by_node list shows up to {MCP_RESULT_LIMIT_MAX} groups in node ID order, missing IDs first. "
+            "transform_errors.total and by_transform count terminally failed tokens. "
+            "transform_errors.sample_details shows up to five deciding errors. "
             "collector_group_failures counts failed collector groups and the member tokens they failed, "
             "by collector node and recorded reason code"
         ),
@@ -492,7 +489,10 @@ _TOOLS: dict[str, _ToolDef] = {
         },
     ),
     "diagnose": _ToolDef(
-        description="\U0001f6a8 EMERGENCY: What's broken right now? Scans for failed runs, stuck runs, high error rates",
+        description=(
+            "Investigate failures, stuck runs and high error rates. Checks leader heartbeat expiry, "
+            "runs and open operations over an hour old, and validation error counts. IDs are sampled."
+        ),
         args=_ArgSpec(),
         handler=lambda a, args: a.diagnose(),
         schema_properties={},
@@ -500,8 +500,8 @@ _TOOLS: dict[str, _ToolDef] = {
     "get_failure_context": _ToolDef(
         description=(
             "\U0001f50d Deep dive: Get comprehensive context about failures in a run (failed states, errors, patterns). "
-            "transform_errors lists transform-error ATTEMPT records, which include attempts a later retry recovered; "
-            "the patterns counts are the lengths of these limited listings, never failed-token counts"
+            "transform_errors lists transform-error ATTEMPT records, including recovered errors. "
+            "Record counts cover the run. Each evidence list has up to sample_limit entries. Plugins and retries describe the sample."
         ),
         args=_ArgSpec(
             required_str=("run_id",),
@@ -921,6 +921,23 @@ def _prompt_for_database(databases: list[str], search_dir: str) -> str | None:
             sys.stderr.write("Please enter a number\n")
 
 
+def _resolve_passphrase_from_environment(name: str) -> str | None:
+    """Read one declared MCP passphrase and log its value-free outcome."""
+    import os
+
+    from elspeth.contracts.audit import SecretDeclaration
+    from elspeth.core.security.secret_audit import SecretLogOutcome, record_secret_access_without_landscape
+
+    value = os.environ.get(name)
+    outcome = SecretLogOutcome.SUCCESS if value is not None and value.strip() else SecretLogOutcome.FAILURE
+    record_secret_access_without_landscape(
+        SecretDeclaration(env_var_name=name, source="env"),
+        occurrence_kind="mcp",
+        outcome=outcome,
+    )
+    return value
+
+
 def main() -> None:
     """CLI entry point."""
     parser = argparse.ArgumentParser(
@@ -1015,7 +1032,7 @@ Environment Variables:
     # SQLite database causes "file is not a database".
     passphrase: str | None = None
     if args.passphrase_env is not None:
-        passphrase = os.environ.get(args.passphrase_env)
+        passphrase = _resolve_passphrase_from_environment(args.passphrase_env)
         if passphrase is None or not passphrase.strip():
             sys.stderr.write(
                 "Error: required SQLCipher environment variable is not set or is empty.\nSet that environment variable before retrying.\n"

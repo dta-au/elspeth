@@ -19,6 +19,7 @@ from elspeth.web.composer.tools import ToolResult
 from elspeth.web.composer.tools._common import rejected_component_prefix
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.sessions.models import blobs_table
+from tests.helpers.web_sources import graph_source
 from tests.unit.web.composer import test_blob_inline_tools as blob_tools
 from tests.unit.web.composer import test_splice_transform_tool as splice_fixtures
 
@@ -31,10 +32,10 @@ _NON_SCALAR_REFUSAL = "File-backed LLM prompts bind only to prompt_template, sys
 _LLM_AUTHORED_MODALITIES = tuple(modality for modality in CreationModality if modality.requires_llm_provenance())
 
 
-def _blob(blob_env: dict[str, Any], modality: CreationModality) -> dict[str, str]:
+def _blob(blob_env: dict[str, Any], modality: CreationModality, *, content: str = "Prompt {{ row.x }}") -> dict[str, str]:
     """Create a ready blob with ``modality`` and return its inline_content marker."""
     llm_authored = modality.requires_llm_provenance()
-    created = blob_tools._create_blob(blob_env, content="Prompt {{ row.x }}", llm_authored=llm_authored)
+    created = blob_tools._create_blob(blob_env, content=content, llm_authored=llm_authored)
     assert created.success is True
     blob_id = created.data["blob_id"]
     if llm_authored:
@@ -63,17 +64,10 @@ def _options(field: str, marker: dict[str, str]) -> dict[str, Any]:
 def _set_pipeline_arguments(blob_env: dict[str, Any], options: dict[str, Any]) -> dict[str, Any]:
     """A whole pipeline with one ``llm`` node; paths sit inside the session's allowed roots."""
     data_dir = Path(blob_env["data_dir"])
-    source_dir = data_dir / "blobs" / blob_env["session_id"]
     output_dir = data_dir / "outputs" / blob_env["session_id"]
-    source_dir.mkdir(parents=True, exist_ok=True)
     output_dir.mkdir(parents=True, exist_ok=True)
     return {
-        "source": {
-            "plugin": "csv",
-            "on_success": "rows",
-            "options": {"path": str(source_dir / "input.csv"), "schema": {"mode": "observed"}},
-            "on_validation_failure": "discard",
-        },
+        "source": graph_source(),
         "nodes": [
             {
                 "id": "classify",
@@ -150,6 +144,7 @@ def _run(
             "node": {"id": node_id, "plugin": "llm", "options": options, "on_error": "discard"},
         }
     elif tool == "set_pipeline":
+        catalog = create_catalog_service()
         state = blob_tools._empty_state()
         node_id = "classify"
         arguments = _set_pipeline_arguments(blob_env, options)
@@ -170,6 +165,16 @@ def _run(
 
 
 _TOOLS = ("upsert_node", "patch_node_options", "splice_transform", "set_pipeline")
+
+
+@pytest.mark.parametrize("tool", _TOOLS)
+@pytest.mark.parametrize("field", _SCALAR_FIELDS)
+def test_oversized_marker_refuses_binding(tool: str, field: str, blob_env: dict[str, Any]) -> None:
+    size = 262145 if field == "system_prompt" else 65537
+    marker = _blob(blob_env, CreationModality.VERBATIM, content="é" * (size // 2) + "!")
+    result, state, _node_id = _run(tool, field, marker, blob_env)
+    assert not result.success and result.updated_state == state
+    assert all(part in result.validation.errors[0].message for part in (str(size), "65536", "262144")), result.validation.errors
 
 
 @pytest.mark.parametrize("tool", _TOOLS)
@@ -289,7 +294,7 @@ def test_authoring_tool_leaves_llm_authored_blob_outside_the_prompt_surface_alon
         tool,
         arguments,
         state,
-        create_catalog_service() if tool == "splice_transform" else blob_tools._catalog(),
+        create_catalog_service() if tool in {"splice_transform", "set_pipeline"} else blob_tools._catalog(),
         data_dir=blob_env["data_dir"],
         session_engine=blob_env["engine"],
         session_id=blob_env["session_id"],

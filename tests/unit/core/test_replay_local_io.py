@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,7 +14,7 @@ import yaml
 
 from elspeth.config_loading import load_settings
 from elspeth.contracts.audit import Call, NodeStateCompleted, NodeStateFailed
-from elspeth.contracts.enums import CallStatus, CallType, NodeStateStatus, NodeType, RunMode
+from elspeth.contracts.enums import CallEffect, CallStatus, CallType, NodeStateStatus, NodeType, RunMode
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json, stable_hash
 from elspeth.contracts.payload_dependencies import DependencyFailure
@@ -274,6 +275,8 @@ def _replay_graph(plugin: str, **options: object) -> ExecutionGraph:
 def _pdf_call(store: _MemoryStore, state_id: str, source_ref: str, receipt: dict[str, object]) -> Call:
     request = PDFRasterize({"schema": {"mode": "observed"}})._render_request(source_ref)
     return Call(
+        effect_class=CallEffect.READS,
+        settled_at=datetime.now(UTC),
         call_id="pdf-call",
         call_index=0,
         call_type=CallType.FILESYSTEM,
@@ -478,7 +481,8 @@ def test_payload_collector_admits_only_configured_multipart_file_refs() -> None:
     assert unrelated not in store.reads
 
 
-def test_payload_collector_accepts_failed_pdf_state_with_refusal_receipt() -> None:
+@pytest.mark.parametrize("status", [CallStatus.SUCCESS, CallStatus.SENT])
+def test_payload_collector_accepts_failed_pdf_state_with_refusal_receipt(status: CallStatus) -> None:
     now = datetime.now(UTC)
     state = NodeStateFailed(
         state_id="pdf-failed",
@@ -508,6 +512,8 @@ def test_payload_collector_accepts_failed_pdf_state_with_refusal_receipt() -> No
         "rendered": [],
     }
     call = _pdf_call(store, state.state_id, store.store(b"refused document"), receipt)
+    if status is CallStatus.SENT:
+        call = replace(call, status=status, settled_at=None, response_ref=None, response_hash=None)
     factory = SimpleNamespace(
         query=SimpleNamespace(
             iter_rows_for_run=lambda _run_id: [],
@@ -519,9 +525,12 @@ def test_payload_collector_accepts_failed_pdf_state_with_refusal_receipt() -> No
         execution=SimpleNamespace(get_call_response_data=lambda _call_id: CallDataResult(state=CallDataState.AVAILABLE, data=receipt)),
     )
 
-    refs = collect_source_payload_refs(factory, "source-run", source_store=store, graph=_replay_graph("pdf_rasterize"))
-
-    assert refs.input_refs == frozenset()
+    if status is CallStatus.SENT:
+        with pytest.raises(AuditIntegrityError, match="successful filesystem receipt"):
+            collect_source_payload_refs(factory, "source-run", source_store=store, graph=_replay_graph("pdf_rasterize"))
+    else:
+        refs = collect_source_payload_refs(factory, "source-run", source_store=store, graph=_replay_graph("pdf_rasterize"))
+        assert refs.input_refs == frozenset()
 
 
 def test_payload_collector_refuses_receipt_on_unfinished_pdf_state() -> None:

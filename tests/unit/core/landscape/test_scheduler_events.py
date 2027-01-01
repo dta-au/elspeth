@@ -242,7 +242,7 @@ def test_enqueue_ready_mismatch_diagnostics_redact_row_payload_values() -> None:
     repo = TokenSchedulerRepository(engine)
     now = landscape_database_now(engine)
     payload = _insert_scheduler_prerequisites(engine, now=now)
-    secret = "sk-" + ("a" * 32)
+    secret = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     alternate_payload = TokenSchedulerRepository.serialize_row_payload(
         PipelineRow({"id": 1, "api_key": secret}, SchemaContract(mode="OBSERVED", fields=(), locked=True))
     )
@@ -1799,6 +1799,38 @@ def test_pending_sink_with_terminal_outcome_is_repaired_without_reclaiming_sink(
     assert len(terminal_events) == 1
     assert terminal_events[0].from_status == TokenWorkStatus.PENDING_SINK.value
     assert terminal_events[0].caller_owner == "resume-repair"
+
+
+def test_sink_repair_records_terminal_events_in_sibling_order() -> None:
+    from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
+
+    engine = _make_scheduler_engine()
+    repo = TokenSchedulerRepository(engine)
+    now = landscape_database_now(engine)
+    payload = _insert_scheduler_prerequisites(engine, now=now)
+    with engine.begin() as conn:
+        conn.execute(insert(tokens_table).values(token_id="token-2", row_id="row-1", run_id="run-1", created_at=now))
+    siblings = ["token-2", "token-1"]
+    items = [_make_pending_sink(repo, run_id="run-1", token_id=token, row_id="row-1", payload=payload) for token in siblings]
+    assert items[0].work_item_id > items[1].work_item_id
+    with engine.begin() as conn:
+        for token in reversed(siblings):
+            conn.execute(
+                insert(token_outcomes_table).values(
+                    outcome_id=f"out-{token}",
+                    run_id="run-1",
+                    token_id=token,
+                    outcome=TerminalOutcome.SUCCESS.value,
+                    path=TerminalPath.DEFAULT_FLOW.value,
+                    completed=1,
+                    recorded_at=now,
+                    sink_name="sink-a",
+                )
+            )
+
+    assert repo.terminalize_pending_sinks_with_terminal_outcomes(caller_owner="resume-repair", coordination_token=_COORD_TOKEN) == 2
+    events = [e for e in _scheduler_events(engine) if e.event_type == SchedulerEventType.MARK_PENDING_SINK_TERMINAL]
+    assert [e.token_id for e in events] == siblings
 
 
 def test_ts14_outcome_repair_without_witness_only_refreshes_the_leader_fence() -> None:

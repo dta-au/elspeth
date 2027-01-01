@@ -80,7 +80,7 @@ class TestRecordValidationError:
         )
         assert error_id.startswith("verr_")
 
-    def test_roundtrip_via_get_validation_errors_for_row(self):
+    def test_unlinked_error_roundtrip_via_run(self):
         _db, factory = _setup()
         row_data = {"name": "alice", "age": 30}
         error_id = factory.data_flow.record_validation_error(
@@ -92,7 +92,10 @@ class TestRecordValidationError:
             destination="quarantine",
         )
         row_hash = stable_hash(row_data)
-        errors = factory.data_flow.get_validation_errors_for_row("run-1", row_hash)
+        errors = factory.data_flow.get_validation_errors_for_run("run-1")
+        assert factory.data_flow.get_validation_errors_for_row("run-1", row_id="unlinked") == []
+        with pytest.raises(ValueError, match="row_id"):
+            factory.data_flow.get_validation_errors_for_row("run-1", row_id="")
         assert len(errors) == 1
         record = errors[0]
         assert record.error_id == error_id
@@ -115,8 +118,7 @@ class TestRecordValidationError:
             schema_mode="observed",
             destination="quarantine",
         )
-        row_hash = stable_hash(row_data)
-        errors = factory.data_flow.get_validation_errors_for_row("run-1", row_hash)
+        errors = factory.data_flow.get_validation_errors_for_run("run-1")
         assert len(errors) == 1
         parsed = json.loads(errors[0].row_data_json)
         assert parsed["x"] == 1
@@ -141,8 +143,7 @@ class TestRecordValidationError:
             schema_mode="strict",
             destination="quarantine",
         )
-        row_hash = stable_hash(row_data)
-        errors = factory.data_flow.get_validation_errors_for_row("run-1", row_hash)
+        errors = factory.data_flow.get_validation_errors_for_run("run-1")
         assert len(errors) == 2
         error_messages = {e.error for e in errors}
         assert error_messages == {"error one", "error two"}
@@ -546,10 +547,11 @@ class TestRecordTransformError:
 class TestGetValidationErrorsForRow:
     """Tests for DataFlowRepository.get_validation_errors_for_row."""
 
-    def test_returns_errors_matching_row_hash(self):
-        _db, factory = _setup()
-        row_data = {"id": 1, "name": "alice"}
+    def test_returns_only_errors_matching_run_and_row(self):
+        _db, factory, _work = _setup_with_token()
+        row_data = {"name": "test"}
         factory.data_flow.record_validation_error(
+            row_id="row-1",
             coordination_token=leader_coordination_token(factory, "run-1"),
             node_id="source-0",
             row_data=row_data,
@@ -558,11 +560,12 @@ class TestGetValidationErrorsForRow:
             destination="quarantine",
         )
         row_hash = stable_hash(row_data)
-        errors = factory.data_flow.get_validation_errors_for_row("run-1", row_hash)
+        errors = factory.data_flow.get_validation_errors_for_row("run-1", row_id="row-1")
+        assert factory.data_flow.get_validation_errors_for_row("run-2", row_id="row-1") == []
         assert len(errors) == 1
         assert errors[0].row_hash == row_hash
 
-    def test_empty_for_unknown_hash(self):
+    def test_empty_for_unknown_row(self):
         _db, factory = _setup()
         factory.data_flow.record_validation_error(
             coordination_token=leader_coordination_token(factory, "run-1"),
@@ -572,7 +575,7 @@ class TestGetValidationErrorsForRow:
             schema_mode="observed",
             destination="quarantine",
         )
-        errors = factory.data_flow.get_validation_errors_for_row("run-1", "nonexistent_hash_value")
+        errors = factory.data_flow.get_validation_errors_for_row("run-1", row_id="unknown")
         assert errors == []
 
     def test_does_not_cross_runs(self):
@@ -617,9 +620,8 @@ class TestGetValidationErrorsForRow:
             schema_mode="strict",
             destination="quarantine",
         )
-        row_hash = stable_hash(row_data)
-        run1_errors = factory.data_flow.get_validation_errors_for_row("run-1", row_hash)
-        run2_errors = factory.data_flow.get_validation_errors_for_row("run-2", row_hash)
+        run1_errors = factory.data_flow.get_validation_errors_for_run("run-1")
+        run2_errors = factory.data_flow.get_validation_errors_for_run("run-2")
         assert len(run1_errors) == 1
         assert run1_errors[0].error == "run 1 error"
         assert len(run2_errors) == 1
@@ -627,7 +629,7 @@ class TestGetValidationErrorsForRow:
 
     def test_empty_when_no_errors_recorded(self):
         _db, factory = _setup()
-        errors = factory.data_flow.get_validation_errors_for_row("run-1", "any_hash")
+        errors = factory.data_flow.get_validation_errors_for_row("run-1", row_id="row-1")
         assert errors == []
 
 

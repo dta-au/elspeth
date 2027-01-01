@@ -64,7 +64,7 @@ def test_review_string_bounds_match_whole_model(field: str, maximum: int, positi
             _RequestInterpretationReviewArgumentsModel.model_validate(payload)
         assert str(caught.value) == (
             "'llm_draft' must be an inline review draft of at most 8192 characters; "
-            "omit llm_draft to use the exact staged draft, or ask the user for a shorter review draft, "
+            "omit llm_draft to use the exact staged draft (pass null if the schema requires the key), or ask the user for a shorter review draft, "
             "got review draft exceeds the 8192-character inline limit"
         )
         assert payload[field] not in repr(caught.value)

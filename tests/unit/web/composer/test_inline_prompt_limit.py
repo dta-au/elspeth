@@ -6,6 +6,7 @@ import asyncio
 import re
 from copy import deepcopy
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
 from unittest.mock import patch
@@ -18,22 +19,24 @@ from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.core.blobs_inline import BLOB_INLINE_PER_REF_BYTE_CAP
 from elspeth.web.blobs.service import BlobServiceImpl
+from elspeth.web.composer.call_arguments import CustodySafeArguments
 from elspeth.web.composer.inline_prompt_limit import inline_prompt_counts, new_long_inline_prompt
 from elspeth.web.composer.pipeline_custody import (
     finalize_pipeline_custody,
-    inline_custody_audit_projection,
     inline_custody_manifest_redaction_input,
     prepare_pipeline_custody,
 )
 from elspeth.web.composer.pipeline_planner import PlannerCustodyConfig
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import SourceSpec
 from elspeth.web.composer.tool_batch import _finalize_complete_set_pipeline_candidate
 from elspeth.web.composer.tools import build_set_pipeline_candidate
 from elspeth.web.composer.tools import sessions as sessions_tools
+from elspeth.web.coordination.quota_authority import QuotaExceeded
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.dependencies import create_catalog_service
-from elspeth.web.sessions.models import blobs_table
+from elspeth.web.sessions.models import blobs_table, quota_policies_table
 from elspeth.web.sessions.prompt_file_review import resolve_prompt_review_snapshot
 from tests.helpers.composer_effect_origins import composer_origin
 from tests.helpers.composer_tool_calls import call_declared_tool
@@ -62,6 +65,8 @@ _stub_advisor_end_gate_clean = composer_helpers._stub_advisor_end_gate_clean
         ("x" * 1_000, (1, 1_000)),
         ("x" * 1_001, (1, 1_001)),
         ("{{ row.text }} " + "word " * 100, (100, 499)),
+        ("{{" * 4000 + " {% hidden %} {{ still open", (2, 8014)),
+        ("{{{# hidden #} word", (1, 7)),
     ],
 )
 def test_prompt_counts(text: str, expected: tuple[int, int]) -> None:
@@ -95,6 +100,8 @@ def test_unchanged_long_prompt_is_not_new(tmp_path: Path) -> None:
         nodes=(replace(short_node, options={**short_node.options, "prompt_template": "word " * 101}),),
     )
     assert new_long_inline_prompt(prior, prior) is None
+    unrelated = replace(prior, nodes=(replace(prior.nodes[0], description="Different description"),))
+    assert new_long_inline_prompt(prior, unrelated) is None
     repeated = _structured_llm_args(tmp_path)
     repeated["nodes"][0]["options"]["prompt_template"] = "word " * 101
     resent = build_set_pipeline_candidate(repeated, prior, _trained_context(data_dir=tmp_path))
@@ -142,6 +149,22 @@ def test_unnamed_list_query_uses_its_index_in_comparison(tmp_path: Path) -> None
     assert new_long_inline_prompt(state, proposed) == ("classify", "queries.0.template", 101, 504)
 
 
+def test_moved_list_prompt_matches_once_and_advice_uses_the_destination_index(tmp_path: Path) -> None:
+    args = _structured_llm_args(tmp_path)
+    state = build_set_pipeline_candidate(args, _empty_state(), _trained_context(data_dir=tmp_path)).result.updated_state
+    node = state.nodes[0]
+    long_text = "word " * 101
+
+    def with_queries(*texts: str):
+        queries = [{"name": f"q{index}", "template": text} for index, text in enumerate(texts)]
+        return replace(state, nodes=(replace(node, options={**node.options, "queries": queries}),))
+
+    prior = with_queries("short", long_text)
+    assert new_long_inline_prompt(prior, with_queries(long_text, "short")) is None
+    assert new_long_inline_prompt(prior, with_queries(long_text, long_text)) == ("classify", "queries.1.template", 101, 504)
+    assert new_long_inline_prompt(prior, with_queries(long_text + "more", "short")) == ("classify", "queries.0.template", 102, 509)
+
+
 @pytest.mark.parametrize("text", ["word " * 100, "x" * 1_000])
 def test_boundary_prompt_is_accepted(tmp_path: Path, text: str) -> None:
     args = _structured_llm_args(tmp_path)
@@ -180,7 +203,6 @@ def test_dispatch_refuses_long_prompt(tmp_path: Path, tool_name: str) -> None:
 def test_inline_blob_member_builds_a_candidate(tmp_path: Path) -> None:
     engine, session_id, message_id = _session_with_user_message()
     args = _structured_llm_args(tmp_path)
-    args["source"]["options"]["path"] = str(tmp_path / "blobs" / session_id / "input.csv")
     args["nodes"][0]["options"]["prompt_template"] = {
         "inline_blob": {"filename": "prompt.txt", "mime_type": "text/plain", "content": "word " * 101}
     }
@@ -200,7 +222,6 @@ def test_inline_blob_member_builds_a_candidate(tmp_path: Path) -> None:
 def test_set_pipeline_directly_creates_and_binds_prompt_file(tmp_path: Path) -> None:
     engine, session_id, message_id = _session_with_user_message()
     args = _structured_llm_args(tmp_path)
-    args["source"]["options"]["path"] = str(tmp_path / "blobs" / session_id / "input.csv")
     content = "file-backed prompt " * 60
     args["nodes"][0]["options"]["prompt_template"] = {
         "inline_blob": {"filename": "direct-prompt.txt", "mime_type": "text/plain", "content": content}
@@ -254,7 +275,6 @@ def test_set_pipeline_directly_creates_and_binds_prompt_file(tmp_path: Path) -> 
 def test_direct_multi_file_custody_reuses_deterministic_ids(tmp_path: Path, first_quota: int) -> None:
     engine, session_id, message_id = _session_with_user_message()
     args = _structured_llm_args(tmp_path)
-    args["source"]["options"]["path"] = str(tmp_path / "blobs" / session_id / "input.csv")
     for field in ("prompt_template", "system_prompt"):
         args["nodes"][0]["options"][field] = {
             "inline_blob": {"filename": f"{field}.txt", "mime_type": "text/plain", "content": field[0] * 600}
@@ -307,7 +327,6 @@ def test_direct_multi_file_custody_reuses_deterministic_ids(tmp_path: Path, firs
 def test_direct_changed_call_resends_same_prompt_file_with_new_identity(tmp_path: Path) -> None:
     engine, session_id, message_id = _session_with_user_message()
     args = _structured_llm_args(tmp_path)
-    args["source"]["options"]["path"] = str(tmp_path / "blobs" / session_id / "input.csv")
     args["nodes"][0]["options"]["prompt_template"] = {
         "inline_blob": {"filename": "prompt.txt", "mime_type": "text/plain", "content": "generated prompt " * 60}
     }
@@ -350,7 +369,7 @@ def test_source_multibyte_csv_keeps_existing_byte_boundary(tmp_path: Path, size:
     content = "name\n" + "é\n" * ((size - 6) // 3) + "a" * ((size - 6) % 3) + "\n"
     assert len(content.encode()) == size
     args = _linear_args(tmp_path)
-    args["source"]["options"] = {"schema": {"mode": "observed"}}
+    args["source"].update(plugin="csv", options={"schema": {"mode": "observed"}})
     args["source"]["inline_blob"] = {"filename": "data.csv", "mime_type": "text/csv", "content": content}
     context = _trained_context(
         data_dir=tmp_path,
@@ -380,7 +399,7 @@ def test_source_multibyte_csv_keeps_existing_byte_boundary(tmp_path: Path, size:
 def test_complete_source_inline_blob_returns_original_envelope(tmp_path: Path) -> None:
     engine, session_id, message_id = _session_with_user_message()
     args = _linear_args(tmp_path)
-    args["source"]["options"] = {"schema": {"mode": "observed"}}
+    args["source"].update(plugin="csv", options={"schema": {"mode": "observed"}})
     args["source"]["inline_blob"] = {"filename": "data.csv", "mime_type": "text/csv", "content": "name,score\nada,42\n"}
     context = _trained_context(
         data_dir=tmp_path,
@@ -405,7 +424,7 @@ def test_complete_source_inline_blob_returns_original_envelope(tmp_path: Path) -
 def test_source_and_prompt_member_keep_source_envelope(tmp_path: Path) -> None:
     engine, session_id, message_id = _session_with_user_message()
     args = _structured_llm_args(tmp_path)
-    args["source"]["options"] = {"schema": {"mode": "observed"}}
+    args["source"].update(plugin="csv", options={"schema": {"mode": "observed"}})
     args["source"]["inline_blob"] = {"filename": "data.csv", "mime_type": "text/csv", "content": "text\nblue\n"}
     args["nodes"][0]["options"]["prompt_template"] = {
         "inline_blob": {"filename": "prompt.txt", "mime_type": "text/plain", "content": "classify the row"}
@@ -442,7 +461,7 @@ def test_source_and_prompt_member_keep_source_envelope(tmp_path: Path) -> None:
 def _mixed_prompt_call(tmp_path: Path, *, two_prompts: bool = False):
     engine, session_id, message_id = _session_with_user_message()
     args = _structured_llm_args(tmp_path)
-    args["source"]["options"] = {"schema": {"mode": "observed"}}
+    args["source"].update(plugin="csv", options={"schema": {"mode": "observed"}})
     args["source"]["inline_blob"] = {"filename": "data.csv", "mime_type": "text/csv", "content": "text\nblue\n"}
     fields = ("prompt_template", "system_prompt") if two_prompts else ("prompt_template",)
     for field in fields:
@@ -498,22 +517,54 @@ def test_mixed_exact_resend_three_times_reuses_prompt_bytes(tmp_path: Path) -> N
     assert {str(row.id) for row in rows if row.filename == "prompt_template.txt"} == set(prompt_ids)
 
 
-def test_mixed_partial_quota_retry_reuses_first_prompt(tmp_path: Path) -> None:
+@pytest.mark.parametrize("owner", [None, "candidate-user"])
+def test_quota_feedback_excludes_rolled_back_files(tmp_path: Path, owner: str | None) -> None:
+    engine, sid, args, context = _mixed_prompt_call(tmp_path, two_prompts=True)
+    with engine.begin() as conn:
+        conn.execute(
+            quota_policies_table.insert().values(
+                policy_id="files",
+                identity_id=owner,
+                tokens_per_day=1000,
+                storage_bytes=900,
+                set_by_actor="operator",
+                set_at=datetime.now(UTC),
+            )
+        )
+    recorded: list[QuotaExceeded] = []
+    authority = SQLiteLocalSessionOperationAuthority(engine, quota_exceeded_recorder=recorded.append)
+    with fenced_operation_context(engine, sid) as operation:
+        result = call_declared_tool(
+            "set_pipeline",
+            args,
+            _empty_state(),
+            replace(context, session_operation_context=operation, session_operation_authority=authority),
+        )
+    assert not result.success and len(recorded) == 1
+    assert recorded[0].usage == 610
+    assert "Storage quota exceeded. 0 bytes used, 1210 bytes needed for new files, limit 900 bytes" in result.validation.errors[0].message
+
+
+def test_mixed_quota_retry_reuses_existing_prompt_only(tmp_path: Path) -> None:
     engine, session_id, args, context = _mixed_prompt_call(tmp_path, two_prompts=True)
     first = _run_mixed_prompt(engine, session_id, args, context, quota=900)
     assert not first.success
     assert first.updated_state == _empty_state()
     with engine.begin() as connection:
         initial = connection.execute(select(blobs_table.c.id, blobs_table.c.filename, blobs_table.c.size_bytes)).all()
-    assert {(row.filename, row.size_bytes) for row in initial} == {("data.csv", 10), ("prompt_template.txt", 600)}
-    first_prompt_id = str(next(row.id for row in initial if row.filename == "prompt_template.txt"))
-    # The retry adds a second 10-byte source and the missing 600-byte prompt:
-    # 10 + 600 + 10 + 600 = 1,220 bytes, so quota 1,220 must suffice.
-    second = _run_mixed_prompt(engine, session_id, args, context, quota=1_220)
+    assert initial == []
+    second = _run_mixed_prompt(engine, session_id, args, context, quota=1_210)
     assert second.success, second.validation.errors
     markers = second.updated_state.nodes[0].options
-    assert markers["prompt_template"]["blob_ref"] == first_prompt_id
-    assert markers["system_prompt"]["blob_ref"] != first_prompt_id
+    assert markers["system_prompt"]["blob_ref"] != markers["prompt_template"]["blob_ref"]
+    # The two settled prompt files cost nothing on a repeat, only the fresh source costs ten bytes.
+    refused = _run_mixed_prompt(engine, session_id, args, context, quota=1_219)
+    assert not refused.success
+    assert "1210 bytes used, 10 bytes needed for new files, limit 1219 bytes" in refused.validation.errors[0].message
+    third = _run_mixed_prompt(engine, session_id, args, context, quota=1_220)
+    assert third.success, third.validation.errors
+    for field in ("system_prompt", "prompt_template"):
+        assert third.updated_state.nodes[0].options[field] == markers[field]
     with engine.begin() as connection:
         rows = connection.execute(select(blobs_table.c.id, blobs_table.c.filename, blobs_table.c.size_bytes)).all()
     assert len(rows) == 4
@@ -589,11 +640,10 @@ def test_mixed_source_inline_field_changes_prompt_identity_and_creating_hash(tmp
 def test_multiple_prompt_members_settle_and_bind(tmp_path: Path) -> None:
     engine, session_id, message_id = _session_with_user_message()
     args = _structured_llm_args(tmp_path)
-    args["source"]["options"]["path"] = str(tmp_path / "blobs" / session_id / "input.csv")
     contents = {"prompt_template": "first prompt " * 60, "system_prompt": "second prompt " * 60}
     for field, content in contents.items():
         args["nodes"][0]["options"][field] = {"inline_blob": {"filename": f"{field}.txt", "mime_type": "text/plain", "content": content}}
-    audit_projection = inline_custody_audit_projection(args)
+    audit_projection = CustodySafeArguments.of_call("set_pipeline", args).to_wire()
     manifest_shell = inline_custody_manifest_redaction_input(audit_projection)
     assert all(content not in repr(audit_projection) and content not in repr(manifest_shell) for content in contents.values())
     assert all(
@@ -615,13 +665,13 @@ def test_multiple_prompt_members_settle_and_bind(tmp_path: Path) -> None:
     assert candidate.acceptable, candidate.result.validation.errors
     assert len(candidate.prepared_prompt_blobs) == 2
     preparation = prepare_pipeline_custody(
-        args,
+        ReceivedToolArguments(args),
         None,
         session_id=session_id,
         max_storage_per_session=1_000_000,
         prompt_blobs=candidate.prepared_prompt_blobs,
     )
-    assert "inline_blob" not in str(preparation.arguments)
+    assert "inline_blob" not in str(preparation.arguments.value)
     assert len(preparation.additional_requests) == 1
 
     async def settle() -> None:
@@ -642,7 +692,7 @@ def test_multiple_prompt_members_settle_and_bind(tmp_path: Path) -> None:
         rows = conn.execute(select(blobs_table.c.filename, blobs_table.c.creation_modality)).all()
     assert {row.filename for row in rows} == {"prompt_template.txt", "system_prompt.txt"}
     assert {row.creation_modality for row in rows} == {"llm_generated"}
-    safe = build_set_pipeline_candidate(preparation.arguments, _empty_state(), context)
+    safe = build_set_pipeline_candidate(preparation.arguments.to_wire(), _empty_state(), context)
     assert safe.acceptable, safe.result.validation.errors
     for field, content in contents.items():
         marker = safe.result.updated_state.nodes[0].options[field]
@@ -668,7 +718,7 @@ async def test_approval_candidate_finalization_refuses_long_prompt(tmp_path: Pat
     args["nodes"][0]["options"]["prompt_template"] = "word " * 101
     context = _trained_context(data_dir=tmp_path)
     finalized = await _finalize_complete_set_pipeline_candidate(
-        args,
+        ReceivedToolArguments(args),
         _empty_state(),
         context,
         plugin_snapshot=context.plugin_snapshot,
@@ -693,7 +743,6 @@ async def test_explicit_approval_staging_refuses_long_prompt(
         UUID(result_session_id), trust_mode="explicit_approve", density_default="high", actor="user:alice"
     )
     args = _structured_llm_args(tmp_path)
-    args["source"]["options"]["path"] = str(tmp_path / "blobs" / result_session_id / "input.csv")
     args["nodes"][0]["options"]["prompt_template"] = "word " * 101
     llm = _FakeComposeLLM(
         (
@@ -724,7 +773,6 @@ def test_tutorial_prompts_fit_both_limits() -> None:
 async def test_planner_candidate_with_prompt_member_gets_file_and_full_review_snapshot(tmp_path: Path) -> None:
     engine, origin = await _session_context()
     args = _structured_llm_args(tmp_path)
-    args["source"]["options"]["path"] = str(tmp_path / "blobs" / origin.session_id / "input.csv")
     content = "planner-authored prompt " * 60
     args["nodes"][0]["options"]["prompt_template"] = {
         "inline_blob": {"filename": "planner-prompt.txt", "mime_type": "text/plain", "content": content}
@@ -743,7 +791,7 @@ async def test_planner_candidate_with_prompt_member_gets_file_and_full_review_sn
             runtime_preflight=None,
         ),
     )
-    safe_pipeline = proposal.proposal.to_dict()["pipeline"]
+    safe_pipeline = deep_thaw(proposal.proposal.pipeline)
     assert "inline_blob" not in str(safe_pipeline)
     marker = safe_pipeline["nodes"][0]["options"]["prompt_template"]
     assert marker["mode"] == "inline_content"
@@ -768,7 +816,6 @@ async def test_planner_candidate_with_prompt_member_gets_file_and_full_review_sn
 async def test_planner_changed_call_resends_same_prompt_file_with_new_identity(tmp_path: Path) -> None:
     engine, origin = await _session_context()
     args = _structured_llm_args(tmp_path)
-    args["source"]["options"]["path"] = str(tmp_path / "blobs" / origin.session_id / "input.csv")
     args["nodes"][0]["options"]["prompt_template"] = {
         "inline_blob": {"filename": "planner-prompt.txt", "mime_type": "text/plain", "content": "generated prompt " * 60}
     }
@@ -787,7 +834,7 @@ async def test_planner_changed_call_resends_same_prompt_file_with_new_identity(t
                 runtime_preflight=None,
             ),
         )
-        ids.append(proposal.proposal.to_dict()["pipeline"]["nodes"][0]["options"]["prompt_template"]["blob_ref"])
+        ids.append(deep_thaw(proposal.proposal.pipeline)["nodes"][0]["options"]["prompt_template"]["blob_ref"])
     assert ids[0] != ids[1]
     assert ids[0] == ids[2]
     with engine.begin() as connection:

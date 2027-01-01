@@ -36,10 +36,12 @@ from tests.unit.web.sessions.routes.composer.test_decision_cards_follow_the_draf
 from tests.unit.web.sessions.routes.composer.test_decision_rows_when_a_step_changes_kind_in_a_turn import _accept
 from tests.unit.web.sessions.routes.composer.test_explicit_approve_accept_review_cards import (
     NODE,
+    PROMPT_SITE,
     _Harness,
     _only_pending_proposal,
     _upload_prompt_file,
 )
+from tests.unit.web.sessions.routes.composer.test_term_cards_and_proposal_lines import _accept_shield_review
 from tests.unit.web.sessions.test_routes import _settled_composer_response_async
 
 from elspeth.contracts.composer_interpretation import InterpretationKind
@@ -58,7 +60,7 @@ from elspeth.web.execution.completion_gates import (
     parse_completion_gates,
 )
 from elspeth.web.execution.schemas import ValidationResult
-from elspeth.web.interpretation_state import PROMPT_SHIELD_USER_TERM
+from elspeth.web.interpretation_state import PROMPT_SHIELD_USER_TERM, interpretation_sites
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.models import chat_messages_table
 from elspeth.web.sessions.pending_interpretation import _SessionPendingInterpretationPlanner
@@ -158,6 +160,7 @@ async def _blocked_with_an_open_card(
     assert (await _message(harness, await change(harness))).status_code == 200
     for proposal in await harness.service.list_composition_proposals(harness.session_id, status="pending"):
         assert (await _accept(harness, proposal)).status_code == 200
+    await _accept_shield_review(harness, PROMPT_SITE)
     before = await harness.service.get_current_state(harness.session_id)
     advisor.answer = answer
     await _ask_only(harness)
@@ -180,20 +183,18 @@ async def test_block_stays_when_the_provider_fails_after_the_cards_were_settled(
     harness, _advisor, block = await _blocked_with_an_open_card(tmp_path, monkeypatch, answer)
     if reviews == "off":
         await _stop_asking(harness)
+    before = await _owed(harness)
+    assert before
 
     assert (await _message(harness, RuntimeError("provider down"))).status_code != 200
 
-    assert (await _owed(harness) == []) is (reviews == "off")
+    assert await _owed(harness) == before
+    history = await harness.service.get_state_versions(harness.session_id)
+    assert bool(interpretation_sites(state_from_record(history[-1]))) is (reviews == "on")
     assert await _block(harness) == block
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("answer", CASES)
-async def test_block_stays_when_a_missing_card_is_settled_outside_a_turn(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: str
-) -> None:
-    harness, _advisor, block = await _blocked_with_an_open_card(tmp_path, monkeypatch, answer)
-    await _stop_asking(harness)
+async def _settle_card_outside_turn(harness: _Harness) -> None:
     head = await harness.service.get_current_state(harness.session_id)
 
     async with acquire_compose_context(harness.service, harness.session_id) as context:
@@ -206,6 +207,16 @@ async def test_block_stays_when_a_missing_card_is_settled_outside_a_turn(
 
     assert (await harness.service.get_current_state(harness.session_id)).version > head.version
     assert await _owed(harness) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", CASES)
+async def test_block_stays_when_a_missing_card_is_settled_outside_a_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: str
+) -> None:
+    harness, _advisor, block = await _blocked_with_an_open_card(tmp_path, monkeypatch, answer)
+    await _stop_asking(harness)
+    await _settle_card_outside_turn(harness)
     assert await _block(harness) == block
 
 
@@ -374,7 +385,13 @@ async def test_review_that_lifted_the_block_counts_for_the_next_decision(tmp_pat
 
     assert (await _message(harness, RuntimeError("provider down"))).status_code != 200
 
-    assert await _owed(harness) == []
+    assert (await harness.service.get_current_state(harness.session_id)).id == head.id
+    assert await _owed(harness) != []
+    decided = (await harness.service.get_state_versions(harness.session_id))[-1]
+    assert decided.derived_from_state_id == head.id
+    assert not interpretation_sites(state_from_record(decided))
+    gates = parse_completion_gates(decided.composer_meta)
+    assert gates is None or gates.advisor_signoff is None
     assert await _block(harness) is None
 
 
@@ -393,9 +410,16 @@ class _RealPreflight:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("answer", CASES)
 async def test_blocked_draft_is_not_shared_for_review(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: str) -> None:
-    harness, _advisor, _block_before = await _blocked_with_an_open_card(tmp_path, monkeypatch, answer)
+    harness, _advisor, block_before = await _blocked_with_an_open_card(tmp_path, monkeypatch, answer)
     await _stop_asking(harness)
+    before = await harness.service.get_current_state(harness.session_id)
     assert (await _message(harness, RuntimeError("provider down"))).status_code != 200
+    assert (await harness.service.get_current_state(harness.session_id)).id == before.id
+    assert await _block(harness) == block_before
+    # Settle the still-open card outside the failed turn so the only
+    # obstacle to sharing is the advisor's block, as the real preflight checks.
+    await _settle_card_outside_turn(harness)
+    assert await _block(harness) == block_before
     settings = harness.app.state.settings
     sharing = ShareableReviewService(
         session_service=harness.service,

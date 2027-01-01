@@ -39,6 +39,7 @@ const proposal: CompositionProposal = {
   summary: "Replace the pipeline with csv input, 1 transform, and 1 output.",
   rationale: "Requested by the current composer turn.",
   affects: ["graph", "validation", "yaml"],
+  declared_order: { sources: ["source"], branches: {} },
   arguments_redacted_json: { source: { plugin: "csv" } },
   base_state_id: null,
   committed_state_id: null,
@@ -64,7 +65,7 @@ describe("ToolCallCard", () => {
   it.each([
     ["get_blob_content", /text content of a session file/],
     ["get_blob_metadata", /session file's name, size, and status/],
-    ["inspect_source", /headers, inferred types, and sample-row count/],
+    ["inspect_source", /columns and their likely types/],
     ["set_source_from_blob", /session file as the pipeline's data source/],
     ["set_source_from_blobs", /files containing user-provided content/],
     ["wire_blob_inline_ref", /session file's content/],
@@ -141,7 +142,7 @@ describe("ToolCallCard", () => {
         }}
       />,
     );
-    expect(screen.getByText("Proposed: Asks you to review an assumption the planner made before it is built into the pipeline.")).toBeInTheDocument();
+    expect(screen.getByText("Proposed: Records an assumption the planner made, so that it can be reviewed.")).toBeInTheDocument();
     expect(screen.getByText(rationale)).toBeInTheDocument();
     expect(screen.queryByText(/subjective|underspecified|prompt template/)).not.toBeInTheDocument();
   });
@@ -183,6 +184,20 @@ describe("ToolCallCard", () => {
     ).not.toBeInTheDocument();
   });
 
+  it.each(["get_pipeline_state", "upsert_node"])("explains an unreadable %s result without an action claim", (name) => {
+    render(
+      <ToolCallCard
+        toolCall={{ id: "call-1", type: "function", function: { name, arguments: "{}" }, result_unavailable: true }}
+        proposal={null}
+      />,
+    );
+    expect(screen.getByRole("note", { name: "Tool result unavailable" })).toHaveTextContent(
+      "The stored result for this call could not be read.",
+    );
+    expect(screen.getByText(name)).toBeInTheDocument();
+    expect(screen.queryByText(/Ran|Looked up/)).not.toBeInTheDocument();
+  });
+
   it("renders read-only tools as ribbons", () => {
     render(
       <ToolCallCard
@@ -222,8 +237,8 @@ describe("ToolCallCard", () => {
           proposal={null}
         />,
       );
-      expect(screen.getByText("Applied: Adds a new transform or gate node, or replaces an existing one with the same id.")).toBeInTheDocument();
-      expect(screen.getByText("v3")).toBeInTheDocument();
+      expect(screen.getByText("Applied: Adds or replaces a step, or changes an existing transform’s routing.")).toBeInTheDocument();
+      expect(screen.getByText("v3")).toHaveAttribute("title", "Saved as version 3");
       expect(screen.queryByText(/Looked up/)).not.toBeInTheDocument();
     });
 
@@ -234,7 +249,7 @@ describe("ToolCallCard", () => {
           proposal={null}
         />,
       );
-      expect(screen.getByText("Applied: Adds a new transform or gate node, or replaces an existing one with the same id.")).toBeInTheDocument();
+      expect(screen.getByText("Applied: Adds or replaces a step, or changes an existing transform’s routing.")).toBeInTheDocument();
       expect(screen.queryByText(/^v\d+$/)).not.toBeInTheDocument();
     });
 
@@ -247,7 +262,7 @@ describe("ToolCallCard", () => {
       );
       expect(
         screen.getByText(
-          "Attempted: Adds a new transform or gate node, or replaces an existing one with the same id. (not applied)",
+          "Attempted: Adds or replaces a step, or changes an existing transform’s routing. (not applied)",
         ),
       ).toBeInTheDocument();
       expect(screen.queryByText(/Looked up/)).not.toBeInTheDocument();
@@ -262,7 +277,7 @@ describe("ToolCallCard", () => {
       );
       expect(
         screen.getByText(
-          "Failed: Adds a new transform or gate node, or replaces an existing one with the same id.",
+          "Failed: Adds or replaces a step, or changes an existing transform’s routing.",
         ),
       ).toBeInTheDocument();
     });
@@ -276,7 +291,7 @@ describe("ToolCallCard", () => {
       );
       expect(
         screen.getByText(
-          "Cancelled: Adds a new transform or gate node, or replaces an existing one with the same id.",
+          "Cancelled: Adds or replaces a step, or changes an existing transform’s routing.",
         ),
       ).toBeInTheDocument();
     });
@@ -295,7 +310,7 @@ describe("ToolCallCard", () => {
       );
       expect(
         screen.getByText(
-          "Ran: Adds a new transform or gate node, or replaces an existing one with the same id.",
+          "Ran: Adds or replaces a step, or changes an existing transform’s routing.",
         ),
       ).toBeInTheDocument();
       expect(screen.queryByText(/Completed/)).not.toBeInTheDocument();
@@ -389,7 +404,7 @@ describe("ToolCallCard humanised primary label (elspeth-af559a0bab)", () => {
     );
     expect(
       screen.getByText(
-        "Applied: Adds a new transform or gate node, or replaces an existing one with the same id.",
+        "Applied: Adds or replaces a step, or changes an existing transform’s routing.",
       ),
     ).toBeInTheDocument();
     expect(screen.getByText("upsert_node", { selector: "code" })).toBeInTheDocument();
@@ -405,7 +420,7 @@ describe("ToolCallCard humanised primary label (elspeth-af559a0bab)", () => {
     );
     expect(
       screen.getByText(
-        "Attempted: Adds a new transform or gate node, or replaces an existing one with the same id. (not applied)",
+        "Attempted: Adds or replaces a step, or changes an existing transform’s routing. (not applied)",
       ),
     ).toBeInTheDocument();
   });
@@ -443,7 +458,7 @@ describe("ToolCallCard humanised primary label (elspeth-af559a0bab)", () => {
     );
     expect(
       screen.getByText(
-        "Completed: Asks you to review an assumption the planner made before it is built into the pipeline.",
+        "Completed: Records an assumption the planner made, so that it can be reviewed.",
       ),
     ).toBeInTheDocument();
     expect(
@@ -493,6 +508,7 @@ describe("ToolCallCard proposal change surface (elspeth-10f76f9250)", () => {
       tool_call_id: "call-2",
       tool_name: "upsert_node",
       summary: "Swap the extract step to html_extract.",
+      declared_order: { sources: [], branches: {} },
       arguments_redacted_json: {
         id: "extract",
         node_type: "transform",
@@ -561,6 +577,7 @@ describe("ToolCallCard proposal change surface (elspeth-10f76f9250)", () => {
   it("does not apply ordinary base checks to canonical pipeline proposals", () => {
     render(<ToolCallCard toolCall={toolCall} proposal={{
       ...proposal, tool_name: "set_pipeline",
+      declared_order: { sources: [], branches: {} },
       arguments_redacted_json: { sources: {}, nodes: [], edges: [], outputs: [] },
       base_state_id: "older-state",
       pipeline_metadata: {

@@ -49,7 +49,7 @@ from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy
 from elspeth.contracts.routing import EdgeInfo
 from elspeth.contracts.types import NodeID
-from elspeth.core.config import RateLimitSettings
+from elspeth.core.config import AggregationSettings, RateLimitSettings, TriggerConfig
 from elspeth.core.landscape import database
 from elspeth.core.landscape import run_coordination_repository as coordination_module
 from elspeth.core.landscape.database import LandscapeDB
@@ -326,6 +326,23 @@ class TestJoinAdmissionHappyPath:
         ):
             _orchestrator(db).join_run(RUN_ID, make_worker_settings(), **_JOIN_INPUTS)
         assert capture_state_engine_image(db, run_id=RUN_ID) == before
+
+    def test_count_groups_are_checked_when_the_run_appears_after_preflight(self) -> None:
+        db = make_landscape_db()
+        _begin_run_with_leader(db)
+        step = AggregationSettings(name="pairs", plugin="batch_stats", input="rows", on_error="discard", trigger=TriggerConfig(count=2))
+        settings = make_worker_settings().model_copy(update={"aggregations": [step]})
+        read = RunLifecycleReadRepository.get_run
+        with (
+            _PATCH_RESOLVE,
+            _PATCH_HASH_SENTINEL,
+            patch.object(RunLifecycleReadRepository, "get_run", autospec=True) as late,
+            pytest.raises(JoinRefusedError, match='The step "pairs" groups rows by count'),
+        ):
+            late.side_effect = lambda *args, **kwargs: None if late.call_count == 1 else read(*args, **kwargs)
+            _orchestrator(db).join_run(RUN_ID, settings, **_JOIN_INPUTS)
+        assert late.call_count > 1
+        assert [row["status"] for row in _worker_rows(db) if row["role"] == "follower"] == ["departed"]
 
     def test_join_attaches_follower_to_running_run(self) -> None:
         """Happy path: returns worker_id; follower row active; event in ledger."""

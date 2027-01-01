@@ -31,6 +31,7 @@ from elspeth.web.sessions.models import (
     sessions_table,
 )
 from elspeth.web.sessions.routes.workflow.approvals import create_approvals_router
+from elspeth.web.sessions.state_envelope import envelope_state_column
 from tests.fixtures.identities import ensure_test_identity
 
 _BINDING = ApprovalBinding(
@@ -128,11 +129,13 @@ def _seed(client: TestClient) -> tuple[str, str, _Audit, _CompiledExecution]:
                 id=state_id,
                 session_id=session_id,
                 version=1,
+                metadata_=envelope_state_column({"name": "Approval test", "description": ""}),
                 is_valid=True,
                 provenance="session_seed",
                 created_at=now,
             )
         )
+        conn.execute(sessions_table.update().where(sessions_table.c.id == session_id).values(current_state_id=state_id))
         conn.execute(
             insert(session_operation_fences_table).values(
                 session_id=session_id,
@@ -249,7 +252,7 @@ def test_pipeline_validation_refusal_uses_the_shared_execution_422_shape(closed_
 
     assert response.status_code == 422
     detail = response.json()["detail"]
-    assert detail["kind"] == "pipeline_validation_failure"
+    assert detail["error_type"] == "pipeline_validation_failure"
     assert detail == pipeline_validation_http_exception(compiled.error).detail
     assert audit.requested == []
     with client.app.state.phase3_engine.connect() as conn:
@@ -259,7 +262,7 @@ def test_pipeline_validation_refusal_uses_the_shared_execution_422_shape(closed_
 def test_credential_note_refuses_before_approval_persistence_or_audit(closed_local_app: TestClient) -> None:
     client = closed_local_app
     session_id, state_id, audit, compiled = _seed(client)
-    candidate = "sk-" + "a" * 24
+    candidate = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
 
     response = client.post(
         f"/api/sessions/{session_id}/approvals",
@@ -332,16 +335,19 @@ def test_closed_request_reports_terminal_state_after_new_state(closed_local_app:
     with client.app.state.phase3_engine.begin() as conn:
         now = database_now(conn)
         assert supersede_open_approvals(conn, session_id=session_id, now=now, record=audit.record_approval_superseded) == (approval_id,)
+        next_id = str(uuid4())
         conn.execute(
             insert(composition_states_table).values(
-                id=str(uuid4()),
+                id=next_id,
                 session_id=session_id,
                 version=2,
+                metadata_=envelope_state_column({"name": "Revised approval test", "description": ""}),
                 is_valid=True,
                 provenance="session_seed",
                 created_at=now,
             )
         )
+        conn.execute(sessions_table.update().where(sessions_table.c.id == session_id).values(current_state_id=next_id))
 
     _principal(client, "cover")
     stale = client.post(f"/api/approvals/{approval_id}/decide", json={"decision": "approved"})

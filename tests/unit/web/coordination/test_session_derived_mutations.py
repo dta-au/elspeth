@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 import pytest
 from sqlalchemy import Engine, func, insert, select, text
 from tests.fixtures.identities import ensure_test_identity
+from tests.fixtures.stored_run_events import completion, progress
 
 from elspeth.contracts.blobs import blob_record_snapshot_hash
 from elspeth.contracts.blobs_inline import ResolvedBlobContent
@@ -712,7 +713,7 @@ def test_stale_event_writer_consumes_no_sequence(engine: Engine) -> None:
             run_id=run_id,
             timestamp=datetime.now(UTC),
             event_type="progress",
-            data={"step": 1},
+            data=progress(1).model_dump(mode="json"),
         ),
     )
     authority.release(stale)
@@ -725,7 +726,7 @@ def test_stale_event_writer_consumes_no_sequence(engine: Engine) -> None:
                 run_id=run_id,
                 timestamp=datetime.now(UTC),
                 event_type="progress",
-                data={"step": "stale"},
+                data=progress(3).model_dump(mode="json"),
             ),
         )
     second = authority.mutate(
@@ -734,14 +735,15 @@ def test_stale_event_writer_consumes_no_sequence(engine: Engine) -> None:
             run_id=run_id,
             timestamp=datetime.now(UTC),
             event_type="completed",
-            data={"step": 2},
+            data=completion(2).model_dump(mode="json"),
         ),
     )
     replay = authority.mutate(current, lambda transaction: transaction.runs.list_run_events_after(run_id=run_id, after_sequence=0))
 
     assert (first.sequence, second.sequence) == (1, 2)
     assert tuple(event.sequence for event in replay) == (1, 2)
-    assert tuple(event.data["step"] for event in replay) == (1, 2)
+    assert replay[0].data == progress(1).model_dump(mode="json")
+    assert replay[1].replay().data == completion(2)
 
 
 def test_run_event_replay_rejects_hidden_nonpositive_sequence(engine: Engine) -> None:
@@ -848,7 +850,7 @@ def test_run_event_immediate_and_replay_records_are_canonical_and_deeply_immutab
     session = _create(authority, title="canonical event")
     run_id, _blob_id = _seed_run_and_blob(engine, session_id=session.id, content_hash="a" * 64, size_bytes=3)
     fence = _acquire(authority, session_id=session.id)
-    payload = {"nested": {"steps": [1, 2]}}
+    payload = completion().model_dump(mode="json")
     non_utc = datetime.now(timezone(timedelta(hours=9)))
 
     immediate = authority.mutate(
@@ -856,7 +858,7 @@ def test_run_event_immediate_and_replay_records_are_canonical_and_deeply_immutab
         lambda transaction: transaction.runs.append_run_event(
             run_id=run_id,
             timestamp=non_utc,
-            event_type="progress",
+            event_type="completed",
             data=payload,
         ),
     )
@@ -868,9 +870,9 @@ def test_run_event_immediate_and_replay_records_are_canonical_and_deeply_immutab
     assert replay == (immediate,)
     assert immediate.timestamp.tzinfo is UTC
     with pytest.raises(TypeError):
-        immediate.data["nested"]["steps"][0] = 9  # type: ignore[index]
-    payload["nested"]["steps"][0] = 9
-    assert immediate.data["nested"]["steps"] == (1, 2)
+        immediate.data["accounting"]["sources_cut_short"][0] = "changed"
+    payload["accounting"]["sources_cut_short"][0] = "changed"
+    assert immediate.data["accounting"]["sources_cut_short"] == ("first", "second")
 
 
 def test_output_reads_fail_closed_on_cross_session_link(engine: Engine) -> None:

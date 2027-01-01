@@ -38,7 +38,7 @@ from elspeth.core.landscape.run_coordination_repository import RunCoordinationRe
 from elspeth.core.landscape.schema import RunSourceLifecycleState, checkpoints_table, runs_table, token_outcomes_table
 from elspeth.engine.orchestrator.abandon import inspect_leaderless_run
 from tests.fixtures.landscape import expire_leader_seat, leader_coordination_token, register_test_node, register_test_worker
-from tests.helpers.checkpoint import remove_recorded_engine_version
+from tests.helpers.checkpoint import change_recorded_engine_version
 
 runner = CliRunner()
 
@@ -191,7 +191,7 @@ class TestAbandonDryRun:
     def test_earlier_release_with_incomplete_source_forecasts_abandonment(self, leaderless: tuple[Path, Path, list[str]]) -> None:
         settings_file, db_path, token_ids = leaderless
         with LandscapeDB.from_url(f"sqlite:///{db_path}", create_tables=False) as db:
-            remove_recorded_engine_version(db, RUN_ID)
+            change_recorded_engine_version(db, RUN_ID)
             preflight = inspect_leaderless_run(db, RUN_ID)
         assert preflight.resume_check.cause is not None and preflight.resume_check.cause.value == "engine_version_changed"
 
@@ -217,7 +217,7 @@ class TestAbandonDryRun:
         db_path = tmp_path / "audit.db"
         with LandscapeDB.from_url(f"sqlite:///{db_path}") as db:
             _seed_leaderless_run(db, lifecycle_state=RunSourceLifecycleState.EXHAUSTED)
-            remove_recorded_engine_version(db, RUN_ID)
+            change_recorded_engine_version(db, RUN_ID)
             preflight = inspect_leaderless_run(db, RUN_ID)
         assert preflight.admissible
         assert not preflight.resume_check.can_resume
@@ -262,7 +262,7 @@ class TestAbandonDryRun:
         db_path = tmp_path / "audit.db"
         with LandscapeDB.from_url(f"sqlite:///{db_path}") as db:
             token_ids = _seed_leaderless_run(db, lifecycle_state=RunSourceLifecycleState.EXHAUSTED)
-            remove_recorded_engine_version(db, RUN_ID)
+            change_recorded_engine_version(db, RUN_ID)
 
         settings_file = _write_settings(tmp_path, db_path)
         args = ["abandon", RUN_ID, "--settings", str(settings_file), "--format", "json"]
@@ -272,7 +272,7 @@ class TestAbandonDryRun:
         assert payload["forecast_abandoned_tokens"] is None
         assert payload["event"] == "abandon_preflight"
         assert payload["resumable"] is False
-        assert "an earlier release" in payload["resume_reason"]
+        assert "ELSPETH 0.0.1" in payload["resume_reason"]
         assert payload["undecided_tokens"] == len(token_ids)
 
         executed = runner.invoke(app, [*args, "--execute"])
@@ -466,7 +466,7 @@ class TestAbandonRefusals:
 
         assert result.exit_code == 1, result.output
         assert LEADER_WORKER_ID in result.output
-        assert "elspeth join" in result.output
+        assert f"elspeth join {RUN_ID} --settings <settings_file>" in result.output
         assert _run_status(db_path) == "running"
         assert _abandoned_count(db_path) == 0
 

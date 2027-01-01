@@ -416,7 +416,7 @@ def test_plugin_policy_returns_typed_finding_for_invalid_admitted_source_plugin_
 # ── required_control_coverage messages ───────────────────────────────────────
 
 
-def _coverage_message(reason: str, *, uncovered_stream: str | None, input_role: bool = False) -> str:
+def test_adjacent_control_finding_uses_the_exact_repair_in_message_and_suggestion() -> None:
     from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
     from elspeth.web.plugin_policy.coverage import ControlCoverageFinding
     from elspeth.web.plugin_policy.validation import _control_coverage_finding
@@ -425,89 +425,25 @@ def _coverage_message(reason: str, *, uncovered_stream: str | None, input_role: 
         ControlCoverageFinding(
             component_id="judge",
             component_type="transform",
-            capability=PluginCapability.PROMPT_SHIELD if input_role else PluginCapability.CONTENT_SAFETY,
-            role=ControlRole.INPUT if input_role else ControlRole.OUTPUT,
-            reason=reason,  # type: ignore[arg-type]
-            uncovered_stream=uncovered_stream,
-        )
-    )
-    assert finding.stage == "required_control_coverage"
-    assert finding.error_code == "required_control_coverage"
-    assert finding.component_id == "judge"
-    assert finding.component_type == "transform"
-    return finding.message
-
-
-def test_error_route_coverage_message_names_the_conflict_and_the_one_repair() -> None:
-    """The on_error rejection reads as a contradiction unless it explains itself.
-
-    The planner is taught to quarantine failed rows to a sink; a required
-    output control then rejects the pipeline for doing exactly that. The
-    message must name the node, the offending error route, the control, why
-    that route is an independent write path, and the single authorable
-    repair — on_error='discard'.
-    """
-    message = _coverage_message("output_error_route_not_post_dominated", uncovered_stream="quarantine")
-
-    assert "judge" in message
-    assert "quarantine" in message
-    assert "on_error" in message
-    assert "content_safety" in message
-    assert "independent output path" in message
-    assert "'discard'" in message
-
-
-def test_error_route_coverage_message_never_offers_the_unauthorable_repair() -> None:
-    """Interposing the control on the error branch is rejected by the graph.
-
-    ``on_error`` may only name a sink or 'discard'
-    (``core/dag/builder.py:1108``), so advising a control transform on the
-    error branch would swap this rejection for
-    ``transform_on_error_unknown_sink``. The message must say the interposition
-    is impossible, never offer it as an option.
-    """
-    message = _coverage_message("output_error_route_not_post_dominated", uncovered_stream="quarantine")
-
-    assert "no control can be interposed on an error branch" in message
-    assert "may only name a sink or 'discard'" in message
-
-
-def test_non_error_route_coverage_keeps_the_general_message() -> None:
-    message = _coverage_message("output_not_post_dominated", uncovered_stream=None)
-
-    assert message == "Node 'judge' is not covered by the required 'content_safety' output control."
-
-
-def test_output_scope_message_distinguishes_the_original_field_from_copies() -> None:
-    from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
-    from elspeth.web.plugin_policy.coverage import ControlCoverageFinding
-    from elspeth.web.plugin_policy.validation import _control_coverage_finding
-
-    shown = _control_coverage_finding(
-        ControlCoverageFinding(
-            component_id="judge",
-            component_type="transform",
             capability=PluginCapability.CONTENT_SAFETY,
             role=ControlRole.OUTPUT,
             reason="output_not_post_dominated",
-            protected_fields=("answer", "full_answer"),
-            copied_fields=("full_answer",),
+            protected_fields=("answer", "summary"),
+            neighbor_steps=("tidy",),
         )
     )
 
-    assert "does not scan [answer]" in shown.message
-    assert "Copies of a protected field count too; scan [full_answer] as well" in shown.message
-    assert "write the changed value" not in shown.message
+    repair = (
+        "Put the content safety step directly after 'judge', with fields [answer, summary]; move 'tidy' behind it; "
+        "use consecutive controls if the selected control cannot name every field at once."
+    )
+    assert repair in finding.message
+    assert finding.suggestion is not None
+    assert finding.suggestion.startswith(repair)
+    assert finding.suggestion.endswith(_MODE_FACT)
 
 
-def test_input_role_coverage_keeps_the_general_message() -> None:
-    message = _coverage_message("input_not_dominated", uncovered_stream=None, input_role=True)
-
-    assert message == "Node 'judge' is not covered by the required 'prompt_shield' input control."
-    assert "on_error" not in message
-
-
-def test_unprovable_input_without_dominating_control_does_not_claim_wiring_is_correct() -> None:
+def test_prompt_shield_finding_names_all_fields_when_model_inputs_are_unprovable() -> None:
     from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
     from elspeth.web.plugin_policy.coverage import ControlCoverageFinding
     from elspeth.web.plugin_policy.validation import _control_coverage_finding
@@ -519,34 +455,43 @@ def test_unprovable_input_without_dominating_control_does_not_claim_wiring_is_co
             capability=PluginCapability.PROMPT_SHIELD,
             role=ControlRole.INPUT,
             reason="input_fields_unprovable",
+            neighbor_steps=("tidy",),
         )
     )
 
-    assert "control upstream" not in finding.message
-    assert "wiring itself is correct" not in finding.message
+    assert "directly before 'judge'" in finding.message
     assert "fields: 'all'" in finding.message
+    assert "Move 'tidy' before the prompt shield step" in finding.message
+    assert "on_error" not in finding.message
+
+
+def test_error_route_finding_names_route_constraint_audit_record_and_repair() -> None:
+    from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
+    from elspeth.web.plugin_policy.coverage import ControlCoverageFinding
+    from elspeth.web.plugin_policy.validation import _control_coverage_finding
+
+    finding = _control_coverage_finding(
+        ControlCoverageFinding(
+            component_id="judge",
+            component_type="transform",
+            capability=PluginCapability.CONTENT_SAFETY,
+            role=ControlRole.OUTPUT,
+            reason="output_error_route_not_post_dominated",
+            uncovered_stream="quarantine",
+        )
+    )
+
+    assert "on_error route 'quarantine'" in finding.message
+    assert "independent output path" in finding.message
+    assert "no control can be interposed on an error branch" in finding.message
+    assert "may only name a sink or 'discard'" in finding.message
+    assert "content hash" in finding.message
+    assert finding.message.endswith(_MODE_FACT)
     assert finding.suggestion is not None
-    assert "wiring is already right" not in finding.suggestion
-    assert "fields: 'all'" in finding.suggestion
+    assert finding.suggestion.startswith("Set 'judge' on_error to 'discard'.")
 
 
-def test_error_route_coverage_message_states_the_mode_is_an_operator_setting() -> None:
-    """Retaining failed rows is blocked by the mode, which the composer cannot change.
-
-    ``on_error: <quarantine sink>`` builds and runs — only the *required*
-    control mode rejects it. The message states that fact so the author does
-    not read the requirement as a bug, and does not steer anyone towards a
-    particular mode or runtime.
-    """
-    message = _coverage_message("output_error_route_not_post_dominated", uncovered_stream="quarantine")
-
-    assert message.endswith(_MODE_FACT)
-    assert "'recommend'" not in message
-    assert "CLI/batch" not in message
-    assert "content hash" in message
-
-
-def test_source_validation_failure_coverage_preserves_source_identity_and_repair() -> None:
+def test_source_validation_failure_finding_preserves_source_identity_and_repair() -> None:
     from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
     from elspeth.web.plugin_policy.coverage import ControlCoverageFinding
     from elspeth.web.plugin_policy.validation import _control_coverage_finding
@@ -564,121 +509,10 @@ def test_source_validation_failure_coverage_preserves_source_identity_and_repair
 
     assert finding.component_id == "source:briefing"
     assert finding.component_type == "source"
-    assert "on_validation_failure" in finding.message
-    assert "quarantine" in finding.message
+    assert "on_validation_failure route 'quarantine'" in finding.message
     assert finding.suggestion is not None
-    assert "'discard'" in finding.suggestion
+    assert finding.suggestion.startswith("Set 'source:briefing' on_validation_failure to 'discard'.")
     assert "on_error" not in finding.suggestion
-
-
-# ── required_control_coverage suggestions (keyed on reason, not stage) ───────
-
-
-def _coverage_suggestion(reason: str, *, uncovered_stream: str | None = None, input_role: bool = False) -> str:
-    from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
-    from elspeth.web.plugin_policy.coverage import ControlCoverageFinding
-    from elspeth.web.plugin_policy.validation import _control_coverage_finding
-
-    finding = _control_coverage_finding(
-        ControlCoverageFinding(
-            component_id="judge",
-            component_type="transform",
-            capability=PluginCapability.PROMPT_SHIELD if input_role else PluginCapability.CONTENT_SAFETY,
-            role=ControlRole.INPUT if input_role else ControlRole.OUTPUT,
-            reason=reason,  # type: ignore[arg-type]
-            uncovered_stream=uncovered_stream,
-        )
-    )
-    assert finding.suggestion is not None
-    return finding.suggestion
-
-
-def test_error_route_coverage_suggestion_names_the_on_error_repair() -> None:
-    """The output-role error-route diagnosis has exactly one authorable repair."""
-    suggestion = _coverage_suggestion("output_error_route_not_post_dominated", uncovered_stream="quarantine")
-
-    assert "on_error" in suggestion
-    assert "'discard'" in suggestion
-    assert suggestion.endswith(_MODE_FACT)
-    assert "'recommend'" not in suggestion
-    # The error-route advice must never send the author upstream — that is
-    # the input-domination repair, and the graph rejects a control on an
-    # error branch.
-    assert "upstream" not in suggestion
-
-
-def test_input_domination_coverage_suggestion_interposes_the_shield_upstream() -> None:
-    """M2: an input-role (prompt_shield) finding must NOT get on_error advice.
-
-    The pre-fix stage-keyed suggestion told every coverage failure to set
-    on_error to 'discard' — a repair that cannot address input domination.
-    The truthful repair is interposing the shield between the producers and
-    the node.
-    """
-    suggestion = _coverage_suggestion("input_not_dominated", input_role=True)
-
-    assert "upstream" in suggestion
-    assert "Interpose" in suggestion
-    assert suggestion.endswith(_MODE_FACT)
-    assert "'recommend'" not in suggestion
-    assert "on_error" not in suggestion
-    assert "'discard'" not in suggestion
-
-
-def test_generic_output_coverage_suggestion_wires_the_control_before_sinks() -> None:
-    suggestion = _coverage_suggestion("output_not_post_dominated")
-
-    assert "every path" in suggestion
-    assert "before any sink" in suggestion
-    assert suggestion.endswith(_MODE_FACT)
-    assert "'recommend'" not in suggestion
-    assert "on_error" not in suggestion
-
-
-def test_coverage_suggestions_are_total_over_reasons() -> None:
-    """A new ControlCoverageFinding.reason must decide its remediation too."""
-    from typing import get_args, get_type_hints
-
-    from elspeth.web.plugin_policy.coverage import ControlCoverageFinding
-    from elspeth.web.plugin_policy.validation import _CONTROL_COVERAGE_SUGGESTIONS
-
-    reasons = get_args(get_type_hints(ControlCoverageFinding)["reason"])
-    assert set(_CONTROL_COVERAGE_SUGGESTIONS) == set(reasons)
-
-
-def test_scope_mismatch_suggestion_repairs_the_control_scope_not_the_wiring() -> None:
-    """A scope mismatch on a correct topology must not be sent upstream.
-
-    When the node's protected fields and the dominating control's scanned
-    fields are BOTH known, the control already dominates the input — the
-    coverage walk only found the two sets disjoint. "Interpose the control
-    upstream" names a repair for wiring that is already right, and a planner
-    that follows it re-emits the same topology and draws the same rejection.
-    """
-    from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
-    from elspeth.web.plugin_policy.coverage import ControlCoverageFinding
-    from elspeth.web.plugin_policy.validation import _control_coverage_finding
-
-    finding = _control_coverage_finding(
-        ControlCoverageFinding(
-            component_id="judge",
-            component_type="transform",
-            capability=PluginCapability.PROMPT_SHIELD,
-            role=ControlRole.INPUT,
-            reason="input_not_dominated",
-            protected_fields=("untrusted_prompt",),
-            scanned_fields=("benign_label",),
-        )
-    )
-
-    assert finding.suggestion is not None
-    assert "Interpose" not in finding.suggestion
-    assert "upstream" not in finding.suggestion
-    assert "fields" in finding.suggestion
-    assert "untrusted_prompt" in finding.suggestion
-    assert "benign_label" in finding.suggestion
-    assert finding.suggestion.endswith(_MODE_FACT)
-    assert "'recommend'" not in finding.suggestion
 
 
 def _search_policy_context(*, secret_wiring_allowlist: tuple[str, ...] = ()) -> tuple[object, object, object]:

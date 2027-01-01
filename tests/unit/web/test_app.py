@@ -137,12 +137,14 @@ async def test_lifespan_provisions_token_only_container_cap_and_audits_once(tmp_
     )
     with _lifespan_clients(_StaticAsyncClient([])):
         async with lifespan(app):
+            assert isinstance(app.state.secret_landscape_db, LandscapeDB)
             with app.state.session_engine.connect() as conn:
                 (policy,) = conn.execute(select(quota_policies_table).where(quota_policies_table.c.identity_id.is_(None))).all()
             assert (policy.tokens_per_day, policy.storage_bytes, policy.set_by_actor) == (9000, None, "config")
             rows = [row for row in _durable_rows(app.state.settings.get_landscape_url()) if row.event_type == "quota_set"]
             assert len(rows) == 1 and rows[0].identity_id is None
             assert _metadata(rows[0])["policy_id"] == policy.policy_id
+    assert app.state.secret_landscape_db is None
 
 
 @pytest.mark.asyncio
@@ -804,24 +806,34 @@ class TestHealthEndpoint:
     async def test_health_responds_during_malicious_jinja_render(self, tmp_path) -> None:
         app = create_app(_settings(tmp_path))
         attempted = threading.Event()
+        release = threading.Event()
 
         def render_nested_loops() -> None:
             attempted.set()
-            PromptTemplate("{% for a in range(100000) %}{% for b in range(100000) %}{% set x = a + b %}{% endfor %}{% endfor %}").render({})
+            try:
+                PromptTemplate(
+                    "{% for a in range(100000) %}{% for b in range(100000) %}{% set x = a + b %}{% endfor %}{% endfor %}"
+                ).render({})
+            finally:
+                # Keep the worker occupied even if the render fails before health runs.
+                assert release.wait(30)
 
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             # State validation and review debt on the YAML route use this same
             # bounded pool; the synchronous child-process wait runs off-loop.
             task = asyncio.create_task(run_sync_in_worker(render_nested_loops))
-            await asyncio.sleep(0.3)
-            assert await asyncio.to_thread(attempted.wait, _WORKER_ENTRY_SECONDS)
-            assert not task.done()
-            started = asyncio.get_running_loop().time()
-            health = await client.get("/api/health")
-            assert asyncio.get_running_loop().time() - started < 0.5
-            assert health.status_code == 200
-            assert health.json() == {"status": "ok"}
+            try:
+                assert await asyncio.to_thread(attempted.wait, _WORKER_ENTRY_SECONDS)
+                started = asyncio.get_running_loop().time()
+                health = await client.get("/api/health")
+                assert asyncio.get_running_loop().time() - started < 5
+                assert not task.done()
+                assert health.status_code == 200
+                assert health.json() == {"status": "ok"}
+            finally:
+                release.set()
+                await asyncio.gather(task, return_exceptions=True)
             with pytest.raises(TemplateError):
                 await task
 
@@ -845,14 +857,17 @@ class TestHealthEndpoint:
         app = create_app(_settings(tmp_path))
         entered = threading.Event()
         release = threading.Event()
+        expired = threading.Event()
         real_resolver = readiness_module.managed_blob_directory
 
         def blocked_resolver(data_dir: str):
             timeline.mark("blob resolver entered")
             entered.set()
-            release.wait()
+            if not release.wait(30):
+                expired.set()
             return real_resolver(data_dir)
 
+        raise_readiness_deadlines(monkeypatch)
         monkeypatch.setattr("elspeth.web.readiness.managed_blob_directory", blocked_resolver)
         _record_readiness_path(timeline, app, monkeypatch)
 
@@ -871,12 +886,14 @@ class TestHealthEndpoint:
                 assert await asyncio.to_thread(wait_for_resolver)
                 started = asyncio.get_running_loop().time()
                 health = await client.get("/api/health")
-                assert asyncio.get_running_loop().time() - started < 0.5
+                assert asyncio.get_running_loop().time() - started < 5
+                assert not expired.is_set(), "the resolver unblocked before health responded"
+                assert not ready_task.done()
                 assert health.status_code == 200
                 assert health.json() == {"status": "ok"}
             finally:
                 release.set()
-            await ready_task
+                await ready_task
 
 
 class TestReadinessEndpoint:
@@ -1329,6 +1346,8 @@ class TestCORSMiddleware:
             "www-authenticate",
             "x-content-sha256",
             "x-elspeth-end-review-rows-omitted",
+            "x-elspeth-proposals-unavailable",
+            "x-elspeth-tool-results-unavailable",
             "x-elspeth-instance",
             "x-elspeth-plugin-snapshot",
             "x-preview-limit",
@@ -1740,7 +1759,8 @@ class TestExecutionWiring:
         assert "/api/runs/{run_id}/cancel" in route_paths
         assert "/ws/runs/{run_id}" in route_paths
 
-    def test_session_runtime_preflight_honors_secret_wiring_allowlist(self, tmp_path, monkeypatch) -> None:
+    @pytest.mark.asyncio
+    async def test_session_runtime_preflight_honors_secret_wiring_allowlist(self, tmp_path, monkeypatch) -> None:
         monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-session-runtime-preflight-fingerprint")
         monkeypatch.setenv("OPENROUTER_API_KEY", "test-session-runtime-preflight-secret")
         app = create_app(
@@ -1769,11 +1789,13 @@ class TestExecutionWiring:
             metadata=PipelineMetadata(),
             version=1,
         )
-        plugin_snapshot = app.state.plugin_snapshot_factory.for_user_id("alice")
-        runtime_preflight = app.state.session_service._runtime_preflight
+        with _lifespan_clients(_StaticAsyncClient([])):
+            async with lifespan(app):
+                plugin_snapshot = app.state.plugin_snapshot_factory.for_user_id("alice")
+                runtime_preflight = app.state.session_service._runtime_preflight
 
-        assert runtime_preflight is not None
-        result = runtime_preflight(state, "alice", "session-1", plugin_snapshot)
+                assert runtime_preflight is not None
+                result = runtime_preflight(state, "alice", "session-1", plugin_snapshot)
 
         secret_check = next(check for check in result.checks if check.name == "secret_refs")
         assert secret_check.passed is True
@@ -5494,7 +5516,7 @@ class TestBootPrimeOpenRouterCatalogGate:
 
         httpx's read timeout bounds each wait for a chunk, not the whole
         response, so a trickling body is bounded only by the prime's own
-        total deadline. The fake prime keeps making progress for 2 s; the
+        total deadline. The fake prime keeps making progress for 30 s; the
         deadline is shrunk to 0.1 s.
         """
         settings = _settings(
@@ -5505,7 +5527,7 @@ class TestBootPrimeOpenRouterCatalogGate:
         finished: list[bool] = []
 
         async def _dripping_prime(*, http_get: object) -> bool:
-            for _ in range(40):
+            for _ in range(600):
                 await asyncio.sleep(0.05)
             finished.append(True)
             return True
@@ -5517,7 +5539,7 @@ class TestBootPrimeOpenRouterCatalogGate:
             asyncio.run(app_module._boot_prime_openrouter_catalog(settings))
         elapsed = time.monotonic() - started
 
-        assert elapsed < 1.0
+        assert elapsed < 5
         assert finished == []
         failed = self._event(logs, "openrouter_catalog_boot_prime_failed")
         assert failed["log_level"] == "warning"

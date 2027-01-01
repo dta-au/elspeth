@@ -97,7 +97,7 @@ async def _compose(
             updated_state=updated,
             validation=ValidationSummary(is_valid=True, errors=(), warnings=(), suggestions=(), semantic_contracts=()),
             affected_nodes=(),
-            data=None if tool_data is None else tool_data[arguments["patch"]["name"]],
+            data=None if tool_data is None else tool_data[arguments.value["patch"]["name"]],
         )
 
     with (
@@ -244,7 +244,7 @@ async def test_control_must_go_content_just_over_the_byte_cap_is_refused_with_th
 
     assert provider.requests == []
     assert exc_info.value.reason == "context_budget_exceeded"
-    assert exc_info.value.evidence["ceiling"] == "bytes"
+    assert exc_info.value.evidence.ceiling == "bytes"
 
 
 @pytest.mark.asyncio
@@ -370,7 +370,7 @@ async def test_a_send_within_the_estimate_is_recorded_as_such() -> None:
 @pytest.mark.asyncio
 async def test_control_a_credential_in_a_small_graph_is_refused_before_any_provider_call() -> None:
     state_data = large_graph_dict(3)
-    state_data["nodes"][2]["options"]["api_key"] = "sk-" + "a" * 24
+    state_data["nodes"][2]["options"]["api_key"] = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     service, session_id = _service(_GENEROUS_SETTING)
     provider = _RecordingProvider(_make_llm_response(content="Done."))
 
@@ -521,7 +521,7 @@ async def _discovery_run(*, every_plugin: bool, max_prompt_tokens: int, calls: t
         result = await _compose_with_real_tools(service, session_id, provider)
     except ComposerConvergenceError as refusal:
         print(
-            f"MEASURED every_plugin={every_plugin} setting={max_prompt_tokens} REFUSED reason={refusal.reason} evidence={dict(refusal.evidence)}"
+            f"MEASURED every_plugin={every_plugin} setting={max_prompt_tokens} REFUSED reason={refusal.reason} evidence={refusal.evidence}"
         )
         return provider, None
     sizes = _tool_result_sizes(provider.requests[1])
@@ -661,7 +661,9 @@ async def test_control_inline_worst_case_a_turn_carrying_a_32_query_500_kb_llm_s
         budget = call.context_budget
         assert budget is not None
         assert budget.request_wire_bytes == _wire_bytes(request)
-        assert 760_000 <= budget.request_wire_bytes <= 804_844
+        # The result_checks guidance and metadata description add 105 bytes
+        # to the previous 804,844-byte peak with all 32 queries intact.
+        assert 760_000 <= budget.request_wire_bytes <= 804_949
         assert budget.request_wire_bytes <= service._context_budget_policy.max_request_bytes
         assert budget.max_prompt_tokens == _SETTING
         assert budget.estimated_tokens_after > _SETTING

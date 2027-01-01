@@ -34,9 +34,11 @@ from elspeth.plugins.infrastructure.templates import (
     create_sandboxed_environment,
     find_runtime_unbound_variables,
 )
+from elspeth.plugins.llm.config_validation import MaxTokens
 from elspeth.plugins.transforms.llm import LLM_GUARANTEED_SUFFIXES, _llm_created_output_fields
 from elspeth.plugins.transforms.llm.image_inputs import ImageInputConfig
 from elspeth.plugins.transforms.llm.multi_query import (
+    OPEN_TERM_RE,
     OrderedQueryPlan,
     OutputFieldConfig,
     QueryDefinition,
@@ -295,9 +297,8 @@ class LLMConfig(TransformDataConfig):
         ),
         json_schema_extra={"composer_tier": "advanced"},
     )
-    max_tokens: int | None = Field(
+    max_tokens: MaxTokens | None = Field(
         None,
-        gt=0,
         description="Maximum tokens in response",
         json_schema_extra={"composer_tier": "advanced"},
     )
@@ -464,7 +465,8 @@ class LLMConfig(TransformDataConfig):
     max_capacity_retry_seconds: int = Field(
         3600,
         gt=0,
-        description="Max seconds to retry capacity errors",
+        le=3600,
+        description="Maximum wait for a busy or unavailable model service, in seconds (1 to 3600)",
         json_schema_extra={"composer_tier": "advanced"},
     )
 
@@ -509,14 +511,6 @@ class LLMConfig(TransformDataConfig):
         )
         return self
 
-    @field_validator("max_tokens", mode="before")
-    @classmethod
-    def reject_boolean_max_tokens(cls, value: object) -> object:
-        """Reject booleans before Pydantic converts them into integer budgets."""
-        if isinstance(value, bool):
-            raise ValueError("max_tokens must be an integer, not a boolean")
-        return value
-
     @field_validator("response_field")
     @classmethod
     def validate_response_field(cls, v: str) -> str:
@@ -559,6 +553,8 @@ class LLMConfig(TransformDataConfig):
             return None
         if not v or not v.strip():
             raise ValueError("prompt_template cannot be empty")
+        if OPEN_TERM_RE.search(v):
+            raise ValueError("prompt_template cannot carry {{interpretation:...}} tokens; resolve every open term first")
         # Validate template syntax at config time
         try:
             PromptTemplate(v)

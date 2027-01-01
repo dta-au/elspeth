@@ -29,6 +29,7 @@ from elspeth.core.landscape.schema import (
     operations_table,
     rows_table,
     run_workers_table,
+    runs_table,
     token_work_items_table,
     tokens_table,
 )
@@ -168,7 +169,7 @@ def _run_two_batches_until_killed(path: str) -> None:
         _with_a_second_batch(Path(path)).live(_NAMES)
 
 
-def _with_two_routes(path: Path) -> _Pipeline:
+def _with_two_routes(path: Path, extra_gate: bool = False) -> _Pipeline:
     """The answer of the model sends a row directly to the second fetch, or first to another batch."""
     pipeline = _pipeline(path, "llm", "")
     (first,) = pipeline.settings["aggregations"]
@@ -184,6 +185,17 @@ def _with_two_routes(path: Path) -> _Pipeline:
         }
     ]
     pipeline.settings["queues"] = {"merged": {}}
+    if extra_gate:
+        pipeline.settings["gates"][0]["routes"]["true"] = "direct"
+        pipeline.settings["gates"].append(
+            {
+                "name": "second",
+                "input": "direct",
+                "condition": "row['n'] >= 0",
+                "on_error": "discard",
+                "routes": {"true": "merged", "false": "merged"},
+            }
+        )
     fetch, kept, again = pipeline.settings["transforms"]
     again.update({"input": "merged", "on_success": "second_done"})
     kept.update({"input": "second_done", "on_success": "output"})
@@ -191,7 +203,7 @@ def _with_two_routes(path: Path) -> _Pipeline:
     return pipeline
 
 
-def _run_the_direct_route_until_killed(path: str) -> None:
+def _run_the_direct_route_until_killed(path: str, extra_gate: bool) -> None:
     """What the killed process runs. It ends behind the second fetch of the second row."""
     mapped = FieldMapper.process
 
@@ -202,7 +214,7 @@ def _run_the_direct_route_until_killed(path: str) -> None:
 
     with respx.mock(assert_all_mocked=True, assert_all_called=False) as router, patch.object(FieldMapper, "process", process):
         router.route().mock(side_effect=_answer)
-        _with_two_routes(Path(path)).live(_NAMES)
+        _with_two_routes(Path(path), extra_gate).live(_NAMES)
 
 
 def _run_until_killed(path: str, plugin: str, cut: str) -> None:
@@ -333,15 +345,15 @@ def _completed(result: Result) -> None:
 @pytest.mark.parametrize(
     ("cut", "plugin", "after_the_kill", "first_node", "second_node"),
     [
-        pytest.param("in-the-request", "web_scrape", 200, [(1, 0, 0, "open", 0), (1, 1, 1, "completed", 1)], None, id="request-web"),
-        pytest.param("in-the-request", "blob_fetch", 200, [(1, 0, 0, "open", 0), (1, 1, 1, "completed", 1)], None, id="request-blob"),
-        pytest.param("in-the-request", "web_scrape", 404, [(1, 0, 0, "open", 0), (1, 1, 1, "failed", 1)], None, id="then-the-row-fails"),
+        pytest.param("in-the-request", "web_scrape", 200, [(1, 0, 0, "open", 1), (1, 1, 1, "completed", 1)], None, id="request-web"),
+        pytest.param("in-the-request", "blob_fetch", 200, [(1, 0, 0, "open", 1), (1, 1, 1, "completed", 1)], None, id="request-blob"),
+        pytest.param("in-the-request", "web_scrape", 404, [(1, 0, 0, "open", 1), (1, 1, 1, "failed", 1)], None, id="then-the-row-fails"),
         pytest.param(
             "in-the-next-node",
             "web_scrape",
             200,
             [(1, 0, 0, "completed", 1), (1, 1, 1, "completed", 1)],
-            [(1, 0, 0, "open", 0), (1, 1, 1, "completed", 1)],
+            [(1, 0, 0, "open", 1), (1, 1, 1, "completed", 1)],
             id="next-node",
         ),
         pytest.param(
@@ -349,14 +361,14 @@ def _completed(result: Result) -> None:
             "llm",
             200,
             [(1, 0, 0, "completed", 1), (1, 1, 1, "completed", 1)],
-            [(1, 0, 0, "open", 0), (1, 1, 1, "completed", 1)],
+            [(1, 0, 0, "open", 1), (1, 1, 1, "completed", 1)],
             id="after-the-llm",
         ),
         pytest.param(
             "in-the-retry",
             "web_scrape",
             200,
-            [(1, 0, 0, "failed", 1), (1, 1, 0, "open", 0), (1, 2, 2, "completed", 1)],
+            [(1, 0, 0, "failed", 1), (1, 1, 0, "open", 1), (1, 2, 2, "completed", 1)],
             None,
             id="retry",
         ),
@@ -473,7 +485,7 @@ def test_the_work_behind_a_batch_is_repeated_for_a_row_that_was_cut_before_it(tm
         router.route().mock(side_effect=_answer)
         resumed = _resume(tmp_path, run_id)
         assert resumed.exit_code == 0, resumed.output
-        assert _visits(pipeline, run_id, "fetch") == sorted([*_WHOLE, (1, 0, 0, "open", 0), (1, 1, 1, "completed", 1)])
+        assert _visits(pipeline, run_id, "fetch") == sorted([*_WHOLE, (1, 0, 0, "open", 1), (1, 1, 1, "completed", 1)])
         # The first row was waiting at the second batch when the run was killed, so that batch gave it a new attempt.
         # The second row lost a claim, so all its later work begins above its recorded attempts.
         assert _visits(pipeline, run_id, "again") == [(0, 1, 1, "completed", 1), (1, 2, 2, "completed", 1), (2, 0, 0, "completed", 1)]
@@ -488,11 +500,14 @@ def test_the_work_behind_a_batch_is_repeated_for_a_row_that_was_cut_before_it(tm
         assert len(known) == 2
 
 
-def test_a_row_that_took_another_route_after_the_kill_is_repeated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("extra_gate", [False, True])
+def test_a_row_that_took_another_route_after_the_kill_is_repeated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_gate: bool
+) -> None:
     """The lost claim had fetched the second page directly. The next one got another answer and came there behind a batch."""
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "replay-test-key")
-    _killed(f"_run_the_direct_route_until_killed({str(tmp_path)!r})")
-    pipeline = _with_two_routes(tmp_path)
+    _killed(f"_run_the_direct_route_until_killed({str(tmp_path)!r}, {extra_gate})")
+    pipeline = _with_two_routes(tmp_path, extra_gate)
     run_id = pipeline.last_run()
     _end_the_leases_of(pipeline, run_id)
 
@@ -508,6 +523,40 @@ def test_a_row_that_took_another_route_after_the_kill_is_repeated(tmp_path: Path
         for repeat in (pipeline.replay, lambda: pipeline.verify(_NAMES)):
             _completed(repeat())
             assert _visits(pipeline, pipeline.last_run(), "again") == sorted([*_WHOLE, (1, 0, 0, "completed", 1)])
+
+
+@pytest.mark.parametrize("sink_changes", [False, True])
+def test_verify_reports_changed_calls_before_their_consequences(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sink_changes: bool
+) -> None:
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "replay-test-key")
+    pipeline = _pipeline(tmp_path, "llm", "")
+    fetch, kept, _ = pipeline.settings["transforms"]
+    output = "output" if sink_changes else "go"
+    pipeline.settings["gates"] = [
+        {
+            "name": "g",
+            "input": "fetched",
+            "condition": "row['n'] >= 0",
+            "on_error": "discard",
+            "routes": {"true": output, "false": output},
+        }
+    ]
+    kept.update(input="go", on_success="output")
+    pipeline.settings["transforms"] = [fetch] if sink_changes else [fetch, kept]
+    with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.route().mock(side_effect=_answer)
+        pipeline.live(_NAMES)
+    with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.route().mock(side_effect=lambda request: completion("9") if _asked(request) == "/two" else _answer(request))
+        result = pipeline.verify(_NAMES)
+    assert result.exit_code == 2, result.output
+    message = json.loads(result.output.splitlines()[-1])["error"]
+    assert message.startswith("Verify call results differ from source run:"), message
+    assert "Verify deterministic step results:" in message
+    assert ("Verify sink output differs" in message) == sink_changes
+    with pipeline.database() as db, db.engine.connect() as connection:
+        assert connection.scalars(select(runs_table.c.status).order_by(runs_table.c.started_at)).all() == ["completed", "failed"]
 
 
 def test_a_row_that_was_only_retried_is_repeated_with_its_retry(tmp_path: Path) -> None:
@@ -549,7 +598,7 @@ def test_a_repeated_row_that_needs_one_more_attempt_names_the_attempts(tmp_path:
     assert "the audited run recorded only: 1" in result.output
 
 
-@pytest.mark.parametrize("second_start", ["finishes", "fails-in-its-check", "is-killed-in-its-check"])
+@pytest.mark.parametrize("second_start", ["finishes", "fails-in-its-check", "is-killed-in-its-check", "second-model-refused"])
 def test_the_checks_of_the_last_start_are_the_ones_repeated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, second_start: str) -> None:
     """Two steps ask two models. Every start checks both, and every start gets other replies."""
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "replay-test-key")
@@ -566,7 +615,7 @@ def test_the_checks_of_the_last_start_are_the_ones_repeated(tmp_path: Path, monk
 
         def refuse(request: httpx.Request) -> httpx.Response:
             checks.append(_asked(request))
-            return httpx.Response(401) if len(checks) == 2 else _checked(request, 2)
+            return httpx.Response(403) if len(checks) == 2 else _checked(request, 2)
 
         with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
             router.route().mock(side_effect=refuse)
@@ -575,6 +624,12 @@ def test_the_checks_of_the_last_start_are_the_ones_repeated(tmp_path: Path, monk
         assert len(checks) == 2
 
     def answer(request: httpx.Request) -> httpx.Response:
+        if second_start == "second-model-refused" and _is_check(request):
+            checks.append(_asked(request))
+            if len(checks) == 2:
+                return httpx.Response(401)
+            if len(checks) == 1:
+                return _checked(request, 2)
         return _checked(request, 3) if _is_check(request) else _answer(request)
 
     with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
@@ -585,6 +640,7 @@ def test_the_checks_of_the_last_start_are_the_ones_repeated(tmp_path: Path, monk
             _checks(pipeline, run_id)
             == {
                 "finishes": ["completed"] * 4,
+                "second-model-refused": ["completed", "completed", "completed", "failed", "completed", "completed"],
                 "fails-in-its-check": ["completed", "completed", "completed", "failed", "completed", "completed"],
                 "is-killed-in-its-check": ["completed", "completed", "completed", "open", "completed", "completed"],
             }[second_start]

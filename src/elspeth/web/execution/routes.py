@@ -35,8 +35,9 @@ from sqlalchemy.exc import SQLAlchemyError
 from starlette.types import Receive, Scope, Send
 
 from elspeth.contracts import errors as contract_errors
-from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.generation import ModelWaitNotice
 from elspeth.contracts.trust_boundary import trust_boundary
+from elspeth.core.service_waits import model_wait_of_run
 from elspeth.web.async_workers import run_stream_read_in_worker, run_sync_in_worker
 from elspeth.web.auth.middleware import require_pipeline_user
 from elspeth.web.auth.models import AuthenticationError, UserIdentity
@@ -100,6 +101,7 @@ from elspeth.web.execution.schemas import (
     ExecuteRequest,
     ExecuteResponse,
     FailedData,
+    ModelWaitFrame,
     RunDiagnosticsEvaluationResponse,
     RunDiagnosticsResponse,
     RunDiagnosticsWorkingView,
@@ -714,13 +716,18 @@ async def _load_run_status_snapshot_with_accounting(
         raise _RunStatusNotFoundError from exc
 
     accounting = None
-    if run_record.landscape_run_id and run_record.status in RUN_STATUS_TERMINAL_VALUES:
+    notice = None
+    if run_record.landscape_run_id:
+        ids = (run_record.landscape_run_id,)
+        terminal, active = (ids, ()) if run_record.status in RUN_STATUS_TERMINAL_VALUES else ((), ids)
         try:
             accounting_batch = await run_sync_in_worker(
                 load_run_accounting_for_settings,
                 app.state.settings,
-                (run_record.landscape_run_id,),
+                terminal,
+                *active,
             )
+            notice = accounting_batch.notice_for(run_record.landscape_run_id)
         except ValueError as exc:
             raise _RunStatusIntegrityError(str(exc)) from exc
         if run_record.landscape_run_id in accounting_batch.corrupt:
@@ -738,6 +745,8 @@ async def _load_run_status_snapshot_with_accounting(
             accounting = accounting_batch.accounting[run_record.landscape_run_id]
 
     status = await service.get_status(run_id, accounting=accounting, run_record=run_record)
+    if notice:
+        status = RunStatusResponse(**(dict(status) | {"resume_notice": notice}))
     return _LoadedRunStatus(response=status, record=run_record)
 
 
@@ -836,14 +845,7 @@ def _build_terminal_run_event(current: RunStatusResponse, *, cancelled_run_recor
 
 
 def _run_event_from_record(record: RunEventRecord) -> RunEvent:
-    return RunEvent.model_validate(
-        {
-            "run_id": str(record.run_id),
-            "timestamp": record.timestamp,
-            "event_type": record.event_type,
-            "data": deep_thaw(record.data),
-        }
-    ).with_event_sequence(record.sequence)
+    return record.replay()
 
 
 def _counted(label: str, count: int) -> str:
@@ -1141,15 +1143,16 @@ def create_execution_router() -> APIRouter:
         except SessionOperationRecordDamagedError:
             # Nobody holds the session: there is nothing to try again for.
             raise
-        except SessionOperationConflictError:
+        except SessionOperationConflictError as exc:
             # The owner may have admitted our run between the read and claim.
             replay = await _existing_keyed_execution(session_service, session_id, state_id, requested_run_id)
             if replay is not None:
                 return replay
             if requested_run_id is not None:
+                detail = exc.run_detail or "Session busy. Retry with the same key and revision."
                 raise HTTPException(
                     status_code=409,
-                    detail={"error_type": "execution_admission_busy", "detail": "Session busy. Retry with the same key and revision."},
+                    detail={"error_type": "execution_admission_busy", "detail": detail},
                 ) from None
             raise
         transferred = False
@@ -1240,8 +1243,6 @@ def create_execution_router() -> APIRouter:
                 detail={
                     "error_type": "blob_source_path_mismatch",
                     "detail": public_detail,
-                    "kind": "blob_source_path_mismatch",
-                    "message": public_detail,
                 },
             ) from exc
         except CompletionGateIntegrityError as exc:
@@ -1256,8 +1257,6 @@ def create_execution_router() -> APIRouter:
                 detail={
                     "error_type": "completion_gate_integrity_failure",
                     "detail": public_detail,
-                    "kind": "completion_gate_integrity_failure",
-                    "message": public_detail,
                 },
             ) from exc
         except ExecutionSecretApprovalRequired as exc:
@@ -1288,7 +1287,6 @@ def create_execution_router() -> APIRouter:
                 detail={
                     "error_type": "semantic_contract_violation",
                     "detail": str(exc),
-                    "kind": "semantic_contract_violation",
                     "errors": [
                         {
                             "component": entry.component,
@@ -1315,13 +1313,16 @@ def create_execution_router() -> APIRouter:
         except UnresolvedInterpretationPlaceholderError as exc:
             # The banner lists every open site without parsing the message.
             pending_detail = interpretation_review_http_detail(exc.sites, retry="execute")
+            if exc.needs_shield_edit:
+                pending_detail["detail"] = (
+                    "The safety settings changed after this pipeline was saved. Ask Composer to update the pipeline description, "
+                    "then acknowledge the prompt shield card before running."
+                )
             raise HTTPException(
                 status_code=422,
                 detail={
                     "error_type": pending_detail["error_type"],
                     "detail": pending_detail["detail"],
-                    "kind": "interpretation_placeholder_unresolved",
-                    "message": pending_detail["detail"],
                     "placeholders": pending_detail["placeholders"],
                     "interpretation_sites": [
                         {
@@ -1344,7 +1345,7 @@ def create_execution_router() -> APIRouter:
         except PromptFileReviewStale as exc:
             raise HTTPException(
                 status_code=422,
-                detail={"error_type": exc.error_code, "kind": exc.error_code, "detail": str(exc)},
+                detail={"error_type": exc.error_code, "detail": str(exc)},
             ) from exc
         except ExecutionReadinessError as exc:
             raise HTTPException(
@@ -1352,7 +1353,6 @@ def create_execution_router() -> APIRouter:
                 detail={
                     "error_type": "execution_not_ready",
                     "detail": "Pipeline is not ready for execution.",
-                    "kind": "execution_not_ready",
                     "blockers": [blocker.model_dump() for blocker in exc.blockers],
                 },
             ) from exc
@@ -1705,6 +1705,7 @@ def create_execution_router() -> APIRouter:
             run_id=status.run_id,
             status=terminal_status,
             accounting=status.accounting,
+            resume_notice=status.resume_notice,
             landscape_run_id=status.landscape_run_id,
             error=status.error,
             discard_summary=status.discard_summary,
@@ -2166,12 +2167,19 @@ async def _close_stream_of_damaged_run(websocket: WebSocket, run_id: str, *, pha
         await websocket.close(code=RunStreamCloseCode.INTERNAL_ERROR, reason="Run record failed integrity validation")
 
 
-async def _say_whether_it_waits(websocket: WebSocket, run_id: str, said: datetime | None) -> datetime | None:
-    """Tell the listener when the run begins or ends to wait for the audit database. Return what the listener now knows."""
+type _Waits = tuple[datetime | None, ModelWaitNotice | None]
+
+
+async def _say_whether_it_waits(websocket: WebSocket, run_id: str, said: _Waits) -> _Waits:
+    """Send changes only. A listener in another process knows nothing of model retries."""
     since: datetime | None = await run_sync_in_worker(websocket.app.state.audit_waits.since, run_id)
-    if since != said:
+    if since != said[0]:
         await websocket.send_json(RunWaitingFrame(run_id=run_id, since=since).model_dump(mode="json"))
-    return since
+    model = model_wait_of_run(run_id)
+    if model != said[1]:
+        exclude = None if model is not None and model.kind == "key_refused" else {"wait": {"key_entry"}}
+        await websocket.send_json(ModelWaitFrame(run_id=run_id, wait=model).model_dump(mode="json", exclude=exclude))
+    return since, model
 
 
 async def _relay_live_run_progress(
@@ -2249,12 +2257,12 @@ async def _relay_live_run_progress(
             await websocket.send_json(event.model_dump(mode="json"))
             await websocket.close(code=RunStreamCloseCode.NORMAL)
             return
-        waiting_since: datetime | None = None
+        waits: _Waits = (None, None)
         while True:
             if not await _run_stream_authorized(websocket, user, binding):
                 await websocket.close(code=RunStreamCloseCode.AUTH_FAILED, reason="Session is no longer active")
                 return
-            waiting_since = await _say_whether_it_waits(websocket, run_id, waiting_since)
+            waits = await _say_whether_it_waits(websocket, run_id, waits)
             try:
                 event = await asyncio.wait_for(queue.get(), timeout=1.0)
             except TimeoutError:
@@ -2371,7 +2379,7 @@ async def _poll_durable_run_progress(
 
     # A new listener gets the present state, and after that every event.
     read = reader.read_newest
-    waiting_since: datetime | None = None
+    waits: _Waits = (None, None)
     try:
         while True:
             if not await _run_stream_authorized(websocket, user, binding):
@@ -2417,7 +2425,7 @@ async def _poll_durable_run_progress(
                 await websocket.send_json(terminal.model_dump(mode="json"))
                 await websocket.close(code=RunStreamCloseCode.NORMAL)
                 return
-            waiting_since = await _say_whether_it_waits(websocket, run_id, waiting_since)
+            waits = await _say_whether_it_waits(websocket, run_id, waits)
             await asyncio.sleep(0.25)
     except WebSocketDisconnect:
         return

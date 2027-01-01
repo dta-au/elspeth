@@ -104,7 +104,6 @@ from elspeth.web.composer.tools.sessions import (
     SetPipelineCandidate,
     _check_interpretation_rate_limits,
     _detect_unresolved_interpretation_placeholders_typed,
-    _handle_request_interpretation_review,
     _utc_day_start,
     build_set_pipeline_candidate,
 )
@@ -139,7 +138,6 @@ __all__ = [
     "_execute_create_blob",
     "_execute_update_blob",
     "_failure_result",
-    "_handle_request_interpretation_review",
     "_inject_prior_validation",
     "_options_with_default_llm_reviews",
     "_persist_prepared_blob_create",

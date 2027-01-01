@@ -29,7 +29,8 @@ from elspeth_lints.rules.contract_invariants.adapter_method_budget.metadata impo
 # Ratchet, not budget: the ceiling tracks the current method count exactly.
 # Growth fails; slack also fails, with instructions to lower the ratchet so
 # every reduction is locked in.
-RATCHET = 13
+# begin_call issues authority for a single settlement to the dispatching client.
+RATCHET = 14
 ADAPTER_CLASS_NAME = "PluginAuditWriterAdapter"
 ADAPTER_RELATIVE_PATH = Path("src/elspeth/core/landscape/plugin_audit_writer.py")
 

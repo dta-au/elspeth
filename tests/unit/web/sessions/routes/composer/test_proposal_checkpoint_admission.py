@@ -31,7 +31,17 @@ def test_accept_pending_edge_requires_an_editable_checkpoint(tmp_path: Path, end
                 sources={},
                 outputs=[{"name": "first", "plugin": "csv", "options": {}, "on_write_failure": "discard"}],
                 edges=[],
-                nodes=[],
+                nodes=[
+                    {
+                        "id": "producer",
+                        "node_type": "transform",
+                        "plugin": "passthrough",
+                        "input": "rows",
+                        "on_success": "first",
+                        "on_error": "discard",
+                        "options": {"schema": {"mode": "observed"}},
+                    }
+                ],
                 metadata_={"name": "Pending edge", "description": ""},
             ),
             provenance="session_seed",
@@ -42,7 +52,7 @@ def test_accept_pending_edge_requires_an_editable_checkpoint(tmp_path: Path, end
         service,
         session_id,
         "upsert_edge",
-        {"id": "next_edge", "from_node": "source", "to_node": endpoint, "edge_type": "on_success"},
+        {"id": "next_edge", "from_node": "producer", "to_node": endpoint, "edge_type": "on_success"},
         base.id,
     )
     assert proposal.status == "pending"

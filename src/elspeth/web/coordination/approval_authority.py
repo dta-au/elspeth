@@ -29,6 +29,7 @@ from elspeth.web.coordination.mutation_connection_registry import (
     _resolve_mutation_connection,
     _unregister_mutation_connection,
 )
+from elspeth.web.sessions.current_state import current_state_id as selected_state_id
 from elspeth.web.sessions.locking import locked_session_transaction
 from elspeth.web.sessions.models import (
     approval_decisions_table,
@@ -253,7 +254,7 @@ _SESSION: Final = select(sessions_table).where(sessions_table.c.id == bindparam(
 _HEAD: Final = (
     select(composition_states_table.c.id)
     .where(composition_states_table.c.session_id == bindparam("session_id"))
-    .order_by(composition_states_table.c.version.desc())
+    .where(composition_states_table.c.id == selected_state_id(bindparam("session_id")))
     .limit(1)
 )
 _IDENTITY_FOR_UPDATE: Final = select(identities_table).where(identities_table.c.identity_id == bindparam("identity_id")).with_for_update()

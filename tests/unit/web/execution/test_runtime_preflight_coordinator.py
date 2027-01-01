@@ -679,16 +679,20 @@ def _run_real_worker_join_child() -> None:
             return await run_sync_in_worker(blocking)
 
         key = RuntimePreflightKey("real", 1, "state", "settings")
-        result = await coordinator.run(key, worker, timeout=0.05)
-        assert isinstance(result, RuntimePreflightFailure)
-        assert isinstance(result.original_exc, TimeoutError)
-        assert started.is_set()
-        join = asyncio.create_task(coordinator.seal_and_join())
-        await asyncio.sleep(0)
-        join.cancel("outer cancellation")
-        await asyncio.sleep(0)
-        assert not join.done() and not finished.is_set()
-        release.set()
+        try:
+            async with asyncio.timeout(5):
+                result = await coordinator.run(key, worker, timeout=0.05)
+            assert isinstance(result, RuntimePreflightFailure)
+            assert isinstance(result.original_exc, TimeoutError)
+            # Caller expiry does not imply that the admitted worker has started.
+            assert await asyncio.to_thread(started.wait, 60)
+            join = asyncio.create_task(coordinator.seal_and_join())
+            await asyncio.sleep(0)
+            join.cancel("outer cancellation")
+            await asyncio.sleep(0)
+            assert not join.done() and not finished.is_set()
+        finally:
+            release.set()
         try:
             await join
         except asyncio.CancelledError as cancellation:

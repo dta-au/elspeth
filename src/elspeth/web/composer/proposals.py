@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any, Final
+from typing import Final
 
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import stable_hash
+from elspeth.web.composer.call_arguments import RedactedToolArguments
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.redaction import SetPipelineArgumentsModel
-from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, SourceSpec
+from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, OutputSpec, SourceSpec
 from elspeth.web.composer.tools._common import _validate_mutation_arguments
 from elspeth.web.composer.tools._registry import resolve_tool_effects
 from elspeth.web.interpretation_state import strip_authoring_options
@@ -24,13 +27,13 @@ class ToolProposalSummary:
     summary: str
     rationale: str
     affects: tuple[str, ...]
-    arguments_redacted_json: Mapping[str, Any]
+    redacted_arguments: RedactedToolArguments
     # One line per setting that the draft would get or lose. For the reader of
     # the proposal only: the model gets ``summary``, which has a fixed length.
     changes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        freeze_fields(self, "affects", "arguments_redacted_json", "changes")
+        freeze_fields(self, "affects", "changes")
 
     @property
     def shown_text(self) -> str:
@@ -43,7 +46,8 @@ class ToolProposalSummary:
 
     def with_changes(self, tool_name: str, before: CompositionState, after: CompositionState) -> ToolProposalSummary:
         """Name what differs between the draft and the draft that accepting would save."""
-        return replace(self, changes=tuple(_draft_changes(before, after, name_options=tool_name not in _OPTION_TOOLS)))
+        changes = _draft_changes(before, after, name_options=tool_name not in _OPTION_TOOLS)
+        return replace(self, changes=tuple(line for line, _ in changes))
 
 
 type _Setting = str | int | float | Sequence[str] | Mapping[str, str] | None
@@ -92,12 +96,12 @@ def _node_component(node: NodeSpec) -> _Component:
         (
             ("node_type", node.node_type),
             ("plugin", node.plugin),
-            ("input", node.input),
+            ("input", None if node.node_type == "coalesce" else node.input),
             ("condition", node.condition),
             *((f"route {_shown(label)}", target) for label, target in (node.routes or {}).items()),
             ("fork_to", node.fork_to),
             ("on_success", node.on_success),
-            ("on_error", node.on_error),
+            ("on_error", None if node.node_type == "coalesce" else node.on_error),
             *((f"trigger {name}", value) for name, value in (node.trigger or {}).items()),
             ("branches", node.branches),
             ("policy", node.policy),
@@ -139,58 +143,100 @@ def _shown(value: _Setting) -> str:
 def _all_settings(component: _Component) -> str:
     settings = [f"{name} {value}" for name, value in component.settings.items()]
     if component.has_options:
-        settings.append("options (values not shown)")
+        settings.append("other settings hidden")
     return ", ".join(settings)
 
 
-def _draft_changes(before: CompositionState, after: CompositionState, *, name_options: bool) -> Iterator[str]:
+def answer_changes(before: CompositionState, after: CompositionState) -> tuple[str, ...]:
+    """Keep the card's lines while they fit, then use only part and field names."""
+    if before is after:
+        return ()
+    full: list[str] = []
+    brief: list[str] = []
+    remaining = compact = 2000 - len(', "draft_changes": []')  # Include JSON framing and charge escaped lines below.
+    total = 0
+    for line, fields in _draft_changes(before, after, name_options=True):
+        total += 1
+        if remaining >= 0:
+            remaining -= len(json.dumps(line)) + 2
+            if remaining >= 0:
+                full.append(line)
+        if compact >= 0:
+            compact -= len(json.dumps(fields)) + 2
+            if compact >= 40:  # leave room for the count
+                brief.append(fields)
+    if remaining >= 0:
+        return tuple(full)
+    if total > len(brief):
+        brief.append(f"{total - len(brief)} more changes.")
+    return tuple(brief)
+
+
+def _draft_changes(before: CompositionState, after: CompositionState, *, name_options: bool) -> Iterator[tuple[str, str]]:
     old, new = _components(before), _components(after)
     for key, component in old.items():
         if key not in new:
-            yield f"{component.title} is removed. It had: {_all_settings(component)}."
+            yield f"{component.title} is removed. It had: {_all_settings(component)}.", f"{component.title} removed"
     for key, component in new.items():
         if key not in old:
-            yield f"{component.title} is added: {_all_settings(component)}."
+            fields = ", ".join(component.settings)
+            yield f"{component.title} is added: {_all_settings(component)}.", f"{component.title} added ({fields})"
             continue
         earlier = old[key]
         for name in dict.fromkeys((*earlier.settings, *component.settings)):
             was = earlier.settings[name] if name in earlier.settings else "not set"
             now = component.settings[name] if name in component.settings else "not set"
             if was != now:
-                yield f"{component.title}, {name}: {was} becomes {now}."
+                field = f"{component.title}, {name}"
+                yield f"{field}: {was} becomes {now}.", field
         if name_options and earlier.options_hash != component.options_hash:
-            yield f"{component.title}: options change (values not shown)."
+            yield f"{component.title}: other settings change. Their values are hidden.", f"{component.title}, options"
+    unchanged = set(before.edges).intersection(after.edges)
+    descriptions: dict[EdgeSpec, str] = {}
+    for left, right in ((before, after), (after, before)):
+        matches = Counter(replace(e, id="") for e in right.edges if e not in unchanged)
+        for edge in (e for e in left.edges if e not in unchanged):
+            drawing = replace(edge, id="")
+            matches[drawing] -= 1
+            if matches[drawing] < 0:
+                kind = "" if edge.edge_type == "on_success" else f" ({edge.edge_type})"
+                title = "" if edge.label is None else f" labelled {_shown(edge.label)}"
+                descriptions[edge] = f"Edge {_shown(edge.id)}{kind}{title} from {_shown(edge.from_node)} to {_shown(edge.to_node)}"
+    edges = {edge.id: edge for edge in after.edges if edge in descriptions}
+    for edge in (e for e in before.edges if e in descriptions):
+        if edge.id not in edges or replace(edges[edge.id], label=edge.label) != edge:
+            yield f"{descriptions[edge]} is removed.", f"Edge {_shown(edge.id)} removed"
+        elif edge.label != edges[edge.id].label:
+            label = edges.pop(edge.id).label
+            was = _shown(edge.label) if edge.label is not None else "not set"
+            now = _shown(label) if label is not None else "not set"
+            yield f"Edge {_shown(edge.id)}, label: {was} becomes {now}.", f"Edge {_shown(edge.id)}, label"
+    for edge in edges.values():
+        yield f"{descriptions[edge]} is added.", f"Edge {_shown(edge.id)} added"
     # The order of the sources is the order in which a run reads them.
     kept_before = tuple(name for name in before.sources if name in after.sources)
     kept_after = tuple(name for name in after.sources if name in before.sources)
     if kept_before != kept_after:
-        yield f"Order of the sources: {_shown(kept_before)} becomes {_shown(kept_after)}."
+        yield f"Order of the sources: {_shown(kept_before)} becomes {_shown(kept_after)}.", "Order of the sources"
     if before.metadata.name != after.metadata.name or before.metadata.description != after.metadata.description:
-        yield "The name or description of the pipeline changes (values not shown)."
+        yield "The name or description of the pipeline changes (values not shown).", "Pipeline name or description"
 
 
 def _plural(count: int, singular: str) -> str:
     return f"{count} {singular}" if count == 1 else f"{count} {singular}s"
 
 
-def _string_argument(arguments: Mapping[str, Any], key: str) -> str | None:
-    if key not in arguments:
-        return None
-    value = arguments[key]
-    return value if type(value) is str and value and not value.startswith("<redacted") else None
-
-
 def build_tool_proposal_summary(
     *,
     tool_name: str,
-    arguments: Mapping[str, Any],
-    redacted_arguments: Mapping[str, Any],
+    arguments: ReceivedToolArguments,
+    redacted_arguments: RedactedToolArguments,
 ) -> ToolProposalSummary:
     rationale = "Requested by the current composer turn."
     affects = tuple(domain.value for domain in resolve_tool_effects(tool_name, arguments).domains)
 
     if tool_name == "set_pipeline":
-        validated = _validate_mutation_arguments(SetPipelineArgumentsModel, arguments, "set_pipeline arguments")
+        validated = _validate_mutation_arguments(SetPipelineArgumentsModel, arguments.to_wire(), "set_pipeline arguments")
         source_count = len(validated.sources) if validated.sources is not None else 1
         node_count = len(validated.nodes)
         output_count = len(validated.outputs)
@@ -201,74 +247,70 @@ def build_tool_proposal_summary(
             ),
             rationale=rationale,
             affects=affects,
-            arguments_redacted_json=redacted_arguments,
+            redacted_arguments=redacted_arguments,
         )
 
     if tool_name == "set_source":
-        label = _string_argument(redacted_arguments, "plugin") or "source"
+        label = redacted_arguments.text("plugin") or "source"
         return ToolProposalSummary(
             summary=f"Set the pipeline source to {label}.",
             rationale=rationale,
             affects=affects,
-            arguments_redacted_json=redacted_arguments,
+            redacted_arguments=redacted_arguments,
         )
 
-    if tool_name == "upsert_node" and "routing_only" in redacted_arguments and redacted_arguments["routing_only"] is True:
+    if tool_name == "upsert_node" and "routing_only" in redacted_arguments.value and redacted_arguments.value["routing_only"] is True:
         # A routing-only edit names exactly what it rewires; the generic card
         # would read as a whole-node replacement that drops the options.
-        label = _string_argument(redacted_arguments, "id") or "selected node"
-        routes = [
-            f'{key} "{value}"'
-            for key in ("input", "on_success", "on_error")
-            if (value := _string_argument(redacted_arguments, key)) is not None
-        ]
+        label = redacted_arguments.text("id") or "selected node"
+        routes = [f'{key} "{value}"' for key in ("input", "on_success", "on_error") if (value := redacted_arguments.text(key)) is not None]
         return ToolProposalSummary(
             summary=f'Rewire node "{label}": {", ".join(routes)}.',
             rationale=rationale,
             affects=affects,
-            arguments_redacted_json=redacted_arguments,
+            redacted_arguments=redacted_arguments,
         )
 
     if tool_name == "patch_node_options":
-        label = _string_argument(redacted_arguments, "node_id") or "selected node"
+        label = redacted_arguments.text("node_id") or "selected node"
         return ToolProposalSummary(
             summary=f'Update options for node "{label}".',
             rationale=rationale,
             affects=affects,
-            arguments_redacted_json=redacted_arguments,
+            redacted_arguments=redacted_arguments,
         )
 
     if tool_name == "change_substring":
-        target = redacted_arguments.get("target")
         label = "selected prompt"
-        if isinstance(target, Mapping) and _string_argument(target, "kind") in ("node_option", "prompt_part"):
-            node_id = _string_argument(target, "node_id")
+        if redacted_arguments.text("target", "kind") in ("node_option", "prompt_part"):
+            node_id = redacted_arguments.text("target", "node_id")
             if node_id is not None:
                 label = f'node "{node_id}"'
-        edits = redacted_arguments.get("edits")
+        edits = redacted_arguments.value.get("edits")
         count = len(edits) if isinstance(edits, list | tuple) else 0
         return ToolProposalSummary(
             summary=f"Edit prompt text on {label} — {_plural(count, 'exact edit')}.",
             rationale=rationale,
             affects=affects,
-            arguments_redacted_json=redacted_arguments,
+            redacted_arguments=redacted_arguments,
         )
 
     if tool_name == "patch_source_options":
+        source_name = redacted_arguments.text("source_name") or "source"
         return ToolProposalSummary(
-            summary="Update source options.",
+            summary=f"Update options for source {_shown(source_name)}.",
             rationale=rationale,
             affects=affects,
-            arguments_redacted_json=redacted_arguments,
+            redacted_arguments=redacted_arguments,
         )
 
     if tool_name == "patch_output_options":
-        label = _string_argument(redacted_arguments, "sink_name") or "selected output"
+        label = redacted_arguments.text("sink_name") or "selected output"
         return ToolProposalSummary(
             summary=f'Update options for output "{label}".',
             rationale=rationale,
             affects=affects,
-            arguments_redacted_json=redacted_arguments,
+            redacted_arguments=redacted_arguments,
         )
 
     if tool_name == "request_interpretation_review":
@@ -284,12 +326,12 @@ def build_tool_proposal_summary(
             summary="Surface an interpretation draft for user review.",
             rationale="Review the planner's proposed interpretation or assumption before it is accepted into the pipeline.",
             affects=affects,
-            arguments_redacted_json=redacted_arguments,
+            redacted_arguments=redacted_arguments,
         )
 
     if tool_name in {"create_blob", "update_blob", "delete_blob"}:
         verb = {"create_blob": "Create", "update_blob": "Overwrite", "delete_blob": "Delete"}[tool_name]
-        blob_id = _string_argument(redacted_arguments, "blob_id")
+        blob_id = redacted_arguments.text("blob_id")
         target = f'session file "{blob_id}"' if blob_id else "a session file"
         summary = f"{verb} {target}."
     elif tool_name == "request_advisor_hint":
@@ -302,5 +344,5 @@ def build_tool_proposal_summary(
         summary=summary,
         rationale=rationale,
         affects=affects,
-        arguments_redacted_json=redacted_arguments,
+        redacted_arguments=redacted_arguments,
     )

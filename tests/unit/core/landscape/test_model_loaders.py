@@ -593,6 +593,8 @@ class TestCallLoader:
             "call_type": "llm",
             "status": "success",
             "request_hash": "req123",
+            "effect_class": "paid",
+            "settled_at": NOW,
             "created_at": NOW,
             "state_id": "state-1",
             "operation_id": None,
@@ -692,7 +694,7 @@ class TestCallLoader:
 
     @pytest.mark.parametrize("status_value", [s.value for s in CallStatus])
     def test_valid_call_status_values(self, status_value: str) -> None:
-        sa_row = self._make_call_row(status=status_value)
+        sa_row = self._make_call_row(status=status_value, settled_at=None if status_value == "sent" else NOW)
         loader = CallLoader()
         result = loader.load(sa_row)
         assert result.status == CallStatus(status_value)

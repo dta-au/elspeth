@@ -139,7 +139,7 @@ class SchedulerLeaseRepository:
         else:
             query = query.add_columns(pending_sink_bundle_clause().label("_pending_sink_bundle_complete"))
         # Follow the waiting index. Validate only the selected item's copied sequence.
-        query = query.order_by(items.ingest_sequence, items.step_index, items.created_at, items.work_item_id).limit(1)
+        query = query.order_by(items.ingest_sequence, items.step_index, items.creation_seq).limit(1)
         row = conn.execute(query).mappings().first()
         if row is not None and row["ingest_sequence"] != row["source_sequence"]:
             raise AuditIntegrityError("Scheduler claim order differs from the source row")
@@ -264,7 +264,12 @@ class SchedulerLeaseRepository:
         )
         if locked_row is None:
             return None
-        if row["row_id"] != locked_row["row_id"] or row["ingest_sequence"] != locked_row["ingest_sequence"]:
+        if (
+            row["row_id"] != locked_row["row_id"]
+            or row["ingest_sequence"] != locked_row["ingest_sequence"]
+            or row["step_index"] != locked_row["step_index"]
+            or row["creation_seq"] != locked_row["creation_seq"]
+        ):
             raise AuditIntegrityError("Scheduler claim order changed during preparation")
         row = locked_row
         if membership_fenced and row["status"] == TokenWorkStatus.READY.value:
@@ -433,7 +438,12 @@ class SchedulerLeaseRepository:
                 raise AuditIntegrityError(
                     f"Scheduler claim_pending_sink: candidate disappeared before locking run_id={run_id!r} work_item_id={candidate_id!r}."
                 )
-            if row["row_id"] != locked_row["row_id"] or row["ingest_sequence"] != locked_row["ingest_sequence"]:
+            if (
+                row["row_id"] != locked_row["row_id"]
+                or row["ingest_sequence"] != locked_row["ingest_sequence"]
+                or row["step_index"] != locked_row["step_index"]
+                or row["creation_seq"] != locked_row["creation_seq"]
+            ):
                 raise AuditIntegrityError("Scheduler claim order changed during preparation")
             row = locked_row
             parked = None
@@ -748,10 +758,8 @@ class SchedulerLeaseRepository:
         lease_stalled: ColumnElement[bool] = token_work_items_table.c.lease_expires_at < stall_threshold
         reap_eligible = or_(owner_registry_dead, lease_stalled)
 
-        # Chunked like the lock read, then ordered by (ingest_sequence,
-        # step_index, work_item_id); work_item_id is the stable last-resort
-        # tiebreaker for cross-source same-tick collisions (archived issue
-        # elspeth-6cb89db535, G3 M1). Every chunk is materialised before the
+        # Chunked like the lock read, then restored to claim order before
+        # rotating the attempt identities. Every chunk is materialised before the
         # UPDATEs below run on the same connection. Unlike the lock read,
         # this query also binds the owner set, the full decision predicate
         # and both uses of owner_registry_dead. Reserve half of the shared
@@ -778,7 +786,7 @@ class SchedulerLeaseRepository:
                 .mappings()
                 .all()
             ),
-            key=lambda row: (row["ingest_sequence"], row["step_index"], row["work_item_id"]),
+            key=lambda row: (row["ingest_sequence"], row["step_index"], row["creation_seq"]),
         )
 
         if prepared is not None:
@@ -1023,7 +1031,7 @@ class SchedulerLeaseRepository:
                     .order_by(
                         token_work_items_table.c.ingest_sequence,
                         token_work_items_table.c.step_index,
-                        token_work_items_table.c.work_item_id,
+                        token_work_items_table.c.creation_seq,
                     )
                     .with_for_update(of=token_work_items_table)
                 )

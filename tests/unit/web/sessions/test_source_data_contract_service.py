@@ -40,6 +40,7 @@ from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import interpretation_events_table, sessions_table
+from elspeth.web.sessions.pending_interpretation import _resolve_source_data_contract
 from elspeth.web.sessions.protocol import (
     CompositionStateData,
     CompositionStateRecord,
@@ -213,6 +214,74 @@ async def test_round_trip_stamps_exactly_the_demand_set(service, tmp_path: Path)
 
     assert parse_source_data_contract_accepted_fields(row["accepted_value"]) == ("colour",)
     assert json.loads(row["accepted_value"])["contract_version"] == 3
+
+
+def test_resolution_replaces_the_contract_row_and_keeps_its_identity_and_neighbours() -> None:
+    def pending(row_id: str, kind: InterpretationKind, term: str) -> dict[str, Any]:
+        return {
+            "id": row_id,
+            "kind": kind.value,
+            "user_term": term,
+            "status": "pending",
+            "draft": "old draft",
+            "event_id": None,
+            "accepted_value": None,
+            "accepted_artifact_hash": None,
+            "resolved_prompt_template_hash": None,
+            "display_title": f"Title of {row_id}",
+        }
+
+    before = pending("before", InterpretationKind.VAGUE_TERM, "recent")
+    after = pending("after", InterpretationKind.VAGUE_TERM, "large")
+    state_dict = _uploaded_state_dict("upload.csv", required=["colour"])
+    state_dict["sources"]["source"]["options"] = {
+        **state_dict["sources"]["source"]["options"],
+        INTERPRETATION_REQUIREMENTS_KEY: [
+            before,
+            pending("chosen-id", InterpretationKind.SOURCE_DATA_CONTRACT, SOURCE_DATA_CONTRACT_USER_TERM),
+            after,
+        ],
+    }
+    record = CompositionStateRecord(
+        id=uuid4(),
+        session_id=uuid4(),
+        version=1,
+        sources=state_dict["sources"],
+        nodes=state_dict["nodes"],
+        edges=None,
+        outputs=None,
+        metadata_=state_dict["metadata"],
+        is_valid=False,
+        validation_errors=None,
+        created_at=datetime.now(UTC),
+        derived_from_state_id=None,
+    )
+    draft = _server_draft(("colour",), ["colour"])
+
+    sources, _nodes, _prompt_hash = _resolve_source_data_contract(
+        record,
+        settled_by_opt_out=False,
+        event_id="review-one",
+        affected_node_id="source",
+        user_term=SOURCE_DATA_CONTRACT_USER_TERM,
+        llm_draft=draft,
+        accepted_value=draft,
+    )
+
+    resolved = {
+        "id": "chosen-id",
+        "kind": InterpretationKind.SOURCE_DATA_CONTRACT.value,
+        "user_term": SOURCE_DATA_CONTRACT_USER_TERM,
+        "status": "resolved",
+        "draft": draft,
+        "event_id": "review-one",
+        "accepted_value": draft,
+        "accepted_artifact_hash": source_data_contract_artifact_hash(["colour"]),
+        "resolved_prompt_template_hash": None,
+        "settled_by_opt_out": False,
+        "display_title": "Title of chosen-id",
+    }
+    assert json.dumps(sources["source"]["options"][INTERPRETATION_REQUIREMENTS_KEY]) == json.dumps([before, resolved, after])
 
 
 @pytest.mark.asyncio

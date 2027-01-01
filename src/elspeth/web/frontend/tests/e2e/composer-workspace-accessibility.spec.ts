@@ -146,6 +146,8 @@ test.describe("Composer workspace browser accessibility", () => {
         }),
       ).toBe("hide");
 
+      // The button takes the focus only once the page has checked the pipeline.
+      await expect(page.getByRole("button", { name: "Share inspect link" })).toBeEnabled();
       await composer.authoringPane().evaluate((pane) => {
         const focusable = Array.from(pane.querySelectorAll<HTMLElement>(
           'button:enabled, textarea:enabled, input:enabled, select:enabled, a[href], [tabindex="0"], summary',
@@ -157,6 +159,39 @@ test.describe("Composer workspace browser accessibility", () => {
       await page.keyboard.press("Tab");
       await expect(page.getByRole("button", { name: "Share inspect link" })).toBeFocused();
     } finally {
+      await deleteWorkspaceScenario(page, sessionId);
+    }
+  });
+
+  test("announces an incomplete history after a keyboard retry without reporting it empty", async ({ page }) => {
+    await page.setViewportSize(ACCESSIBILITY_VIEWPORT);
+    const sessionId = await installWorkspaceScenario(page, "populated-long-transcript");
+    const gate = deferredSignal();
+    let failed = false;
+    await page.route(`**/api/sessions/${sessionId}/interpretations?status=all`, async route => {
+      await gate.promise;
+      if (!failed) return route.fulfill({ status: 503, json: { detail: "Unavailable" } });
+      return route.fulfill({ json: { events: [], omitted_ids: ["unreadable"] } });
+    });
+    try {
+      const composer = new ComposerPage(page);
+      await composer.goto(sessionId);
+      await composer.waitForChatReady();
+      await composer.artifactTab("Approvals").click();
+      const region = page.getByRole("region", { name: "Approvals" });
+      await expect(region.getByRole("status")).toContainText("Loading approval history");
+      gate.release();
+      await expect(region.getByRole("alert")).toContainText("Could not load");
+      await expect(region).not.toContainText("Nothing has been approved");
+      failed = true;
+      const retry = region.getByRole("button", { name: "Retry loading approvals" });
+      await expectUncoveredWhenFocused(retry);
+      await retry.press("Enter");
+      await expect(region.getByRole("status")).toContainText("Omitted 1 unreadable record");
+      await expect(region.getByRole("status")).toBeFocused();
+      await expect(region).not.toContainText("Nothing has been approved");
+    } finally {
+      gate.release();
       await deleteWorkspaceScenario(page, sessionId);
     }
   });

@@ -200,7 +200,7 @@ function App() {
   const createSession = useSessionStore((s) => s.createSession);
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
   const sessionError = useSessionStore((s) => s.error);
-  const earlierReleaseConversation = useSessionStore((s) => s.earlierReleaseConversation);
+  const inconsistentConversation = useSessionStore((s) => s.inconsistentConversation);
   const clearSessionError = useSessionStore((s) => s.clearError);
   const compositionState = useSessionStore((s) => s.compositionState);
   const sessionsLoaded = useSessionStore((s) => s.sessionsLoaded);
@@ -212,6 +212,7 @@ function App() {
     return active?.title ?? null;
   });
   const recoveryError = useSessionStore((s) => s.recoveryError);
+  const recoveryBaseline = useSessionStore((s) => s.recoveryBaseline);
   const applyRecoveredState = useSessionStore((s) => s.applyRecoveredState);
   const discardRecovery = useSessionStore((s) => s.discardRecovery);
   const pendingFanoutGuard = useExecutionStore((s) => s.pendingFanoutGuard);
@@ -797,7 +798,7 @@ function App() {
           onOpenPeopleAccess={canAdministerPeople ? openPeopleAccess : undefined}
         />
         {/* Keep the way out visible even with the authoring pane collapsed. */}
-        {activeSessionId !== null && earlierReleaseConversation !== null && (
+        {activeSessionId !== null && inconsistentConversation !== null && (
           <AlertBanner
             action={
               <>
@@ -824,7 +825,7 @@ function App() {
               </>
             }
           >
-            {earlierReleaseConversation}
+            {inconsistentConversation}
           </AlertBanner>
         )}
         {/* Chat owns errors while a session is active. The landing, tutorial
@@ -955,7 +956,7 @@ function App() {
         )}
         <RecoveryPanel
           activeSessionId={activeSessionId}
-          currentState={compositionState}
+          currentState={recoveryBaseline}
           recoveryError={recoveryError}
           onApply={applyRecoveredState}
           onDiscard={discardRecovery}

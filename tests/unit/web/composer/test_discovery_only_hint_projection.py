@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from collections import UserDict
+from collections.abc import Callable
 from dataclasses import FrozenInstanceError, replace
 from hashlib import sha256
 from pathlib import Path
@@ -49,7 +51,6 @@ from elspeth.web.composer.prompt_guard_rendering import json_content_parts
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
-from elspeth.web.composer.stored_tool_invocation import EarlierReleaseStoredToolInvocationError
 from elspeth.web.composer.tool_offer import ToolOffer
 from elspeth.web.composer.tools._generation_schema_response import (
     PLUGIN_SCHEMA_RESPONSE_CONTRACT,
@@ -57,7 +58,6 @@ from elspeth.web.composer.tools._generation_schema_response import (
     read_plugin_schema_wire,
 )
 from elspeth.web.dependencies import create_catalog_service
-from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from tests.unit.web.composer._helpers import _empty_state, _make_llm_response, _make_settings, with_loop_offer
 
@@ -67,7 +67,15 @@ def _origin(name: str, variant: ToolResultVariant = ToolResultVariant.COMPLETED)
 
 
 def _completed(*, success: bool, data: object | None = None) -> dict[str, object]:
-    result: dict[str, object] = {"success": success, "validation": {}, "affected_nodes": [], "version": 2}
+    validation = {
+        "is_valid": success,
+        "errors": [],
+        "warnings": [],
+        "suggestions": [],
+        "semantic_contracts": [],
+        "graph_repair_suggestions": [],
+    }
+    result: dict[str, object] = {"success": success, "validation": validation, "affected_nodes": [], "version": 2}
     if data is not None:
         result["data"] = data
     return result
@@ -356,7 +364,7 @@ async def test_abandonment_tool_call_and_function_require_exact_dicts(abandonmen
 
 @pytest.mark.asyncio
 async def test_abandonment_tool_name_and_arguments_require_exact_text(abandonment_review, tool_call_replays):
-    from elspeth.web.composer.tool_error_payloads import INVALID_TOOL_ARGUMENTS_REDACTION_STATUS
+    from elspeth.web.composer.call_arguments import INVALID_TOOL_ARGUMENTS_REDACTION_STATUS
 
     detached = lower_for_provider(tool_call_replays).messages
     functions = [call["function"] for row in detached for call in row["tool_calls"]]
@@ -546,12 +554,12 @@ def test_transcript_result_variants_are_checked_for_each_copy(reader: str, copy:
         ):
             read()
     else:
-        with pytest.raises(EarlierReleaseStoredToolInvocationError):
+        with pytest.raises(CorruptDiscoveryResultError, match=rf"missing {variant_key}"):
             read()
 
 
 @pytest.mark.parametrize("display_shape", ["selected", "canonical-reference", "legacy-only"])
-def test_hatch_refuses_earlier_discovery_content_in_each_representation(display_shape: str) -> None:
+def test_hatch_refuses_untagged_discovery_content_in_each_representation(display_shape: str) -> None:
     transcript = _transcript("get_plugin_schema", {"legacy_hint": "historical selected hint"})
     event = json.loads(transcript.provider_json)["events"][0]
     event["source"] = "persisted_session"
@@ -574,7 +582,7 @@ def test_hatch_refuses_earlier_discovery_content_in_each_representation(display_
         event.pop("tool_name")
     transcript = replace(transcript, provider_json=json.dumps({"events": [event]}))
 
-    with pytest.raises(EarlierReleaseStoredToolInvocationError):
+    with pytest.raises(CorruptDiscoveryResultError, match=r"missing .*variant"):
         project_hatch_transcript(transcript, frozenset({"get_plugin_schema"}))
 
 
@@ -587,7 +595,7 @@ def test_hatch_refuses_variantless_history_for_tools_without_hints() -> None:
     event["legacy_invocations"] = [{"tool_name": "get_blob_content", "result_canonical": event["content"]}]
     transcript = replace(transcript, provider_json=json.dumps({"events": [event]}))
 
-    with pytest.raises(EarlierReleaseStoredToolInvocationError):
+    with pytest.raises(CorruptDiscoveryResultError, match=r"missing .*variant"):
         project_hatch_transcript(transcript, frozenset())
 
 
@@ -615,6 +623,32 @@ def test_corrupt_attributed_discovery_result_stops_turn() -> None:
     row = _message("get_plugin_schema", {"unexpected": "row"})
     with pytest.raises(CorruptDiscoveryResultError, match="outcome"):
         project_request_messages([row], frozenset())
+
+
+@pytest.mark.parametrize("display", [False, True], ids=["selected", "display"])
+@pytest.mark.parametrize(
+    "value",
+    ['{"key":1,"key":2}', "NaN", "[" * sys.getrecursionlimit() + "]" * sys.getrecursionlimit()],
+    ids=["duplicate", "nonfinite", "too-deep"],
+)
+def test_discovery_result_requires_strict_json(display: bool, value: str) -> None:
+    body = json.dumps(_completed(success=False))[:-1] + ',"extra":' + value + "}"
+    with pytest.raises(CorruptDiscoveryResultError, match="contains invalid JSON"):
+        hint_projection._project_offered_result(
+            body, "get_plugin_schema", ToolResultVariant.COMPLETED, frozenset(), "result", display=display
+        )
+
+
+@pytest.mark.parametrize("value", ['{"key":1,"key":2}', "NaN"], ids=["duplicate", "nonfinite"])
+def test_damaged_result_of_another_tool_is_refused_and_not_passed_on_as_text(value: str) -> None:
+    body = json.dumps(_completed(success=True))[:-1] + ',"extra":' + value + "}"
+    with pytest.raises(CorruptDiscoveryResultError, match="contains invalid JSON"):
+        hint_projection._project_offered_result(body, "get_pipeline_state", ToolResultVariant.COMPLETED, frozenset(), "result")
+
+
+def test_selected_substitution_and_opaque_non_discovery_text_are_unchanged() -> None:
+    for tool, variant in (("get_plugin_schema", ToolResultVariant.SUBSTITUTION), ("get_pipeline_state", ToolResultVariant.COMPLETED)):
+        assert hint_projection._project_offered_result("plain text", tool, variant, frozenset(), "result") is None
 
 
 def test_completed_refusal_argument_error_and_substitution_are_admitted() -> None:
@@ -931,6 +965,29 @@ def test_planner_contract_owned_wire_reader_round_trips() -> None:
     assert read_planner_plugin_contract_wire(json.loads(json.dumps(owned.to_dict()))) == owned
 
 
+@pytest.mark.parametrize("key", ["visible_when", "required_when"])
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("form", ["ordinary", "planner"])
+def test_a_stored_card_compares_a_knob_with_text(key: str, nested: bool, form: str) -> None:
+    """No plugin writes any other comparison, so a stored card with one is a damaged record."""
+    schema = create_catalog_service().get_schema("sink", "json")
+    owned: Any = PLUGIN_SCHEMA_RESPONSE_CONTRACT.admit(schema).to_wire()
+    read: Callable[[JsonValue], object] = read_plugin_schema_wire
+    refusal: type[Exception] = FrameworkBugError
+    if form == "planner":
+        owned, read = planner_authoring_aids.planner_plugin_contract(schema).to_dict(), read_planner_plugin_contract_wire
+        refusal = CorruptDiscoveryResultError
+    card = json.loads(json.dumps(owned))
+    predicate: dict[str, object] = {"field": "mode", "equals": "write"}
+    knob = {"name": "inner", "kind": "text", "required": False, key: predicate}
+    outer = {"name": "outer", "kind": "json-object", "required": False, "item_schema": {"fields": [knob]}}
+    card["knob_schema"]["fields"].append(outer if nested else knob)
+    read(card)
+    predicate["equals"] = 1
+    with pytest.raises(refusal):
+        read(card)
+
+
 @pytest.mark.parametrize("modes", [pytest.param(["transform"], id="list"), pytest.param(("transform", 1), id="non-string-member")])
 def test_planner_contract_requires_tuple_of_string_modes(modes: Any) -> None:
     with pytest.raises(TypeError, match="aggregation_output_modes"):
@@ -1064,7 +1121,7 @@ def test_planner_contract_wire_accepts_valid_aggregation_modes(
     assert read_planner_plugin_contract_wire(planner_contract_wire).aggregation_output_modes == tuple(modes)
 
 
-def _earlier_planner_card() -> dict[str, Any]:
+def _incomplete_planner_card() -> dict[str, JsonValue]:
     return {
         "plugin_id": "source/csv",
         "schema_hash": "a" * 64,
@@ -1075,14 +1132,12 @@ def _earlier_planner_card() -> dict[str, Any]:
     }
 
 
-def test_planner_contract_wire_classifies_the_previous_shape_exactly() -> None:
-    from elspeth.web.interpretation_state import EarlierReleasePlannerContractError
-
-    previous = _earlier_planner_card()
-    with pytest.raises(EarlierReleasePlannerContractError):
-        read_planner_plugin_contract_wire(previous)
-    with pytest.raises(CorruptDiscoveryResultError):
-        read_planner_plugin_contract_wire(previous | {"usage_when_not_to_use": None})
+def test_planner_contract_wire_rejects_incomplete_fields() -> None:
+    incomplete = _incomplete_planner_card()
+    with pytest.raises(CorruptDiscoveryResultError, match="invalid wire shape"):
+        read_planner_plugin_contract_wire(incomplete)
+    with pytest.raises(CorruptDiscoveryResultError, match="invalid wire shape"):
+        read_planner_plugin_contract_wire(incomplete | {"usage_when_not_to_use": None})
 
 
 @pytest.mark.parametrize(
@@ -1099,17 +1154,20 @@ def test_planner_contract_wire_classifies_the_previous_shape_exactly() -> None:
         pytest.param("aggregation_output_modes", ["passthrough"], id="invalid-mode-combination"),
     ],
 )
-def test_planner_contract_wire_rejects_invalid_previous_shape_values(field: str, value: JsonValue) -> None:
-    previous = _earlier_planner_card()
-    previous[field] = value
+@pytest.mark.parametrize("complete", [False, True])
+def test_planner_contract_wire_rejects_invalid_field_values(
+    planner_contract_wire: dict[str, JsonValue], field: str, value: JsonValue, complete: bool
+) -> None:
+    card = planner_contract_wire if complete else _incomplete_planner_card()
+    card[field] = value
     with pytest.raises(CorruptDiscoveryResultError) as caught:
-        read_planner_plugin_contract_wire(previous)
+        read_planner_plugin_contract_wire(card)
     assert type(caught.value) is CorruptDiscoveryResultError
 
 
 @pytest.mark.parametrize("representation", ["selected", "canonical"])
-def test_advisor_request_refuses_earlier_planner_schema_in_stored_transcript(representation: str) -> None:
-    result = _completed(success=True, data=_earlier_planner_card())
+def test_advisor_request_refuses_incomplete_planner_schema_in_stored_transcript(representation: str) -> None:
+    result = _completed(success=True, data=_incomplete_planner_card())
     transcript = _transcript("get_plugin_schema", result, ToolResultVariant.PLANNER_SCHEMA)
     (event,) = json.loads(transcript.provider_json)["events"]
     event["source"] = "persisted_session"
@@ -1129,19 +1187,17 @@ def test_advisor_request_refuses_earlier_planner_schema_in_stored_transcript(rep
         attempted_actions=(),
         advisor_transcript=transcript,
     )
-    with pytest.raises(EarlierReleaseStoredDataError) as caught:
+    with pytest.raises(CorruptDiscoveryResultError) as caught:
         build_advisor_user_message(arguments)
-    from elspeth.web.interpretation_state import EarlierReleasePlannerContractError
-
-    assert type(caught.value) is EarlierReleasePlannerContractError
+    assert type(caught.value) is CorruptDiscoveryResultError
 
 
-def test_legacy_abandonment_request_refuses_an_attributed_earlier_planner_schema() -> None:
+def test_legacy_abandonment_request_refuses_an_attributed_incomplete_planner_schema() -> None:
     from elspeth.web.sessions.composer_operation_errors import project_composer_operation_error
 
-    row = _message("get_plugin_schema", _completed(success=True, data=_earlier_planner_card()), ToolResultVariant.PLANNER_SCHEMA)
+    row = _message("get_plugin_schema", _completed(success=True, data=_incomplete_planner_card()), ToolResultVariant.PLANNER_SCHEMA)
     catalog = create_catalog_service()
-    with pytest.raises(EarlierReleaseStoredDataError) as caught:
+    with pytest.raises(CorruptDiscoveryResultError) as caught:
         build_abandonment_review(
             request="Continue",
             state=_empty_state(),
@@ -1152,8 +1208,8 @@ def test_legacy_abandonment_request_refuses_an_attributed_earlier_planner_schema
             registration_revision=0,
         )
     outcome = project_composer_operation_error(caught.value, request_id="request")
-    assert outcome.http_status == 409
-    assert outcome.error_type == "session_conversation_earlier_release"
+    assert outcome.http_status == 500
+    assert outcome.error_type == "audit_integrity_error"
 
 
 def test_planner_schema_and_terminal_feedback_project_contract_hints() -> None:

@@ -19,7 +19,7 @@ from dataclasses import replace as _replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any, Final, Literal, cast, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, TypedDict, cast, overload
 from uuid import UUID, uuid4
 from weakref import WeakValueDictionary
 
@@ -27,6 +27,7 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from opentelemetry import metrics
 from pydantic import ValidationError as PydanticValidationError
+from pydantic_core import ErrorDetails
 from sqlalchemy import insert
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.exc import TimeoutError as SQLAlchemyPoolTimeoutError
@@ -50,6 +51,7 @@ from elspeth.contracts.composer_progress import (
     ComposerProgressEvent,
     ComposerProgressReason,
     ComposerProgressSink,
+    ConvergenceBudget,
     context_budget_provider_refusal_detail,
 )
 from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata
@@ -105,6 +107,8 @@ from elspeth.web.composer.protocol import (
     ComposerRuntimePreflightError,
     ComposerService,
     ComposerServiceError,
+    ContextBudgetEvidence,
+    ProviderSizeEvidence,
 )
 from elspeth.web.composer.provider_errors import PROVIDER_REQUEST_FAILURES, classify_provider_failure, public_provider_error_class
 from elspeth.web.composer.provider_gateway import _BadRequestLLMError
@@ -123,6 +127,7 @@ from elspeth.web.composer.telemetry_phase8 import (
 from elspeth.web.composer.tools import execute_tool
 from elspeth.web.composer.tools.generation import explain_validation_code
 from elspeth.web.composer.yaml_generator import generate_public_yaml
+from elspeth.web.composer_metadata import ComposerMetadata
 from elspeth.web.coordination.composer_progress_authority import ComposerRequestLeaseLost, DatabaseComposerProgressRegistry
 from elspeth.web.execution.accounting import load_run_accounting_for_settings
 from elspeth.web.execution.completion_gates import (
@@ -137,7 +142,6 @@ from elspeth.web.execution.validation import validate_pipeline
 from elspeth.web.interpretation_state import (
     NO_LLM_TEXT_DRAFT,
     DecisionValuesMissingError,
-    EarlierReleaseStoredDataError,
     is_registered_decision_term,
     pipeline_decision_facts,
 )
@@ -156,6 +160,7 @@ from elspeth.web.sessions.composer_operations import CONTEXT_BUDGET_FAILURE_CODE
 from elspeth.web.sessions.converters import composition_save_columns
 from elspeth.web.sessions.converters import state_from_committed_record as _state_from_record
 from elspeth.web.sessions.models import composer_completion_events_table
+from elspeth.web.sessions.pipeline_settlement_payloads import ComposerRevocationEvidence, PipelineAcceptedEvidence
 from elspeth.web.sessions.proposal_projection import project_composition_proposal
 from elspeth.web.sessions.protocol import (
     AUDIT_GRADE_VIEW_QUERY_ARG_ALLOWLIST,
@@ -177,6 +182,7 @@ from elspeth.web.sessions.protocol import (
     InterpretationSourceDataContractDriftError,
     InterpretationUnsupportedChoiceError,
     InvalidForkTargetError,
+    PlannerFailureDisposition,
     PromptReviewAnchorRequiredError,
     PromptReviewAnchorUnexpectedError,
     PromptReviewSnapshotMissingError,
@@ -190,6 +196,7 @@ from elspeth.web.sessions.protocol import (
     SessionNotFoundError,
     SessionRecord,
     SessionServiceProtocol,
+    StoredGraphIntegrityError,
     TransitionAssistantDraft,
     serialize_composition_validation_errors,
 )
@@ -205,12 +212,14 @@ from elspeth.web.sessions.schemas import (
     CreateSessionRequest,
     DecisionFactResponse,
     DecisionMatterResponse,
+    DeclaredOrder,
     ForkSessionRequest,
     ForkSessionResponse,
     InterpretationEventResponse,
     InterpretationOptOutResponse,
     InterpretationResolveRequest,
     InterpretationResolveResponse,
+    ListedAssistantCall,
     ListInterpretationEventsResponse,
     MessageWithStateResponse,
     OptOutSummaryResponse,
@@ -227,7 +236,34 @@ from elspeth.web.sessions.schemas import (
     ValidationEntryResponse,
 )
 
+if TYPE_CHECKING:
+    from elspeth.web.composer.stored_tool_invocation import StoredToolInvocation
+    from elspeth.web.composer.visible_tool_event import VisibleToolEvent
+    from elspeth.web.config import WebSettings
+    from elspeth.web.secrets.service import ScopedSecretResolver
+    from elspeth.web.sessions.composer_turn import ComposerPostComposeUpdates
+    from elspeth.web.sessions.graph_recovery import CompositionStateHead
+    from elspeth.web.sessions.routes.composer.state import SeedIngressUpdate
+
 slog = structlog.get_logger()
+
+
+async def _unavailable_graph(service: SessionServiceProtocol, session_id: UUID, head: CompositionStateHead, error: str) -> HTTPException:
+    """Offer a checkpoint preceding the unreadable version, even when it is not the head."""
+    target = await service.latest_revert_target(session_id, before_version=head.version)
+    if target is not None and target.state_id is None:
+        raise AuditIntegrityError("Saved revert checkpoint is missing its id")
+    slog.error("composer.graph_hydration_unavailable", session_id=str(session_id), exc_class=error)
+    return HTTPException(
+        status_code=409,
+        detail={
+            "error_type": "composition_state_unavailable",
+            "detail": StoredGraphIntegrityError.public_detail,
+            "state_id": str(head.state_id) if head.state_id is not None else None,
+            "version": head.version,
+            "revert_target": "empty" if target is None else {"state_id": str(target.state_id), "version": target.version},
+        },
+    )
 
 
 def _log_last_resort_diagnostic(log_call: Callable[..., object], event: str, /, **fields: object) -> None:
@@ -391,11 +427,11 @@ def _composition_proposal_response(record: CompositionProposalRecord) -> Composi
 
 def _proposal_event_response(record: ProposalEventRecord) -> ProposalEventResponse:
     # The admission is private evidence for the audit record, not for the browser.
-    payload = {
-        name: value
-        for name, value in deep_thaw(record.payload).items()
-        if name not in {"admission", "admission_reference", "candidate_evidence_id"}
-    }
+    payload = deep_thaw(record.payload)
+    if not isinstance(payload, (PipelineAcceptedEvidence, ComposerRevocationEvidence)):
+        for key in ("admission", "admission_reference", "candidate_evidence_id"):
+            if key in payload:
+                del payload[key]
     return ProposalEventResponse(
         id=str(record.id),
         session_id=str(record.session_id),
@@ -405,14 +441,6 @@ def _proposal_event_response(record: ProposalEventRecord) -> ProposalEventRespon
         payload=payload,
         created_at=record.created_at,
     )
-
-
-async def _pending_proposal_responses(
-    service: SessionServiceProtocol,
-    session_id: UUID,
-) -> list[CompositionProposalResponse]:
-    proposals = await service.list_composition_proposals(session_id, status="pending")
-    return [_composition_proposal_response(proposal) for proposal in proposals]
 
 
 class _ToolCallOutcomeKind(StrEnum):
@@ -438,10 +466,6 @@ class _ToolCallOutcomeKind(StrEnum):
 
     COMPLETED = "completed"
     """Everything else (lookups, advisor hints)."""
-
-
-class EarlierReleaseConversationError(EarlierReleaseStoredDataError):
-    """This conversation contains a tool receipt from an earlier release."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -491,7 +515,7 @@ def _tool_call_outcomes_by_call_id(
 
     Two writers produce tool rows with different per-call semantics:
 
-    * ``persist_compose_turn`` (primary): ``tool_calls`` is NULL or carries
+    * ``persist_compose_turn`` (primary): ``tool_calls`` carries
       its ordinary visible-evidence companion, and
       ``composition_state_id`` is set exactly when THAT call inserted a
       composition state — per-call ground truth on the row itself.
@@ -504,96 +528,55 @@ def _tool_call_outcomes_by_call_id(
     and was refused must not render as applied, which is exactly the
     dishonesty class this projection exists to remove.
     """
-    from elspeth.web.composer.stored_tool_invocation import is_stored_tool_invocation_envelope, read_stored_tool_outcome
-    from elspeth.web.composer.visible_tool_event import VISIBLE_TOOL_EVENT_KIND, VisibleToolEvent
+    from elspeth.web.composer.hint_projection import read_tool_evidence
+    from elspeth.web.composer.stored_tool_invocation import StoredToolInvocation, is_stored_tool_invocation_envelope
 
     outcomes: dict[str, _ToolCallOutcome] = {}
     for row in messages:
         if row.role == "audit":
-            for audit_envelope in row.tool_calls or ():
-                if is_stored_tool_invocation_envelope(audit_envelope):
-                    read_stored_tool_outcome(audit_envelope)
-            continue
-        if row.role != "tool" or row.tool_call_id is None:
-            continue
-        envelope = row.tool_calls[0] if row.tool_calls else None
-        primary_row = envelope is None
-        if envelope is not None and "_kind" in envelope and envelope["_kind"] == VISIBLE_TOOL_EVENT_KIND:
-            assert row.tool_calls is not None
-            if len(row.tool_calls) != 1:
-                raise AuditIntegrityError("Primary tool row must carry exactly one visible companion")
-            # Validate the closed stored shape, then classify from the real
-            # row's state/content. Companion payloads and copied operation IDs
-            # are historical evidence, never outcome or execution authority.
-            VisibleToolEvent.from_envelope(envelope)
-            primary_row = True
-        if primary_row and row.composition_state_id is not None:
-            state_key = str(row.composition_state_id)
-            outcomes[row.tool_call_id] = _ToolCallOutcome(
-                outcome=_ToolCallOutcomeKind.APPLIED,
-                # ``state_versions_by_id`` covers the fetched window only; a row
-                # whose state version was not fetched still renders as applied,
-                # just without a version number.
-                applied_state_version=state_versions_by_id[state_key] if state_key in state_versions_by_id else None,
-            )
-            continue
-        status: ComposerToolStatus | None = None
-        version_before = version_after = None
-        if envelope is not None and not primary_row:
-            delta = read_stored_tool_outcome(envelope)
-            status, version_before, version_after = delta.status, delta.version_before, delta.version_after
-            if status is ComposerToolStatus.CANCELLED:
-                outcomes[row.tool_call_id] = _ToolCallOutcome(outcome=_ToolCallOutcomeKind.CANCELLED, applied_state_version=None)
-                continue
-            if status in (ComposerToolStatus.ARG_ERROR, ComposerToolStatus.PLUGIN_CRASH):
-                outcomes[row.tool_call_id] = _ToolCallOutcome(outcome=_ToolCallOutcomeKind.FAILED, applied_state_version=None)
-                continue
-        # Tool-row ``content`` is first-party JSON on BOTH writer paths: the
-        # compose loop ``json.dumps``'s every tool message it persists and the
-        # fallback drain writes canonical JSON (``ChatMessageRecord.content``
-        # is a non-nullable ``str``, so a ``TypeError`` cannot fire honestly
-        # either). An undecodable tool row is Tier-1 corruption and crashes
-        # rather than defaulting to a fabricated COMPLETED classification.
-        try:
-            content = json.loads(row.content)
-        except json.JSONDecodeError as exc:
-            raise AuditIntegrityError("tool-row content is not the first-party JSON both tool-row writers guarantee") from exc
-        if status is ComposerToolStatus.FAILED:
-            outcomes[row.tool_call_id] = _ToolCallOutcome(
-                outcome=_ToolCallOutcomeKind.REJECTED,
-                applied_state_version=None,
-                rejection=_tool_call_rejection(content),
-            )
-            continue
-        # ``content`` is freshly decoded by ``json.loads`` above — never a value
-        # read off a ``deep_freeze``d owner — so a JSON object is an exact
-        # ``dict`` here and the exact-type form is the accurate check.
-        if type(content) is dict:
-            refused = "success" in content and content["success"] is False
-            if status is ComposerToolStatus.SUCCESS and refused:
-                raise EarlierReleaseConversationError
-            if "error_class" in content and content["error_class"]:
-                cancelled = "_redaction_status" in content and content["_redaction_status"] == ComposerToolStatus.CANCELLED.value
-                outcomes[row.tool_call_id] = _ToolCallOutcome(
-                    outcome=_ToolCallOutcomeKind.CANCELLED if cancelled else _ToolCallOutcomeKind.FAILED,
-                    applied_state_version=None,
-                )
-                continue
-            if primary_row and refused:
-                outcomes[row.tool_call_id] = _ToolCallOutcome(
-                    outcome=_ToolCallOutcomeKind.REJECTED, applied_state_version=None, rejection=_tool_call_rejection(content)
-                )
-                continue
-        if (
-            status is ComposerToolStatus.SUCCESS
-            and type(version_before) is int
-            and type(version_after) is int
-            and 0 <= version_before < version_after
-        ):
-            outcomes[row.tool_call_id] = _ToolCallOutcome(outcome=_ToolCallOutcomeKind.APPLIED, applied_state_version=version_after)
-            continue
-        outcomes[row.tool_call_id] = _ToolCallOutcome(outcome=_ToolCallOutcomeKind.COMPLETED, applied_state_version=None)
+            for envelope in row.tool_calls or ():
+                if is_stored_tool_invocation_envelope(envelope):
+                    StoredToolInvocation.from_envelope(envelope)
+        elif row.role == "tool" and row.tool_call_id is not None:
+            outcomes[row.tool_call_id] = _tool_call_outcome(row, read_tool_evidence(row), state_versions_by_id)
     return outcomes
+
+
+def _tool_call_outcome(
+    row: ChatMessageRecord,
+    evidence: VisibleToolEvent | StoredToolInvocation,
+    state_versions_by_id: Mapping[str, int],
+) -> _ToolCallOutcome:
+    """Only primary rows own the state link. Drained receipts own their version delta."""
+    from elspeth.web.composer.stored_tool_invocation import StoredToolInvocation
+
+    receipt = evidence if type(evidence) is StoredToolInvocation else None
+    if receipt is None and row.composition_state_id is not None:
+        return _ToolCallOutcome(_ToolCallOutcomeKind.APPLIED, state_versions_by_id.get(str(row.composition_state_id)))
+    status = receipt.status if receipt is not None else None
+    if status is ComposerToolStatus.CANCELLED:
+        return _ToolCallOutcome(_ToolCallOutcomeKind.CANCELLED, None)
+    if status in (ComposerToolStatus.ARG_ERROR, ComposerToolStatus.PLUGIN_CRASH):
+        return _ToolCallOutcome(_ToolCallOutcomeKind.FAILED, None)
+    try:
+        content = json.loads(row.content)
+    except json.JSONDecodeError as exc:
+        raise AuditIntegrityError("tool-row content is not the first-party JSON both tool-row writers guarantee") from exc
+    if type(content) is not dict:
+        raise AuditIntegrityError("Tool display must be an object")
+    refused = "success" in content and content["success"] is False
+    if status is ComposerToolStatus.SUCCESS and refused:
+        raise AuditIntegrityError("Tool receipt status contradicts the refusal")
+    if status is ComposerToolStatus.FAILED:
+        return _ToolCallOutcome(_ToolCallOutcomeKind.REJECTED, None, _tool_call_rejection(content))
+    if "error_class" in content and content["error_class"]:
+        cancelled = "_redaction_status" in content and content["_redaction_status"] == ComposerToolStatus.CANCELLED.value
+        return _ToolCallOutcome(_ToolCallOutcomeKind.CANCELLED if cancelled else _ToolCallOutcomeKind.FAILED, None)
+    if refused:
+        return _ToolCallOutcome(_ToolCallOutcomeKind.REJECTED, None, _tool_call_rejection(content))
+    if receipt is not None and receipt.version_after is not None and 0 <= receipt.version_before < receipt.version_after:
+        return _ToolCallOutcome(_ToolCallOutcomeKind.APPLIED, receipt.version_after)
+    return _ToolCallOutcome(_ToolCallOutcomeKind.COMPLETED, None)
 
 
 def _rejections_by_tool_call_id(
@@ -618,6 +601,8 @@ def _message_response(
     *,
     include_raw_content: bool = False,
     tool_outcomes: Mapping[str, _ToolCallOutcome] | None = None,
+    unavailable_calls: set[str] | None = None,
+    tool_evidence: VisibleToolEvent | StoredToolInvocation | None = None,
     rejections: Mapping[str, CompositionRejectionEventRecord] | None = None,
 ) -> ChatMessageResponse:
     """Convert a ChatMessageRecord to a ChatMessageResponse.
@@ -653,26 +638,25 @@ def _message_response(
 
     content = msg.content
     tool_calls = deep_thaw(msg.tool_calls) if msg.tool_calls is not None else None
-    for envelope in tool_calls or ():
-        visible = None
-        if "_kind" in envelope and envelope["_kind"] == VISIBLE_TOOL_EVENT_KIND:
-            visible = VisibleToolEvent.from_envelope(envelope)
-        if msg.role == "tool":
-            from elspeth.web.composer.hint_projection import project_listed_tool_result
+    if msg.role == "tool":
+        from elspeth.web.composer.hint_projection import project_listed_tool_result, read_tool_evidence
 
-            content = project_listed_tool_result(content, envelope, visible)
-    if tool_calls is not None and tool_outcomes:
-        stamped: list[Any] = []
+        evidence = read_tool_evidence(msg) if tool_evidence is None else tool_evidence
+        assert tool_calls is not None  # The admitted companion has a detached listing copy.
+        content = project_listed_tool_result(content, tool_calls[0], evidence)
+    else:
+        for envelope in tool_calls or ():
+            if "_kind" in envelope and envelope["_kind"] == VISIBLE_TOOL_EVENT_KIND:
+                VisibleToolEvent.from_envelope(envelope)
+    if msg.role == "assistant" and tool_calls is not None and (tool_outcomes or unavailable_calls):
+        stamped: list[ListedAssistantCall] = []
         for entry in tool_calls:
-            # The ``deep_thaw`` above is WHAT MAKES the exact-type form correct:
-            # ``ChatMessageRecord.__post_init__`` runs ``freeze_fields(self,
-            # "tool_calls")``, so reading ``msg.tool_calls`` directly would hand
-            # this loop ``mappingproxy`` entries for which ``type(...) is dict``
-            # is permanently False — silently disabling every stamp with no test
-            # failure. Do not move, inline, or drop that thaw without converting
-            # this guard back to ``isinstance(entry, Mapping)``.
-            call_id = entry["id"] if type(entry) is dict and "id" in entry else None
-            projected = tool_outcomes[call_id] if type(call_id) is str and call_id in tool_outcomes else None
+            call_id = entry["id"]
+            if unavailable_calls and call_id in unavailable_calls:
+                entry["result_unavailable"] = True
+                stamped.append(entry)
+                continue
+            projected = tool_outcomes[call_id] if tool_outcomes and call_id in tool_outcomes else None
             if projected is not None:
                 entry = {
                     **entry,
@@ -728,21 +712,35 @@ def _message_response(
     )
 
 
+class RunIntegrityErrorDetail(TypedDict):
+    """The 500 detail for a run whose accounting contract does not hold.
+
+    ``detail`` (not ``message``): parseResponse (frontend/src/api/client.ts)
+    reads nestedDetail.detail as the human-readable string, with no
+    ``message`` fallback, for any non-2xx response (not just 400s).
+    """
+
+    code: Literal["run_integrity_error"]
+    detail: str
+    run_id: NotRequired[str]
+    landscape_run_id: NotRequired[str]
+    landscape_run_ids: NotRequired[list[str]]
+    validation_errors: NotRequired[list[ErrorDetails]]
+    error: NotRequired[str]
+
+
 def _run_accounting_integrity_http(
     message: str,
     *,
     run_id: UUID | None = None,
     landscape_run_id: str | None = None,
     landscape_run_ids: Sequence[str] | None = None,
-    validation_errors: Sequence[Any] | None = None,
+    validation_errors: Sequence[ErrorDetails] | None = None,
     error: str | None = None,
 ) -> HTTPException:
     """Return the structured 500 used for public run-accounting contract failures."""
-    detail: dict[str, object] = {
+    detail: RunIntegrityErrorDetail = {
         "code": "run_integrity_error",
-        # "detail" (not "message"): parseResponse (frontend/src/api/client.ts)
-        # reads nestedDetail.detail as the human-readable string, with no
-        # "message" fallback, for ANY non-2xx response (not just 400s).
         "detail": message,
     }
     if run_id is not None:
@@ -779,15 +777,30 @@ def _validate_run_status_accounting_for_list(run: RunRecord, accounting: RunAcco
         ) from exc
 
 
+class ProviderErrorDetail(TypedDict):
+    """The error detail of a failed model provider request.
+
+    The provider keys are present only when the operator exposes provider
+    errors; the callers add the guidance keys.
+    """
+
+    error_type: str
+    detail: str
+    provider_detail: NotRequired[str]
+    provider_status_code: NotRequired[int]
+    sent_over_estimate: NotRequired[Literal[True]]
+    guidance: NotRequired[str]
+
+
 def _litellm_error_detail(
     error_type: str,
     exc: Exception,
     *,
     expose_provider_error: bool,
-) -> dict[str, object]:
+) -> ProviderErrorDetail:
     """Build the HTTP error payload for LiteLLM failures.
 
-    ``detail`` remains class-name-only for the stable redaction contract. When
+    ``detail`` is a class name or one fixed operator sentence. When
     staging/debug mode is explicitly enabled, ``provider_detail`` carries a
     bounded, scrubbed provider message for operator triage.
 
@@ -797,11 +810,11 @@ def _litellm_error_detail(
     only the redacted wrap message. For LiteLLM-native exceptions the raw
     message and ``.status_code`` attribute are the right surface.
     """
-    detail: dict[str, object] = {
+    detail: ProviderErrorDetail = {
         "error_type": error_type,
-        "detail": public_provider_error_class(exc),
+        "detail": (public_detail := public_provider_error_class(exc)),
     }
-    if not expose_provider_error or isinstance(exc, PROVIDER_REQUEST_FAILURES):
+    if not expose_provider_error or isinstance(exc, PROVIDER_REQUEST_FAILURES) or public_detail != type(exc).__name__:
         return detail
 
     # Exact-type dispatch on our own ``_BadRequestLLMError`` carrier (raised
@@ -1024,24 +1037,29 @@ def _state_response(
         redacted = redact_source_storage_path({"sources": sources_data})
         sources_data = redacted["sources"]
 
-    composer_meta_data = deep_thaw(state.composer_meta) if state.composer_meta is not None else None
+    composer_meta_data: ComposerMetadata | None = deep_thaw(state.composer_meta) if state.composer_meta is not None else None
     # The page shows what an author writes; the note of owed decisions stays with the stored draft.
     metadata = deep_thaw(state.metadata_)
     if type(metadata) is dict and "owed_decisions" in metadata:
         del metadata["owed_decisions"]
 
+    nodes = deep_thaw(state.nodes)
+    warnings = _validation_entry_responses(live_validation.warnings) if live_validation is not None else None
+    if state.import_warning is not None:
+        warnings = [*(warnings or []), ValidationEntryResponse(component="pipeline", message=state.import_warning, severity="warning")]
     return CompositionStateResponse(
         id=str(state.id),
         session_id=str(state.session_id),
         version=state.version,
         sources=sources_data,
-        nodes=deep_thaw(state.nodes),
+        declared_order=DeclaredOrder.from_graph(sources_data, nodes),
+        nodes=nodes,
         edges=deep_thaw(state.edges),
         outputs=deep_thaw(state.outputs),
         metadata=metadata,
         is_valid=state.is_valid,
         validation_errors=composition_validation_error_responses(state.validation_errors),
-        validation_warnings=_validation_entry_responses(live_validation.warnings) if live_validation is not None else None,
+        validation_warnings=warnings,
         validation_suggestions=_validation_entry_responses(live_validation.suggestions) if live_validation is not None else None,
         derived_from_state_id=str(state.derived_from_state_id) if state.derived_from_state_id is not None else None,
         created_at=state.created_at,
@@ -1154,24 +1172,32 @@ async def _durable_completion_gates(
     return completion_gates_meta_from_facts(graph.effective_completion_gates)
 
 
+class _ChatUpdate(TypedDict):
+    ingress: CompositionIngressRecord
+    chat_ingress_inputs: list[ChatIngressInput]
+
+
+class _GateUpdate(TypedDict, total=False):
+    completion_gates: CompletionGatesDict
+
+
 def merge_composer_meta_updates(
-    existing_meta: Mapping[str, Any] | None,
-    updates: Mapping[str, Any],
-) -> CompositionObject:
+    existing_meta: ComposerMetadata | None,
+    updates: ComposerPostComposeUpdates | _ChatUpdate | _GateUpdate | SeedIngressUpdate,
+) -> ComposerMetadata:
     """Merge route-owned updates without dropping opaque lifecycle metadata.
 
     ``composer_meta`` is a shared persistence envelope. Version-changing
     writes retain keys owned by other subsystems.
     """
-    merged = cast(CompositionObject, dict(deep_thaw(existing_meta))) if existing_meta is not None else {}
-    merged.update(updates)
-    return merged
+    merged: ComposerMetadata = deep_thaw(existing_meta) if existing_meta is not None else {}
+    return {**merged, **updates}
 
 
-def _recovery_partial_state_response(state: CompositionStateRecord) -> dict[str, Any]:
-    """Serialize the persisted recovery state, including its server identity."""
+def _recovery_partial_state_response(state: CompositionStateRecord) -> CompositionStateResponse:
+    """Return the persisted recovery state, including its server identity."""
 
-    return _state_response(state).model_dump(mode="json")
+    return _state_response(state)
 
 
 def _open_decision_matter(
@@ -1736,13 +1762,7 @@ def _composer_history_content(message: ChatMessageRecord) -> str:
             raise AuditIntegrityError(
                 "Tier 1: composer chat row violates augmentation prefix "
                 "invariant on the read path. content does not start with "
-                "raw_content. All synthesis shapes are augmentations "
-                "post-elspeth-9cfbad6901; a row reaching this discriminator "
-                "that breaks the contract is an audit-integrity violation. "
-                "Fix the producer (service._finalize_no_tool_response) "
-                "or the row (drop the audit DB if the row predates the "
-                "augmentation-only migration; per project_db_migration_policy, "
-                "operator deletes the old DB on schema-shape changes)."
+                "raw_content. Check the producer (service._finalize_no_tool_response)."
             )
         # Augmentation (incl. equality and empty raw_content): emit
         # unmodified model prose. The operator-facing suffix stays
@@ -1853,9 +1873,7 @@ def _is_composer_llm_audit_tool_message(message: ChatMessageRecord) -> bool:
     """
     if message.role != "audit" or message.tool_calls is None:
         return False
-    return any(
-        "_kind" in tool_call and tool_call["_kind"] in {"llm_call_audit", "planner_attempt_audit"} for tool_call in message.tool_calls
-    )
+    return any(tool_call.get("_kind") in {"llm_call_audit", "planner_attempt_audit"} for tool_call in message.tool_calls)
 
 
 def _composer_conversation_messages(messages: Sequence[ChatMessageRecord]) -> list[ChatMessageRecord]:
@@ -1986,8 +2004,8 @@ def _composer_persisted_validation(
 async def _runtime_preflight_for_state(
     state: CompositionState,
     *,
-    settings: Any,
-    secret_service: Any | None,
+    settings: WebSettings,
+    secret_service: ScopedSecretResolver | None,
     user_id: str | None,
     session_id: str | UUID,
     plugin_snapshot: PluginAvailabilitySnapshot,
@@ -2907,8 +2925,8 @@ async def composer_progress_sink_for_lease(
 async def _state_data_from_composer_state(
     state: CompositionState,
     *,
-    settings: Any,
-    secret_service: Any | None,
+    settings: WebSettings,
+    secret_service: ScopedSecretResolver | None,
     user_id: str | None,
     session_id: str | UUID,
     plugin_snapshot: PluginAvailabilitySnapshot,
@@ -2918,7 +2936,7 @@ async def _state_data_from_composer_state(
     preflight_exception_policy: _PreflightExceptionPolicy,
     initial_version: int | None,
     telemetry_source: _ComposerPreflightTelemetrySource,
-    composer_meta: Mapping[str, Any] | None = None,
+    composer_meta: ComposerMetadata | None = None,
     prior_completion_gates: CompletionGatesDict | None = None,
     advisor_gate_decision: AdvisorGateDecision | None = None,
 ) -> tuple[CompositionStateData, ValidationSummary]:
@@ -2999,7 +3017,7 @@ async def _state_data_from_composer_state(
         runtime,
     )
     columns = composition_save_columns(state)
-    surface_meta = dict(deep_thaw(composer_meta)) if composer_meta is not None else {}
+    surface_meta: ComposerMetadata = deep_thaw(composer_meta) if composer_meta is not None else {}
     # Which predicate produced this row's ``is_valid``: this writer always
     # derives it through the strict authoring+runtime pipeline above
     # (``_composer_persisted_validation``), so the lane marker is
@@ -3051,11 +3069,63 @@ async def _verify_session_ownership(
     return session
 
 
+class FailedTurnDetail(TypedDict):
+    """What an error response says of the compose turn that failed."""
+
+    assistant_message_id: str | None
+    tool_calls_attempted: int
+    tool_responses_persisted: int
+    transcript_url: None
+
+
+class _RecoveryFailureDetail(TypedDict):
+    """What every failed compose turn reports, whatever stopped it.
+
+    ``partial_state`` is the saved revision; the two save keys take its place
+    when it could not be saved.
+    """
+
+    detail: str
+    failed_turn: NotRequired[FailedTurnDetail]
+    partial_state: NotRequired[CompositionObject]
+    partial_state_save_failed: NotRequired[Literal[True]]
+    partial_state_save_error: NotRequired[str]
+
+
+class ConvergenceFailureDetail(_RecoveryFailureDetail):
+    """The 422 body of a compose turn that ran out of a budget."""
+
+    error_type: Literal["convergence"]
+    turns_used: int
+    budget_exhausted: ConvergenceBudget
+    reason: ComposerProgressReason | None
+    recovery_text: str | None
+    failure_code: NotRequired[str]
+    detail_codes: NotRequired[list[str]]
+    timeout_seconds: NotRequired[float]
+
+
+class PluginFailureDetail(_RecoveryFailureDetail):
+    """The 500 body of a compose turn stopped by a plugin, in a tool call or in the runtime preflight."""
+
+    error_type: Literal["composer_plugin_error"]
+
+
+class PlannerFailureDetail(TypedDict):
+    """The error body of a freeform planner failure."""
+
+    error_type: Literal["composer_planner_failure"]
+    failure_code: str
+    planner_code: str
+    detail: str
+    detail_codes: NotRequired[list[str]]
+
+
 async def _failed_turn_response_body(
     service: SessionServiceProtocol,
     session_id: UUID,
     failed_turn: FailedTurnMetadata,
-) -> dict[str, object]:
+) -> FailedTurnDetail:
     """Return the stable response fragment for a persisted failed compose turn."""
 
     tool_responses_persisted = failed_turn.tool_responses_persisted
@@ -3234,7 +3304,7 @@ async def _handle_planner_failure(
     session_operation_context: SessionOperationContext,
     required_audit: bool = False,
     required_work: RequiredWorkCoordinator | None = None,
-) -> tuple[int, dict[str, object]]:
+) -> tuple[int, PlannerFailureDetail]:
     """Translate a freeform ``PipelinePlannerError`` into a safe HTTP outcome.
 
     Persists one durable, redacted terminal failure-disposition audit
@@ -3256,7 +3326,7 @@ async def _handle_planner_failure(
         # reported as the gateway's, not as ELSPETH's budget, chosen by its typed
         # reason: the compose loop's sentence for the same ceiling (ComposerConvergenceError).
         detail = context_budget_provider_refusal_detail(exc.provider_size_reason)
-    envelope: dict[str, object] = {
+    envelope: PlannerFailureDisposition = {
         "_kind": "planner_failure_disposition",
         "surface": "freeform",
         "failure_code": failure_code,
@@ -3284,7 +3354,7 @@ async def _handle_planner_failure(
         writer_principal="compose_loop",
         session_operation_context=session_operation_context,
     )
-    return status_code, {
+    body: PlannerFailureDetail = {
         "error_type": "composer_planner_failure",
         "failure_code": failure_code,
         # The closed planner code reaches the CLIENT, not only the durable audit row above.
@@ -3296,11 +3366,13 @@ async def _handle_planner_failure(
         # with no provider content, usage, or model metadata.
         "planner_code": exc.code,
         "detail": detail,
+    }
+    if failure_code == CONTEXT_BUDGET_FAILURE_CODE:
         # A refusal before dispatch leaves no call record (a gateway rejection
         # leaves one): the operation record, which seals this body, is where
         # the ceiling it hit and the largest component are kept.
-        **({"detail_codes": sorted(set(exc.detail_codes))} if failure_code == CONTEXT_BUDGET_FAILURE_CODE else {}),
-    }
+        body["detail_codes"] = sorted(set(exc.detail_codes))
+    return status_code, body
 
 
 async def _handle_convergence_error(
@@ -3310,8 +3382,8 @@ async def _handle_convergence_error(
     user_id: str,
     log_prefix: str,
     llm_composition_state_id: UUID | None,
-    settings: Any,
-    secret_service: Any | None,
+    settings: WebSettings,
+    secret_service: ScopedSecretResolver | None,
     plugin_snapshot: PluginAvailabilitySnapshot,
     profile_registry: OperatorProfileRegistry,
     catalog: CatalogServiceProtocol,
@@ -3321,7 +3393,7 @@ async def _handle_convergence_error(
     required_audit: bool = False,
     required_work: RequiredWorkCoordinator | None = None,
     budget_seconds: float | None = None,
-) -> dict[str, object]:
+) -> ConvergenceFailureDetail:
     """Build 422 response body and persist partial state for convergence errors.
 
     Shared by send_message and recompose — only the structlog event prefix
@@ -3361,7 +3433,7 @@ async def _handle_convergence_error(
     # could drift from the polling-side reason — exactly the failure mode
     # elspeth-5030f7373d called out, but at a different layer.
     progress = convergence_progress_event(budget_exhausted=exc.budget_exhausted, reason=exc.reason)
-    response_body: dict[str, object] = {
+    response_body: ConvergenceFailureDetail = {
         "error_type": "convergence",
         "detail": str(exc),
         "turns_used": exc.max_turns,
@@ -3378,16 +3450,15 @@ async def _handle_convergence_error(
         # names the next practical action for each class" criterion.
         "recovery_text": progress.likely_next,
     }
-    if exc.reason == "context_budget_exceeded":
+    refused = exc.evidence
+    if type(refused) is ContextBudgetEvidence or type(refused) is ProviderSizeEvidence:
         # The compose loop's context budget refusal: the same closed failure
         # code and detail codes as the planner's (see
         # ``_handle_planner_failure``). ``str(exc)`` is already the refusal's
         # user-facing detail. The ceiling and the component are the
         # refusal's own server-authored evidence.
         response_body["failure_code"] = CONTEXT_BUDGET_FAILURE_CODE
-        response_body["detail_codes"] = sorted(
-            (f"context_ceiling_{exc.evidence['ceiling']}", f"largest_component_{exc.evidence['largest_component']}")
-        )
+        response_body["detail_codes"] = sorted((f"context_ceiling_{refused.ceiling}", f"largest_component_{refused.largest_component}"))
     if progress.reason == "convergence_wall_clock_timeout":
         # The elapsed budget, server-authoritative (R2-F9,
         # elspeth-114dd261bc). The SPA's timeout copy names this number, and
@@ -3456,7 +3527,7 @@ async def _handle_convergence_error(
                     required_work=partial_sql,
                 )
             persisted_state_id = partial_record.id
-            response_body["partial_state"] = _recovery_partial_state_response(partial_record)
+            response_body["partial_state"] = _recovery_partial_state_response(partial_record).model_dump(mode="json")
         except SQLAlchemyError as save_err:
             if required_audit:
                 required_state_failure = save_err
@@ -3521,8 +3592,8 @@ async def _handle_plugin_crash(
     user_id: str,
     log_prefix: str,
     llm_composition_state_id: UUID | None,
-    settings: Any,
-    secret_service: Any | None,
+    settings: WebSettings,
+    secret_service: ScopedSecretResolver | None,
     plugin_snapshot: PluginAvailabilitySnapshot,
     profile_registry: OperatorProfileRegistry,
     catalog: CatalogServiceProtocol,
@@ -3531,7 +3602,7 @@ async def _handle_plugin_crash(
     chat_ingress_inputs: list[ChatIngressInput] | None = None,
     required_audit: bool = False,
     required_work: RequiredWorkCoordinator | None = None,
-) -> dict[str, object]:
+) -> PluginFailureDetail:
     """Build 500 response body and persist partial state for plugin crashes.
 
     Symmetric with :func:`_handle_convergence_error` — same validation
@@ -3554,7 +3625,7 @@ async def _handle_plugin_crash(
     """
     if required_work is not None and type(required_work) is not RequiredWorkCoordinator:
         raise AuditIntegrityError("Composer recovery requires an owned required-work coordinator")
-    response_body: dict[str, object] = {
+    response_body: PluginFailureDetail = {
         "error_type": "composer_plugin_error",
         # Honest detail (elspeth-2c3d63037c): the prior wording promised
         # "see server logs for the traceback" but the slog event below
@@ -3640,7 +3711,7 @@ async def _handle_plugin_crash(
                     required_work=partial_sql,
                 )
             persisted_state_id_pc = partial_record.id
-            response_body["partial_state"] = _recovery_partial_state_response(partial_record)
+            response_body["partial_state"] = _recovery_partial_state_response(partial_record).model_dump(mode="json")
         except SQLAlchemyError as save_err:
             if required_audit:
                 required_state_failure = save_err
@@ -3717,8 +3788,8 @@ async def _handle_runtime_preflight_failure(
     user_id: str,
     log_prefix: str,
     llm_composition_state_id: UUID | None,
-    settings: Any,
-    secret_service: Any | None,
+    settings: WebSettings,
+    secret_service: ScopedSecretResolver | None,
     plugin_snapshot: PluginAvailabilitySnapshot,
     profile_registry: OperatorProfileRegistry,
     catalog: CatalogServiceProtocol,
@@ -3727,7 +3798,7 @@ async def _handle_runtime_preflight_failure(
     chat_ingress_inputs: list[ChatIngressInput] | None = None,
     required_audit: bool = False,
     required_work: RequiredWorkCoordinator | None = None,
-) -> dict[str, object]:
+) -> PluginFailureDetail:
     """Build 500 response body and persist partial state for runtime-preflight failures.
 
     Symmetric with :func:`_handle_plugin_crash` — same partial-state
@@ -3838,7 +3909,7 @@ async def _handle_runtime_preflight_failure(
     """
     if required_work is not None and type(required_work) is not RequiredWorkCoordinator:
         raise AuditIntegrityError("Composer recovery requires an owned required-work coordinator")
-    response_body: dict[str, object] = {
+    response_body: PluginFailureDetail = {
         "error_type": "composer_plugin_error",
         # Honest detail (elspeth-2c3d63037c): the prior wording promised
         # "see server logs for the traceback" but this helper deliberately
@@ -3915,7 +3986,7 @@ async def _handle_runtime_preflight_failure(
                     required_work=partial_sql,
                 )
             persisted_state_id_rpf = partial_record.id
-            response_body["partial_state"] = _recovery_partial_state_response(partial_record)
+            response_body["partial_state"] = _recovery_partial_state_response(partial_record).model_dump(mode="json")
         except SQLAlchemyError as save_err:
             if required_audit:
                 required_state_failure = save_err
@@ -4149,7 +4220,6 @@ __all__ = [
     "_log_last_resort_diagnostic",
     "_message_response",
     "_open_decision_matters",
-    "_pending_proposal_responses",
     "_persist_llm_calls",
     "_persist_tool_invocations",
     "_persist_turn_audit_cohort",
@@ -4169,6 +4239,7 @@ __all__ = [
     "_state_data_from_composer_state",
     "_state_from_record",
     "_state_response",
+    "_unavailable_graph",
     "_validate_run_status_accounting_for_list",
     "_verify_session_ownership",
     "annotations",

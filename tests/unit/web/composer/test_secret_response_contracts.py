@@ -6,15 +6,23 @@ import json
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 from types import MappingProxyType
+from typing import get_args, get_type_hints
 
 import pytest
 from pydantic import BaseModel
 
 from elspeth.contracts.errors import FrameworkBugError
-from elspeth.contracts.secrets import SecretInventoryItem
-from elspeth.web.composer.discovery_response import admit_discovery_result, serialize_admitted_discovery_result
+from elspeth.contracts.secrets import SecretInventoryItem, SecretScope, SecretUnavailabilityReason
+from elspeth.web.composer.discovery_response import NamedDiscoveryWire, admit_discovery_result, serialize_admitted_discovery_result
 from elspeth.web.composer.response_contracts import ResponseContract
 from elspeth.web.composer.tools._registry import response_contract_for
+from elspeth.web.composer.tools.secrets import (
+    SecretInventoryItemPayload,
+    SecretRefStatusPayload,
+    _encode_secret_inventory,
+    _encode_secret_inventory_item,
+    _encode_secret_status,
+)
 from tests.unit.web.composer.test_tools import _empty_state, _mock_catalog, _SecretServiceDouble, execute_tool
 
 
@@ -26,6 +34,49 @@ def _contract(name: str) -> ResponseContract:
 
 def _item() -> dict[str, object]:
     return {"name": "ref", "scope": "user", "available": True, "source_kind": "stored", "reason": None}
+
+
+def test_list_secret_refs_inventory_item_contract() -> None:
+    service = _SecretServiceDouble()
+    service.list_refs.return_value = [SecretInventoryItem(name="ref", scope="user", available=True, source_kind="stored")]
+    result = execute_tool("list_secret_refs", {}, _empty_state(), _mock_catalog(), secret_service=service, user_id="response-test")
+    assert result.success
+    items = result.to_dict()["data"]
+    wire = admit_discovery_result("list_secret_refs", result).to_dict()["data"]
+    assert isinstance(items, list) and isinstance(items[0], dict)
+    assert isinstance(wire, list) and isinstance(wire[0], dict)
+    keys = ["name", "scope", "available", "source_kind", "reason"]
+    assert list(SecretInventoryItemPayload.__annotations__) == list(items[0]) == list(wire[0]) == keys
+    assert get_type_hints(SecretInventoryItemPayload) == {
+        "name": str,
+        "scope": SecretScope,
+        "available": bool,
+        "source_kind": str,
+        "reason": SecretUnavailabilityReason | None,
+    }
+    assert get_type_hints(_encode_secret_inventory_item)["return"] is SecretInventoryItemPayload
+    assert get_type_hints(_encode_secret_inventory)["return"] == list[SecretInventoryItemPayload]
+
+
+def test_validate_secret_ref_unlisted_status_contract() -> None:
+    service = _SecretServiceDouble()
+    result = execute_tool(
+        "validate_secret_ref", {"name": "UNLISTED"}, _empty_state(), _mock_catalog(), secret_service=service, user_id="response-test"
+    )
+    assert result.success
+    status = result.to_dict()["data"]
+    wire = admit_discovery_result("validate_secret_ref", result).to_dict()["data"]
+    assert isinstance(status, dict) and isinstance(wire, dict)
+    assert list(SecretRefStatusPayload.__annotations__) == list(status) == list(wire) == ["name", "available"]
+    assert get_type_hints(SecretRefStatusPayload) == {"name": str, "available": bool}
+    assert get_type_hints(_encode_secret_status)["return"] == SecretInventoryItemPayload | SecretRefStatusPayload
+
+
+def test_every_secret_answer_is_a_named_discovery_wire() -> None:
+    named = get_args(NamedDiscoveryWire.__value__)
+    assert SecretInventoryItemPayload in named
+    assert list[SecretInventoryItemPayload] in named
+    assert SecretRefStatusPayload in named
 
 
 @pytest.mark.parametrize(

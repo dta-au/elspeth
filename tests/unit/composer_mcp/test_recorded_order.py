@@ -23,6 +23,7 @@ from elspeth.composer_mcp.server import create_server
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, ToolArgumentErrorCategory
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.composer.audit import DispatchAudit, begin_dispatch
+from elspeth.web.composer.call_arguments import CustodySafeArguments
 from elspeth.web.dependencies import create_catalog_service
 from tests.unit.composer_mcp.test_call_tool_audit import _call_handler, _ProbeRecorder
 
@@ -91,7 +92,7 @@ def _recorded_arguments(record: ComposerToolInvocation | DispatchAudit) -> tuple
 @pytest.mark.asyncio
 async def test_the_record_has_the_values_of_the_web_record(tmp_path: Path) -> None:
     arguments = _pipeline(sources=("second", "first"))
-    web = begin_dispatch("call", "set_pipeline", arguments, version_before=1, actor="web")
+    web = begin_dispatch("call", "set_pipeline", CustodySafeArguments.of_call("set_pipeline", arguments), version_before=1, actor="web")
     assert _recorded_arguments(await _recorded(tmp_path, arguments)) == _recorded_arguments(web)
 
 
@@ -103,7 +104,7 @@ async def test_another_tool_has_no_ordered_arguments(tmp_path: Path) -> None:
 
 
 _VALUE = "zzvaluemarker" + "q" * 16
-_CREDENTIAL = "sk-" + "q" * 24
+_CREDENTIAL = "sk-" + "q" * 20 + "T3Bl" + "bkFJ" + "Q" * 20
 
 
 @pytest.mark.asyncio
@@ -148,7 +149,7 @@ async def test_a_call_that_does_not_complete_keeps_both_forms_of_its_arguments(
         await _call_handler(_server(tmp_path, probe).request_handlers, "set_pipeline", arguments)
     (invocation,) = probe.invocations
     assert invocation.status is status
-    web = begin_dispatch("call", "set_pipeline", arguments, version_before=1, actor="web")
+    web = begin_dispatch("call", "set_pipeline", CustodySafeArguments.of_call("set_pipeline", arguments), version_before=1, actor="web")
     assert _recorded_arguments(invocation) == _recorded_arguments(web)
 
 

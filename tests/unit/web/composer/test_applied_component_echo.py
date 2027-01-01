@@ -16,6 +16,7 @@ disclosure surface.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -101,13 +102,13 @@ def test_successful_source_mutation_echoes_the_applied_component(tmp_path: Path)
     assert "metadata" not in echo
 
 
-def test_echo_reports_the_canonical_explicit_route(tmp_path: Path) -> None:
-    """The echo shows a server-canonicalized field, not the authored bytes.
-
-    An explicitly authored route is trimmed before persistence. The echo
-    reports that admitted value without supplying an unchosen policy.
-    """
-    result = _run("set_source", _csv_source_arguments(tmp_path / "in.csv", on_validation_failure=" discard "), _empty_state())
+def test_echo_reports_the_explicit_route_after_the_author_removes_spaces(tmp_path: Path) -> None:
+    """A padded route must not be silently changed in the echo or the saved state."""
+    state = _empty_state()
+    refused = _run("set_source", _csv_source_arguments(tmp_path / "in.csv", on_validation_failure=" discard "), state)
+    assert not refused.success and refused.updated_state is state
+    assert "on_validation_failure has leading or trailing whitespace" in refused.validation.errors[0].message
+    result = _run("set_source", _csv_source_arguments(tmp_path / "in.csv", on_validation_failure="discard"), state)
 
     assert result.success is True
     assert result.updated_state.sources["source"].on_validation_failure == "discard"
@@ -216,6 +217,9 @@ def test_oversized_projection_omits_the_echo_whole(tmp_path: Path, monkeypatch: 
 
     assert result.success is True
     assert "applied_component" not in result.to_dict()
+    assert tools_common._ECHO_OMITTED_HINT in result.post_call_hints
+    read = _run("get_pipeline_state", {"component": "source"}, result.updated_state)
+    assert read.success is True and "in.csv" in str(read.to_dict()["data"])
 
 
 @pytest.fixture
@@ -263,9 +267,8 @@ def blob_env(tmp_path: Path) -> dict[str, Any]:
 def _collision_state(tmp_path: Path) -> CompositionState:
     """A named source and a node that share the name 'clean'.
 
-    Both spellings are legal — sources and nodes live in separate namespaces —
-    so the affected-component vocabulary must keep them apart: a source is
-    reported as ``source:<name>``, a node as its bare id.
+    Build the two parts separately, then give the node the source's name
+    to exercise a conflict already in the draft. A new clash is refused.
     """
     state = _run(
         "set_source",
@@ -273,10 +276,10 @@ def _collision_state(tmp_path: Path) -> CompositionState:
         _empty_state(),
     ).updated_state
     state = _run("set_output", _json_output_arguments("rows_out", tmp_path / "o.json"), state).updated_state
-    return _run(
+    result = _run(
         "upsert_node",
         {
-            "id": "clean",
+            "id": "other",
             "node_type": "transform",
             "plugin": "field_mapper",
             "input": "rows",
@@ -285,7 +288,9 @@ def _collision_state(tmp_path: Path) -> CompositionState:
             "options": {"mapping": {"a": "b"}, "schema": {"mode": "observed"}},
         },
         state,
-    ).updated_state
+    )
+    assert result.success
+    return replace(result.updated_state, nodes=(replace(result.updated_state.nodes[0], id="clean"),))
 
 
 def test_inline_ref_on_a_named_source_echoes_the_source_not_a_same_named_node(

@@ -32,8 +32,10 @@ from elspeth.web.interpretation_state import (
 )
 from tests.unit.web.composer import _helpers as composer_helpers
 from tests.unit.web.composer.test_compose_loop_persistence import _text_response, _tool_batch_response
+from tests.unit.web.composer.test_decision_rows_stay_owed import GATE, _gate, _state
 from tests.unit.web.composer.test_prompt_patch_reviews import _amended_approved_state
 from tests.unit.web.composer.test_tools import _empty_state
+from tests.unit.web.composer.tool_dictionary.drafts import shield_review
 
 _stub_advisor_end_gate_clean = composer_helpers._stub_advisor_end_gate_clean
 
@@ -48,6 +50,12 @@ def _node(node_id, input_name, output_name="main"):
         "on_error": "discard",
         "options": {"schema": {"mode": "observed"}},
     }
+
+
+def _with_risk_card(node: NodeSpec) -> NodeSpec:
+    """The first successful edit adds just the outstanding decision to this reviewed node."""
+    reviews = (*node.options["interpretation_requirements"], shield_review(node.id, available=True))
+    return replace(node, options={**node.options, "interpretation_requirements": reviews})
 
 
 def _predecessor(state, *, refused=True, output_name="refused_connection"):
@@ -84,6 +92,44 @@ async def _run_batch(state, calls):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("remove", "args"), [("remove_node", {"id": "code_themes"}), ("remove_output", {"sink_name": "main"}), ("clear_source", {})]
+)
+async def test_refused_add_holds_removal_only_in_its_batch(remove, args):
+    state = _amended_approved_state()
+    node = _node("t1_new", "source_out")
+    node["options"]["unknown_setting"] = True
+    add = ("add", "upsert_node", node)
+    later = [("redraw", "upsert_edge", {"id": "new_edge", "from_node": "source", "to_node": "t1_new", "edge_type": "on_success"})]
+    if remove == "remove_output":
+        add = ("add", "set_output", {"sink_name": "new_sink", "plugin": "missing_plugin", "options": {}, "on_write_failure": "discard"})
+        later = []
+    removal = ("remove", remove, args)
+    result, _ = await _run_batch(state, [add, removal, *later])
+    refused, held, *rest = result.tool_outcomes_for_assertion
+    assert not refused.response.success
+    assert not held.response.success and held.response.updated_state is state
+    assert "next batch" in held.response.validation.errors[0].message
+    assert all(not outcome.response.success for outcome in rest)
+    retry, _ = await _run_batch(held.response.updated_state, [removal])
+    assert retry.tool_outcomes_for_assertion[0].response.success
+
+
+@pytest.mark.asyncio
+async def test_failed_output_replacement_keeps_the_original_even_after_a_gate_edit():
+    initial = _state(_gate())
+    add = ("add", "set_output", {"sink_name": "new_sink", "plugin": "missing_plugin", "options": {}, "on_write_failure": "discard"})
+    redirect = ("redirect", "upsert_node", GATE | {"routes": {"true": "new_sink", "false": "discard"}})
+    remove = ("remove", "remove_output", {"sink_name": "main"})
+    result, _ = await _run_batch(initial, [add, redirect, remove])
+    refused, edited, held = result.tool_outcomes_for_assertion
+    assert not refused.response.success and edited.response.success
+    assert edited.response.updated_state.nodes[0].routes["true"] == "new_sink"
+    assert not held.response.success and held.response.updated_state.outputs == initial.outputs
+    assert "next batch" in held.response.validation.errors[0].message
+
+
+@pytest.mark.asyncio
 async def test_refused_reviewed_route_does_not_admit_dependent_successor():
     state = _amended_approved_state()
     before = state.to_dict()
@@ -104,8 +150,9 @@ async def test_refused_reviewed_route_does_not_admit_dependent_successor():
     assert outcomes[1].pre_version == outcomes[1].post_version
     assert outcomes[2].response.success and outcomes[3].response.success
     updated = outcomes[2].response.updated_state
-    assert updated.nodes == state.nodes
-    assert updated.nodes[0].options == state.nodes[0].options
+    expected = _with_risk_card(state.nodes[0])
+    assert updated.nodes == (expected,)
+    assert updated.nodes[0].options == expected.options
     assert updated.metadata.description == "independent survives"
     assert handlers == ["upsert_node", "set_metadata", "get_pipeline_state"]
     assert state.to_dict() == before
@@ -158,7 +205,7 @@ async def test_existing_connection_and_same_component_remain_independently_edita
     assert not outcomes[0].response.success
     assert outcomes[1].response.success and outcomes[2].response.success
     assert handlers == ["upsert_node", "upsert_node", "upsert_node"]
-    assert outcomes[1].response.updated_state.nodes[0].options == state.nodes[0].options
+    assert outcomes[1].response.updated_state.nodes[0].options == _with_risk_card(state.nodes[0]).options
 
 
 @pytest.mark.asyncio
@@ -182,7 +229,7 @@ async def test_fully_admitted_dependency_and_fresh_turn_repair_are_allowed():
     outcomes = result.tool_outcomes_for_assertion
     assert all(outcome.response.success for outcome in outcomes)
     assert handlers == ["upsert_node", "upsert_node"]
-    assert outcomes[0].response.updated_state.nodes[0].options == state.nodes[0].options
+    assert outcomes[0].response.updated_state.nodes[0].options == _with_risk_card(state.nodes[0]).options
 
 
 @pytest.mark.asyncio
@@ -339,6 +386,13 @@ def test_dependency_projection_ignores_malformed_fields_without_inventing_resour
         frozenset({("source", "source"), ("component", "source")}) if tool == "set_pipeline" else frozenset()
     )
     assert referenced_resources(tool, malformed) == frozenset()
+
+
+@pytest.mark.parametrize("tool", ["set_source", "set_source_from_blob", "set_source_from_blobs"])
+def test_only_an_omitted_source_name_promises_the_default_source(tool: str) -> None:
+    assert promised_resources(tool, {}) == {("component", "source"), ("source", "source")}
+    assert promised_resources(tool, {"source_name": None}) == frozenset()
+    assert promised_resources(tool, {"source_name": 7}) == frozenset()
 
 
 def test_every_declared_resource_kind_reports_a_missing_prerequisite():

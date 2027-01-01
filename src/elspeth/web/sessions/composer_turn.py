@@ -108,7 +108,7 @@ from elspeth.web.execution.completion_gates import (
     project_committed_graph_review,
     resolve_completion_gate_facts,
 )
-from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
+from elspeth.web.interpretation_state import InconsistentSessionDataError
 from elspeth.web.required_sql_outcomes import RequiredSQLRaised
 from elspeth.web.required_work import (
     RequiredAuthorityKind,
@@ -601,7 +601,7 @@ async def _required_audit[T](observation: ComposerTurnObservation, work: Corouti
         raise
     except (
         AuditIntegrityError,
-        EarlierReleaseStoredDataError,
+        InconsistentSessionDataError,
         SQLAlchemyError,
         HTTPException,
         ComposerOperationCancelledDuringTurn,
@@ -1410,6 +1410,20 @@ async def _run_composer_turn(
         retained_operation_context = history_outcome.context
         if retained_operation_context is None:
             raise AuditIntegrityError("Retained history success lacks its actual projected context")
+        if retained_operation_context.outcomes:
+            failure = retained_operation_context.outcomes[0]
+            previous_user = (
+                next((row.id for row in reversed(records) if row.role == "user" and row.id != turn_user_message_id), None)
+                if isinstance(request, SendMessageRequest)
+                else turn_user_message_id
+            )
+            if (
+                previous_user is not None
+                and failure.user_message_id == previous_user
+                and failure.saved_revisions.latest_version is not None
+                and failure.saved_revisions.latest_version > recovery_context.turn_start_version
+            ):
+                retained_operation_context = replace(retained_operation_context, previous_turn_unfinished=True)
 
         composer = services.composer_service
         post_provider_error: BaseException | None = None
@@ -1522,7 +1536,7 @@ async def _run_composer_turn(
                 receipt = _freeform_child_result(outcome)
             except (
                 AuditIntegrityError,
-                EarlierReleaseStoredDataError,
+                InconsistentSessionDataError,
                 SQLAlchemyError,
                 HTTPException,
                 InvariantError,
@@ -1588,7 +1602,7 @@ async def _run_composer_turn(
                 event=convergence_progress_event(budget_exhausted=exc.budget_exhausted, reason=exc.reason),
             )
             observation.pending_exception_tool_invocations = exc.tool_invocations if exc.failed_turn is None else ()
-            response_body = await _required_audit(
+            convergence_body = await _required_audit(
                 observation,
                 _handle_convergence_error(
                     exc,
@@ -1611,7 +1625,7 @@ async def _run_composer_turn(
                 ),
             )
             observation.audit_cohort_durable = True
-            raise HTTPException(status_code=422, detail=response_body) from exc
+            raise HTTPException(status_code=422, detail=convergence_body) from exc
         except (OpenAIError, *PROVIDER_REQUEST_FAILURES) as exc:
             observation.pending_exception_llm_calls = _llm_calls_from_exception(exc)
             provider_failure = await _required_audit(
@@ -1854,7 +1868,7 @@ async def _run_composer_turn(
                         if credential_refusal is None
                         else credential_refusal.progress_headline
                     ),
-                    evidence=(str(exc),),
+                    evidence=() if credential_refusal is not None else (str(exc),),
                     likely_next=(
                         "Ask an administrator to review your access and quota configuration."
                         if credential_refusal is None

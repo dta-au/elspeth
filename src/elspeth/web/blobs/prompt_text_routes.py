@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import Connection, desc, select
+from sqlalchemy import Connection, select
 
 from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, UserRequest
 from elspeth.contracts.enums import CreationModality
@@ -29,12 +29,15 @@ from elspeth.web.blobs.protocol import (
 )
 from elspeth.web.blobs.replacement import BlobReplacementCoordinator
 from elspeth.web.blobs.routes import _get_owned_blob, _verify_session_and_get_blob_service
+from elspeth.web.blobs.schemas import session_storage_quota_detail
 from elspeth.web.blobs.service import content_hash
+from elspeth.web.composer_metadata import ComposerMetadata
 from elspeth.web.coordination.contracts import SessionOperationKind
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.credential_guard import require_no_credential_material
 from elspeth.web.interpretation_state import parse_interpretation_requirements, prompt_review_draft_from_options
 from elspeth.web.sessions.converters import require_copyable_state
+from elspeth.web.sessions.current_state import current_state_id as selected_state_id
 from elspeth.web.sessions.http_group_reduction import http_route_template, preserve_http_exception_context, reduce_for_http
 from elspeth.web.sessions.models import composition_states_table, interpretation_events_table
 from elspeth.web.sessions.pending_interpretation import (
@@ -160,7 +163,7 @@ def create_prompt_text_router() -> APIRouter:
             except UnicodeEncodeError as exc:
                 raise _prompt_save_refusal(422, "prompt_file_not_text", "Enter valid UTF-8 text.") from exc
             if len(new_bytes) > _MAX_PROMPT_FILE_BYTES:
-                raise _prompt_save_refusal(413, "prompt_file_too_large", "Keep this prompt file at or below 256 KiB.")
+                raise _prompt_save_refusal(413, "prompt_file_too_large", f"{len(new_bytes):,} bytes. Use 256 KiB or less.")
             # Best effort, on arrival: user-typed text is refused when it matches a
             # credential format. The bound equals the file cap above, so every text
             # that reaches here is scanned whole; a scan limit never refuses a save.
@@ -289,7 +292,7 @@ def create_prompt_text_router() -> APIRouter:
                 current_head = conn.execute(
                     select(composition_states_table.c.id)
                     .where(composition_states_table.c.session_id == str(session_id))
-                    .order_by(desc(composition_states_table.c.version))
+                    .where(composition_states_table.c.id == selected_state_id(str(session_id)))
                     .limit(1)
                 ).scalar_one_or_none()
                 if current_head != str(state.id):
@@ -318,6 +321,8 @@ def create_prompt_text_router() -> APIRouter:
                     raise AuditIntegrityError("stored prompt bytes differ from replacement metadata")
                 now = datetime.now(UTC)
                 # Neither the file edit nor its review revalidates the pipeline.
+                composer_meta: ComposerMetadata = state.composer_meta.copy() if state.composer_meta is not None else {}
+                composer_meta["validation_lane"] = "authoring_only"
                 edited = CompositionStateData(
                     sources=state.sources,
                     nodes=repin_prompt_bindings(state, bindings, stored_hash),
@@ -326,7 +331,7 @@ def create_prompt_text_router() -> APIRouter:
                     metadata_=state.metadata_,
                     is_valid=state.is_valid,
                     validation_errors=state.validation_errors,
-                    composer_meta={**(state.composer_meta or {}), "validation_lane": "authoring_only"},
+                    composer_meta=composer_meta,
                 )
                 transaction.composition_states.append_state(
                     SessionCompositionStateCreation(
@@ -394,7 +399,7 @@ def create_prompt_text_router() -> APIRouter:
                         latest_row = conn.execute(
                             select(composition_states_table)
                             .where(composition_states_table.c.session_id == str(session_id))
-                            .order_by(desc(composition_states_table.c.version))
+                            .where(composition_states_table.c.id == selected_state_id(str(session_id)))
                             .limit(1)
                         ).one()
                         latest_state = session_service._row_to_state_record(latest_row)
@@ -430,7 +435,7 @@ def create_prompt_text_router() -> APIRouter:
                         latest_row = conn.execute(
                             select(composition_states_table)
                             .where(composition_states_table.c.session_id == str(session_id))
-                            .order_by(desc(composition_states_table.c.version))
+                            .where(composition_states_table.c.id == selected_state_id(str(session_id)))
                             .limit(1)
                         ).one()
                         latest_state = session_service._row_to_state_record(latest_row)
@@ -472,7 +477,7 @@ def create_prompt_text_router() -> APIRouter:
             except (BlobActiveRunError, BlobPendingProposalError, BlobInProgressForkError) as exc:
                 raise _prompt_save_refusal(409, "prompt_file_retained", str(exc)) from exc
             except BlobQuotaExceededError as exc:
-                raise _prompt_save_refusal(413, "prompt_file_too_large", "This save exceeds the session storage limit.") from exc
+                raise HTTPException(status_code=413, detail=session_storage_quota_detail(exc, len(new_bytes) - len(old_bytes))) from exc
             return SavePromptFileResponse(changed=True, content_sha256=replacement.content_hash)
         finally:
             close_error: BaseExceptionGroup[BaseException] | None = None

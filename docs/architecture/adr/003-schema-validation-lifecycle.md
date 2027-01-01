@@ -189,6 +189,8 @@ sinks:
 
 **Gate Continue Routes:**
 
+> 2027-01-01 — `continue` is retired throughout this record. Quote `"true"` and `"false"` and route to a named connection, sink, `fork` or `discard`.
+
 Gates support multiple routes resolving to "continue":
 ```python
 gates:
@@ -280,6 +282,8 @@ This makes the routing explicit in the configuration.
 - Fork branches without explicit destination crash during graph construction
 - Coalesce validates incoming branch schema compatibility
 - Gates with continue routes must have a next node in sequence
+
+> 2027-01-01 — Use explicit destinations under [ADR-005](005-adr-declarative-dag-wiring.md).
 
 ## Notes
 

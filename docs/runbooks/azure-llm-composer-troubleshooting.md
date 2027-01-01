@@ -1,6 +1,6 @@
 # Azure Composer and LLM cost failures
 
-This runbook covers the Azure interfaces in 0.8.21.
+This runbook covers the Azure interfaces in 0.8.22.
 
 ## Composer cost admission
 
@@ -108,8 +108,12 @@ for the complete setup.
 The pipeline Azure LLM provider uses its configured API key and the OpenAI
 SDK directly. It does not use Composer's LiteLLM cost admission. Its config
 representation hides the API key; malformed response envelopes retain an
-error audit record and telemetry. Azure HTTP 429 is retryable, HTTP 401 is
-not made retryable by incidental numbers in its message. Empty or whitespace-only
+error audit record and telemetry. HTTP 401 means the key was refused.
+HTTP 402 or a 429 with an explicit credit or spending limit code means
+no credit. A 429 can also signal throttling. For a live run, retries after
+a key or credit refusal share the row's `max_capacity_retry_seconds`
+budget. During resume, the start-up check repeats on either refusal
+without a row deadline. Empty or whitespace-only
 completions are audited as `ERROR` calls: `content_filter` or refusal is a
 content-policy rejection, `length` indicates an exhausted output budget, and
 other finish reasons indicate an unexplained empty completion. A `tool_calls`
@@ -169,7 +173,6 @@ require verified output artifacts.
 
 ## Deployment boundary
 
-The pre-1.0 schema policy requires store
-recreation; there is no automatic migration. Do not replace or delete a
-production store without the operator's explicit authorization. Local tests
-and mocked Azure responses do not establish live production acceptance.
+Keep existing stores unchanged with their application. For a new release,
+use [a fresh installation](azure-container-apps-cold-install.md) with empty stores.
+Local tests and mocked Azure responses do not establish live production acceptance.

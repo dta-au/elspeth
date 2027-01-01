@@ -40,7 +40,7 @@ from tests.unit.web.execution.test_service import (
 
 
 class _ReachedSettingsLoad(Exception):
-    """Stop after authorization, before any runtime resources are constructed."""
+    """Stop after authorization and audit setup, before export storage is constructed."""
 
 
 @pytest.mark.parametrize("frozen", [False, True], ids=["operator-yaml", "frozen-policy-settings"])
@@ -112,8 +112,10 @@ def test_web_auth_event_export_authorization(request: pytest.FixtureRequest, fro
         if auth_events == "deployment_snapshot":
             load_config.assert_not_called()
             load_yaml.assert_not_called()
+            open_landscape.assert_not_called()
         else:
             assert load_config.call_count + load_yaml.call_count == 1
+            open_landscape.assert_called_once_with(execution_service._settings)
+            open_landscape.return_value.close.assert_called_once_with()
         resolve_secrets.assert_not_called()
-        open_landscape.assert_not_called()
         create_store.assert_not_called()

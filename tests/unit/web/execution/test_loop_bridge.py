@@ -24,6 +24,7 @@ from elspeth.web.execution.progress import ProgressBroadcaster
 from elspeth.web.execution.service import ExecutionServiceImpl
 from elspeth.web.sessions.telemetry import _FakeCounter, build_sessions_telemetry
 from tests.helpers.execution_custody import ExecutionTestCustody
+from tests.helpers.secret_audit import scoped_secret_service_without_secrets
 from tests.unit.web.execution import test_service as _service_tests
 from tests.unit.web.execution.test_service import _YamlGeneratorStub
 
@@ -119,6 +120,7 @@ def bridged_service(
             broadcaster=broadcaster,
             settings=mock_settings,
             session_service=mock_session_service,
+            secret_service=scoped_secret_service_without_secrets(),
             yaml_generator=_YamlGeneratorStub(),
             telemetry=build_sessions_telemetry(),
             execution_lease_release_registry=execution_fixture.registry(execution_fixture.loop),

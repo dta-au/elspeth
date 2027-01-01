@@ -57,11 +57,15 @@ from tests.unit.web.execution.test_service import service as service
         "status_unconfirmed",
         "cleanup_unknown",
         "direct",
+        "direct_unknown",
     ],
 )
 def test_worker_disposes_only_a_confirmed_unpromoted_start(request: pytest.FixtureRequest, tmp_path: Path, case: str) -> None:
-    """A promoted start is never disposed of, whether the worker's audit read finds it (then the run is left) or comes too early."""
-    left_to_recovery = case in ("prepared", "promoted_before_the_audit_read")
+    """A promoted start is never disposed of, whether the worker's audit read finds it (then the run is left) or comes too early.
+
+    A lost commit reply decides nothing: a durable run waits, one without recovery fails and keeps its outputs open.
+    """
+    left_to_recovery = case in ("prepared", "promoted_before_the_audit_read", "unknown")
     worker = cast(ExecutionServiceImpl, request.getfixturevalue("service"))
     settings = cast(_WebSettingsStub, request.getfixturevalue("mock_settings"))
     sessions = cast(MagicMock, request.getfixturevalue("mock_session_service"))
@@ -101,7 +105,7 @@ def test_worker_disposes_only_a_confirmed_unpromoted_start(request: pytest.Fixtu
     run_id = str(uuid4())
     permit = RunStartPermitBinding(run_id, "test-permit", 1, "a" * 64)
     primary: BaseException = RuntimeError("after staging")
-    if case == "unknown":
+    if case in ("unknown", "direct_unknown"):
         primary = PayloadCommitUnknown("storage decision unknown")
     elif case == "signal":
         primary = KeyboardInterrupt()
@@ -162,8 +166,8 @@ def test_worker_disposes_only_a_confirmed_unpromoted_start(request: pytest.Fixtu
             auth_provider_type="local",
             frozen_run_settings=frozen,
             session_operation_lease=_execute_lease(),
-            durable_admission=case != "direct",
-            restored_envelope=envelope if case != "direct" else None,
+            durable_admission=not case.startswith("direct"),
+            restored_envelope=None if case.startswith("direct") else envelope,
         )
 
     failure.assert_called_once()
@@ -177,7 +181,7 @@ def test_worker_disposes_only_a_confirmed_unpromoted_start(request: pytest.Fixtu
         assert sessions.append_run_event.await_args.kwargs["event_type"] == "failed"
     if case in ("issued", "direct"):
         transaction.runs.mark_recovery_outputs_finalized.assert_called_once_with(run_id=UUID(run_id), finalize_failure=None)
-    if case in ("raced", "late_promotion", "signal", "unknown", "status_unconfirmed", "cleanup_unknown"):
+    if case in ("raced", "late_promotion", "signal", "unknown", "direct_unknown", "status_unconfirmed", "cleanup_unknown"):
         transaction.runs.mark_recovery_outputs_finalized.assert_not_called()
     if case == "cleanup_unknown":
         assert raised.value.__cause__ is cleanup

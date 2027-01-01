@@ -30,7 +30,7 @@ from tests.helpers.composer_operations import message_body, submit_and_settle
 from tests.unit.web.sessions.test_routes import _make_app
 from tests.unit.web.sessions.test_run_composer_turn import _seed_output_only_draft
 
-_CANARY = "sk-" + "r" * 24
+_CANARY = "sk-" + "r" * 20 + "T3Bl" + "bkFJ" + "R" * 20
 _KEPT_NAME = "Kept before the refusal"
 
 
@@ -39,7 +39,7 @@ def _rows_containing(engine: Engine, needle: str) -> list[str]:
     metadata.reflect(bind=engine)
     hits: list[str] = []
     with engine.connect() as conn:
-        for table in metadata.sorted_tables:
+        for table in metadata.tables.values():
             for row in conn.execute(select(table)).mappings():
                 hits.extend(f"{table.name}.{column}" for column, value in row.items() if value is not None and needle in str(value))
     return hits

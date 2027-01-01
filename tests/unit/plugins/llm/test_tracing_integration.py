@@ -389,14 +389,13 @@ class TestTracingDisabled:
 class TestProcessRowErrorTracing:
     """Tests for Langfuse tracing of failed LLM calls at _process_row level.
 
-    Verifies that _process_row records Langfuse traces for failed LLM calls,
-    including both non-retryable errors (returned as error results) and
-    retryable errors (re-raised after recording the trace).
+    Each failed call has its trace, whether it ends the row, is tried again in
+    the step or goes to the engine as a malformed answer.
     """
 
-    def _create_transform_with_langfuse(self) -> tuple[LLMTransform, _RecordingLangfuseClient, list[dict[str, Any]]]:
+    def _create_transform_with_langfuse(self, **overrides: Any) -> tuple[LLMTransform, _RecordingLangfuseClient, list[dict[str, Any]]]:
         """Create transform with a recording Langfuse client via LangfuseTracer."""
-        config = _make_azure_config()
+        config = _make_azure_config(**overrides)
         transform = LLMTransform(config)
 
         mock_langfuse = _RecordingLangfuseClient()
@@ -435,11 +434,11 @@ class TestProcessRowErrorTracing:
         assert "Content policy violation" in gen_record["updates"][0]["status_message"]
         assert gen_record["updates"][0]["metadata"] == {"latency_ms": 9.25, "limiter_wait_ms": 1100.0}
 
-    def test_process_row_records_error_trace_on_retryable_failure(self) -> None:
-        """_process_row records Langfuse trace even for retryable errors before re-raising."""
+    def test_each_try_that_got_no_answer_has_its_own_error_trace(self) -> None:
+        """The step asks again itself, so no error of an earlier try reaches the engine."""
         from elspeth.plugins.infrastructure.clients.llm import LLMClientError
 
-        transform, _mock_langfuse, captured_observations = self._create_transform_with_langfuse()
+        transform, _mock_langfuse, captured_observations = self._create_transform_with_langfuse(max_capacity_retry_seconds=1)
 
         transform._provider = _ErroringProvider(LLMClientError("Rate limit exceeded", retryable=True))
 
@@ -447,17 +446,31 @@ class TestProcessRowErrorTracing:
         ctx.state_id = "test-state"
         ctx.token = _make_token()
 
-        try:
-            transform._process_row(make_pipeline_row({"name": "test"}), ctx)
-            raise AssertionError("Should have raised LLMClientError")
-        except LLMClientError:
-            pass  # Expected
+        result = transform._process_row(make_pipeline_row({"name": "test"}), ctx)
 
-        # Error trace should still have been recorded before re-raising
+        assert result.reason is not None and (result.reason["reason"], result.reason["attempts"]) == ("retry_timeout", 2)
+        generations = [record for record in captured_observations if record["kwargs"]["as_type"] == "generation"]
+        assert len(generations) == 2
+        for generation in generations:
+            assert generation["updates"][0]["level"] == "ERROR"
+            assert "Rate limit exceeded" in generation["updates"][0]["status_message"]
+
+    def test_a_malformed_answer_has_its_error_trace_before_it_goes_to_the_engine(self) -> None:
+        from elspeth.plugins.infrastructure.clients.llm import MalformedGenerationError
+
+        transform, _mock_langfuse, captured_observations = self._create_transform_with_langfuse()
+
+        transform._provider = _ErroringProvider(MalformedGenerationError("response_truncated"))
+
+        ctx = _make_ctx()
+        ctx.state_id = "test-state"
+        ctx.token = _make_token()
+
+        with pytest.raises(MalformedGenerationError):
+            transform._process_row(make_pipeline_row({"name": "test"}), ctx)
+
         assert len(captured_observations) == 2  # span + generation
-        gen_record = captured_observations[1]
-        assert gen_record["updates"][0]["level"] == "ERROR"
-        assert "Rate limit exceeded" in gen_record["updates"][0]["status_message"]
+        assert captured_observations[1]["updates"][0]["level"] == "ERROR"
 
 
 class TestTracingProviderValidation:

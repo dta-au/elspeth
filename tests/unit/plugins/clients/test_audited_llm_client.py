@@ -46,6 +46,7 @@ from elspeth.plugins.infrastructure.clients.llm import (
     ProviderConversionError,
     RateLimitError,
     ServerError,
+    completion_declares_error,
     public_llm_error_category,
 )
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
@@ -53,6 +54,7 @@ from elspeth.plugins.sources.llm.config import AzureOpenAILLMSourceConfig, Bedro
 from elspeth.plugins.transforms.llm.provider import LLMAuditParent
 from elspeth.plugins.transforms.llm.providers.azure import AzureLLMProvider, AzureOpenAIConfig
 from elspeth.plugins.transforms.llm.providers.bedrock import BedrockConfig, BedrockCredentials, BedrockLLMProvider
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.mock_audit import mock_audit_authority, mock_item_audit_authority
 from tests.fixtures.provider_runs import make_comparison_run, make_provider_run
 
@@ -1322,6 +1324,8 @@ class FakeOpenAIClient:
 
 
 class FakeExecutionRepository:
+    begin_call = begin_recording
+
     def __init__(self) -> None:
         self._next_index = 0
         self.recorded_calls: list[dict[str, Any]] = []
@@ -1526,6 +1530,44 @@ def test_sdk_tool_call_data_is_rejected_and_replayed(finish: str, content: str) 
     error = _round_trip_sdk_rejection(FakeOpenAIClient(response=response))
     assert isinstance(error, MalformedGenerationError)
     assert error.reason == "unexpected_tool_calls"
+
+
+@pytest.mark.parametrize(
+    ("error", "reported"),
+    [
+        (None, False),
+        ("", False),
+        ({}, False),
+        ({"message": "", "type": "", "param": None, "code": None}, False),
+        (False, False),
+        ({"message": "", "code": 0}, False),
+        ("overloaded", True),
+        ({"message": "overloaded"}, True),
+        ({"message": "", "code": 503}, True),
+        (["overloaded"], True),
+        (True, True),
+    ],
+)
+def test_only_an_error_that_says_something_counts(error: object, reported: bool) -> None:
+    assert completion_declares_error({"error": error, "choices": [{}]}) is reported
+    assert completion_declares_error({"choices": [{"error": error}]}) is reported
+
+
+@pytest.mark.parametrize("on_top", [True, False])
+@pytest.mark.parametrize(
+    ("finish", "expected"),
+    [("stop", MalformedGenerationError), ("content_filter", ContentPolicyError), ("provider-private", LLMClientError)],
+)
+def test_sdk_answer_beside_an_error_is_rejected_and_replayed(finish: str, expected: type[LLMClientError], on_top: bool) -> None:
+    """The declared stop still decides first."""
+    failure = {"error": {"code": 502, "message": "provider-private"}}
+    choice = {"finish_reason": finish, "message": {"content": "ordinary output"}}
+    raw_response = {"choices": [choice], **failure} if on_top else {"choices": [{**choice, **failure}]}
+    response = provider_response(content="ordinary output", finish_reason=finish, raw_response=raw_response)
+    error = _round_trip_sdk_rejection(FakeOpenAIClient(response=response))
+    assert isinstance(error, expected)
+    assert error.retryable is (finish == "stop")
+    assert "provider-private" not in str(error)
 
 
 @pytest.mark.parametrize(

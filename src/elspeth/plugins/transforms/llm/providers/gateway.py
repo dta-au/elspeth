@@ -45,11 +45,14 @@ from pydantic import Field, field_validator, model_validator
 
 from elspeth.contracts.audit_protocols import PluginAuditWriter
 from elspeth.contracts.call_data import LLMCallRequest
+from elspeth.contracts.call_dispatch import InvalidCallRequest
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.chat_parts import ChatMessage, audit_messages, image_response_is_audit_safe, wire_messages
 from elspeth.contracts.completion_verdict import CompletionCheck
 from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import LimiterWaitExceeded, LimiterWaitInterrupted
+from elspeth.contracts.generation import model_refusal
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, require_bearer_token
 from elspeth.contracts.malformed_response import (
     MalformedResponseError,
@@ -82,19 +85,20 @@ from elspeth.plugins.infrastructure.clients.llm import (
     apply_output_contract,
     classify_empty_completion,
     completion_declares_tools,
+    is_unreachable,
     wire_failure,
 )
 from elspeth.plugins.infrastructure.clients.response_text import ResponseAdmissionError, decode_response_text, parse_response_json
 from elspeth.plugins.infrastructure.telemetry import emit_resource_cleanup_failed
 from elspeth.plugins.llm.config_validation import (
     GATEWAY_MAX_TOKENS_LIMIT,
-    GATEWAY_MAX_TOKENS_MIN_EXCLUSIVE,
     GATEWAY_MODEL_MAX_LENGTH,
     GATEWAY_MODEL_MIN_LENGTH,
     GATEWAY_TIMEOUT_MAX_SECONDS,
     GATEWAY_TIMEOUT_MIN_EXCLUSIVE,
     GATEWAY_VALUE_SOURCES,
     GATEWAY_VERSIONED_BASE,
+    GatewayMaxTokens,
     validate_gateway_capabilities,
     validate_gateway_contract_major,
     validate_gateway_endpoint,
@@ -105,6 +109,7 @@ from elspeth.plugins.transforms.llm.base import LLMConfig
 from elspeth.plugins.transforms.llm.multi_query import ResponseFormat
 from elspeth.plugins.transforms.llm.provider import (
     CompletionParser,
+    HTTPCompletionAudit,
     LLMAuditParent,
     LLMQueryResult,
     ParsedFinishReason,
@@ -163,7 +168,12 @@ class GatewayConfig(LLMConfig):
         description="Logical model alias resolved server-side by the gateway",
     )
     endpoint: str = Field(..., description="Gateway base URL; must end with the versioned base path '/v1'", repr=False)
-    api_key: str = Field(..., description="Resolved gateway bearer credential", repr=False)
+    api_key: str = Field(
+        ...,
+        description="Resolved gateway bearer credential",
+        repr=False,
+        json_schema_extra={"elspeth_secret_config": True},
+    )
     contract_major: int = Field(
         default=1,
         description="Gateway contract major version this configuration expects",
@@ -182,13 +192,13 @@ class GatewayConfig(LLMConfig):
             "These waits have no time limit unless the operator sets a default or per-service cap."
         ),
     )
-    max_tokens: int | None = Field(
+    max_tokens: GatewayMaxTokens | None = Field(default=None, description="Maximum tokens in response")
+    tracing: dict[str, Any] | None = Field(
         default=None,
-        gt=GATEWAY_MAX_TOKENS_MIN_EXCLUSIVE,
-        le=GATEWAY_MAX_TOKENS_LIMIT,
-        description="Maximum tokens in response",
+        description="Tier 2 tracing configuration",
+        repr=False,
+        json_schema_extra={"elspeth_secret_config": ["connection_string", "public_key", "secret_key"]},
     )
-    tracing: dict[str, Any] | None = Field(default=None, description="Tier 2 tracing configuration", repr=False)
 
     @field_validator("api_key")
     @classmethod
@@ -212,8 +222,8 @@ class GatewayConfig(LLMConfig):
         return validate_gateway_capabilities(value)
 
     @model_validator(mode="after")
-    def _validate_structured_output_capability(self) -> GatewayConfig:
-        """Reject a structured request the declared gateway cannot be trusted to serve.
+    def _validate_gateway_queries(self) -> GatewayConfig:
+        """Validate token limits and structured output against the gateway contract.
 
         Multi-query mode declares ``response_format`` per query; single-prompt
         mode declares it at the config top level. Both lower ``output_fields``
@@ -227,7 +237,11 @@ class GatewayConfig(LLMConfig):
                 self.required_capabilities,
             )
             return self
-        structured = tuple(spec.name for spec in self.resolved_queries() if spec.response_format is ResponseFormat.STRUCTURED)
+        queries = self.resolved_queries()
+        for spec in queries:
+            if spec.max_tokens is not None and spec.max_tokens > GATEWAY_MAX_TOKENS_LIMIT:
+                raise ValueError(f"Query {spec.name!r} max_tokens must be at most {GATEWAY_MAX_TOKENS_LIMIT}")
+        structured = tuple(spec.name for spec in queries if spec.response_format is ResponseFormat.STRUCTURED)
         validate_gateway_structured_output_capability(structured, self.required_capabilities)
         return self
 
@@ -306,6 +320,14 @@ _GATEWAY_NON_RETRYABLE_CONFIG_CODES = frozenset(
 #: transient condition that may clear on retry.
 _GATEWAY_SERVER_ERROR_CODES = frozenset({"upstream_unavailable", "oauth_token_unavailable"})
 
+#: Every code of the gateway's closed vocabulary. Another code without the
+#: gateway's contract header comes from something in front of the gateway.
+_GATEWAY_CODES = (
+    _GATEWAY_NON_RETRYABLE_CONFIG_CODES
+    | _GATEWAY_SERVER_ERROR_CODES
+    | {"context_length_exceeded", "content_policy_rejected", "upstream_rate_limited", "upstream_timeout"}
+)
+
 
 def _gateway_error_for_code(code: str | None) -> LLMClientError:
     """Map a gateway ``error.code`` to the matching typed ELSPETH exception.
@@ -316,7 +338,7 @@ def _gateway_error_for_code(code: str | None) -> LLMClientError:
     guess at retryability.
     """
     if code in _GATEWAY_NON_RETRYABLE_CONFIG_CODES:
-        return LLMClientError(_STATIC_GATEWAY_ERROR, retryable=False)
+        return LLMClientError(_STATIC_GATEWAY_ERROR, refusal=model_refusal(None, gateway_code=code))
     if code == "context_length_exceeded":
         return ContextLengthError(_STATIC_GATEWAY_ERROR)
     if code == "content_policy_rejected":
@@ -326,7 +348,7 @@ def _gateway_error_for_code(code: str | None) -> LLMClientError:
     if code == "upstream_timeout":
         return NetworkError(_STATIC_GATEWAY_ERROR)
     if code in _GATEWAY_SERVER_ERROR_CODES:
-        return ServerError(_STATIC_GATEWAY_ERROR)
+        return ServerError(_STATIC_GATEWAY_ERROR, service_away=True)
     # Unknown / missing code: fail closed, non-retryable.
     return LLMClientError(_STATIC_GATEWAY_ERROR, retryable=False)
 
@@ -339,19 +361,39 @@ def _gateway_wire_failure(envelope: object, message: str) -> LLMClientError:
     return wire_failure(envelope, message)
 
 
+def _failure_without_gateway_code(status_code: int) -> LLMClientError:
+    """An HTTP error in which the gateway did not say what is wrong.
+
+    A load balancer in front of the gateway answers for it while it is down,
+    with a page or a document of its own. Only the status decides, and nothing
+    of that body is kept. A status that names no passing state stays final.
+    """
+    if refusal := model_refusal(status_code):
+        return LLMClientError(_STATIC_GATEWAY_ERROR, refusal=refusal)
+    if status_code == 429:
+        return RateLimitError(_STATIC_GATEWAY_ERROR)
+    if status_code in (502, 503, 521, 522, 523, 529):
+        return ServerError(_STATIC_GATEWAY_ERROR, service_away=True)
+    if status_code in (504, 524):
+        return NetworkError(_STATIC_GATEWAY_ERROR)
+    return LLMClientError(_STATIC_GATEWAY_ERROR)
+
+
 def _classify_gateway_http_error(response: httpx.Response, contract_major: int, parser: CompletionParser) -> LLMClientError:
     valid = parser.observe_error(response)
+    if response.status_code == 429:
+        # Whatever its body says, a 429 means: try again later.
+        return _failure_without_gateway_code(429)
     observed = _gateway_wire_failure(parser.data, _STATIC_GATEWAY_ERROR)
     if not observed.retryable:
+        # A declared stop decides first, even if the rest of the reply is malformed.
         return observed
-    if not valid:
-        # Keep a declared stop even if another field is malformed. An unreadable
-        # HTTP error cannot establish a transient gateway code.
-        return LLMClientError(_STATIC_GATEWAY_ERROR, retryable=False)
-    failure = _gateway_error_for_code(_error_code_from_envelope(parser.data))
-    if not failure.retryable:
-        return failure
-    if not _contract_matches(response, contract_major):
+    code = _error_code_from_envelope(parser.data) if valid else None
+    ours = _contract_matches(response, contract_major)
+    if code is None or (code not in _GATEWAY_CODES and not ours):
+        return _failure_without_gateway_code(response.status_code)
+    failure = _gateway_error_for_code(code)
+    if failure.retryable and not ours:
         return observed
     return failure
 
@@ -664,7 +706,7 @@ class GatewayLLMProvider:
                 request_body["response_format"] = response_format
 
             response = self._post_chat_completion(
-                http_client, request_body, messages, response_classifier=parser.transport.classify, timing=audit.timing
+                http_client, request_body, messages, response_classifier=parser.transport.classify, audit=audit
             )
             if not response.is_success:
                 raise _classify_gateway_http_error(response, self._contract_major, parser)
@@ -680,6 +722,9 @@ class GatewayLLMProvider:
                 finish_reason=finish_reason,
             )
             return audit.record_completion(result, data, completion_check)
+        except InvalidCallRequest as invalid:
+            primary_error = audit.record_invalid_request(invalid)
+            raise primary_error from None
         except InvalidHTTPHeaderValue:
             primary_error = audit.record_header_refusal()
             raise primary_error from None
@@ -720,7 +765,7 @@ class GatewayLLMProvider:
         messages: Sequence[ChatMessage],
         *,
         response_classifier: ResponseClassifier,
-        timing: CallTiming,
+        audit: HTTPCompletionAudit,
     ) -> httpx.Response:
         """POST one request, mapping transport failures.
 
@@ -734,22 +779,25 @@ class GatewayLLMProvider:
             response = http_client.post(
                 "/chat/completions",
                 response_classifier=response_classifier,
-                timing=timing,
+                timing=audit.timing,
+                begin_completion=audit.begin,
                 json=request_body,
                 audit_json={**request_body, "messages": audit_messages(messages)},
                 response_admission=lambda response, body: image_response_is_audit_safe(messages, response, body=body),
                 headers={"Content-Type": "application/json"},
             )
         except HTTPResponseBodyRefused as e:
+            if e.response_payload.status_code == 429:
+                raise RateLimitError(_STATIC_GATEWAY_ERROR) from e
             if isinstance(e.reason, MalformedResponseReason):
                 raise MalformedGenerationError("malformed_response", message=_STATIC_GATEWAY_ERROR) from e
             raise LLMClientError(_STATIC_GATEWAY_ERROR, retryable=False) from e
         except HTTPResponseAuditRejectedError as e:
             raise LLMClientError(_STATIC_GATEWAY_ERROR, retryable=False) from e
         except httpx.TimeoutException as e:
-            raise NetworkError(_STATIC_GATEWAY_ERROR) from e
+            raise NetworkError(_STATIC_GATEWAY_ERROR, service_away=is_unreachable(e)) from e
         except httpx.RequestError as e:
-            raise NetworkError(_STATIC_GATEWAY_ERROR) from e
+            raise NetworkError(_STATIC_GATEWAY_ERROR, service_away=is_unreachable(e)) from e
 
         return response
 
@@ -790,6 +838,7 @@ class GatewayLLMProvider:
 
     def _check_readyz(self, *, operation_id: str, model: str, coordination_token: CoordinationToken) -> None:
         http_client = AuditedHTTPClient(
+            post_effect=CallEffect.READS,
             execution=self._recorder,
             state_id=None,
             operation_id=operation_id,
@@ -821,11 +870,14 @@ class GatewayLLMProvider:
                     raise MalformedGenerationError("malformed_response", message=_STATIC_GATEWAY_ERROR) from e
                 raise LLMClientError(_STATIC_GATEWAY_ERROR, retryable=False) from e
             except httpx.TimeoutException as e:
-                raise NetworkError(_STATIC_GATEWAY_ERROR) from e
+                raise NetworkError(_STATIC_GATEWAY_ERROR, service_away=is_unreachable(e)) from e
             except httpx.RequestError as e:
-                raise NetworkError(_STATIC_GATEWAY_ERROR) from e
+                raise NetworkError(_STATIC_GATEWAY_ERROR, service_away=is_unreachable(e)) from e
 
             if not response.is_success:
+                failure = _failure_without_gateway_code(response.status_code)
+                if failure.wait_for_service:
+                    raise failure
                 raise LLMClientError("Gateway reports not ready")
             try:
                 self._last_readyz_adapter_identity = parse(response)
@@ -861,6 +913,7 @@ class GatewayLLMProvider:
         with self._http_clients_lock:
             if cache_key not in self._http_clients:
                 self._http_clients[cache_key] = AuditedHTTPClient(
+                    post_effect=CallEffect.PAID,
                     execution=self._recorder,
                     run_id=self._run_id,
                     telemetry_emit=self._telemetry_emit,

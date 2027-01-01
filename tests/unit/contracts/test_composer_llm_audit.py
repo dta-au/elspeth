@@ -59,8 +59,8 @@ def test_status_strenum_values() -> None:
     assert ComposerLLMCallStatus.CANCELLED.value == "cancelled"
 
 
-def test_context_budget_anchor_status_is_closed_and_older_records_still_load() -> None:
-    legacy = ComposerContextBudgetRecord.from_shed_keys(
+def test_context_budget_anchor_status_is_closed_and_optional() -> None:
+    decision = ComposerContextBudgetRecord.from_shed_keys(
         policy_hash="a" * 64,
         bytes_per_token=1.0,
         estimated_tokens_before=10,
@@ -68,12 +68,12 @@ def test_context_budget_anchor_status_is_closed_and_older_records_still_load() -
         request_wire_bytes=10,
         shed_keys=(),
     )
-    assert legacy.anchor_status is None
-    stored = dataclasses.asdict(legacy)
+    assert decision.anchor_status is None
+    stored = dataclasses.asdict(decision)
     stored.pop("anchor_status")
-    assert ComposerContextBudgetRecord(**stored) == legacy
+    assert ComposerContextBudgetRecord(**stored) == decision
     with pytest.raises(ValueError, match="invalid anchor_status"):
-        dataclasses.replace(legacy, anchor_status="not-an-anchor-status")
+        dataclasses.replace(decision, anchor_status="not-an-anchor-status")
 
 
 @pytest.mark.parametrize("rate", [1.0, 3.0, 4.25])
@@ -117,6 +117,14 @@ def test_to_dict_serializes_enum_and_datetimes() -> None:
     assert isinstance(payload["started_at"], str)
     assert isinstance(payload["finished_at"], str)
     assert payload["declared_tool_names"] == ["set_source"]
+
+
+def test_to_dict_records_every_public_field_in_field_order() -> None:
+    private = {"private_failure", "private_diagnostics", "private_request"}
+    names = [field.name for field in dataclasses.fields(ComposerLLMCall)]
+
+    assert private < set(names)
+    assert list(_make_call().to_dict()) == [name for name in names if name not in private]
 
 
 @pytest.mark.parametrize(

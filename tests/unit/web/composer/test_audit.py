@@ -16,11 +16,12 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
+from typing import Any
 
 import pytest
 
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus
-from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus
+from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus, LLMCallPublicRecord
 from elspeth.contracts.composer_planner_audit import (
     ComposerPlannerAttempt,
     ComposerPlannerAttemptLedTo,
@@ -47,7 +48,7 @@ from elspeth.web.composer.audit import (
     planner_attempt_audit_envelope,
     planner_attempt_audit_summary,
 )
-from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
+from elspeth.web.composer.audit_storage import RecordedObject, redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.pipeline_commit import _bind_executor_content_hash
 from tests.helpers.proposal_admission import admitted
 from tests.helpers.tool_calls import begin_dispatch
@@ -510,6 +511,20 @@ def test_llm_call_audit_envelope_omits_provider_reasoning_artifacts() -> None:
     assert "reasoning_details" not in payload
     assert "thinking_blocks" not in payload
     assert "hidden" not in json.dumps(env)
+    # Every other recorded field is stored, unchanged, in the order the record type names.
+    recorded = call.to_dict()
+    withheld = {"reasoning_content", "reasoning_details", "thinking_blocks"}
+    assert set(LLMCallPublicRecord.__annotations__) == set(recorded) - withheld
+    # As text, so that 0, 0.0 and false are three different values.
+    assert json.dumps(payload) == json.dumps({name: recorded[name] for name in LLMCallPublicRecord.__annotations__})
+
+
+def test_a_recorded_object_is_made_from_its_text_only() -> None:
+    make: Any = RecordedObject
+    for arguments in (({"success": True},), (object(), {"success": True}), ()):
+        with pytest.raises((AuditIntegrityError, TypeError)):
+            make(*arguments)
+    assert RecordedObject.decode('{"success":true}').to_wire() == {"success": True}
 
 
 @pytest.mark.asyncio
@@ -592,6 +607,7 @@ def test_dispatch_envelopes_carry_the_same_canonical_text_and_hashes_as_before()
     from elspeth.core.canonical import canonical_json, stable_hash
     from elspeth.web.composer.audit import begin_dispatch_or_arg_error, finish_arg_error, finish_success, rebind_dispatch_arguments
     from elspeth.web.composer.authority_hashing import composer_authority_canonical_json, composer_authority_hash
+    from elspeth.web.composer.call_arguments import CustodySafeArguments
 
     arguments = _PAIR_CORPUS[-1]
     audit = begin_dispatch("tc", "set_pipeline", arguments, version_before=1, actor="t")
@@ -603,10 +619,12 @@ def test_dispatch_envelopes_carry_the_same_canonical_text_and_hashes_as_before()
     raw = begin_dispatch("tc", "set_pipeline", "{not json", version_before=1, actor="t")
     sentinel = {"_unparseable_arguments": "{not json", "_truncated": False}
     assert (raw.arguments_canonical, raw.arguments_hash) == (canonical_json(sentinel), stable_hash(sentinel))
-    rebound = rebind_dispatch_arguments(audit, _PAIR_CORPUS[0])
+    rebound = rebind_dispatch_arguments(audit, CustodySafeArguments.of_call("set_pipeline", _PAIR_CORPUS[0]))
     assert (rebound.arguments_canonical, rebound.arguments_hash) == (canonical_json(_PAIR_CORPUS[0]), stable_hash(_PAIR_CORPUS[0]))
     assert rebound.authority_arguments_hash == composer_authority_hash(_PAIR_CORPUS[0])
-    failed, exc = begin_dispatch_or_arg_error("tc", "upsert_node", {"x": float("nan")}, version_before=1, actor="t")
+    failed, exc = begin_dispatch_or_arg_error(
+        "tc", "upsert_node", CustodySafeArguments.of_call("upsert_node", {"x": float("nan")}), version_before=1, actor="t"
+    )
     assert exc is not None
     assert failed.arguments_hash == hashlib.sha256(failed.arguments_canonical.encode("utf-8")).hexdigest()
 

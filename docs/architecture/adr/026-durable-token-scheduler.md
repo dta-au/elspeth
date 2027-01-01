@@ -76,6 +76,8 @@ discharges that obligation.
 
 ### What the scheduler primitive looks like
 
+> 2027-01-01 — The locations and sizes below are historical. `TokenSchedulerRepository` delegates to the [scheduler package](../../../src/elspeth/core/landscape/scheduler/). See the [drain loop](../../../src/elspeth/engine/scheduler_drain.py) for worker execution.
+
 - **Table:** `token_work_items` (declared in
   `core/landscape/schema.py` as `token_work_items_table`).
 - **Repository:** `TokenSchedulerRepository` at
@@ -131,14 +133,19 @@ READY → LEASED → (BLOCKED | PENDING_SINK) → TERMINAL | FAILED
   runtime defaulting path.
 - **`step_index`** — secondary ordering for tie-breaking within a
   single token's lifetime.
-- **Claim order:** `ORDER BY ingest_sequence, step_index, created_at,
-  work_item_id` (see `claim_ready`, `scheduler_repository.py:724-733`,
-  and the identical order in `claim_pending_sink`). The fourth key is
-  a stable last-resort tiebreaker for cross-source same-tick
-  collisions where the first three keys are not jointly
-  disambiguating (legacy issue tracker elspeth-6cb89db535, G3
-  determinism-reviewer M1). This is the determinism-of-claim
-  contract: no two work items can ever tie.
+- **Claim order.** `claim_ready` and `claim_pending_sink` each select
+  the first eligible visible item by `ingest_sequence, step_index,
+  creation_seq`. No two work items can tie. The database assigns
+  `creation_seq` at insertion in the order the step emits its children.
+  A retry keeps that position even when its attempt ID changes.
+  Siblings at the same step therefore retain their producer's order.
+  Different steps retain step priority. Availability still gates READY work.
+- **Concurrent workers.** Each worker uses the same selection rule and
+  competes for the lease as before. Workers can finish out of order.
+  Barrier intake orders the holds visible in each pass by the same keys
+  within a barrier. A later arrival cannot displace an accepted member.
+  Consequently workers that finish in different orders can put different
+  members in a count window. Resume preserves recorded batch ordinals.
 
 ### CAS discipline (post-fix)
 
@@ -280,9 +287,9 @@ it.
 `token_work_items` carries every datum needed to rebuild a
 `WorkItem` without consulting in-memory state:
 
-- Identity: `work_item_id` (PK), `run_id`, `token_id`, `row_id`,
+- Identity: `creation_seq` (PK), `work_item_id` (unique), `run_id`, `token_id`, `row_id`,
   `node_id`, `attempt`.
-- Ordering: `ingest_sequence`, `step_index`.
+- Ordering: `ingest_sequence`, `step_index`, `creation_seq`.
 - Lifecycle: `status`, `available_at`, `created_at`, `updated_at`.
 - Lease: `lease_owner`, `lease_expires_at`.
 - Payload: `row_payload_json` (purged at terminal).
@@ -317,6 +324,7 @@ it.
   audit) is closed as of 2026-06: every scheduler transition writes
   an immutable `scheduler_events` row (schema epochs 16–17; see
   *Revision history*).
+  *Note (2027-01-01). “Legal record” here refers to the authoritative audit trail and makes no claim about its legal status.*
 - **Not an in-memory queue.** The `_drain_in_memory_work_queue`
   function on the present branch survives only for tests and is
   marked for deletion (G7 / elspeth-b680e81bce). The production
@@ -406,6 +414,7 @@ it.
   authoritative; future column additions or FK changes must
   advance the schema epoch (elspeth-af13a34ccd) so that
   operator-side *delete the old DB* discipline applies.
+  **Superseded (2027-01-01).** Keep the database, payload store and matching application unchanged. Start with a [new, empty database](../../reference/configuration.md#landscape-settings-audit-trail).
 
 ### Neutral Consequences
 
@@ -870,6 +879,9 @@ for the move.
   scrubbed payloads). A purge cadence aligned with the
   existing `elspeth purge --retention-days N` CLI
   command is a follow-up; ticket not yet filed.
+
+  > 2027-01-01 — The purge command above removes neither scheduler rows nor payload files.
+
 - **Coalesce cursor representation in `token_work_items`.**
   The branch carries `coalesce_node_id` and `coalesce_name`
   on every row; whether the coalesce *state* (which fork
@@ -1031,6 +1043,10 @@ for the move.
   preconditions" to "Accepted"; §B's framing changed from
   conditional to historical. No invariant in this ADR
   changes.
+- **2026-12-29** — Landscape epoch 58 records the order in which a
+  step emits siblings. Claims now use `ingest_sequence`, `step_index`
+  and `creation_seq`. A retry retains the original position even when
+  the work item ID changes.
 
 ## Related Decisions
 
@@ -1043,7 +1059,7 @@ for the move.
   ownership and claim ordering. ADR-001's determinism
   contract carried the implicit "one worker per run"
   assumption; the multi-worker contract is "claim order is
-  `ingest_sequence, step_index, created_at, work_item_id`
+  `ingest_sequence, step_index, creation_seq`
   regardless of which worker wins the CAS." The orthogonal source-iteration
   axis of ADR-001 (orchestrator pulls from one source at a
   time within a run) is not amended here and is preserved

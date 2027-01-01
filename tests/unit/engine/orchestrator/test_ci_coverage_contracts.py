@@ -628,6 +628,27 @@ def test_reconstructed_mapping_fields_preserve_declared_value_types(additional: 
         assert schema.model_validate({"values": {"first": "text"}}).to_row() == {"values": {"first": "text"}}
 
 
+@pytest.mark.parametrize("nested", [False, True], ids=["row", "nested object"])
+@pytest.mark.parametrize("recorded", [True, False, None], ids=["allowed", "refused", "not recorded"])
+def test_reconstruction_treats_undeclared_fields_as_recorded(recorded: bool | None, nested: bool) -> None:
+    recorded_schema: dict[str, object] = {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]}
+    if recorded is not None:
+        recorded_schema["additionalProperties"] = recorded
+    row: dict[str, object] = {"id": 7, "extra": {"ratio": 1.0, "none": None}}
+    declared: dict[str, object] = {"id": 7}
+    if nested:
+        recorded_schema = {"properties": {"item": recorded_schema}, "required": ["item"], "additionalProperties": False}
+        row, declared = {"item": row}, {"item": declared}
+    schema = reconstruct_schema_from_json(recorded_schema)
+
+    assert schema.model_validate(declared).to_row() == declared
+    if recorded is False:
+        with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+            schema.model_validate(row)
+    else:
+        assert schema.model_validate(row).to_row() == (row if recorded else declared)
+
+
 @pytest.mark.parametrize(
     ("field", "definitions", "reason"),
     [
@@ -635,6 +656,7 @@ def test_reconstructed_mapping_fields_preserve_declared_value_types(additional: 
         ({"$ref": "#/$defs/missing"}, None, "no \\$defs section"),
         ({"$ref": "#/$defs/missing"}, {}, "missing schema def"),
         ({"type": "object", "additionalProperties": 42}, {}, "invalid additionalProperties"),
+        ({"type": "object", "properties": {"id": {"type": "integer"}}, "additionalProperties": 42}, {}, "unsupported additionalProperties"),
     ],
 )
 def test_schema_reconstruction_refuses_unresolvable_or_malformed_definitions(field: dict, definitions: dict | None, reason: str) -> None:

@@ -64,6 +64,7 @@ from elspeth.web.composer._schema_response_grammar import (
     _JSON_SCHEMA_SCHEMA_LIST_KEYS,
     _JSON_SCHEMA_SINGLE_SCHEMA_KEYS,
     SchemaKeywordInvalid,
+    check_knob_schema,
     validate_json_schema_scalar,
 )
 from elspeth.web.composer.discovery_response import CorruptDiscoveryResultError
@@ -84,18 +85,17 @@ from elspeth.web.composer.tools.generation import get_expression_grammar
 # truth. The untrusted-producer vocabulary comes from plugin declarations via
 # the shared manager, so the taught row cannot drift from admission.
 from elspeth.web.interpretation_state import (
-    PROMPT_SHIELD_AVAILABLE_DRAFT,
     PROMPT_SHIELD_USER_TERM,
-    PROMPT_SHIELD_WARNING_DRAFT,
     RAW_HTML_CLEANUP_REVIEW_DRAFT,
     RAW_HTML_CLEANUP_USER_TERM,
     REGISTERED_PIPELINE_DECISION_USER_TERMS,
-    EarlierReleasePlannerContractError,
+    AuthoredReviewRow,
+    PromptInterpretationRefPart,
+    PromptTextPart,
 )
-from elspeth.web.provider_config_policy import WEB_LLM_SEQUENTIAL_MULTI_QUERY_MAX_RETRY_SECONDS
 
 # The prompt never models a fabricated identifier — provenance is the lesson.
-PLACEHOLDER_BLOB_ID: Final[str] = "<blob_id copied verbatim from a list_blobs or create_blob result>"
+PLACEHOLDER_BLOB_ID: Final[str] = "<blob_id copied verbatim from a blob discovery result>"
 
 # Prompt-injection exposure follows every untrusted-content producer, but
 # the raw-HTML/fingerprint cleanup contract is specific to web_scrape output.
@@ -375,10 +375,9 @@ class _PlannerAuthoringAids(TypedDict, total=False):
 
 
 _SOURCE_CUSTODY_RULES: Final[tuple[str, ...]] = (
-    "A blob_id comes ONLY from blob-tool output in this session (list_blobs, "
-    "list_composer_blobs, create_blob, get_blob_metadata). Copy it verbatim.",
+    "A blob_id comes ONLY from blob-tool output in this session (list_blobs, list_composer_blobs, get_blob_metadata). Copy it verbatim.",
     "If no tool returned the identifier, bind the data with source.inline_blob "
-    "(filename, mime_type, content) or create_blob first. Never fabricate a "
+    "(filename, mime_type, content). Never fabricate a "
     "blob_id, secret reference, model identifier, or any other identifier.",
     "inline_blob.content must be verbatim source data. Usually that is the "
     "user's data exactly as it appears in their message; custody records it "
@@ -520,7 +519,7 @@ _GATE_ROUTING_EXEMPLAR_CONTENT: Final[str] = "parcel_id,weight_kg\nP-3001,4\nP-3
 # schemas and source typing from scattered rules on every such request.
 _GATE_ROUTING_RULES: Final[tuple[str, ...]] = (
     "A boolean condition (a comparison, and/or/not) routes on exactly the labels 'true' and 'false'. "
-    "Each route value is a sink_name, a downstream node's input connection, fork, or discard.",
+    "For text, use the returned labels. Map each label to a sink_name, a downstream node's input connection, fork, or discard. Supply fork_to with all branch names exactly when a route targets fork.",
     "Declare the compared field's type in the source schema so the source coerces it at ingestion; "
     "an observed CSV cell is a string. Sinks never coerce: each sink declares the fields and types that arrive, "
     "and a fixed sink refuses any field it does not declare.",
@@ -529,9 +528,9 @@ _GATE_ROUTING_RULES: Final[tuple[str, ...]] = (
 _FORK_ROW_UNION_RULES: Final[tuple[str, ...]] = (
     "Use row_union for require_all N-to-N reconvergence: every fork branch contributes its original rows, "
     "and the barrier releases all of them in declared branch order without merging fields.",
-    "Key branches by the upstream gate's fork_to branch names. Each value is the unique connection published "
-    "by that branch's final transform.",
-    "Set input to the first branch connection exactly. It is an adapter placeholder; all branches values are the real consuming bindings.",
+    "Key branches by the upstream gate's fork_to branch names. Map each to itself for a direct join "
+    "or to its last step's output connection.",
+    "Set input to the first branch value. It is a placeholder. The branches values are the real inputs.",
     "Set on_success to a downstream processing connection, never directly to a sink. Omit plugin, options, "
     "on_error, policy, merge, gate routing, and aggregation fields.",
     "timeout_seconds is optional; when present it must be finite and greater than zero.",
@@ -540,26 +539,16 @@ _FORK_ROW_UNION_RULES: Final[tuple[str, ...]] = (
 
 def _prompt_shield_rules(*, shield_plugin: str | None, untrusted_producers: tuple[str, ...]) -> list[str]:
     """Teach the advisory shield review when the control is not required."""
-    producers = " or ".join(sorted(untrusted_producers))
-    draft = PROMPT_SHIELD_AVAILABLE_DRAFT if shield_plugin is not None else PROMPT_SHIELD_WARNING_DRAFT
-    availability = (
-        f"The selected deployment implementation is {shield_plugin}. "
-        if shield_plugin is not None
-        else "No deployment implementation is selected. "
-    )
     return [
-        availability,
-        f"When an llm transform consumes untrusted or externally controlled upstream content (any path from a {producers} "
-        "output reaches its input), stage the prompt-injection shield review ON THAT LLM NODE: "
-        "add one pending pipeline_decision entry to its options.interpretation_requirements "
-        "(a sibling of the node's other options).",
-        f'Use exactly: {{"kind": "pipeline_decision", "user_term": "{PROMPT_SHIELD_USER_TERM}", "draft": "{draft}"}} '
-        "— copy the user_term and draft strings verbatim.",
-        "The WARNING is advisory, but a staged row costs a mandatory operator acknowledgement "
-        "before /execute — stage it only when untrusted or externally controlled upstream content actually reaches the llm.",
-        "Never stage this untrusted-content draft on an llm fed only operator-supplied content; the "
-        "validator's warning already carries the correct local-content wording there.",
-        "Skip the row only when an authorized prompt-injection shield transform is already wired between that producer node and the llm node.",
+        f"Put {shield_plugin} directly before each llm you add or feed, without asking. Respect explicit refusal or removal."
+        if shield_plugin is not None
+        else "No prompt shield is selected. Continue without it.",
+        f"Check uploads and untrusted or externally controlled upstream content from {', '.join(untrusted_producers)}. "
+        "Cover every path to each llm. Route rejected rows to a separate output.",
+        "For uncovered llm text, any images or azure_content_understanding except prebuilt-read and prebuilt-layout, stage "
+        f"pipeline_decision {PROMPT_SHIELD_USER_TERM} in options.interpretation_requirements.",
+        "In draft use one or two plain sentences from user facts about who could steer the model, their gain and how the answer is used. "
+        "A person must acknowledge this before running.",
     ]
 
 
@@ -591,12 +580,12 @@ _USER_DISCLOSURE_RULES: Final[tuple[str, ...]] = (
     "before describing it: say 'verbatim' or 'exactly as written' only for unchanged text. Adding row variables, "
     "rewording a question, or adding output instructions is an adaptation. Name those adaptations and distinguish "
     "them from an unchanged system prompt; a review card does not replace this explanation.",
-    "Disclose each LLM node's selected profile alias, or its discovery-backed literal model. Name the concrete "
+    "Disclose each LLM node's selected profile alias, or its discovered model on local MCP. Name the concrete "
     "model behind a profile only when the current session's served evidence supplies that binding; otherwise "
     "say the profile is operator-managed and the concrete model is not exposed here. Never infer a model or "
     "version from an alias. Operator custody exempts a profile from model-choice approval, not disclosure.",
-    "Explain effective saved failure policies before asking the user to proceed. Discard routing can omit rows; "
-    "inspect the selected plugin's schema and assistance before declaring a requested retention policy unsupported. "
+    "Explain effective saved failure policies before asking the user to proceed. Discard drops rows. Only the audit trail records the outcome. "
+    "Inspect the selected plugin's schema and assistance before declaring a requested retention policy unsupported. "
     "CSV require_all_rows=true makes row refusal fail preparation; on_write_failure is still required, and discard does not override it. "
     "A route named fail is not a stop enum. "
     "include_audit_context=true requires require_all_rows=true, observed schema, normalized/default headers and mode=write. "
@@ -633,45 +622,26 @@ def _model_custody_rules(profile_alias: str | None) -> list[str]:
     if profile_alias is not None:
         rules.append(
             f"This deployment serves the llm operator profile alias '{profile_alias}'. "
-            "Author llm nodes with options.profile set to that alias and OMIT "
+            "Web LLM nodes require options.profile. Use that alias and OMIT "
             "model/provider/credential options entirely: operator policy supplies "
             "the concrete model, and a profile-bound node carries NO "
             "llm_model_choice review card."
         )
     else:
         rules.append(
-            "No llm operator profile is currently usable in this deployment: "
-            "bind a model only through a literal slug from a fresh list_models "
-            "result in THIS session."
+            "No llm operator profile is currently usable. In Web Composer, report the missing profile. Never substitute a model ID."
         )
     rules.append(
-        "Author options.model ONLY with a slug from a fresh list_models result, "
-        "never invented or recalled from training. A literal slug "
-        "auto-stages the llm_model_choice review, which must be surfaced and "
-        "resolved before the pipeline can run."
-    )
-    rules.append(
-        "Omitting the model binding entirely is not compliance — an llm node "
-        "needs either options.profile or a discovery-served options.model."
+        "Only on local MCP, where the schema allows options.model, use a fresh list_models result. "
+        "Never invent or recall a model ID. The server adds the llm_model_choice review."
     )
     return rules
 
 
-# run-2 G9: web policy rejects sequential (pool_size 1) multi_query llm nodes
-# with unbounded capacity retries; the ceiling is imported so the taught
-# number can never drift from provider_config_policy.
-# run-3 P2 correction: the previous unconditional form of this rule steered
-# PROFILE-bound authors into an operator-private option (pool_size /
-# max_capacity_retry_seconds) and a profile_unavailable rejection — the
-# operator layer auto-injects the web-safe retry bound on profile-bound
-# multi_query nodes (profiles.lower_options). The rule is form-conditional.
 _WEB_MULTI_QUERY_RETRY_RULE: Final[str] = (
     "On a PROFILE-bound llm node (options.profile), never author pacing or "
     "retry options — pool_size and max_capacity_retry_seconds are "
-    "operator-private and the profile layer injects the web-safe retry bound "
-    "for queries automatically. Only a provider-form llm node must bound "
-    f"sequential multi_query retries itself: max_capacity_retry_seconds <= {WEB_LLM_SEQUENTIAL_MULTI_QUERY_MAX_RETRY_SECONDS} "
-    "or pool_size > 1."
+    "operator-private."
 )
 
 # The on_error advice is control-mode conditional. Taught unconditionally, it
@@ -688,15 +658,14 @@ _LLM_ON_ERROR_QUARANTINE_RULE: Final[str] = (
 # Direct error-to-sink routes before the selected output control bypass it.
 # The enclosing-closer exception does not waive topology or control coverage.
 _LLM_ON_ERROR_CONTROLLED_RULE_TEMPLATE: Final[str] = (
-    "This deployment REQUIRES the {control} control on every path carrying llm "
-    "output. Before that control, use on_error='discard' rather than a direct "
+    "This deployment REQUIRES the {control} control directly after every llm "
+    "output. Use on_error='discard' rather than a direct "
     "quarantine sink: that sink would be an uncontrolled write path and is rejected. "
     "An arbitrary processing transform cannot consume an on_error route, so do not "
-    "try to insert {control} directly on that route. A transform or gate inside a "
-    "valid bound region may divert loss to its enclosing closer; this exception "
-    "still must satisfy topology and required-control coverage and does not "
-    "authorize an uncontrolled sink. The same coverage rule applies to transforms "
-    "between the llm node and {control}. Downstream OF that control, or for "
+    "try to insert {control} directly on that route. In a group a transform or gate "
+    "can name the step that closes it to count the row as lost. Topology and "
+    "required-control coverage still apply. No uncontrolled sink is allowed. Only gates, queues, "
+    "row unions and pass-through check steps may stand between the llm node and {control}. Downstream OF that control, or for "
     "transforms that never carry llm output, a quarantine sink may be eligible."
 )
 
@@ -855,7 +824,7 @@ _REVIEW_REGISTRY_RULES: Final[tuple[str, ...]] = (
     "source_data_contract is a computed review site: current missing source fields establish the demand, "
     "with no persisted interpretation_requirements row needed before the call. For a source the composer "
     "cannot preflight, request that review using the source target and user_term='source_data_contract'; "
-    "omit llm_draft so the server computes it. Do not author a row or field list, and do not call it when "
+    "omit llm_draft (pass null if required) so the server computes it. Do not author a row or field list, and do not call it when "
     "there is no current missing-field demand or the source content is composer-authored.",
     "pipeline_decision user_term values are a CLOSED registry — choose ONLY "
     "from registered_pipeline_decision_user_terms above. A minted term is "
@@ -872,11 +841,10 @@ _REVIEW_REGISTRY_RULES: Final[tuple[str, ...]] = (
     "kinds are vague_term (wired via prompt_template_parts) and registered "
     "pipeline_decision. Never author invented_source: the server stages "
     "it when it binds source rows you generated.",
-    "Only the llm_prompt_template review auto-surfaces through ordinary "
-    "no-tool finalization at TURN END against the final frozen pipeline "
-    "skeleton — an "
-    "intermediate valid=True preview mid-turn is not a completion signal; "
-    "finish mutating and let the backend surface that prompt-template review.",
+    "At TURN END, ordinary no-tool finalization handles llm_prompt_template review "
+    "against the final pipeline. Review may be automatic or deferred. "
+    "A mid-turn valid=True preview is not a completion signal. "
+    "Finish edits and leave prompt review to the server.",
     # The staging half is unconditional; the CALL half is not. These aids ride
     # on two surfaces with different palettes — the planner request, whose
     # palette carries no request_interpretation_review (a call made on an
@@ -890,10 +858,11 @@ _REVIEW_REGISTRY_RULES: Final[tuple[str, ...]] = (
     "reviewed schema fact established — stage a pipeline_decision row with "
     "user_term gate_condition_authored ON THAT GATE NODE. Where your palette "
     "carries request_interpretation_review, also call it for that row; where "
-    "it does not, the staged requirement rides in that gate node's own options "
-    "inside the terminal proposal and its review card is surfaced from the "
-    "sealed proposal. The row is valid only on a gate node; the review pins "
-    "the gate's condition, route destinations, fork targets and on_error.",
+    "it does not, the staged requirement rides in that gate node's own options. "
+    "Review may be automatic or deferred. "
+    "The row is valid only on a gate node; the review pins "
+    "the gate's condition, route destinations, fork targets and on_error. "
+    "In the review draft, explain why rows split here. Check later steps before saying a field is used only here.",
 )
 
 
@@ -1046,16 +1015,28 @@ def required_control_authoring_instruction(catalog: PolicyCatalogView, capabilit
         )
     match capability:
         case PluginCapability.PROMPT_SHIELD:
+            field_guidance = (
+                "Name every row field each LLM prompt reads in required_input_fields, and put the same fields into the "
+                "prompt shield directly before it. "
+            )
+            if plugin == "azure_prompt_shield":
+                field_guidance += "This shield accepts fields: 'all' and can use that instead. "
+            elif plugin == "aws_bedrock_prompt_shield":
+                field_guidance += (
+                    "If one shield cannot name every field at once, use consecutive prompt shield steps directly before the model. "
+                )
             placement = (
-                "input control before every LLM transform input. Before a queue, every source and step that feeds it needs the "
-                "control; one control behind the queue covers them all. Cover every protected prompt field; "
-                "only fields: 'all' covers a step whose required_input_fields is empty or missing. "
-                "Where the control has no 'all', declare every field the prompt reads and name those fields in the control."
+                "input control directly before every LLM transform input. Only gates, queues, row unions, coalesces with "
+                f"merge: union, passthrough, keyword_filter and pass-through check steps may stand between them, and every route must be covered. {field_guidance}"
+                "For image_inputs, read the text out of the document first, check it with the prompt shield, then give the text "
+                "to the model; a shield beside image_inputs is not coverage. "
             )
         case PluginCapability.CONTENT_SAFETY:
             placement = (
-                "output control after each LLM source or transform, before any sink on every path carrying its output. "
-                "Screen all protected output fields. Set an unscreened failure route to discard: "
+                "output control directly after each LLM source or transform. Only gates, queues, row unions and pass-through "
+                "check steps may stand between them, and every route must be covered. Screen the raw response and every "
+                "structured text field the model writes; use consecutive controls when one control cannot name them all. "
+                "Set an unscreened failure route to discard: "
                 "on_error on a transform, on_validation_failure on a source."
             )
         case _:
@@ -1224,9 +1205,6 @@ class PlannerPluginContract:
         }
 
 
-_PREVIOUS_PLANNER_PLUGIN_CONTRACT_FIELDS: Final = frozenset(
-    {"plugin_id", "schema_hash", "json_schema", "knob_schema", "composer_hints", "aggregation_output_modes"}
-)
 _PLANNER_PLUGIN_CONTRACT_FIELDS: Final = frozenset(("plugin_id", "schema_hash", *PLUGIN_SCHEMA_PROMISED_FIELDS))
 
 
@@ -1248,6 +1226,10 @@ def _read_shared_planner_contract_fields(
         or type(raw_modes) is not list
     ):
         raise CorruptDiscoveryResultError("planner plugin contract has invalid fields")
+    try:
+        check_knob_schema(knob_schema)
+    except (SchemaKeywordInvalid, RecursionError):
+        raise CorruptDiscoveryResultError("planner plugin contract has an invalid knob schema") from None
     mode_names: list[str] = []
     for mode in raw_modes:
         if type(mode) is not str:
@@ -1267,11 +1249,7 @@ def read_planner_plugin_contract_wire(value: JsonValue) -> PlannerPluginContract
     """Read exactly the JSON form emitted by PlannerPluginContract."""
     if type(value) is not dict:
         raise CorruptDiscoveryResultError("planner plugin contract has an invalid wire shape")
-    keys = set(value)
-    if keys == _PREVIOUS_PLANNER_PLUGIN_CONTRACT_FIELDS:
-        _read_shared_planner_contract_fields(value)
-        raise EarlierReleasePlannerContractError("Stored planner plugin contract uses the earlier release's wire shape")
-    if keys != _PLANNER_PLUGIN_CONTRACT_FIELDS:
+    if set(value) != _PLANNER_PLUGIN_CONTRACT_FIELDS:
         raise CorruptDiscoveryResultError("planner plugin contract has an invalid wire shape")
     usage = value["usage_when_not_to_use"]
     authority = value["web_config_authority"]
@@ -1548,9 +1526,14 @@ def _contract_knob_schema(raw: object) -> dict[str, object]:
             if predicate_key not in raw_field:
                 continue
             predicate = raw_field[predicate_key]
-            if not isinstance(predicate, dict) or set(predicate) != {"field", "equals"} or not isinstance(predicate["field"], str):
+            if (
+                not isinstance(predicate, dict)
+                or set(predicate) != {"field", "equals"}
+                or not isinstance(predicate["field"], str)
+                or not isinstance(predicate["equals"], str)
+            ):
                 raise _SchemaContractProjectionUnsupported
-            field[predicate_key] = {"field": predicate["field"], "equals": deepcopy(predicate["equals"])}
+            field[predicate_key] = {"field": predicate["field"], "equals": predicate["equals"]}
         if "item_schema" in raw_field:
             field["item_schema"] = _contract_knob_schema(raw_field["item_schema"])
         if "items" in raw_field:
@@ -1593,9 +1576,7 @@ def _collapse_uniform_variant_fields(fields: list[dict[str, object]]) -> list[di
 
     The variant set is READ FROM the discriminator field's own ``enum`` in this
     same field list, never restated here: a union whose discriminator this
-    projection cannot see does not collapse, and neither does one whose
-    predicate compares against a non-string, since such a value can match no
-    member of a projected ``enum``. Every refusal is one-directional — they can
+    projection cannot see does not collapse. Every refusal is one-directional — they can
     only leave the lowered form as it stands.
 
     Order is first-occurrence stable, because ``schema_hash`` canonicalizes
@@ -1631,11 +1612,12 @@ def _collapse_uniform_variant_fields(fields: list[dict[str, object]]) -> list[di
     collapsible: dict[tuple[str, str | None], bool] = {}
     for field in fields:
         discriminator: str | None = None
-        variant: object = None
+        variant: str | None = None
         if "visible_when" in field:
             predicate = field["visible_when"]
             assert type(predicate) is dict
             assert type(predicate["field"]) is str
+            assert type(predicate["equals"]) is str
             discriminator = predicate["field"]
             variant = predicate["equals"]
         body = {key: value for key, value in field.items() if key != "visible_when"}
@@ -1646,7 +1628,7 @@ def _collapse_uniform_variant_fields(fields: list[dict[str, object]]) -> list[di
             group_coverage[group] = set()
             collapsible[group] = discriminator is not None
         group_members[group].append(field)
-        if type(variant) is str:
+        if variant is not None:
             group_coverage[group].add(variant)
         else:
             collapsible[group] = False
@@ -2077,7 +2059,7 @@ _DISCOVERY_DIGEST_GUIDANCE: Final[str] = (
     "Entries carry no worked example; the worked shapes validated for this "
     "deployment are the other authoring_aids sections. "
     "You rarely need list_sources/list_transforms/"
-    "list_sinks calls. Literal model identifiers come only from a fresh "
+    "list_sinks calls. Web LLMs require options.profile. On local MCP, literal model identifiers come only from a fresh "
     "list_models result, never from training. Usable operator-profile aliases "
     "are already listed for each plugin; profile-bound authoring needs no "
     "model-catalog lookup. Blob/secret "
@@ -2201,8 +2183,8 @@ def planner_model_catalog() -> _ModelCatalog:
 
 
 _EXPRESSION_GRAMMAR_GUIDANCE: Final[str] = (
-    "This is the expression syntax reference for gate conditions and "
-    "value_transform expressions, verbatim from the same reference the "
+    "This is the expression syntax reference for gate conditions, "
+    "value_transform expressions and LLM result_checks, verbatim from the same reference the "
     "get_expression_grammar tool returns. It is deployment-static: author gate "
     "and fork conditions directly from it with no discovery call. When "
     "grammar_omitted replaces it, its whole sha256 and details_via marker "
@@ -2221,7 +2203,7 @@ def _expression_grammar_size(aid: _ExpressionGrammarAid) -> int:
 
 
 def planner_expression_grammar() -> _ExpressionGrammarAid:
-    """Carry the authoring reference for gate and value_transform expressions.
+    """Carry the authoring reference for gate, value_transform and LLM result_checks expressions.
 
     The grammar is static public text with no policy projection, yet every gate
     or fork shape paid a discovery turn to fetch it. It is carried whole: the
@@ -2384,8 +2366,8 @@ def fork_coalesce_exemplar_args(
         system_prompt: str,
         question: str,
         *,
-        prompt_template_parts: list[dict[str, Any]] | None = None,
-        interpretation_requirements: list[dict[str, Any]] | None = None,
+        prompt_template_parts: list[PromptTextPart | PromptInterpretationRefPart] | None = None,
+        interpretation_requirements: list[AuthoredReviewRow] | None = None,
     ) -> _ExemplarNode:
         options: dict[str, Any] = {
             "profile": profile_alias,
@@ -2521,71 +2503,72 @@ def fork_coalesce_exemplar_args(
         "guaranteed_fields": tidy_sources,
     }
 
-    # Required-control coverage is proved per LLM node: the shield must dominate
-    # the node's prompt inputs and content safety must dominate every one of its
-    # output streams. A forked exemplar that modelled two bare llm branches would
-    # therefore teach a topology this deployment's validator rejects, so the
-    # controls are wired here whenever the deployment selected one. Placement is
-    # chosen so ONE node covers both branches: the shield sits upstream of the
-    # fork, content safety downstream of the rejoin. Only the LLM-branch variant
-    # needs them — the non-LLM fallback has no LLM node to cover.
+    # Each required control is local to the model it protects. Routing steps may
+    # stand between a model and a control, but ordinary processing may not.
     gate_input = "rows"
     tidy_input = "merge_branches"
-    control_nodes_before: list[_ExemplarNode] = []
-    control_nodes_after: list[_ExemplarNode] = []
+    controlled_branch_nodes: list[_ExemplarNode] = []
     if profile_alias is not None:
         shield_control = _selected_control_profile(catalog, PluginCapability.PROMPT_SHIELD)
-        if shield_control is not None:
-            shield_plugin, shield_alias = shield_control
-            gate_input = "shielded_rows"
-            shield_options: dict[str, Any] = {
-                # Fields are exactly the branches' prompt inputs.
-                "fields": ["ticket_id", "body"],
-                "schema": {"mode": "observed"},
-            }
-            if shield_alias is not None:
-                # The operator-owned control binding stays behind the alias.
-                shield_options["profile"] = shield_alias
-            else:
-                shield_options.update(deep_thaw(direct_control_authoring(summaries, shield_plugin).options))
-            control_nodes_before.append(
-                {
-                    "id": "shield_ticket_text",
-                    "node_type": "transform",
-                    "plugin": shield_plugin,
-                    "input": "rows",
-                    "on_success": "shielded_rows",
-                    "on_error": "discard",
-                    "options": shield_options,
-                }
-            )
         safety_control = _selected_control_profile(catalog, PluginCapability.CONTENT_SAFETY)
-        if safety_control is not None:
+        for authored_node in branch_nodes:
+            model_node = cast(_ExemplarNode, dict(authored_node))
+            model_id = model_node["id"]
+            response_field = model_node["options"]["response_field"]
+            original_input = model_node["input"]
+            original_output = model_node["on_success"]
+            if shield_control is not None:
+                shield_plugin, shield_alias = shield_control
+                shield_options: dict[str, Any] = {
+                    "fields": ["ticket_id", "body"],
+                    "schema": {"mode": "observed"},
+                }
+                if shield_alias is not None:
+                    shield_options["profile"] = shield_alias
+                else:
+                    shield_options.update(deep_thaw(direct_control_authoring(summaries, shield_plugin).options))
+                checked_input = f"{model_id}_prompt_checked"
+                controlled_branch_nodes.append(
+                    {
+                        "id": f"shield_{model_id}",
+                        "node_type": "transform",
+                        "plugin": shield_plugin,
+                        "input": original_input,
+                        "on_success": checked_input,
+                        "on_error": "discard",
+                        "options": shield_options,
+                    }
+                )
+                model_node["input"] = checked_input
+            if safety_control is not None:
+                model_node["on_success"] = f"{response_field}_unchecked"
+            controlled_branch_nodes.append(model_node)
+            if safety_control is None:
+                continue
             safety_plugin, safety_alias = safety_control
-            tidy_input = "screened_rows"
             safety_options: dict[str, Any] = {
-                # Both branches' response fields — one node, both output streams.
-                "fields": ["sentiment", "urgency"],
+                "fields": [response_field],
                 "schema": {"mode": "observed"},
             }
             if safety_alias is not None:
-                # The operator-owned control binding stays behind the alias.
                 safety_options["profile"] = safety_alias
             else:
                 safety_options.update(deep_thaw(direct_control_authoring(summaries, safety_plugin).options))
             if _plugin_declares_field(summaries, safety_plugin, "source"):
                 safety_options["source"] = "OUTPUT"
-            control_nodes_after.append(
+            controlled_branch_nodes.append(
                 {
-                    "id": "screen_assessments",
+                    "id": f"screen_{model_id}",
                     "node_type": "transform",
                     "plugin": safety_plugin,
-                    "input": "merge_branches",
-                    "on_success": "screened_rows",
+                    "input": model_node["on_success"],
+                    "on_success": original_output,
                     "on_error": "discard",
                     "options": safety_options,
                 }
             )
+    else:
+        controlled_branch_nodes.extend(branch_nodes)
 
     exemplar: _SetPipelineExemplar = {
         "source": {
@@ -2607,7 +2590,6 @@ def fork_coalesce_exemplar_args(
             },
         },
         "nodes": [
-            *control_nodes_before,
             {
                 "id": "fan_out",
                 "node_type": "gate",
@@ -2617,7 +2599,7 @@ def fork_coalesce_exemplar_args(
                 "routes": {"true": "fork", "false": "fork"},
                 "fork_to": ["branch_a", "branch_b"],
             },
-            *branch_nodes,
+            *controlled_branch_nodes,
             {
                 "id": "merge_branches",
                 "node_type": "coalesce",
@@ -2633,7 +2615,6 @@ def fork_coalesce_exemplar_args(
                 # yaml_generator intentionally drops it at runtime lowering.
                 "options": {},
             },
-            *control_nodes_after,
             {
                 "id": "tidy_columns",
                 "node_type": "transform",
@@ -2979,7 +2960,7 @@ def _build_planner_authoring_aids(catalog: PolicyCatalogView) -> _PlannerAuthori
     visible_raw_html_producers = tuple(sorted(_RAW_HTML_CLEANUP_PRODUCER_PLUGINS & visible["transform"]))
     if required_shield is not None:
         aids["prompt_shield"] = required_shield
-    elif visible_untrusted_producers and "llm" in visible["transform"]:
+    elif {"llm", "azure_content_understanding"}.intersection(visible["transform"]):
         modes = dict(catalog.snapshot.control_modes)
         if PluginCapability.PROMPT_SHIELD not in modes or modes[PluginCapability.PROMPT_SHIELD] is not ControlMode.REQUIRED:
             selections = dict(catalog.snapshot.selected)

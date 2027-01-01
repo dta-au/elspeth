@@ -2,6 +2,7 @@ import type { InterpretationEvent } from "@/types/interpretation";
 import type { CompositionState } from "@/types";
 import { pluginBindingLabel } from "@/lib/pluginBindingLabel";
 import { sourceComponentId } from "@/utils/compositionState";
+import { reviewTermName } from "../chat/promptTemplateDisplay";
 
 const APPROVAL_DATE_FORMATTER = new Intl.DateTimeFormat(undefined, {
   dateStyle: "medium",
@@ -41,7 +42,7 @@ function authoredApprovalName(event: InterpretationEvent, options: Record<string
   if (!Array.isArray(requirements)) return null;
   for (const requirement of requirements) {
     if (typeof requirement !== "object" || requirement === null) continue;
-    if (requirement.event_id === event.id && requirement.kind === event.kind && requirement.user_term === event.user_term
+    if (requirement.event_id === event.id && requirement.kind === event.kind && reviewTermName(requirement.user_term) === reviewTermName(event.user_term)
       && typeof requirement.display_title === "string" && requirement.display_title.trim()) {
       return requirement.display_title;
     }
@@ -66,17 +67,17 @@ export interface ApprovalRow {
  *  both callers sit inside an ErrorBoundary. */
 export function approvalRows(
   events: ReadonlyArray<InterpretationEvent>,
-  state: CompositionState,
+  state: CompositionState | null,
 ): ApprovalRow[] {
   return events.map((event) => {
     if (event.user_term === null || event.accepted_value === null || event.resolved_at === null) {
       throw new Error("approved interpretation is missing its name, value, or approval time");
     }
     const approvedAt = new Date(event.resolved_at);
-    const source = Object.entries(state.sources).find(([name]) => sourceComponentId(name) === event.affected_node_id);
+    const source = state && Object.entries(state.sources).find(([name]) => sourceComponentId(name) === event.affected_node_id);
     const component = source?.[1]
-      ?? state.nodes.find((node) => node.id === event.affected_node_id)
-      ?? state.outputs.find((output) => output.name === event.affected_node_id);
+      ?? state?.nodes.find((node) => node.id === event.affected_node_id)
+      ?? state?.outputs.find((output) => output.name === event.affected_node_id);
     const authoredName = authoredApprovalName(event, component?.options);
     const fallbackName = fallbackApprovalName(event);
     const name = authoredName === null

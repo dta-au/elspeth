@@ -3,7 +3,7 @@
 
 This module tests:
 1. load_secrets_from_config() for both "env" and "keyvault" sources
-2. Resolution record generation for deferred audit recording
+2. Immediate resolution lifecycle records
 3. Error handling with clear, actionable messages
 4. Environment variable injection behavior
 5. Edge cases: unicode, newlines, very long secrets
@@ -21,8 +21,20 @@ from unittest.mock import patch
 
 import pytest
 
+from elspeth.contracts.audit import SecretAuditActivity, SecretResolution
+from elspeth.contracts.configured_address import CONFIGURED_ADDRESS_ERROR
 from elspeth.core.config import SecretsConfig
-from elspeth.core.security.config_secrets import SecretLoadError, load_secrets_from_config
+from elspeth.core.ids import generate_id
+from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.secret_use_repository import SecretUseRepository
+from elspeth.core.security.config_secrets import SecretLoadError
+from elspeth.core.security.config_secrets import load_secrets_from_config as _load_secrets_from_config
+from elspeth.core.security.secret_audit import SecretAccessRecorder
+
+
+def load_secrets_from_config(config: SecretsConfig) -> list[SecretResolution]:
+    """Test adapter installed by the audit fixture before every loader call."""
+    raise AssertionError(f"audit fixture not installed for {config.source}")
 
 
 @pytest.fixture(autouse=True)
@@ -30,6 +42,33 @@ def _restore_secret_environment() -> Iterator[None]:
     """Restore all mapped secrets after each real secret-injection test."""
     with patch.dict("os.environ"):
         yield
+
+
+@pytest.fixture(autouse=True)
+def _record_config_secret_accesses(monkeypatch: pytest.MonkeyPatch) -> Iterator[SecretAccessRecorder]:
+    """Run each loader call through a real occurrence-scoped repository."""
+    db = LandscapeDB.from_url("sqlite:///:memory:")
+    repository = SecretUseRepository(db)
+    recorder = SecretAccessRecorder(
+        repository,
+        SecretAuditActivity(occurrence_id=generate_id(), occurrence_kind="validate", run_id=None),
+    )
+    implementation = _load_secrets_from_config
+
+    def audited(config: SecretsConfig) -> list[SecretResolution]:
+        before = {row.resolution_id for row in repository.get_for_occurrence(recorder.activity.occurrence_id)}
+        implementation(config, recorder=recorder)
+        return [
+            row
+            for row in repository.get_for_occurrence(recorder.activity.occurrence_id)
+            if row.resolution_id not in before and row.env_var_name in config.mapping
+        ]
+
+    monkeypatch.setitem(globals(), "load_secrets_from_config", audited)
+    try:
+        yield recorder
+    finally:
+        db.close()
 
 
 class _RecordedCall:
@@ -136,6 +175,49 @@ class TestEnvSource:
 class TestKeyVaultSource:
     """Test behavior when source is 'keyvault'."""
 
+    def test_successful_lookup_with_failed_settlement_stays_pending(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        _record_config_secret_accesses: SecretAccessRecorder,
+    ) -> None:
+        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-fingerprint-key")
+        client = _KeyVaultClientDouble(return_value=_KeyVaultSecretDouble("provider-material"))
+        config = SecretsConfig(
+            source="keyvault",
+            vault_url="https://test-vault.vault.azure.net",
+            mapping={"MODEL_KEY": "model-key"},
+        )
+        settle_success = SecretUseRepository.settle_success
+
+        def refuse_provider_settlement(
+            repository: SecretUseRepository,
+            resolution_id: str,
+            *,
+            source: str,
+            fingerprint: str | None,
+            resolution_latency_ms: float,
+        ) -> None:
+            if source == "keyvault":
+                raise RuntimeError("controlled settlement refusal")
+            settle_success(
+                repository,
+                resolution_id,
+                source=source,
+                fingerprint=fingerprint,
+                resolution_latency_ms=resolution_latency_ms,
+            )
+
+        with (
+            patch("elspeth.core.security.secret_loader._get_keyvault_client", return_value=client),
+            patch.object(SecretUseRepository, "settle_success", refuse_provider_settlement),
+            pytest.raises(RuntimeError, match="controlled settlement refusal"),
+        ):
+            load_secrets_from_config(config)
+
+        rows = _record_config_secret_accesses.repository.get_for_occurrence(_record_config_secret_accesses.activity.occurrence_id)
+        assert rows[-1].env_var_name == "MODEL_KEY"
+        assert rows[-1].outcome == "pending"
+
     def test_keyvault_loads_mapped_secrets(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Key Vault secrets are loaded and injected into environment."""
         # Clean up any existing env var
@@ -160,6 +242,27 @@ class TestKeyVaultSource:
         assert os.environ["AZURE_OPENAI_KEY"] == "secret-api-key-123"
         client.get_secret.assert_called_once_with("azure-openai-key")
 
+    def test_fingerprint_key_environment_access_is_recorded(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        _record_config_secret_accesses: SecretAccessRecorder,
+    ) -> None:
+        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-fingerprint-key")
+        client = _KeyVaultClientDouble(return_value=_KeyVaultSecretDouble("secret-api-key-123"))
+        config = SecretsConfig(
+            source="keyvault",
+            vault_url="https://test-vault.vault.azure.net",
+            mapping={"AZURE_OPENAI_KEY": "azure-openai-key"},
+        )
+        with patch("elspeth.core.security.secret_loader._get_keyvault_client", return_value=client):
+            load_secrets_from_config(config)
+
+        rows = _record_config_secret_accesses.repository.get_for_occurrence(_record_config_secret_accesses.activity.occurrence_id)
+        assert [(row.env_var_name, row.source, row.outcome) for row in rows] == [
+            ("ELSPETH_FINGERPRINT_KEY", "env", "success"),
+            ("AZURE_OPENAI_KEY", "keyvault", "success"),
+        ]
+
     def test_keyvault_returns_resolution_records(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Resolution records contain all required audit fields."""
         # P1-2026-02-05: Fingerprint key required for audit recording
@@ -182,7 +285,7 @@ class TestKeyVaultSource:
         assert len(resolutions) == 1
         record = resolutions[0]
 
-        # Verify typed dataclass fields (SecretResolutionInput)
+        # Verify typed lifecycle record fields.
         assert record.env_var_name == "MY_API_KEY"
         assert record.source == "keyvault"
         assert record.vault_url == "https://my-vault.vault.azure.net"
@@ -349,6 +452,26 @@ class TestErrorHandling:
         assert expected_host in error_msg
         assert "debug-secret-name" in error_msg
         assert "DEBUG_KEY" in error_msg
+
+    def test_redirect_uses_the_owned_operator_message(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        azure_errors = _install_fake_azure_exceptions(monkeypatch)
+        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-fingerprint-key")
+        failure = azure_errors["HttpResponseError"]("provider-controlled text")
+        cast(Any, failure).status_code = 307
+        client = _KeyVaultClientDouble(side_effect=failure)
+        config = SecretsConfig(
+            source="keyvault",
+            vault_url="https://debug-vault.vault.azure.net",
+            mapping={"DEBUG_KEY": "debug-secret-name"},
+        )
+
+        with (
+            patch("elspeth.core.security.secret_loader._get_keyvault_client", return_value=client),
+            pytest.raises(SecretLoadError) as caught,
+        ):
+            load_secrets_from_config(config)
+
+        assert str(caught.value) == CONFIGURED_ADDRESS_ERROR
 
     def test_missing_fingerprint_key_fails_before_keyvault_call(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Missing ELSPETH_FINGERPRINT_KEY causes SecretLoadError before any Key Vault call.
@@ -571,11 +694,7 @@ class TestEdgeCases:
         # P1-2026-02-05: Fingerprint key required for audit recording
         monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-fingerprint-key")
 
-        multiline_value = """-----BEGIN RSA PRIVATE KEY-----
-MIIEpQIBAAKCAQEA0Z3VS5JJcds3xfn/
-ygWyZbTbDqpVlTTSV1+xJ0VU1NM/X2rL
-...more key data...
------END RSA PRIVATE KEY-----"""
+        multiline_value = "first line of the value\nsecond line\n...\nlast line"
 
         client = _KeyVaultClientDouble(return_value=_KeyVaultSecretDouble(multiline_value))
 
@@ -727,8 +846,10 @@ class TestCLILoadSettingsWithSecrets:
     are available for Dynaconf ${VAR} resolution.
     """
 
-    def test_load_settings_with_secrets_env_source(self, tmp_path: Path) -> None:
+    def test_load_settings_with_secrets_env_source(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """With source='env' (default), settings load without Key Vault calls."""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "data").mkdir()
         # Create minimal settings file (no secrets config = source='env')
         settings_file = tmp_path / "settings.yaml"
         settings_file.write_text("""
@@ -753,14 +874,101 @@ landscape: {}
 """)
 
         from elspeth.cli import _load_settings_with_secrets
+        from elspeth.core.security.command_accesses import command_accesses
 
-        config, resolutions = _load_settings_with_secrets(settings_file)
+        with command_accesses("validate"):
+            loaded = _load_settings_with_secrets(settings_file)
 
-        assert config.sources["primary"].plugin == "csv"
-        assert resolutions == []  # No secrets to load
+        assert loaded.settings.sources["primary"].plugin == "csv"
+
+    def test_declared_landscape_environment_access_is_first_persisted_row(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        database_url = f"sqlite:///{tmp_path / 'audit.db'}"
+        with LandscapeDB.from_url(database_url):
+            pass
+        monkeypatch.setenv("LANDSCAPE_ADDRESS", database_url)
+        settings_file = tmp_path / "settings.yaml"
+        settings_file.write_text(
+            """
+sources:
+  primary:
+    plugin: csv
+    on_success: default
+    options:
+      path: input.csv
+      on_validation_failure: discard
+      schema: {mode: observed}
+sinks:
+  default:
+    plugin: json
+    on_write_failure: discard
+    options:
+      path: output.jsonl
+      schema: {mode: observed}
+landscape:
+  url: "${LANDSCAPE_ADDRESS}"
+"""
+        )
+
+        from elspeth.cli import _load_settings_with_secrets
+        from elspeth.core.security.command_accesses import command_accesses
+
+        with command_accesses("validate") as accesses:
+            _load_settings_with_secrets(settings_file)
+
+        assert accesses.occurrence_id is not None
+        with LandscapeDB.from_url(database_url, create_tables=False) as db:
+            rows = SecretUseRepository(db).get_for_occurrence(accesses.occurrence_id)
+        assert [(row.env_var_name, row.source, row.outcome) for row in rows] == [
+            ("LANDSCAPE_ADDRESS", "env", "success"),
+        ]
+
+    def test_ordinary_environment_expansion_does_not_invent_secret_access(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("INPUT_PATH", "input.csv")
+        settings_file = tmp_path / "settings.yaml"
+        settings_file.write_text(
+            f"""
+sources:
+  primary:
+    plugin: csv
+    on_success: default
+    options:
+      path: "${{INPUT_PATH}}"
+      on_validation_failure: discard
+      schema: {{mode: observed}}
+sinks:
+  default:
+    plugin: json
+    on_write_failure: discard
+    options:
+      path: output.jsonl
+      schema: {{mode: observed}}
+landscape:
+  url: "sqlite:///{tmp_path / "audit.db"}"
+"""
+        )
+
+        from elspeth.cli import _load_settings_with_secrets
+        from elspeth.core.security.command_accesses import command_accesses
+
+        with command_accesses("validate"):
+            loaded = _load_settings_with_secrets(settings_file)
+
+        assert loaded.settings.sources["primary"].options["path"] == "input.csv"
 
     def test_load_settings_with_secrets_keyvault_injects_env_vars(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """With source='keyvault', secrets are injected before ${VAR} resolution."""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "data").mkdir()
         # Clean env to ensure we're testing the injection path
         monkeypatch.delenv("TEST_API_KEY", raising=False)
         # P1-2026-02-05: Fingerprint key required for audit recording
@@ -800,27 +1008,27 @@ landscape: {}
 """)
 
         from elspeth.cli import _load_settings_with_secrets
+        from elspeth.core.security.command_accesses import command_accesses
 
-        with patch(
-            "elspeth.core.security.secret_loader._get_keyvault_client",
-            return_value=client,
+        with (
+            patch(
+                "elspeth.core.security.secret_loader._get_keyvault_client",
+                return_value=client,
+            ),
+            command_accesses("validate"),
         ):
-            config, resolutions = _load_settings_with_secrets(settings_file)
+            loaded = _load_settings_with_secrets(settings_file)
 
         # Settings loaded successfully
-        assert config.sources["primary"].plugin == "csv"
+        assert loaded.settings.sources["primary"].plugin == "csv"
 
         # Secret was injected into environment
         assert os.environ["TEST_API_KEY"] == "injected-key-value"
 
-        # Resolution records returned for audit
-        assert len(resolutions) == 1
-        assert resolutions[0].env_var_name == "TEST_API_KEY"
-        assert resolutions[0].source == "keyvault"
-        assert resolutions[0].secret_name == "test-api-key-secret"
-
     def test_load_settings_with_secrets_raises_on_missing_secret(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """SecretLoadError raised when Key Vault secret doesn't exist."""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "data").mkdir()
         from elspeth.core.security.secret_loader import SecretNotFoundError
 
         monkeypatch.delenv("MISSING_KEY", raising=False)
@@ -857,12 +1065,14 @@ landscape: {}
 """)
 
         from elspeth.cli import _load_settings_with_secrets
+        from elspeth.core.security.command_accesses import command_accesses
 
         with (
             patch(
                 "elspeth.core.security.secret_loader._get_keyvault_client",
                 return_value=client,
             ),
+            command_accesses("validate"),
             pytest.raises(SecretLoadError) as exc_info,
         ):
             _load_settings_with_secrets(settings_file)
@@ -878,12 +1088,15 @@ landscape: {}
 """)
 
         from elspeth.cli import _load_settings_with_secrets
+        from elspeth.core.security.command_accesses import command_accesses
 
-        with pytest.raises(ValueError, match="Settings YAML root must be a mapping/object, got list"):
+        with command_accesses("validate"), pytest.raises(ValueError, match="Settings YAML root must be a mapping/object, got list"):
             _load_settings_with_secrets(settings_file)
 
-    def test_load_settings_with_secrets_treats_null_section_as_empty_mapping(self, tmp_path: Path) -> None:
+    def test_load_settings_with_secrets_treats_null_section_as_empty_mapping(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """secrets: null should behave like an omitted secrets section."""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "data").mkdir()
         settings_file = tmp_path / "settings.yaml"
         settings_file.write_text("""
 secrets: null
@@ -908,11 +1121,12 @@ landscape: {}
 """)
 
         from elspeth.cli import _load_settings_with_secrets
+        from elspeth.core.security.command_accesses import command_accesses
 
-        config, resolutions = _load_settings_with_secrets(settings_file)
+        with command_accesses("validate"):
+            loaded = _load_settings_with_secrets(settings_file)
 
-        assert config.sources["primary"].plugin == "csv"
-        assert resolutions == []
+        assert loaded.settings.sources["primary"].plugin == "csv"
 
     def test_load_settings_with_secrets_rejects_non_mapping_secrets_section(self, tmp_path: Path) -> None:
         """Non-mapping secrets sections should raise ValueError, not raw TypeError."""
@@ -940,8 +1154,9 @@ landscape: {}
 """)
 
         from elspeth.cli import _load_settings_with_secrets
+        from elspeth.core.security.command_accesses import command_accesses
 
-        with pytest.raises(ValueError, match="'secrets' must be a mapping/object, got list"):
+        with command_accesses("validate"), pytest.raises(ValueError, match="'secrets' must be a mapping/object, got list"):
             _load_settings_with_secrets(settings_file)
 
 

@@ -242,12 +242,25 @@ def export_landscape(
             signing_secret_ref = export_config.signing_secret_ref
             if signing_secret_ref is None:
                 raise ValueError("hmac_sha256 export requires an explicit signing_secret_ref")
+            from elspeth.contracts.audit import SecretAuditActivity, SecretDeclaration
+            from elspeth.core.ids import generate_id
+            from elspeth.core.landscape.secret_use_repository import SecretUseRepository
+            from elspeth.core.security.secret_audit import SecretAccessRecorder
+
+            secret_recorder = SecretAccessRecorder(
+                SecretUseRepository(db),
+                SecretAuditActivity(occurrence_id=generate_id(), occurrence_kind="run", run_id=run_id),
+            )
+            secret_attempt = secret_recorder.begin(SecretDeclaration(env_var_name=signing_secret_ref, source="env"))
             try:
                 key_str = os.environ[signing_secret_ref]
             except KeyError as exc:
+                secret_attempt.failure("not_found", source="env")
                 raise ValueError(f"{signing_secret_ref} environment variable required for signed export") from exc
             if not key_str.strip():
+                secret_attempt.failure("not_found", source="env")
                 raise ValueError(f"{signing_secret_ref} environment variable required for signed export")
+            secret_attempt.success(source="env")
             signing_key = key_str.encode("utf-8")
 
         snapshot = prepare_audit_export_snapshot(

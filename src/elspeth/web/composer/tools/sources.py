@@ -21,14 +21,17 @@ from elspeth.contracts.enums import CreationModality, is_llm_authored_creation_m
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.open_mappings import PluginOptions, UnparsedObject
 from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.plugins.sources.blob_rows import _ROW_FIELDS as _BLOB_ROWS_ROW_FIELDS
 from elspeth.plugins.sources.csv_source import CSVSourceConfig
 from elspeth.plugins.sources.field_normalization import declarable_field_name
 from elspeth.plugins.sources.json_source import JSONSourceConfig
+from elspeth.plugins.sources.text_source import TextSourceConfig
 from elspeth.web.blobs.protocol import BlobContentMissingError
 from elspeth.web.blobs.service import open_blob_custody_content, read_verified_custody_content
+from elspeth.web.composer._validation_probe import is_inline_content_reference
 from elspeth.web.composer.authority_hashing import project_composer_authority_payload
 from elspeth.web.composer.inventory_response_contracts import PLUGIN_INVENTORY_RESPONSE_CONTRACT
 from elspeth.web.composer.protocol import ToolArgumentError
@@ -49,9 +52,12 @@ from elspeth.web.composer.source_rebind_fit import (
     DamagedDocument,
     FileSample,
     JsonFormatMisfit,
+    RebindFit,
     csv_rebind_fit,
+    encoding_fit,
     json_format_misfit,
     json_rebind_fit,
+    shown_encoding,
 )
 from elspeth.web.composer.state import (
     CompositionState,
@@ -65,6 +71,7 @@ from elspeth.web.composer.tools._common import (
     _SOURCE_BLOBS_OPTION_KEY,
     _SOURCE_VALIDATION_FAILURE_DESCRIPTION,
     _STEP_DESCRIPTION_DESCRIPTION,
+    _WEB_SOURCE_FILE_BINDING_MESSAGE,
     EmptyToolArgumentsModel,
     FailureRouteChoiceError,
     OmittedFailureRoute,
@@ -112,7 +119,7 @@ from elspeth.web.composer.tools.declarations import (
     ToolKind,
 )
 from elspeth.web.composer.tools.graph_mutation_responses import CLEAR_SOURCE_RESPONSE, PATCH_SOURCE_OPTIONS_RESPONSE, SET_SOURCE_RESPONSE
-from elspeth.web.credential_guard import CREDENTIAL_REFUSAL_DETAIL, CredentialMaterialRefused, require_no_credential_material
+from elspeth.web.credential_guard import CredentialMaterialRefused, require_no_credential_material
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
     SOURCE_AUTHORING_KEY,
@@ -131,11 +138,13 @@ _INLINE_CSV_HEADER_READ_BYTES = 64 * 1024
 _CSV_FIELD_MAX_CHARS = 64 * 1024
 _CSV_MAX_COLUMNS = 4096
 _INLINE_CSV_CANDIDATE_SCAN_LIMIT = 50
+_SOURCE_OPTION_KEYS_NOTE: Final[str] = " Omit server-owned source options: " + ", ".join(sorted(_SERVER_OWNED_SOURCE_OPTION_KEYS)) + "."
+_SOURCE_BINDING_NOTE: Final[str] = (
+    " Only singular source takes blob_id or inline_blob." + _INTERPRETATION_REQUIREMENTS_OWNERSHIP_SCHEMA_NOTE
+)
+_PIPELINE_SOURCE_OPTIONS_SCHEMA_NOTE: Final[str] = _SOURCE_OPTION_KEYS_NOTE + _SOURCE_BINDING_NOTE
 _SOURCE_OPTIONS_OWNERSHIP_SCHEMA_NOTE: Final[str] = (
-    " Server/resolver-owned source option roots are not settable: "
-    + ", ".join(sorted(_SERVER_OWNED_SOURCE_OPTION_KEYS))
-    + ". Bind blobs through set_source_from_blob, set_source_from_blobs, source.blob_id, or source.inline_blob."
-    + _INTERPRETATION_REQUIREMENTS_OWNERSHIP_SCHEMA_NOTE
+    _SOURCE_OPTION_KEYS_NOTE + " Use set_source_from_blob or set_source_from_blobs if offered." + _SOURCE_BINDING_NOTE
 )
 
 
@@ -206,13 +215,13 @@ _LIST_SOURCES_DECLARATION = ToolDeclaration(
     binding=bind_arguments(EmptyToolArgumentsModel, _handle_list_sources, label="list_sources arguments"),
     kind=ToolKind.DISCOVERY,
     description=(
-        "List available source plugins. Each entry carries its full `config_fields` "
+        "List available source plugins. Each entry summarizes its options in `config_fields` "
         "(name, type, required, description, default per option), usage guidance, "
         "and `secret_requirements`. "
         "The result's `prohibited` array names any source categorically banned from "
         "the web authoring surface by security policy, with its closed reason and "
         "explanation — cite it when a user asks why a specific plugin is unavailable. "
-        "The request's `authoring_aids.discovery_digest` is the plugin index: call this listing "
+        "If the request carries `authoring_aids.discovery_digest`, that is the plugin index: call this listing "
         "only for a fact it lacks. Call get_plugin_schema for a chosen plugin's option contract and hints."
     ),
     json_schema={"type": "object", "properties": {}, "required": [], "additionalProperties": False},
@@ -247,22 +256,20 @@ _SET_SOURCE_DECLARATION = ToolDeclaration(
     response_contract=SET_SOURCE_RESPONSE,
     binding=bind_arguments(SetSourceArgumentsModel, _handle_set_source, label="set_source arguments"),
     kind=ToolKind.MUTATION,
-    description="Set or replace a named pipeline source.",
+    description=(
+        "Set or replace a named pipeline source. A drawn output edge follows a new output or disappears for a processing connection."
+    ),
     json_schema={
         "type": "object",
         "properties": {
             "source_name": {
                 "type": "string",
-                "description": "Stable source root name. Defaults to 'source' for legacy single-source pipelines.",
+                "description": "Stable source root name. Defaults to 'source'.",
             },
             "plugin": {"type": "string", "description": "Source plugin name."},
             "on_success": {
                 "type": "string",
-                "description": (
-                    "Connection-name string this source PUBLISHES. Some downstream consumer "
-                    "(transform 'input' or output 'sink_name') MUST equal this value — the "
-                    "runtime matches strings, not graph topology."
-                ),
+                "description": ("Published connection. Match a downstream 'input', 'branches' value or 'sink_name' by name, not node ID."),
             },
             "options": {
                 "type": "object",
@@ -328,7 +335,7 @@ def _file_implied_options(
     *,
     mime_type: str,
     filename: str,
-    caller_options: Mapping[str, Any],
+    caller_options: UnparsedObject,
 ) -> dict[str, str]:
     """Options the stored file implies for the plugin that reads it, however the plugin was chosen.
 
@@ -744,6 +751,7 @@ def _planner_guarantee_stamp_error(
     stored_options: Mapping[str, Any] | None,
     llm_authored: bool,
     tool_name: str,
+    inherit_missing_shape: bool,
 ) -> str | None:
     """Reject a planner-authored OBSERVED-mode guarantee stamp on non-hash-bound content.
 
@@ -778,13 +786,17 @@ def _planner_guarantee_stamp_error(
             continue
         if not _guarantee_stamp_is_card_owned(
             supplied_options,
-            stored_options=stored_options,
+            stored_options=stored_options if inherit_missing_shape else None,
             schema_key=schema_key,
         ):
             continue
         if stored_options is not None:
             stored_present, stored_value = _supplied_guarantee_fields(stored_options, schema_key)
-            if stored_present and stable_hash(deep_thaw(supplied_value)) == stable_hash(deep_thaw(stored_value)):
+            if (
+                stored_present
+                and _guarantee_stamp_is_card_owned(stored_options, stored_options=None, schema_key=schema_key)
+                and stable_hash(deep_thaw(supplied_value)) == stable_hash(deep_thaw(stored_value))
+            ):
                 continue
         return (
             f"{tool_name} must not author '{schema_key}.guaranteed_fields' on this source: its content is "
@@ -854,6 +866,7 @@ def _resolve_source_blob(
     session_id: str | None,
     tool_name: str = "set_source_from_blob",
     source_name: str = "source",
+    keeping_options: bool = False,
     existing_options: Mapping[str, Any] | None = None,
 ) -> _ResolvedSourceBlob | ToolResult:
     """Resolve an existing ready blob into authoritative source options."""
@@ -908,12 +921,20 @@ def _resolve_source_blob(
     else:
         plugin, _mime_options = _MIME_TO_SOURCE[blob["mime_type"]]
 
+    if plugin == "csv" and "delimiter" in caller_options and is_inline_content_reference(deep_thaw(caller_options["delimiter"])):
+        return _failure_result(
+            state,
+            "A CSV delimiter cannot come from a file. Write the character into the source options.",
+            error_code="plugin_options_invalid",
+        )
+
     creation_modality = CreationModality(blob["creation_modality"])
     guarantee_stamp_error = _planner_guarantee_stamp_error(
         caller_options,
         stored_options=existing_options,
         llm_authored=is_llm_authored_creation_modality(creation_modality),
         tool_name=tool_name,
+        inherit_missing_shape=False,
     )
     if guarantee_stamp_error is not None:
         return _failure_result(state, guarantee_stamp_error, error_code="source_data_contract_required")
@@ -977,10 +998,7 @@ def _resolve_source_blob(
                 mime_type=blob["mime_type"],
                 content=content,
             )
-    canonical_error = _canonical_interpretation_requirement_error(
-        merged_options,
-        tool_name=tool_name,
-    )
+    canonical_error = _canonical_interpretation_requirement_error(merged_options, tool_name=tool_name, source=True)
     if canonical_error is not None:
         return _failure_result(
             state,
@@ -1012,6 +1030,7 @@ def _resolve_source_blob(
             bound_content,
             on_validation_failure=on_validation_failure,
             reading=f"Source '{source_name}' would read blob '{blob_id}'",
+            kept=keeping_options,
         )
         if format_error is not None:
             return _failure_result(state, format_error, error_code="source_options_file_mismatch")
@@ -1024,7 +1043,7 @@ def _resolve_source_blob(
     )
 
 
-def _data_key_advice(plugin: str, options: Mapping[str, Any], *, mime_type: str) -> str:
+def _data_key_advice(plugin: str, options: PluginOptions, *, mime_type: str) -> str:
     """The two ways out when ``data_key`` meets a file stored as JSON Lines, whoever set the format."""
     if plugin != "json" or _type_implied_options(plugin, mime_type) != {"format": "jsonl"}:
         return ""
@@ -1033,6 +1052,7 @@ def _data_key_advice(plugin: str, options: Mapping[str, Any], *, mime_type: str)
     return " The file is stored as JSON Lines. If it is one JSON document, send format 'json'; otherwise leave data_key out."
 
 
+_RETRY_OPTIONS: Final = "Nothing was changed. Retry with all source options except blob_ref, including schema,"
 _JSON_MISFIT_TEXTS: Final[Mapping[JsonFormatMisfit, tuple[str, str, str]]] = MappingProxyType(
     {
         "not_one_document": (
@@ -1055,7 +1075,7 @@ _JSON_MISFIT_TEXTS: Final[Mapping[JsonFormatMisfit, tuple[str, str, str]]] = Map
 )
 
 
-def _json_format_error(options: Mapping[str, Any], content: bytes, *, on_validation_failure: str, reading: str) -> str | None:
+def _json_format_error(options: PluginOptions, data: bytes, *, on_validation_failure: str, reading: str, kept: bool = False) -> str | None:
     """Why the format the source will use cannot read the file, with the way out.
 
     It does not matter whether the call, the stored type, the earlier options
@@ -1065,12 +1085,20 @@ def _json_format_error(options: Mapping[str, Any], content: bytes, *, on_validat
     config = JSONSourceConfig.from_dict(
         {**deep_thaw(_source_options_for_prevalidation(options)), "on_validation_failure": on_validation_failure}
     )
-    misfit = json_format_misfit(config, content)
+    misfit = json_format_misfit(config, data, kept=kept)
+    if kept:
+        if misfit == "not_one_document":
+            return f"The file contains JSON Lines. {_RETRY_OPTIONS} set format to 'jsonl' and omit data_key."
+        if misfit == "one_document":
+            return f"The file is one JSON document. {_RETRY_OPTIONS} and set format to 'json'."
+        if misfit == "one_object":
+            message = f"The file is one JSON object. {_RETRY_OPTIONS} and set format to 'json'. Send data_key for the list of rows."
+            return message + " If it holds none, this source cannot read it as rows."
     if misfit is None:
         return None
     if type(misfit) is DamagedDocument:
         return (
-            f"{reading} with format 'json', but the file looks like one JSON document and {misfit.fault}. Nothing was changed. "
+            f"{reading} with format '{config.format or 'json'}', but the file looks like one JSON document and {misfit.fault}. Nothing was changed. "
             "Format 'jsonl' would lose rows. Have the file corrected; if it is the user's, tell them."
         )
     used, holds, way_out = _JSON_MISFIT_TEXTS[misfit]
@@ -1147,10 +1175,7 @@ def _execute_set_source(
         source=True,
         existing_options=stored_source_options,
     )
-    canonical_error = _canonical_interpretation_requirement_error(
-        options,
-        tool_name="set_source",
-    )
+    canonical_error = _canonical_interpretation_requirement_error(options, tool_name="set_source", source=True)
     if canonical_error is not None:
         return _saved_graph_rejection_result(
             state,
@@ -1199,6 +1224,7 @@ def _execute_set_source(
         stored_options=stored_source_options,
         llm_authored=stored_source_options is not None and SOURCE_AUTHORING_KEY in stored_source_options,
         tool_name="set_source",
+        inherit_missing_shape=False,
     )
     if guarantee_stamp_error is not None:
         return _saved_graph_rejection_result(
@@ -1228,8 +1254,7 @@ def _execute_set_source(
             state,
             _path_policy_refusal_message(
                 context,
-                "Source file path options (path or file) must use this session's permitted source locations. "
-                "Use the session's blob binding or an authorized source path.",
+                _WEB_SOURCE_FILE_BINDING_MESSAGE,
             ),
             error_code="source_path_policy_invalid",
             rejected_component=_source_component_id(source_name),
@@ -1269,7 +1294,7 @@ def _execute_set_source(
         on_validation_failure=on_vf,
         description=validated.description,
     )
-    proposed_state = state.with_named_source(source_name, source)
+    proposed_state, edge_hints = _replace_source(state, source_name, source)
     try:
         new_state = reconcile_authoritative_reviews(state, proposed_state, turn_start=context.turn_start_state)
     except (KeyError, TypeError, ValueError) as exc:
@@ -1282,7 +1307,28 @@ def _execute_set_source(
     affected = (_source_component_id(source_name),)
     echo_note = _echoed_metadata_note(requirement_echo=requirement_echo, authoring_echo=authoring_echo)
     data = {"server_owned_metadata_note": echo_note} if echo_note is not None else None
-    return _mutation_result(new_state, affected, data=data)
+    return _mutation_result(new_state, affected, data=data, post_call_hints=edge_hints)
+
+
+def _replace_source(state: CompositionState, source_name: str, source: SourceSpec) -> tuple[CompositionState, tuple[ComposerHint, ...]]:
+    """Keep drawn output routes in sync with the source's explicit on_success."""
+    proposed_state = state.with_named_source(source_name, source)
+    edge_hints: list[ComposerHint] = []
+    if source_name in state.sources and state.sources[source_name].on_success != source.on_success:
+        outputs = {output.name for output in state.outputs}
+        # Only a drawn sink route mirrors on_success. A connection name is not a node ID.
+        edges = []
+        for edge in state.edges:
+            if edge.from_node != source_name or edge.edge_type != "on_success" or edge.to_node not in outputs:
+                edges.append(edge)
+            elif source.on_success in outputs:
+                edges.append(replace(edge, to_node=source.on_success))
+                if edge.to_node != source.on_success:
+                    edge_hints.append(ComposerHint(f"Edge {edge.id!r} moved from {edge.to_node!r} to {source.on_success!r}."))
+            else:
+                edge_hints.append(ComposerHint(f"Removed edge {edge.id!r} to {edge.to_node!r}."))
+        proposed_state = replace(proposed_state, edges=tuple(edges))
+    return proposed_state, tuple(edge_hints)
 
 
 # Options a file binding writes itself, or that record facts about the bound file's content.
@@ -1300,14 +1346,19 @@ def _source_kept_by_rebind(stored: SourceSpec | None, *, plugin: str) -> SourceS
     """
     if stored is None or stored.plugin != plugin:
         return None
-    kept = {key: deep_thaw(value) for key, value in stored.options.items() if key not in _FILE_BOUND_OPTION_KEYS}
+    # The source's own routing field supplies the previous choice on omission.
+    kept = {
+        key: deep_thaw(value)
+        for key, value in stored.options.items()
+        if key not in _FILE_BOUND_OPTION_KEYS and key != "on_validation_failure"
+    }
     return replace(stored, options=kept) if kept else None
 
 
 def _source_kept_by_single_blob_rebind(
     stored: SourceSpec | None, *, blob_id: str, explicit_plugin: str | None, context: ToolContext
 ) -> SourceSpec | None:
-    """``_source_kept_by_rebind`` for one file, without what the server derived from the earlier file.
+    """Keep every stored layout setting.
 
     Returns nothing when the file cannot be bound: the resolver refuses it.
     """
@@ -1328,17 +1379,6 @@ def _source_kept_by_single_blob_rebind(
     kept = deep_thaw(kept_source.options)
 
     earlier_id = stored.options[_SOURCE_BLOB_REF_OPTION_KEY] if _SOURCE_BLOB_REF_OPTION_KEY in stored.options else None
-    if earlier_id != selector:
-        earlier = _sync_get_blob(context.session_engine, earlier_id, context.session_id) if type(earlier_id) is str else None
-        if earlier is not None:
-            implied = _file_implied_options(plugin, mime_type=earlier["mime_type"], filename=earlier["filename"], caller_options={})
-            for key, value in implied.items():
-                if key in kept and kept[key] == value:
-                    del kept[key]
-        # A layout given for the earlier file yields to the one the new file's type states.
-        for key in _type_implied_options(plugin, blob["mime_type"]):
-            if key in kept:
-                del kept[key]
     # An observed-mode guarantee is a promise about one file's columns.
     if (
         earlier_id != selector
@@ -1348,7 +1388,7 @@ def _source_kept_by_single_blob_rebind(
         for schema_key in _GUARANTEE_SCHEMA_OPTION_KEYS:
             if _guarantee_stamp_is_card_owned(kept, stored_options=None, schema_key=schema_key):
                 kept[schema_key] = {key: value for key, value in kept[schema_key].items() if key != "guaranteed_fields"}
-    return replace(kept_source, options=kept) if kept else None
+    return replace(kept_source, options=kept)
 
 
 def _rebind_reads_another_file(stored: SourceSpec, resolved: _ResolvedSourceBlob, *, context: ToolContext) -> bool:
@@ -1372,18 +1412,14 @@ def _check_kept_options(
     source_name: str,
     state: CompositionState,
     context: ToolContext,
-) -> tuple[ToolResult | None, bool]:
-    """Read the new file's header as the kept options would.
-
-    Returns the refusal, if any, and whether the file shows that the options fit.
-    """
-
-    def refuse(message: str, error_code: str) -> tuple[ToolResult, bool]:
+) -> tuple[ToolResult | None, str | None]:
+    def refuse(message: str, error_code: str) -> tuple[ToolResult, None]:
         rejected = _source_component_id(source_name)
-        return _saved_graph_rejection_result(state, message, error_code=error_code, rejected_component=rejected), False
+        return _saved_graph_rejection_result(state, message, error_code=error_code, rejected_component=rejected), None
 
-    if resolved.plugin not in ("csv", "json"):
-        return None, False
+    note = f"The kept options of source '{source_name}' were not checked against the new file: its start does not show whether they fit."
+    if resolved.plugin not in ("csv", "json", "text"):
+        return None, note
     if context.session_engine is None or context.session_id is None:
         raise AuditIntegrityError("A resolved source blob requires the session context it was resolved in")
     blob_id = resolved.payload["blob_id"]
@@ -1404,17 +1440,50 @@ def _check_kept_options(
         content=data[:_INSPECT_SOURCE_MAX_BYTES], filename=blob["filename"], mime_type=blob["mime_type"], size_bytes=blob["size_bytes"]
     )
     config = {**deep_thaw(_source_options_for_prevalidation(resolved.options)), "on_validation_failure": on_validation_failure}
+    encoding_is_open = False
     if resolved.plugin == "csv":
-        fit = csv_rebind_fit(CSVSourceConfig.from_dict(config), sample)
+        csv_config = CSVSourceConfig.from_dict(config)
+        fit = csv_rebind_fit(csv_config, sample)
+        encoding_is_open = encoding_fit(csv_config.encoding, sample) != RebindFit(checked=True)
+    elif resolved.plugin == "text":
+        fit = encoding_fit(TextSourceConfig.from_dict(config).encoding, sample)
     else:
         fit = json_rebind_fit(JSONSourceConfig.from_dict(config), sample)
+    if fit.misfits in (("encoding",), ("delimiter", "encoding")):
+        shown = shown_encoding(sample)
+        encoding = "the file's encoding" if shown is None else repr(shown)
+        message = f"The kept encoding cannot read the new file. {_RETRY_OPTIONS} and set encoding to {encoding}."
+        if shown is None:
+            message += " The sample cannot identify the file's encoding."
+        message += " If the encoding is right and the file is damaged, send the same encoding."
+        if "delimiter" in fit.misfits:
+            message += f" To split the columns, set delimiter to {delimiter_for_filename(sample.filename) or ','!r}."
+        return refuse(message, "source_options_file_mismatch")
     if fit.misfits:
+        advice = ""
+        if "delimiter" in fit.misfits:
+            delimiter = delimiter_for_filename(sample.filename) or ","
+            if fit.misfits == ("delimiter",):
+                message = "Nothing was changed. The kept delimiter does not split the file. "
+                message += f"To split the columns, send all options except blob_ref and set delimiter to {delimiter!r}. "
+                message += "To keep one column, send all options except blob_ref with the original delimiter."
+                return refuse(message, "source_options_file_mismatch")
+            advice = f" To split the columns, send options with delimiter {delimiter!r}."
+        if encoding_is_open:
+            shown = shown_encoding(sample)
+            advice += (
+                " The sample cannot identify the file's encoding. Send the file's actual encoding"
+                if shown is None
+                else f" The file reads as {shown!r}. Send this encoding"
+            )
+            advice += " and a schema matching its columns with all other source options except blob_ref."
         return refuse(
             f"Source '{source_name}' was not rebound: its kept settings ({', '.join(fit.misfits)}) do not fit the new file. "
-            "Nothing was changed. Look at the new file, then call again and send options for it.",
+            f"Nothing was changed. Look at the new file, then call again and send options for it.{advice}",
             "source_options_file_mismatch",
         )
-    return None, fit.checked
+    enc = None if fit.checked or "encoding" not in config or encoding_fit(config["encoding"], sample).checked else shown_encoding(sample)
+    return None, None if fit.checked else note + (f" Reads as {enc}. Resend options except blob_ref with encoding={enc}." if enc else "")
 
 
 def _dropped_guarantee(stored: SourceSpec | None, source: SourceSpec) -> bool:
@@ -1426,19 +1495,12 @@ def _dropped_guarantee(stored: SourceSpec | None, source: SourceSpec) -> bool:
 
 
 def _rebind_cautions(
-    source_name: str, source: SourceSpec, *, kept: SourceSpec | None, stored: SourceSpec | None, checked: bool
+    source_name: str, source: SourceSpec, *, kept: SourceSpec | None, stored: SourceSpec | None, caution: str | None
 ) -> tuple[ComposerHint, ...]:
     """What the caller, and whoever approves the call, must know before relying on the kept options."""
     if kept is None:
         return ()
-    cautions: list[ComposerHint] = []
-    if not checked:
-        cautions.append(
-            ComposerHint(
-                f"The kept options of source '{source_name}' were not checked against the new file: its start does not show whether they fit.",
-                requires_tools=frozenset(),
-            )
-        )
+    cautions = [] if caution is None else [ComposerHint(caution, requires_tools=frozenset())]
     if _dropped_guarantee(stored, source):
         cautions.append(
             ComposerHint(
@@ -1459,12 +1521,13 @@ def _rebind_hints(
     """Fact lines for what a rebind kept: option names only, and never the description's text."""
     hints: list[ComposerHint] = []
     if kept is not None:
-        hints.append(
-            ComposerHint(
-                f"Source '{source_name}' kept its stored options ({', '.join(sorted(kept.options))}); send options to replace them all.",
-                requires_tools=frozenset(),
-            )
+        names = sorted(
+            k for k in kept.options if k not in ("delimiter", "format") or (k in source.options and kept.options[k] == source.options[k])
         )
+        if names:
+            hints.append(
+                ComposerHint(f"Source '{source_name}' kept its stored options ({', '.join(names)}); send options to replace them all.")
+            )
         hints.extend(cautions)
     if source.description is not None:
         hints.append(
@@ -1553,6 +1616,7 @@ def _execute_set_source_from_blob(
         )
     resolved = _resolve_source_blob(
         blob_id=validated.blob_id,
+        keeping_options=kept is not None,
         rejection_operation=_RejectionOperation.SAVED_GRAPH,
         explicit_plugin=validated.plugin,
         caller_options=caller_options,
@@ -1574,9 +1638,9 @@ def _execute_set_source_from_blob(
             state, endpoint_policy_error, error_code="aws_s3_endpoint_url_not_allowed", rejected_component=_source_component_id(source_name)
         )
 
-    checked = True
+    note = None
     if kept is not None and _rebind_reads_another_file(state.sources[source_name], resolved, context=context):
-        refusal, checked = _check_kept_options(resolved, on_validation_failure=on_vf, source_name=source_name, state=state, context=context)
+        refusal, note = _check_kept_options(resolved, on_validation_failure=on_vf, source_name=source_name, state=state, context=context)
         if refusal is not None:
             return refusal
 
@@ -1588,7 +1652,7 @@ def _execute_set_source_from_blob(
         on_validation_failure=on_vf,
         description=state.sources[source_name].description if source_name in state.sources else None,
     )
-    proposed_state = state.with_named_source(source_name, source)
+    proposed_state, edge_hints = _replace_source(state, source_name, source)
     try:
         new_state = reconcile_authoritative_reviews(state, proposed_state, turn_start=context.turn_start_state)
     except (KeyError, TypeError, ValueError) as exc:
@@ -1600,14 +1664,24 @@ def _execute_set_source_from_blob(
         )
     echo_note = _echoed_metadata_note(requirement_echo=requirement_echo, authoring_echo=authoring_echo)
     data = {"server_owned_metadata_note": echo_note} if echo_note is not None else {}
-    cautions = _rebind_cautions(source_name, source, kept=kept, stored=stored_source, checked=checked)
+    cautions = _rebind_cautions(source_name, source, kept=kept, stored=stored_source, caution=note)
     bound = _mutation_result(
         new_state,
         (_source_component_id(source_name),),
         data={**data, "source_blob": resolved.payload},
-        post_call_hints=_rebind_hints(source_name, source, kept=kept, cautions=cautions),
+        post_call_hints=(*_rebind_hints(source_name, source, kept=kept, cautions=cautions), *edge_hints),
     )
     return replace(bound, approval_notes=tuple(caution.text for caution in cautions))
+
+
+class SourceBlobRowsEntry(TypedDict):
+    """One ``blob_rows`` file entry, in ``_resolve_source_blobs``'s shape."""
+
+    blob_id: str
+    payload_ref: str
+    filename: str
+    mime_type: str
+    size_bytes: int
 
 
 def _resolve_source_blobs(
@@ -1674,7 +1748,7 @@ def _resolve_source_blobs(
         seen_ids.add(normalized)
         canonical_ids.append(normalized)
 
-    entries: list[dict[str, Any]] = []
+    entries: list[SourceBlobRowsEntry] = []
     payloads: list[SourceBlobPayload] = []
     seen_hashes: dict[str, str] = {}
     for blob_id in canonical_ids:
@@ -1746,7 +1820,7 @@ def _resolve_source_blobs(
         merged_options = dict(stamped)
     elif "schema" not in merged_options and "schema_config" not in merged_options:
         merged_options["schema"] = {"mode": "observed"}
-    canonical_error = _canonical_interpretation_requirement_error(merged_options, tool_name="set_source_from_blobs")
+    canonical_error = _canonical_interpretation_requirement_error(merged_options, tool_name="set_source_from_blobs", source=True)
     if canonical_error is not None:
         return _saved_graph_rejection_result(
             state, canonical_error, error_code="interpretation_requirements_invalid", rejected_component=_source_component_id(source_name)
@@ -1825,6 +1899,7 @@ def _execute_set_source_from_blobs(
         stored_options=stored_source_options,
         llm_authored=False,
         tool_name="set_source_from_blobs",
+        inherit_missing_shape=False,
     )
     if guarantee_stamp_error is not None:
         return _saved_graph_rejection_result(
@@ -1863,7 +1938,7 @@ def _execute_set_source_from_blobs(
         on_validation_failure=on_vf,
         description=state.sources[source_name].description if source_name in state.sources else None,
     )
-    proposed_state = state.with_named_source(source_name, source)
+    proposed_state, edge_hints = _replace_source(state, source_name, source)
     try:
         new_state = reconcile_authoritative_reviews(state, proposed_state, turn_start=context.turn_start_state)
     except (KeyError, TypeError, ValueError) as exc:
@@ -1879,18 +1954,19 @@ def _execute_set_source_from_blobs(
         new_state,
         (_source_component_id(source_name),),
         data={**data, "source_blobs": list(payloads)},
-        post_call_hints=_rebind_hints(source_name, source, kept=kept),
+        post_call_hints=(*_rebind_hints(source_name, source, kept=kept), *edge_hints),
     )
 
 
 _REBIND_OPTIONS_NOTE: Final[str] = (
-    "Rebinding a source: omit 'options' to keep its configured options when the source plugin stays the same; "
-    "options you send replace all of them. The file binding, its reviews and what was derived from the earlier file "
-    "always follow the new file."
+    "Rebinding with the same plugin: omit 'options' to reuse settings except file-specific ones. "
+    "Check what was kept. The binding and reviews follow the new file. Supplied options replace all settings."
+    " Set on_validation_failure outside options. A drawn output edge follows on_success or disappears for a processing connection."
 )
 # Only the single binding reads the file, so only it can check what it keeps.
 _REBIND_FIT_NOTE: Final[str] = (
-    "Look at the new file first and send options if its layout differs: kept settings that do not fit its header are refused by name."
+    "Inspect first. If refused, check the named setting and send options for the new file. "
+    "Stored delimiters and formats stay. Column guarantees can drop. Check unverified settings yourself."
 )
 
 _SET_SOURCE_FROM_BLOBS_DECLARATION = ToolDeclaration(
@@ -1904,8 +1980,8 @@ _SET_SOURCE_FROM_BLOBS_DECLARATION = ToolDeclaration(
         "is resolved from the session's authoritative records — never pass document content. "
         "Use this for pasted/uploaded binary documents (jpeg/png/pdf) feeding "
         "aws_textract_inline_analysis (directly, or via pdf_rasterize for multipage PDFs); "
-        "mixed formats need one homogeneous source per format. "
-        "Files you wrote are refused; bind one of those with set_source_from_blob. "
+        "route each format to its configured consumer. "
+        "LLM-authored files are refused. Try set_source_from_blob if supported. "
         f"{_REBIND_OPTIONS_NOTE}"
     ),
     json_schema={
@@ -1920,14 +1996,11 @@ _SET_SOURCE_FROM_BLOBS_DECLARATION = ToolDeclaration(
             },
             "source_name": {
                 "type": "string",
-                "description": "Source root name to bind. Defaults to 'source' for legacy single-source pipelines.",
+                "description": "Source root name to bind. Defaults to 'source'.",
             },
             "on_success": {
                 "type": "string",
-                "description": (
-                    "Connection-name string the source PUBLISHES. Some downstream consumer "
-                    "(node 'input' or output 'sink_name') MUST equal this value."
-                ),
+                "description": ("Published connection. Match a downstream 'input', 'branches' value or 'sink_name' by name, not node ID."),
                 "examples": ["documents"],
             },
             "on_validation_failure": {
@@ -1964,7 +2037,7 @@ _SET_SOURCE_FROM_BLOB_DECLARATION = ToolDeclaration(
             "blob_id": {"type": "string", "description": "Blob ID to use as source."},
             "source_name": {
                 "type": "string",
-                "description": "Source root name to bind. Defaults to 'source' for legacy single-source pipelines.",
+                "description": "Source root name to bind. Defaults to 'source'.",
             },
             "plugin": {
                 "type": "string",
@@ -1972,12 +2045,7 @@ _SET_SOURCE_FROM_BLOB_DECLARATION = ToolDeclaration(
             },
             "on_success": {
                 "type": "string",
-                "description": (
-                    "Connection-name string the source PUBLISHES. Some downstream consumer "
-                    "(node 'input' or output 'sink_name') MUST equal this value. Despite the "
-                    "field name, this is NOT a node id — connections match by string, not by "
-                    "topology."
-                ),
+                "description": ("Published connection. Match a downstream 'input', 'branches' value or 'sink_name' by name, not node ID."),
                 "examples": ["raw_url_rows", "csv_rows", "fetched_text"],
             },
             "on_validation_failure": {
@@ -2009,10 +2077,13 @@ def _first_nonempty_csv_row(content: str, *, delimiter: str = ",") -> tuple[str,
     return None
 
 
-def _first_nonempty_csv_row_of_blob(storage: Path, *, session_id: str, blob_id: str) -> tuple[str, ...] | None:
+def _first_nonempty_csv_row_of_blob(storage: Path, *, session_id: str, blob_id: str) -> tuple[str, ...] | Literal["unreadable"] | None:
     """Return the CSV header of one stored blob from a bounded prefix of its own file."""
     with open_blob_custody_content(storage, session_id=session_id, blob_id=blob_id) as handle:
-        return _first_nonempty_csv_row_in_window(handle.read(_INLINE_CSV_HEADER_READ_BYTES + 1))
+        try:
+            return _first_nonempty_csv_row_in_window(handle.read(_INLINE_CSV_HEADER_READ_BYTES + 1))
+        except (UnicodeDecodeError, _CsvContentBoundaryError):
+            return "unreadable"
 
 
 def _first_nonempty_csv_row_in_window(raw: bytes) -> tuple[str, ...] | None:
@@ -2022,7 +2093,7 @@ def _first_nonempty_csv_row_in_window(raw: bytes) -> tuple[str, ...] | None:
     two situations that both start out looking like a parse failure:
 
     * The file genuinely ends within the window and the parser still can't
-      complete a record — real corruption, which the caller escalates.
+      complete a record. The caller checks the stored bytes for corruption.
     * The file continues past the window and its first record (typically a
       long quoted cell) simply straddles the boundary, so the truncated
       prefix ends mid-record. This is expected truncation of an otherwise
@@ -2119,21 +2190,12 @@ def _header_only_inline_csv_conflict(
         blob = _blob_row_to_tool_dict(row)
         try:
             candidate_header = _first_nonempty_csv_row_of_blob(Path(blob["storage_path"]), session_id=session_id, blob_id=blob["id"])
-            if candidate_header == header:
-                # The refusal below rests on this file, so all of it must be the stored version.
+            if candidate_header == header or candidate_header == "unreadable":
                 with open_blob_custody_content(Path(blob["storage_path"]), session_id=session_id, blob_id=blob["id"]) as handle:
                     read_verified_custody_content(handle, blob_id=blob["id"], expected_hash=blob["content_hash"], prefix_bytes=1)
-        except UnicodeDecodeError as exc:
-            raise AuditIntegrityError(
-                f"Ready uploaded blob '{blob['id']}' storage_path could not be decoded during set_pipeline inline CSV custody check"
-            ) from exc
         except (BlobContentMissingError, OSError) as exc:
             raise AuditIntegrityError(
                 f"Ready uploaded blob '{blob['id']}' storage_path could not be read during set_pipeline inline CSV custody check"
-            ) from exc
-        except _CsvContentBoundaryError as exc:
-            raise AuditIntegrityError(
-                f"Ready uploaded blob '{blob['id']}' could not be parsed within bounded CSV inspection limits"
             ) from exc
         if candidate_header == header:
             matches.append(blob)
@@ -2168,11 +2230,10 @@ def _execute_inspect_source(
     Mirrors the lifecycle and integrity guards of ``_execute_get_blob_content``
     (only ``ready`` blobs are readable; SHA-256 verified; UnicodeDecodeError
     surfaced as tool-failure) but returns ``SourceInspectionFacts`` rather
-    than raw content. Inspects at most an 8 KiB prefix and parses at most
-    100 rows; streams the full file to verify its integrity hash.
+    than raw content. Samples up to 100 rows within the first 8 KiB and streams the full file to verify its integrity hash.
 
-    Never returns raw row content — only summary facts (headers, inferred
-    types, URL candidates, warnings, redacted identity).
+    Facts include inferred types, URL candidates, warnings, redacted identity
+    and headers. CSV labels can be first-record values.
     """
     assert context.session_engine is not None and context.session_id is not None, "inspect_source requires admitted session context"
 
@@ -2229,6 +2290,7 @@ def _execute_inspect_source(
             content_hash=blob["content_hash"],
             total_size_bytes=blob["size_bytes"],
             encoding=encoding,
+            warn_on_decode_error=True,
         )
         facts = replace(
             facts,
@@ -2240,10 +2302,10 @@ def _execute_inspect_source(
     facts_payload = facts_to_dict(facts)
     try:
         require_no_credential_material(facts_payload, surface="composer_source_inspection")
-    except CredentialMaterialRefused:
+    except CredentialMaterialRefused as exc:
         return _failure_result(
             state,
-            CREDENTIAL_REFUSAL_DETAIL,
+            exc.detail,
             error_code="credential_material_rejected",
         )
     return _discovery_result(state, facts_payload)
@@ -2262,20 +2324,19 @@ _INSPECT_SOURCE_DECLARATION = ToolDeclaration(
         "`sample_row_count`, `inferred_types` (lexical scalar-type observations per column, not runtime coercions), "
         "`url_candidates`, and `warnings`, plus `byte_range_inspected` (the byte window "
         "inspected) and `redacted_identity` (`filename`, `mime_type`, `byte_size`, `blob_id`, "
-        "`content_hash_prefix` — nothing secret). Inspects at most an 8 KiB prefix and parses at most 100 rows; "
+        "`content_hash_prefix` — nothing secret). Samples up to 100 rows within the first 8 KiB and "
         "streams the full file to verify its integrity hash. Use this "
-        "before declaring a fixed CSV/JSON schema — observed_headers are raw headers. "
-        "For CSV, declare runtime_headers exactly (case_study_ becomes case_study), or the source field_mapping target; "
+        "before declaring a fixed CSV/JSON schema — observed_headers gives the first CSV record (even headerless) or the union of sampled JSON/JSONL keys. "
+        "For headered CSV, declare runtime_headers exactly (case_study_ becomes case_study), or the source field_mapping target; "
         "field_name_mapping preserves the raw-label provenance and headerless columns are carried as written. "
-        "Null runtime_headers means the bounded header could not be resolved reliably because of naming, parsing, "
-        "truncation, or encoding; follow warnings to correct or inspect the input before declaring fields. "
+        "Expect null runtime_headers outside CSV/TSV. If null for CSV/TSV, check warnings about names, parsing, "
+        "truncation or encoding before declaring fields. "
         "For CSV/TSV, pass encoding when the intended source encoding is known (for example utf-8-sig for a UTF-8 BOM). "
         "This selects only the inspection's decoding; configure the same encoding on the source separately. "
         "Uploaded/path-bound headers are samples, not guaranteed_fields: use a flexible/fixed schema with "
         "non-optional fields for a runtime contract, or source_data_contract review and user acknowledgement "
-        "for observed-mode guarantees. Inferred types are lexical observations that tell you what numeric coercion is "
-        "needed before any gate or value_transform numeric op. Never returns raw row "
-        "content; only summary facts."
+        "for observed-mode guarantees. Numbers and numeric strings can look alike. Check runtime types and convert "
+        "as needed before a numeric gate or value_transform."
     ),
     json_schema={
         "type": "object",
@@ -2297,7 +2358,7 @@ _INSPECT_SOURCE_DECLARATION = ToolDeclaration(
 )
 
 
-def _patched_json_format_error(options: Mapping[str, Any], source: SourceSpec, *, source_name: str, context: ToolContext) -> str | None:
+def _patched_json_format_error(options: PluginOptions, source: SourceSpec, *, source_name: str, context: ToolContext) -> str | None:
     """``_json_format_error`` for the file a source is bound to; without the file there is nothing to say."""
     if context.session_engine is None or context.session_id is None:
         return None
@@ -2381,6 +2442,7 @@ def _execute_patch_source_options(
         stored_options=current_source.options,
         llm_authored=SOURCE_AUTHORING_KEY in current_source.options,
         tool_name="patch_source_options",
+        inherit_missing_shape=True,
     )
     if guarantee_stamp_error is not None:
         return _saved_graph_rejection_result(
@@ -2436,10 +2498,7 @@ def _execute_patch_source_options(
             )
 
     new_options = _apply_merge_patch(current_source.options, dict(patch))
-    canonical_error = _canonical_interpretation_requirement_error(
-        new_options,
-        tool_name="patch_source_options",
-    )
+    canonical_error = _canonical_interpretation_requirement_error(new_options, tool_name="patch_source_options", source=True)
     if canonical_error is not None:
         return _saved_graph_rejection_result(
             state,
@@ -2476,8 +2535,7 @@ def _execute_patch_source_options(
             state,
             _path_policy_refusal_message(
                 context,
-                "Source file path options (path or file) must use this session's permitted source locations. "
-                "Use the session's blob binding or an authorized source path.",
+                _WEB_SOURCE_FILE_BINDING_MESSAGE,
             ),
             error_code="source_path_policy_invalid",
             rejected_component=_source_component_id(source_name),

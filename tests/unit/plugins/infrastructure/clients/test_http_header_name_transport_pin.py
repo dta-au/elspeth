@@ -15,6 +15,7 @@ import httpx
 import pytest
 
 from elspeth.contracts import CallStatus
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.http_policy import HTTPAuditPolicy
 from elspeth.core.security.web import validate_url_for_ssrf
 from elspeth.plugins.infrastructure.clients.deadline import DeadlineBoundTransport, DeadlineHTTPTransport
@@ -80,6 +81,7 @@ def test_response_header_name_transport(name: bytes, response_url: str, path: st
     with (
         closing(
             AuditedHTTPClient(
+                post_effect=CallEffect.CHANGES,
                 execution=recorder,
                 state_id=ctx.state_id,
                 run_id=ctx.run_id,
@@ -160,6 +162,7 @@ def test_pinned_and_redirect_transports(monkeypatch: pytest.MonkeyPatch) -> None
     recorder.record_call.return_value = _call()
     with closing(
         AuditedHTTPClient(
+            post_effect=CallEffect.CHANGES,
             execution=recorder,
             state_id=ctx.state_id,
             run_id=ctx.run_id,

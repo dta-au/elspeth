@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy import select
 
 from elspeth.contracts import RunStatus
+from elspeth.contracts.audit import SecretAuditActivity, SecretDeclaration
 from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.errors import AuditIntegrityError
@@ -23,7 +24,9 @@ from elspeth.core.landscape.schema import (
     run_coordination_events_table,
     run_prompt_inputs_table,
     runs_table,
+    secret_resolutions_table,
 )
+from elspeth.core.landscape.secret_use_repository import SecretUseRepository
 from elspeth.core.payload_ledger.permit import cancellation_for_permit, stage_for_permit
 from tests.fixtures.landscape import leader_token_for, make_factory, make_landscape_db
 from tests.fixtures.run_payload_admission import WEB_POLICY
@@ -306,6 +309,38 @@ def test_prepared_reset_removes_only_pure_setup_and_refuses_advanced_checkpoint(
         with db.engine.connect() as conn:
             assert conn.execute(select(nodes_table)).all() == nodes_before
             assert conn.execute(select(checkpoints_table)).all() == checkpoints_before
+
+
+def test_prepared_restart_retains_first_start_secret_accesses(tmp_path: Path) -> None:
+    with make_landscape_db() as db:
+        factory = make_factory(db)
+        binding = RunStartPermitBinding("secret-reset-run", "secret-reset-permit", 1, "9" * 64)
+        payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding, policy=WEB_POLICY).admission
+        secrets = SecretUseRepository(db)
+        resolution_id = secrets.begin(
+            SecretAuditActivity("first-web-start", "web_launch", None),
+            SecretDeclaration(env_var_name="MODEL_KEY", source="env"),
+        )
+        secrets.settle_success(resolution_id, source="env", fingerprint=None, resolution_latency_ms=0.0)
+        factory.run_lifecycle.begin_run(
+            {},
+            "v1",
+            run_id=binding.run_id,
+            run_start_permit=binding,
+            payload_admission=payload,
+            payload_policy=WEB_POLICY,
+            initiated_by_user_id=WEB_POLICY.read_user_id,
+            auth_provider_type=WEB_POLICY.read_auth_provider_type,
+        )
+        token = leader_token_for(db, binding.run_id)
+        factory.run_lifecycle.link_secret_occurrence("first-web-start", coordination_token=token)
+        with db.engine.connect() as conn:
+            before = conn.execute(select(secret_resolutions_table)).all()
+
+        RunStartAdmissionRepository(db).reset_prepared_initialization(binding, coordination_token=token)
+
+        with db.engine.connect() as conn:
+            assert conn.execute(select(secret_resolutions_table)).all() == before
 
 
 def test_changed_policy_and_source_schema_refuse_exact_permit_retry(tmp_path: Path) -> None:

@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from types import MappingProxyType
-from typing import Annotated, Any, Final, Literal, cast
+from typing import Annotated, Any, Final, Literal, TypedDict, cast
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictInt, field_validator
@@ -28,14 +28,20 @@ from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.sink import FILE_SINK_PLUGIN_SLASH_TEXT
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
-from elspeth.core.blobs_inline import BLOB_INLINE_AGGREGATE_BYTE_CAP, BLOB_INLINE_PER_REF_BYTE_CAP
+from elspeth.core.blobs_inline import BLOB_INLINE_AGGREGATE_BYTE_CAP
 from elspeth.core.canonical import stable_hash
 from elspeth.web.blobs.protocol import BlobQuotaExceededError
 from elspeth.web.composer.authority_hashing import composer_authority_hash
 from elspeth.web.composer.graph_recovery import component_name_clashes, dangling_edge_ids, qualify_editable_checkpoint
 from elspeth.web.composer.inline_prompt_limit import inline_prompt_refusal_message, new_long_inline_prompt
 from elspeth.web.composer.path_canonicalization import canonical_sink_local_paths
-from elspeth.web.composer.pipeline_custody import finalize_pipeline_custody_sync, prepare_pipeline_custody, prompt_call_arguments_hash
+from elspeth.web.composer.pipeline_custody import (
+    finalize_pipeline_custody_sync,
+    pipeline_quota_message,
+    prepare_pipeline_custody,
+    prompt_call_arguments_hash,
+    reserve_pipeline_files,
+)
 from elspeth.web.composer.protocol import (
     INTERPRETATION_RATE_CAP_PER_SESSION_DAY_EXPECTATION,
     INTERPRETATION_RATE_CAP_PER_TERM_EXPECTATION,
@@ -53,6 +59,7 @@ from elspeth.web.composer.protocol import (
     SOURCE_DATA_CONTRACT_TARGET_EXPECTATION,
     ToolArgumentError,
 )
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.redaction import (
     SetPipelineArgumentsModel,
     _InlineBlobModel,
@@ -89,6 +96,7 @@ from elspeth.web.composer.tools._common import (
     _OUTPUT_OPTIONS_OWNERSHIP_SCHEMA_NOTE,
     _STEP_DESCRIPTION_DESCRIPTION,
     _TRIGGER_CONDITION_DESCRIPTION,
+    _WEB_SOURCE_FILE_BINDING_MESSAGE,
     FailureRouteChoiceError,
     FailureRouteField,
     FailureRouteIntent,
@@ -110,7 +118,6 @@ from elspeth.web.composer.tools._common import (
     _missing_output_options_repair_error,
     _mutation_result,
     _normalize_echoed_interpretation_requirements,
-    _normalize_trusted_legacy_interpretation_requirements,
     _options_with_default_llm_reviews,
     _path_policy_refusal_message,
     _post_mutation_invariant_error,
@@ -132,15 +139,15 @@ from elspeth.web.composer.tools._common import (
     _validate_sink_path,
     _validate_source_path,
     _validate_transform_provider_config_path,
-    _validate_transform_provider_config_policy,
     normalize_tool_result_validation,
     rejected_component_prefix,
     resolve_failure_route_choice,
     review_reconciliation_failure_message,
+    scrape_header_refusal,
     supplied_failure_route,
     validate_composer_file_sink_collision_policy,
 )
-from elspeth.web.composer.tools.binding import ReceivedToolArguments, bind_arguments, bind_arguments_with_received
+from elspeth.web.composer.tools.binding import bind_arguments, bind_arguments_with_received
 from elspeth.web.composer.tools.blobs import (
     PROMPT_UNCHANGED_NODE_IDS_KEY,
     PROMPT_UNCHANGED_NOTE_KEY,
@@ -153,11 +160,13 @@ from elspeth.web.composer.tools.blobs import (
     _PreparedBlobCreate,
     _prompt_and_reviews_unchanged,
     _PromptReplacement,
+    _require_blob_tool_authority,
     _resolve_blob_quota_bytes,
     _structured_prompt_template_refusal,
     _whole_prompt_text_replacement,
     _written_options_for_prompt_replacement,
     _written_options_keeping_an_unchanged_prompt,
+    prompt_file_size_error,
 )
 from elspeth.web.composer.tools.declarations import (
     GRAPH_EFFECTS,
@@ -169,7 +178,7 @@ from elspeth.web.composer.tools.declarations import (
 from elspeth.web.composer.tools.mutation_responses import PROMPT_UNCHANGED_NOTE
 from elspeth.web.composer.tools.pipeline_responses import SET_PIPELINE_RESPONSE
 from elspeth.web.composer.tools.sources import (
-    _SOURCE_OPTIONS_OWNERSHIP_SCHEMA_NOTE,
+    _PIPELINE_SOURCE_OPTIONS_SCHEMA_NOTE,
     _data_key_advice,
     _drop_echoed_source_authoring,
     _file_implied_options,
@@ -208,10 +217,12 @@ from elspeth.web.interpretation_state import (
     parse_interpretation_requirements,
     prompt_review_draft_from_options,
     reconcile_authoritative_reviews,
+    source_demand_refusal,
     source_name_from_component_id,
     transform_vague_term_site_tuples,
     vague_term_wiring_count,
     validate_pipeline_decision_node_semantics,
+    with_prompt_shield_reviews,
 )
 from elspeth.web.provider_config_policy import (
     web_aws_s3_endpoint_url_policy_error,
@@ -317,7 +328,7 @@ class _RequestInterpretationReviewArgumentsModel(BaseModel):
                 code="semantic_rule",
                 argument="llm_draft",
                 expected=(
-                    "an inline review draft of at most 8192 characters; omit llm_draft to use the exact staged draft, "
+                    "an inline review draft of at most 8192 characters; omit llm_draft to use the exact staged draft (pass null if the schema requires the key), "
                     "or ask the user for a shorter review draft"
                 ),
                 actual_type="review draft exceeds the 8192-character inline limit",
@@ -332,7 +343,7 @@ class _RequestInterpretationReviewArgumentsModel(BaseModel):
                 code="semantic_rule",
                 argument="kind",
                 expected=REQUEST_INTERPRETATION_REVIEW_KIND_EXPECTATION,
-                actual_type=("llm_prompt_template — surfaced automatically by the backend at turn finalization; do not request it"),
+                actual_type=("llm_prompt_template — leave review to the backend at turn finalization. Do not request it."),
             )
         return value
 
@@ -486,7 +497,7 @@ def _canonicalize_authored_source_block(
     invariant="every shape guard on pipeline returns the offending node or block unchanged; never raises on pipeline",
 )
 def canonicalize_authored_node_review_requirements(
-    pipeline: Mapping[str, Any],
+    pipeline: ReceivedToolArguments,
     *,
     current_state: CompositionState | None = None,
 ) -> dict[str, JsonValue]:
@@ -517,10 +528,11 @@ def canonicalize_authored_node_review_requirements(
     its unaffected nodes are never mutated. Idempotent: a row that already
     carries ``id`` and ``status`` is left untouched.
     """
+    authored = pipeline.to_wire()
     current_nodes = {node.id: node for node in current_state.nodes} if current_state is not None else {}
-    nodes = pipeline["nodes"] if "nodes" in pipeline else None
+    nodes = authored["nodes"] if "nodes" in authored else None
     if not isinstance(nodes, (list, tuple)):
-        return cast(dict[str, JsonValue], dict(pipeline))
+        return cast(dict[str, JsonValue], authored)
     new_nodes: list[Any] = []
     nodes_changed = False
     for node in nodes:
@@ -552,7 +564,7 @@ def canonicalize_authored_node_review_requirements(
         new_node["options"] = canonical_options
         new_nodes.append(new_node)
         nodes_changed = True
-    normalized = dict(pipeline)
+    normalized = dict(authored)
     if nodes_changed:
         normalized["nodes"] = new_nodes
 
@@ -677,16 +689,10 @@ def _inline_file_size_refusal(prepared_prompt_blobs: list[tuple[str, _PreparedBl
     Counts only the files this call writes, one per binding; files already
     bound are counted by validation, which applies the same pipeline total.
     """
-    over_file_cap = [
-        f"{field_path} is {len(item.content_bytes)} bytes"
-        for field_path, item in prepared_prompt_blobs
-        if len(item.content_bytes) > BLOB_INLINE_PER_REF_BYTE_CAP
-    ]
-    if over_file_cap:
-        return (
-            f"Inline file over the per-file limit of {BLOB_INLINE_PER_REF_BYTE_CAP} bytes: {'; '.join(over_file_cap)}. "
-            "Shorten each named file."
-        )
+    for field_path, item in prepared_prompt_blobs:
+        error = prompt_file_size_error(field_path, len(item.content_bytes))
+        if error is not None:
+            return error
     total = sum(len(item.content_bytes) for _field_path, item in prepared_prompt_blobs)
     if total > BLOB_INLINE_AGGREGATE_BYTE_CAP:
         return (
@@ -762,6 +768,15 @@ def _build_set_pipeline_candidate(
 
     def _candidate(result: ToolResult) -> SetPipelineCandidate:
         normalized = normalize_tool_result_validation(result, context.catalog)
+        if normalized.success:
+            refusal = source_demand_refusal(normalized.updated_state, normalized.validation)
+            if refusal is not None:
+                normalized = normalize_tool_result_validation(
+                    _candidate_rejection_result(
+                        state, refusal, error_code="source_data_contract_analysis_limit_exceeded", rejected_component=None
+                    ),
+                    context.catalog,
+                )
         size_refusal = _inline_file_size_refusal(prepared_prompt_blobs) if normalized.success else None
         if size_refusal is not None:
             normalized = normalize_tool_result_validation(
@@ -923,12 +938,9 @@ def _build_set_pipeline_candidate(
             "sample_rows",
             "on_validation_failure",
         }
-        # ``content_hash_prefix`` (the content identity anchor added by
-        # elspeth-b3feba9a7c) is optional here: legacy persisted facts
-        # predate it.  Its VALUE is enforced by
-        # ``resolve_reviewed_source_authority`` against the live blob row
-        # before this authority object ever exists — this shape check only
-        # keeps the record closed.
+        # Owned composition sources omit the optional content_hash_prefix.
+        # resolve_reviewed_source_authority verifies a supplied prefix against
+        # the live blob row before this closed-shape check.
         reviewed_keys = set(reviewed)
         if not required_keys <= reviewed_keys or reviewed_keys - required_keys - {"content_hash_prefix"}:
             return None
@@ -1106,6 +1118,8 @@ def _build_set_pipeline_candidate(
         )
         if authoring_echo:
             echoed_metadata_notes.append(_ECHOED_SOURCE_AUTHORING_NOTE)
+        source_blob_id = legacy_source_model.blob_id
+        inline_blob = legacy_source_model.inline_blob
         manual_authoring_error = _reject_manual_source_authoring(legacy_src_options, tool_name="set_pipeline")
         if manual_authoring_error is not None:
             return _failure_result(
@@ -1138,12 +1152,6 @@ def _build_set_pipeline_candidate(
                 source=True,
                 existing_options=state.sources["source"].options if "source" in state.sources else None,
             )
-        else:
-            legacy_src_options = _normalize_trusted_legacy_interpretation_requirements(
-                legacy_src_options,
-            )
-        source_blob_id = legacy_source_model.blob_id
-        inline_blob = legacy_source_model.inline_blob
         src_on_vf = source_failure_routes["source"].value
         if source_blob_id is not None and inline_blob is not None:
             return _failure_result(
@@ -1160,6 +1168,7 @@ def _build_set_pipeline_candidate(
                 stored_options=stored_legacy_options,
                 llm_authored=stored_legacy_options is not None and SOURCE_AUTHORING_KEY in stored_legacy_options,
                 tool_name="set_pipeline",
+                inherit_missing_shape=False,
             )
             if guarantee_stamp_error is not None:
                 return _failure_result(
@@ -1244,6 +1253,7 @@ def _build_set_pipeline_candidate(
                 stored_options=stored_legacy_options,
                 llm_authored=is_llm_authored_creation_modality(prepared_inline_blob.creation_modality),
                 tool_name="set_pipeline",
+                inherit_missing_shape=False,
             )
             if guarantee_stamp_error is not None:
                 return _failure_result(
@@ -1281,10 +1291,7 @@ def _build_set_pipeline_candidate(
                 content=inline_blob.content,
             )
 
-        canonical_error = _canonical_interpretation_requirement_error(
-            legacy_src_options,
-            tool_name="set_pipeline",
-        )
+        canonical_error = _canonical_interpretation_requirement_error(legacy_src_options, tool_name="set_pipeline", source=True)
         if canonical_error is not None:
             return _failure_result(
                 state,
@@ -1321,7 +1328,7 @@ def _build_set_pipeline_candidate(
                 state,
                 _path_policy_refusal_message(
                     context,
-                    "Source file path options (path or file) must use this session's permitted source locations. Use the session's blob binding or an authorized source path.",
+                    _WEB_SOURCE_FILE_BINDING_MESSAGE,
                 ),
                 error_code="source_path_policy_invalid",
                 rejected_component="source",
@@ -1467,16 +1474,7 @@ def _build_set_pipeline_candidate(
                         existing_options=state.sources[source_name].options if source_name in state.sources else None,
                     )
                 )
-            else:
-                src_options = dict(
-                    _normalize_trusted_legacy_interpretation_requirements(
-                        src_options,
-                    )
-                )
-            canonical_error = _canonical_interpretation_requirement_error(
-                src_options,
-                tool_name="set_pipeline",
-            )
+            canonical_error = _canonical_interpretation_requirement_error(src_options, tool_name="set_pipeline", source=True)
             if canonical_error is not None:
                 _record_component_rejection(
                     _failure_result(
@@ -1521,6 +1519,7 @@ def _build_set_pipeline_candidate(
                     stored_options=stored_source_options,
                     llm_authored=stored_source_options is not None and SOURCE_AUTHORING_KEY in stored_source_options,
                     tool_name="set_pipeline",
+                    inherit_missing_shape=False,
                 )
             )
             if guarantee_stamp_error is not None:
@@ -1558,7 +1557,7 @@ def _build_set_pipeline_candidate(
                         state,
                         _path_policy_refusal_message(
                             context,
-                            "Source file path options (path or file) must use this session's permitted source locations. Use the session's blob binding or an authorized source path.",
+                            _WEB_SOURCE_FILE_BINDING_MESSAGE,
                         ),
                         error_code="source_path_policy_invalid",
                         rejected_component=source_ref,
@@ -1768,10 +1767,6 @@ def _build_set_pipeline_candidate(
                 component_id=node_id,
                 existing_options=current_nodes[node_id].options if node_id in current_nodes else None,
             )
-        else:
-            node_options = _normalize_trusted_legacy_interpretation_requirements(
-                node_options,
-            )
         # prompt_template as text with prompt_template_parts: null REPLACES
         # that node's stored prompt (see _whole_prompt_text_replacement). Every
         # rejection still returns the untouched ``state``, and reviews
@@ -1800,6 +1795,12 @@ def _build_set_pipeline_candidate(
                 )
                 continue
             superseded_review_ids.extend(replacement.superseded_review_ids)
+        header_error = scrape_header_refusal(node_id, node_plugin, node_options)
+        if header_error is not None:
+            _record_component_rejection(
+                _failure_result(state, header_error, error_code="plugin_options_invalid", rejected_component=node_ref)
+            )
+            continue
         review_options = _options_with_default_llm_reviews(
             node_id=node_id,
             plugin=node_plugin,
@@ -1862,7 +1863,7 @@ def _build_set_pipeline_candidate(
                 _record_component_rejection(_plugin_policy_failure(state, plugin_error, rejected_component=node_ref))
                 continue
             batch_placement_error = _batch_aware_placement_error(
-                node_id, node_type, node_plugin, node.output_mode, node.trigger.model_dump() if node.trigger is not None else None
+                node_id, node_type, node_plugin, node.output_mode, node.trigger.authored_fields() if node.trigger is not None else None
             )
             if batch_placement_error is not None:
                 _record_component_rejection(
@@ -1889,7 +1890,12 @@ def _build_set_pipeline_candidate(
             )
             if prompt_surface_error is not None:
                 _record_component_rejection(
-                    _failure_result(state, prompt_surface_error, error_code="llm_authored_inline_blob_content", rejected_component=node_ref)
+                    _failure_result(
+                        state,
+                        prompt_surface_error.message,
+                        error_code="prompt_file_too_large" if prompt_surface_error.oversized else "llm_authored_inline_blob_content",
+                        rejected_component=node_ref,
+                    )
                 )
                 continue
             # file_inject content is a user-uploaded file on every authoring path.
@@ -1918,34 +1924,6 @@ def _build_set_pipeline_candidate(
                     )
                 )
                 continue
-
-            # Operator-profiled transforms (an ``llm`` node authored with a
-            # ``profile`` alias) carry their private provider config — the
-            # sequential multi-query retry budget (``max_capacity_retry_seconds``
-            # / ``pool_size``) and any nested provider_config — in the operator
-            # profile, not the raw authored options. The profile injects a
-            # web-safe bounded retry budget at lowering
-            # (``_LLMProfileResolver.lower_options``), and the resulting
-            # EXECUTABLE is validated above via ``_prevalidate_transform_for_context``
-            # (which lowers the profile first). Running the raw provider-config
-            # policy on the authored options would false-positive on the missing
-            # private budget and make every web-authored multi-query LLM node
-            # uncommittable, so it is skipped for profiled nodes.
-            #
-            # Skipping the whole policy is safe here: the public operator-profile schema is
-            # ``additionalProperties: false`` (see ``_LLMProfileResolver.public_schema``),
-            # so a profiled node's authored options CANNOT carry ``base_url`` /
-            # ``provider`` / ``endpoint`` at all, and ``_prevalidate_transform_for_context``
-            # rejects any option outside that public schema before this line. The
-            # executable — where the profile injects the real provider binding —
-            # is the authority for profiled nodes.
-            if "profile" not in review_options:
-                provider_policy_error = _validate_transform_provider_config_policy(review_options, plugin=node_plugin)
-                if provider_policy_error is not None:
-                    _record_component_rejection(
-                        _failure_result(state, provider_policy_error, error_code="llm_retry_budget_policy", rejected_component=node_ref)
-                    )
-                    continue
 
             # S2: confine nested provider_config persist_directory (RAG
             # retrieval). Parity with the per-output sink-path check below so
@@ -2183,7 +2161,7 @@ def _build_set_pipeline_candidate(
             # :class:`NodeSpec.trigger` is typed ``Mapping[str, Any] | None`` and
             # is deep-frozen by ``freeze_fields("trigger")``; the freeze contract
             # requires a Mapping, not a Pydantic model instance.
-            trigger=n.trigger.model_dump() if n.trigger is not None else None,
+            trigger=n.trigger.authored_fields() if n.trigger is not None else None,
             output_mode=n.output_mode,
             expected_output_count=n.expected_output_count,
             timeout_seconds=n.timeout_seconds,
@@ -2259,6 +2237,8 @@ def _build_set_pipeline_candidate(
         return _failure_result(state, message, error_code=error_code, rejected_component=None)
     try:
         new_state = reconcile_authoritative_reviews(state, new_state, turn_start=context.turn_start_state)
+        if context.session_id is not None or not context.plugin_snapshot.is_trained_operator:
+            new_state = with_prompt_shield_reviews(new_state, context.plugin_snapshot)
     except UnknownInterpretationRequirementError as exc:
         # Only the proposed-node renderer stamps component_id. Unattributed
         # failures must not disclose an inventory from an unknown custodian.
@@ -2495,7 +2475,7 @@ def _execute_set_pipeline(
     preparation = None
     if candidate.prepared_prompt_blobs:
         preparation = prepare_pipeline_custody(
-            custody_args,
+            ReceivedToolArguments(custody_args),
             None,
             session_id=session_id,
             max_storage_per_session=max_storage,
@@ -2507,9 +2487,31 @@ def _execute_set_pipeline(
         if preparation is not None
         else EffectArgumentsDigest.set_pipeline(authority_hash=composer_authority_hash(custody_args))
     )
+    if preparation is not None:
+        if context.data_dir is None:
+            raise AuditIntegrityError("inline pipeline custody requires data_dir")
+        authority, operation = _require_blob_tool_authority(context)
+        try:
+            reserve_pipeline_files(
+                preparation,
+                engine=session_engine,
+                data_dir=context.data_dir,
+                origin=origin,
+                context=operation,
+                authority=authority,
+                direct_source=prepared_inline_blob,
+            )
+        except BlobQuotaExceededError as exc:
+            return _candidate_rejection_result(
+                state,
+                pipeline_quota_message(exc, preparation, session_engine, direct_source=prepared_inline_blob),
+                error_code="blob_quota_exceeded",
+                rejected_component=None,
+            )
     if prepared_inline_blob is not None:
         quota_error = _persist_prepared_blob_create(
             prepared_inline_blob,
+            already_reserved=preparation is not None,
             session_engine=session_engine,
             session_id=session_id,
             origin=origin,
@@ -2544,11 +2546,11 @@ def _execute_set_pipeline(
     except BlobQuotaExceededError as exc:
         return _candidate_rejection_result(
             state,
-            f"Session blob quota exceeded: {exc.current_bytes} bytes would exceed {exc.limit_bytes} byte limit.",
+            pipeline_quota_message(exc, preparation, session_engine),
             error_code="blob_quota_exceeded",
             rejected_component=None,
         )
-    safe_candidate = build_set_pipeline_candidate(preparation.arguments, state, context)
+    safe_candidate = build_set_pipeline_candidate(preparation.arguments.value, state, context)
     if (
         (candidate.acceptable and not safe_candidate.acceptable)
         or safe_candidate.prepared_inline_blob is not None
@@ -2601,13 +2603,14 @@ _SET_PIPELINE_DECLARATION = ToolDeclaration(
     ),
     kind=ToolKind.MUTATION,
     description=(
-        "Atomically create or fully rebuild a pipeline. For a narrow edit to an existing pipeline, name the "
+        "Atomically create or fully rebuild the graph. Use explicit source schemas for wide field requirements. "
+        "Prompt templates must fit 65536 bytes and all prompt files must fit 262144 bytes each. For narrow edits, use the "
         "tool that matches the edit: `patch_node_options` for an option-only change, `splice_transform` to "
         "insert one transform on a direct linear path, `upsert_node` / `upsert_edge` to add or rewire a node. "
-        "For an llm node that has a structured prompt, options with prompt_template text and prompt_template_parts: null "
-        "replace the whole prompt; `superseded_review_ids` names the old prompt's vague-term reviews that were removed. "
-        "To keep that prompt, send the node whole and unedited as get_pipeline_state(component='set_pipeline_arguments') "
-        "returns it; changed prompt_template text without prompt_template_parts is refused (prompt_template_parts_required)."
+        "On structured prompts, changed prompt_template with prompt_template_parts: null "
+        "replaces the whole prompt. Identical rendered text keeps its parts. Applied results list removed vague-term reviews in `superseded_review_ids`. "
+        "Resend unchanged nodes from get_pipeline_state(component='set_pipeline_arguments') "
+        "if available. Blob bindings need a sole 'source' for this read. Changed prompt_template needs prompt_template_parts (prompt_template_parts_required)."
     ),
     json_schema={
         "type": "object",
@@ -2616,7 +2619,7 @@ _SET_PIPELINE_DECLARATION = ToolDeclaration(
                 "type": "object",
                 "additionalProperties": False,
                 "description": (
-                    "Bind with blob_id or create a blob atomically with inline_blob. "
+                    "Use blob_id or inline_blob. Files can survive rejection. A storage quota refusal saves no new files. "
                     "Two non-null bindings are ambiguous and rejected. Supply a source or sources object. "
                     "A null source never preserves the current source. On rebuild, repeat the full source "
                     "block including any existing blob_id."
@@ -2630,14 +2633,12 @@ _SET_PIPELINE_DECLARATION = ToolDeclaration(
                     "options": {
                         "type": "object",
                         "description": "Plugin-specific source config. Required by most file/data sources."
-                        + _SOURCE_OPTIONS_OWNERSHIP_SCHEMA_NOTE,
+                        + _PIPELINE_SOURCE_OPTIONS_SCHEMA_NOTE,
                     },
                     "on_success": {
                         "type": "string",
                         "description": (
-                            "Connection-name string the source PUBLISHES. Some downstream "
-                            "consumer (node 'input' or output 'sink_name') MUST equal this. "
-                            "Connections match by string, not by node id."
+                            "Published connection. Match a downstream 'input', 'branches' value or 'sink_name' by name, not node ID."
                         ),
                     },
                     "on_validation_failure": {
@@ -2682,7 +2683,7 @@ _SET_PIPELINE_DECLARATION = ToolDeclaration(
                         "plugin": {"type": "string"},
                         "options": {
                             "type": "object",
-                            "description": "Plugin-specific source config." + _SOURCE_OPTIONS_OWNERSHIP_SCHEMA_NOTE,
+                            "description": "Plugin-specific source config." + _PIPELINE_SOURCE_OPTIONS_SCHEMA_NOTE,
                         },
                         "on_success": {"type": "string"},
                         "on_validation_failure": {
@@ -2710,15 +2711,15 @@ _SET_PIPELINE_DECLARATION = ToolDeclaration(
                             "description": (
                                 "Upstream published connection this node consumes, normally an on_success or gate route. "
                                 "Valid implicit aggregation/queue/coalesce publications can equal the publisher's node id. "
-                                "For coalesce/row_union use their branch/input rules. Error routes cannot feed arbitrary "
-                                "processing nodes; only a permitted enclosing bound-region closer is eligible."
+                                "Follow coalesce/row_union branch rules. The only processing step an error route can name "
+                                "closes the row's group and counts the row as lost."
                             ),
                         },
                         "on_success": {
                             "type": ["string", "null"],
                             "description": (
-                                "Connection-name string this node PUBLISHES; some downstream "
-                                "input/sink_name MUST equal it. Omit for gates (they route via "
+                                "Match a downstream input, branches value or sink_name by connection name. "
+                                "Omit for gates (they route via "
                                 "condition+routes). A coalesce publishes under its own node id, and "
                                 "its on_success, when set, may ONLY name a sink. A row_union's "
                                 "on_success must name a downstream processing connection, never a sink."
@@ -2729,11 +2730,11 @@ _SET_PIPELINE_DECLARATION = ToolDeclaration(
                             "minLength": 1,
                             "description": (
                                 "Node-level error policy (transform/aggregation/gate): 'discard' or a declared sink "
-                                "name. A transform or gate inside a valid bound region may instead divert loss to that "
-                                "enclosing region's closer; aggregations cannot. Arbitrary processing inputs are forbidden. "
+                                "name. A transform or gate in a group can name the step that closes it to count the row as lost. "
+                                "Aggregations cannot. No other processing step is allowed. "
                                 "Transforms, aggregations and gates require an explicit choice on every replacement. "
                                 "Set it on the gate, never as an edge, for evaluation failures, unknown routes or results other than booleans or text. "
-                                "A failed aggregation batch applies this policy to every buffered row. Discard records quarantine outcomes."
+                                "A failed aggregation batch applies this policy to every buffered row. Discard records a gate error as a failure and a transform or aggregation error as quarantine."
                             ),
                         },
                         "options": {
@@ -2746,7 +2747,7 @@ _SET_PIPELINE_DECLARATION = ToolDeclaration(
                             "type": ["object", "null"],
                             "additionalProperties": {"type": "string"},
                             "description": (
-                                "Gate route mapping to sink names, downstream connection names, 'fork', or "
+                                "Map both 'true' and 'false' for booleans, or returned text labels, to a sink, connection, 'fork' with fork_to, or "
                                 "'discard' for an audited terminal drop."
                             ),
                         },
@@ -2899,7 +2900,7 @@ _SET_PIPELINE_DECLARATION = ToolDeclaration(
             "metadata": {
                 "type": ["object", "null"],
                 "additionalProperties": False,
-                "description": "Pipeline metadata: {name?, description?}",
+                "description": "Pipeline metadata {name?, description?}. Omission resets the name to Untitled Pipeline and clears the description. Resend both to keep them.",
                 "properties": {
                     "name": {"type": ["string", "null"]},
                     "description": {"type": ["string", "null"]},
@@ -2979,7 +2980,7 @@ def _execute_get_pipeline_state(
     elif component == "source":
         data = {"sources": {name: _serialize_source(source) for name, source in state.sources.items()}}
     elif component is not None:
-        # Try node, then output
+        # Try node, then output, then source
         node = next((n for n in state.nodes if n.id == component), None)
         if node is not None:
             data = {"node": _serialize_node(node)}
@@ -2987,13 +2988,15 @@ def _execute_get_pipeline_state(
             output = next((o for o in state.outputs if o.name == component), None)
             if output is not None:
                 data = {"output": _serialize_output(output)}
+            elif component in state.sources:
+                data = {"sources": {name: _serialize_source(source) for name, source in state.sources.items() if name == component}}
             elif _is_full_state_component_alias(component):
                 data = _serialize_full_pipeline_state(state, requested_component=component)
                 whole_graph = True
             else:
                 return _failure_result(
                     state,
-                    f"Component '{component}' not found. Specify 'source', a node ID, an output name, "
+                    f"Component '{component}' not found. Specify 'source', a source name, a node ID, an output name, "
                     "or a full-state alias ('full', 'all', 'pipeline', or empty string).",
                 )
     else:
@@ -3040,7 +3043,7 @@ _GET_PIPELINE_STATE_DECLARATION = ToolDeclaration(
             "field_path": {
                 "type": "string",
                 "maxLength": 512,
-                "description": "Exact JSON pointer: node /input or /options/system_prompt; output /options/<key>. Wrapper /node/input works. Source /sources/<name>/on_success or /on_success. Empty reads bounded pages.",
+                "description": "Exact JSON pointer: node /input or /options/system_prompt; output /options/<key>. Wrapper /node/input works. Source /sources/<name>/on_success. Use /on_success only for a sole source in a source read. Empty reads bounded pages.",
             },
             "offset_chars": {
                 "type": "integer",
@@ -3054,13 +3057,13 @@ _GET_PIPELINE_STATE_DECLARATION = ToolDeclaration(
             },
             "since_start": {
                 "type": "boolean",
-                "description": "Return `changes` from `baseline_kind` request_start and `from_version`: each `operation` has a `path` and optional `value`. The `projection` keys components by ID. Do not combine with component; default false.",
+                "description": "Requires request_start. Return `changes` with `baseline_kind` and `from_version`: each `operation` has a `path` and optional `value`. The `projection` keys components by ID. Do not combine with component; default false.",
             },
             "component": {
                 "type": "string",
                 "description": (
-                    "Optional: return only one component — 'source', a node ID, or an output name. "
-                    "Accepted full-state aliases: omit component, pass 'full', 'all', 'pipeline', "
+                    "Use 'source' for all sources. Exact node IDs, output names and source names take precedence over full-state aliases. "
+                    "For full state omit component, or pass 'full', 'all', 'pipeline', "
                     "or pass the empty string. Use 'set_pipeline_arguments' for the flat authoring document; "
                     'the web set_pipeline call requires {"pipeline": <document>}. '
                     "That document is refused when a source bound with set_source_from_blob is named other than 'source' "
@@ -3105,7 +3108,7 @@ def _matching_interpretation_sites(
             expected="source data-contract analysis within the bounded work limit",
             actual_type="source/required-field combination exceeds the review-analysis limit",
         ) from exc
-    except (TypeError, ValueError) as exc:
+    except (KeyError, TypeError, ValueError) as exc:
         raise ToolArgumentError(
             code="semantic_rule",
             argument="affected_node_id",
@@ -3316,8 +3319,7 @@ def _assert_affected_component(
 
     options = node.options
     if kind in (InterpretationKind.LLM_PROMPT_TEMPLATE, InterpretationKind.LLM_MODEL_CHOICE):
-        # The writer of either review requires the step's prompts.
-        if llm_prompt_review_refusal(options) is not None:
+        if llm_prompt_review_refusal(options, model_choice=kind is InterpretationKind.LLM_MODEL_CHOICE) is not None:
             # Query names belong in the draft diagnostic, not the tool response.
             if llm_queries_without_prompt(options):
                 expectation = LLM_QUERY_PROMPT_EXPECTATION
@@ -3369,7 +3371,7 @@ def _assert_affected_component(
                 f"node {affected_node_id!r} to wire the requested interpretation into the prompt — "
                 "one matching pending vague_term requirement with at least one matching interpretation_ref "
                 "in prompt_template_parts (repeated slots are supported); "
-                "legacy-only: exactly one placeholder with no matching pending vague_term requirement"
+                "without a staged row: exactly one placeholder with no matching pending vague_term requirement"
             ),
             actual_type=("pending vague_term requirement with no resolvable prompt wiring (the operator's resolve would dead-end)"),
         )
@@ -3381,7 +3383,8 @@ def _assert_affected_component(
                 requirement
                 for requirement in requirements
                 if isinstance(requirement, Mapping)
-                and requirement.get("kind", InterpretationKind.VAGUE_TERM.value) == InterpretationKind.VAGUE_TERM.value
+                and "kind" in requirement
+                and requirement["kind"] == InterpretationKind.VAGUE_TERM.value
                 and isinstance(requirement.get("user_term"), str)
                 and requirement["user_term"].strip() == user_term.strip()
                 and requirement.get("status") == "pending"
@@ -3779,8 +3782,27 @@ async def _check_interpretation_rate_limits(
     )
 
 
+class InterpretationReviewCall(TypedDict):
+    """The keyword arguments that the dispatcher passes to :func:`_handle_request_interpretation_review`."""
+
+    arguments: ReceivedToolArguments
+    state: CompositionState
+    session_id: UUID
+    composition_state_id: UUID
+    tool_call_id: str
+    now: datetime
+    per_term_cap: int
+    per_session_day_cap: int
+    model_identifier: str
+    model_version: str
+    provider: str
+    composer_skill_hash: str
+    create_pending_interpretation_event: Callable[..., Awaitable[PendingInterpretationCreationResult]]
+    list_interpretation_events: Callable[..., Awaitable[list[InterpretationEventRecord]]]
+
+
 async def _handle_request_interpretation_review(
-    arguments: object,
+    arguments: ReceivedToolArguments,
     state: CompositionState,
     *,
     session_id: UUID,
@@ -3812,7 +3834,7 @@ async def _handle_request_interpretation_review(
     """
     parsed = _validate_mutation_arguments(
         _RequestInterpretationReviewArgumentsModel,
-        arguments,
+        arguments.to_wire(),
         "request_interpretation_review arguments",
     )
     if admission is not None:

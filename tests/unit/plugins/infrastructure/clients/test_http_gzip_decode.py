@@ -5,6 +5,7 @@ import gzip
 import zlib
 from collections.abc import Iterator
 from contextlib import closing
+from functools import partial
 from unittest.mock import MagicMock
 
 import httpx
@@ -13,6 +14,8 @@ import pytest
 from elspeth.contracts import CallStatus
 from elspeth.contracts.audit_protocols import CallRecorder
 from elspeth.contracts.call_mode import ReplayCallEvidence
+from elspeth.contracts.credential_material import REDACTED_CREDENTIAL_TEXT
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.http_policy import HTTPAuditPolicy
 from elspeth.contracts.malformed_response import MalformedResponseReason, ResponseRefusedReason
 from elspeth.plugins.infrastructure.clients.deadline import HTTPDeadline
@@ -21,6 +24,7 @@ from elspeth.plugins.infrastructure.clients.http import (
     HTTPResponseBodyRefused,
     _response_verdict,
 )
+from tests.fixtures.call_dispatch import begin_recording
 
 
 def _make_client(
@@ -31,8 +35,10 @@ def _make_client(
     max_decompression_ratio: int | None = None,
 ) -> AuditedHTTPClient:
     recorder = MagicMock(spec=CallRecorder)
+    recorder.begin_call.side_effect = partial(begin_recording, recorder)
     recorder.allocate_call_index.return_value = 0
     return AuditedHTTPClient(
+        post_effect=CallEffect.CHANGES,
         execution=recorder,
         state_id="state-1",
         run_id="run-1",
@@ -47,6 +53,76 @@ def _make_client(
 
 def _stream_encoded(body: bytes, *, encoding: str) -> httpx.Response:
     return httpx.Response(200, stream=httpx.ByteStream(body), headers={"content-encoding": encoding, "content-type": "text/html"})
+
+
+@pytest.mark.parametrize("status", [200, 401, 429, 503])
+@pytest.mark.parametrize("policy", [HTTPAuditPolicy.GENERIC, HTTPAuditPolicy.POWER_AUTOMATE_V1])
+def test_response_replaces_the_sensitive_header_value_before_delivery(status: int, policy: HTTPAuditPolicy) -> None:
+    credential = b"unit-credential-123456"
+    sent = b"Bearer " + credential
+    body = b"body:" + sent + b":" + credential
+    wire = gzip.compress(body)
+    request = httpx.Request("GET", "https://example.test/", headers=[(b"Authorization", sent)])
+    response = httpx.Response(
+        status,
+        stream=httpx.ByteStream(wire),
+        request=request,
+        headers={
+            "content-encoding": "gzip",
+            "content-length": str(len(wire)),
+            "retry-after": "7",
+            "x-echo": sent + b":" + credential,
+        },
+    )
+    deadline = HTTPDeadline(5, lambda: 0) if policy is HTTPAuditPolicy.POWER_AUTOMATE_V1 else None
+    marker = REDACTED_CREDENTIAL_TEXT.encode()
+    with closing(_make_client(audit_policy=policy)) as client:
+        live = client._consume_response(response, deadline=deadline)
+    expected = b"body:Bearer " + marker + b":" + marker
+    assert live.status_code == status and live.content == expected
+    assert live.headers["x-echo"].encode() == b"Bearer " + marker + b":" + marker
+    assert live.headers["retry-after"] == "7"
+    assert live.headers["content-length"] == str(len(expected))
+    assert credential not in repr((live.content, live.headers)).encode()
+    if policy is HTTPAuditPolicy.POWER_AUTOMATE_V1:
+        assert base64.b64decode(live.extensions["elspeth_decoded_body"].body_b64) == expected
+
+
+@pytest.mark.parametrize(
+    ("credential", "body", "expected"),
+    [
+        (b"k" * 15, b"k" * 15, b"k" * 15),
+        (b"k" * 16, b"k" * 16, REDACTED_CREDENTIAL_TEXT.encode()),
+        (b"sk-aaaa-bbbb-cccc-dddd", b"bbbb-cccc-dddd", b"bbbb-cccc-dddd"),
+        (b"ordinary-key-123456", b"ordinary answer \xff", b"ordinary answer \xff"),
+    ],
+)
+def test_response_replacement_uses_only_complete_values_of_at_least_sixteen_bytes(credential: bytes, body: bytes, expected: bytes) -> None:
+    request = httpx.Request("GET", "https://example.test/?cursor=page-marker-123456", headers={"X-API-Key": credential})
+    response = httpx.Response(
+        200,
+        content=body,
+        request=request,
+        headers={"content-length": str(len(body)), "content-type": "text/plain; charset=unknown"},
+    )
+    with closing(_make_client()) as client:
+        live = client._consume_response(response)
+    assert live.content == expected and live.headers["content-length"] == str(len(expected))
+    assert live.request.url.params["cursor"] == "page-marker-123456"
+
+
+@pytest.mark.parametrize("charset", ["hex", "idna", "unknown"])
+def test_response_replacement_is_byte_based_for_unknown_charsets(charset: str) -> None:
+    credential = b"byte-key-12345678"
+    response = httpx.Response(
+        200,
+        content=credential,
+        request=httpx.Request("GET", "https://example.test/", headers={"X-API-Key": credential}),
+        headers={"content-type": f"text/plain; charset={charset}"},
+    )
+    with closing(_make_client()) as client:
+        live = client._consume_response(response)
+    assert live.content == REDACTED_CREDENTIAL_TEXT.encode()
 
 
 @pytest.mark.parametrize(("method", "status"), [("HEAD", 200), ("GET", 103), ("GET", 204), ("GET", 205), ("GET", 304)])
@@ -132,12 +208,14 @@ def test_encoded_byte_cap_and_ratio_are_audited_failures() -> None:
     decoded = b"x" * 10_000
     compressed = gzip.compress(decoded)
     recorder = MagicMock(spec=CallRecorder)
+    recorder.begin_call.side_effect = partial(begin_recording, recorder)
     recorder.allocate_call_index.return_value = 0
     for encoded_cap, ratio, expected in (
         (len(compressed) - 1, 1000, ResponseRefusedReason.SIZE_LIMIT),
         (len(compressed) + 1, 2, ResponseRefusedReason.DECOMPRESSION_RATIO),
     ):
         client = AuditedHTTPClient(
+            post_effect=CallEffect.CHANGES,
             execution=recorder,
             state_id="state-1",
             run_id="run-1",
@@ -261,8 +339,10 @@ def test_raw_deflate_stream_succeeds_with_encoded_and_decoded_limits() -> None:
     body = b"<html><body>raw deflate works</body></html>" * 20
     encoded = _raw_deflate(body)
     recorder = MagicMock(spec=CallRecorder)
+    recorder.begin_call.side_effect = partial(begin_recording, recorder)
     recorder.allocate_call_index.return_value = 0
     client = AuditedHTTPClient(
+        post_effect=CallEffect.CHANGES,
         execution=recorder,
         state_id="state-1",
         run_id="run-1",

@@ -22,7 +22,7 @@ from uuid import uuid4
 from elspeth.composer_mcp import session
 from elspeth.contracts import errors
 from elspeth.contracts.audit_evidence import AuditEvidenceBase
-from elspeth.contracts.checkpoint import ResumeRefusalCause
+from elspeth.contracts.checkpoint import RESUME_NOTICE, ResumeRefusalCause
 from elspeth.contracts.coordination import RegisteredWorker
 from elspeth.contracts.enums import FrameKind
 from elspeth.contracts.field_spelling import HeaderSpelling
@@ -114,6 +114,21 @@ def _exercise_stage_of_a_stopped_start() -> None:
         assert "run_id=fixed-run" in message, "diagnostic fragment missing: the run"
         for other, text in said.items():
             assert (text in message) == (other == stage), f"diagnostic fragment of {other} in the message of {stage}"
+
+
+def _exercise_stopped_model_check() -> None:
+    stopped = errors.ModelCheckStopped(0, "fixed-run")
+    assert isinstance(stopped, errors.GracefulShutdownError)
+    assert (stopped.run_id, stopped.rows_processed) == ("fixed-run", 0)
+    assert str(stopped) == "The model service did not answer the start-up check before the run was stopped.", "diagnostic fragment missing"
+    refused = errors.ModelCheckStopped(0, "fixed-run", refusal="key_refused")
+    credit = errors.ModelCheckStopped(0, "fixed-run", refusal="no_credit")
+    assert str(refused) == "The model service refused the key during the start-up check. The run was stopped.", (
+        "diagnostic fragment missing"
+    )
+    assert str(credit) == "The model service reported no credit during the start-up check. The run was stopped.", (
+        "diagnostic fragment missing"
+    )
 
 
 def _exercise_join_not_ready_inherited() -> None:
@@ -239,6 +254,7 @@ def _exercise_resume_cause() -> None:
             _emit_not_resumable_event(recovery.NonResumableRunError("same-run", "identical explanation", cause=cause), "json")
         assert json.loads(output.getvalue()) == {
             "event": "not_resumable",
+            "resume_notice": RESUME_NOTICE,
             "run_id": "same-run",
             "reason": cause.value,
             "message": "identical explanation",
@@ -407,7 +423,6 @@ def _inherited_cases() -> tuple[DiagnosticCase, ...]:
             errors.OrchestrationInvariantError,
             errors.PluginContractViolation,
             errors.TransformEvidenceViolation,
-            errors.EarlierReleaseTransformVerdictError,
             errors.SinkTransactionalInvariantError,
         )
     ]
@@ -486,6 +501,13 @@ DIAGNOSTIC_CASES = (
         "message",
         "The message names the stage, and with it what the stopped start or takeover left behind.",
         _exercise_stage_of_a_stopped_start,
+    ),
+    DiagnosticCase(
+        errors.ModelCheckStopped,
+        frozenset({"refusal"}),
+        "message",
+        "The stopped check distinguishes a refused key, missing credit and no answer.",
+        _exercise_stopped_model_check,
     ),
     *_text_cases(errors.GracefulShutdownError, {"rows_processed": 7, "run_id": "fixed-run"}, "run_id"),
     DiagnosticCase(

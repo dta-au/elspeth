@@ -55,7 +55,6 @@ from elspeth.web.composer._compose_loop_carriers import _AdmittedAssistantMessag
 from elspeth.web.composer.advisor_audit import persist_advisor_checkpoint_pass
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner, AdvisorCheckpointVerdict
 from elspeth.web.composer.advisor_context import (
-    _node_required_input_fields,
     _pipeline_advisor_summary_units,
     advisor_checkpoint_summary_chars,
 )
@@ -1819,7 +1818,7 @@ def test_build_advisor_user_message_fences_and_redacts_user_message():
         build_advisor_user_message,
     )
 
-    secret = "AKIA1234567890ABCDEF"  # AWS-access-key-shaped, deliberately fake  # secret-scan: allow-this-line
+    secret = "AKIA" + "Z" * 16
     message = build_advisor_user_message(
         advisor_request(
             trigger="deterministic_end_checkpoint",
@@ -1836,7 +1835,7 @@ def test_build_advisor_user_message_fences_and_redacts_user_message():
     assert "Use a fixed schema" in message
     # Redacted like every other field sent to the advisor.
     assert secret not in message
-    assert "<redacted-sensitive:aws_access_key>" in message
+    assert "<redacted-sensitive:aws_akia_access_key>" in message
 
 
 @pytest.mark.asyncio
@@ -5035,7 +5034,7 @@ async def test_end_gate_masked_graph_failure_blocks_handoff_and_names_outstandin
     whose masked re-validation would have named an edge-contract violation.
     With the repair budget exhausted the gate cannot repair, so the terminal
     envelope must name the outstanding validator objection, preserve the
-    advisor block, and withhold review-card publication.
+    advisor block, and surface review cards for the same saved draft.
     """
     from elspeth.web.composer.no_tool_policy import (
         _ADVISOR_SIGNOFF_UNRENDERED_RED_PUBLISHED_FOOTER,
@@ -5048,6 +5047,7 @@ async def test_end_gate_masked_graph_failure_blocks_handoff_and_names_outstandin
             ok=False, blocking=False, findings_text=ADVISOR_UNAVAILABLE_USER_DETAIL, failure_class="unavailable"
         )
     )
+    context = _compose_context(str(uuid.uuid4()))
     outcome = await drive_try_terminate(
         service,
         clean_runnable_state,
@@ -5055,6 +5055,8 @@ async def test_end_gate_masked_graph_failure_blocks_handoff_and_names_outstandin
         repair_turns_used=2,  # repair budget exhausted -> the preflight gate cannot intercept
         runtime_preflight_result=_pending_handoff_preflight(),
         tolerant_preflight_result=_masked_failure_preflight(),
+        session_operation_context=context,
+        use_real_orphan_gate=True,
     )
 
     assert outcome.action == "return"
@@ -5066,7 +5068,14 @@ async def test_end_gate_masked_graph_failure_blocks_handoff_and_names_outstandin
     assert preflight.errors[0].error_code == "advisor_signoff_blocked"
     assert ADVISOR_UNAVAILABLE_USER_DETAIL in preflight.errors[0].message
     assert service._advisor_checkpoint._run_advisor_checkpoint.await_count == 2
-    service._completion._surface_pt_and_gate_orphans_or_none.assert_not_awaited()
+    surfaced = service._interpretation_surfacing.surface_pending_interpretation_reviews
+    assert surfaced.await_count == 1
+    assert surfaced.await_args.args == (clean_runnable_state,)
+    assert surfaced.await_args.kwargs == {
+        "session_id": context.fence.session_id,
+        "current_state_id": "cs1",
+        "session_operation_context": context,
+    }
     assert _ADVISOR_SIGNOFF_PENDING_HANDOFF_PUBLISHED_NOTICE not in outcome.result.message
     assert "Edge contract violation" in outcome.result.message
     assert outcome.result.advisor_terminal_publication.preflight_shape == "red"
@@ -5930,15 +5939,19 @@ def test_summarize_reads_prompt_from_nested_options(simple_state):
     assert "title" in annotation_line
 
 
-def test_node_required_input_fields_rejects_malformed_present_entries() -> None:
+@pytest.mark.parametrize("fields", [["title", 42], "title", {"title": True}])
+def test_node_required_input_fields_rejects_malformed_present_entries(simple_state, fields) -> None:
+    from elspeth.web.composer.advisor_context import summarize_pipeline_for_advisor
+
     node = _llm_node(
         "rate",
         prompt_template="Rate {{ row.title }}.",
-        options_extra={"required_input_fields": ["title", 42]},
+        options_extra={"required_input_fields": fields},
     )
 
-    with pytest.raises(InvariantError, match="entries must be strings"):
-        _node_required_input_fields(node)
+    summary = summarize_pipeline_for_advisor(simple_state.with_node(node))
+    assert "[requires: (invalid required_input_fields)]" in summary
+    assert "[requires: title" not in summary
 
 
 def test_summary_with_many_large_prompts_stays_under_char_cap():
@@ -6552,7 +6565,7 @@ async def test_end_advisor_wire_does_not_withhold_a_bounded_edit_for_a_preexisti
     # The base wording kept every required-control condition in scope wherever it sat in the graph.
     assert "Still flag violations of explicit workflow requirements, required-control policy or routing contracts. " not in system
     # The composer skill the advisor reads as binding policy carries the same scope for the shield plugin rule.
-    assert "If LLM steps the request did not name already lack the prompt-injection shield plugin, leave them unchanged" in system
+    assert "Mention unrelated gaps once and leave those steps alone" in system
 
 
 @pytest.mark.asyncio
@@ -6572,10 +6585,9 @@ async def test_end_advisor_wire_still_flags_an_unshielded_llm_step_the_turn_adds
         "Inserting, removing or moving a step that leaves the content reaching an LLM step unchanged "
         "does not change that step's input." in system
     )
-    assert (
-        "On an edit, apply it to the LLM steps the edit adds and to those whose untrusted input the edit changes; "
-        "a step inserted, removed or moved in front of an LLM step without changing the content it receives does not count." in system
-    )
+    assert "Review added models and changed inputs" in system
+    assert "Adding, moving or removing a step that passes the same text leaves its authorship unchanged" in system
+    assert "put the selected prompt shield directly before it without asking" in system
     assert "an LLM step it added or rewired" not in system and "the edit adds or rewires" not in system
     # FLAGGED stays the blocking verdict and WITHHOLD still needs findings.
     assert "Set verdict to FLAGGED for a concrete visible blocking defect" in system
@@ -7486,7 +7498,7 @@ async def test_actual_advisor_receives_whole_current_request_once(
     make_service, simple_state, monkeypatch, physical_advisor, with_publication
 ):
     service = make_service()
-    secret = "sk-" + "A1b2C3d4" * 6
+    secret = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     request = "CURRENT_REQUEST_START " + "ordinary requirement text " * 800 + " CURRENT_REQUEST_TAIL " + secret
     assert len(request) > 2_000
     fenced = physical_advisor.bind(service, review_state=simple_state if with_publication else None, request=request)

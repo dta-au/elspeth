@@ -15,7 +15,6 @@ snapshot is taken from ``settings.model_dump()`` in ``resolve_config()``, so the
 residual mutability window is first-party in-process only.
 """
 
-import ast
 import re
 import warnings
 from collections.abc import Callable, Mapping
@@ -26,6 +25,7 @@ from urllib.parse import urlparse
 
 import yaml
 from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
+from pydantic_core import PydanticCustomError
 
 from elspeth.contracts.audit_export import (
     AUDIT_EXPORT_MAX_CHUNK_BYTES,
@@ -42,8 +42,9 @@ from elspeth.contracts.config.runtime import ResolvedServiceRateLimit
 from elspeth.contracts.emitted_option import ENV_VAR_REFERENCE_PATTERN
 from elspeth.contracts.enums import UNIQUE_NODE_NAMES_RULE, OutputMode, RunMode
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.rate_limit import DEFAULT_REQUESTS_PER_MINUTE
 from elspeth.contracts.security import SecretFingerprintError as SecretFingerprintError
-from elspeth.contracts.sink import FAILSINK_ELIGIBLE_PLUGIN_TEXT
+from elspeth.contracts.sink import FAILSINK_ELIGIBLE_PLUGIN_TEXT, validate_raw_csv_headers
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core import dynaconf_normalization, template_materialization
 from elspeth.core.dependency_config import CollectionProbeConfig, CommencementGateConfig, DependencyConfig
@@ -57,6 +58,7 @@ from elspeth.core.llm_profiles import (
     require_lowered_llm_profile_alias,
     validate_profile_alias,
 )
+from elspeth.core.pipeline_yaml import pipeline_loader
 from elspeth.core.secrets import is_secret_field
 
 DynaconfKeyNormalizer = dynaconf_normalization.DynaconfKeyNormalizer
@@ -177,7 +179,7 @@ def load_bounded_pipeline_yaml(yaml_content: str) -> Any:
     """Parse in-memory pipeline YAML with safe construction and local limits."""
     if len(yaml_content.encode("utf-8")) > MAX_IN_MEMORY_PIPELINE_YAML_BYTES:
         raise ValueError(f"YAML content exceeds the {MAX_IN_MEMORY_PIPELINE_YAML_BYTES} byte YAML limit")
-    return _load_within_structure_limits(yaml_content)
+    return _load_within_structure_limits(yaml_content, pipeline_loader(_BoundedInMemoryYamlLoader))
 
 
 RenderedPipelineYamlText = NewType("RenderedPipelineYamlText", str)
@@ -207,14 +209,12 @@ def load_rendered_pipeline_yaml(rendered: RenderedPipelineYamlText) -> Any:
     produced only by :func:`render_pipeline_yaml`, so YAML a user or the CLI
     supplied cannot reach this loader without a visible cast.
     """
-    return _load_within_structure_limits(rendered)
+    return _load_within_structure_limits(rendered, _BoundedInMemoryYamlLoader)
 
 
-def _load_within_structure_limits(yaml_content: str) -> Any:
+def _load_within_structure_limits(yaml_content: str, loader: type[yaml.SafeLoader]) -> Any:
     try:
-        # Explicit Loader= is intentional: _BoundedInMemoryYamlLoader subclasses
-        # SafeLoader and only tightens alias/depth/node limits.
-        return yaml.load(yaml_content, Loader=_BoundedInMemoryYamlLoader)
+        return yaml.load(yaml_content, Loader=loader)
     except (yaml.YAMLError, RecursionError) as exc:
         raise ValueError(f"YAML parse failed: {exc.__class__.__name__}") from exc
 
@@ -582,46 +582,12 @@ class TriggerConfig(BaseModel):
         # Trigger conditions are batch-level only: row may only expose these keys.
         allowed_row_keys = frozenset({"batch_count", "batch_age_seconds"})
 
-        def _extract_string_key(node: ast.AST) -> str | None:
-            if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                return node.value
-            return None
-
-        parsed = ast.parse(v, mode="eval")
-        invalid_keys: set[str] = set()
-
-        for node in ast.walk(parsed):
-            key: str | None = None
-
-            # row['key']
-            if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == "row":
-                key = _extract_string_key(node.slice)
-                if key is None:
-                    raise ValueError(
-                        "Trigger condition row keys must be string literals. Allowed keys: row['batch_count'], row['batch_age_seconds']."
-                    )
-
-            # row.get('key') / row.get('key', default)
-            elif (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id == "row"
-                and node.func.attr == "get"
-                and node.args
-            ):
-                key = _extract_string_key(node.args[0])
-                if key is None:
-                    raise ValueError(
-                        "Trigger condition row.get() keys must be string literals. "
-                        "Allowed keys: row['batch_count'], row['batch_age_seconds']."
-                    )
-
-            if key is None:
-                continue
-            if key not in allowed_row_keys:
-                invalid_keys.add(key)
-
+        reads = parser.static_field_reads()
+        if not reads.complete:
+            raise ValueError(
+                "Trigger condition row keys must be string literals. Allowed keys: row['batch_count'], row['batch_age_seconds']."
+            )
+        invalid_keys = reads.fields - allowed_row_keys
         if invalid_keys:
             invalid_display = ", ".join(sorted(repr(key) for key in invalid_keys))
             raise ValueError(
@@ -641,6 +607,13 @@ class TriggerConfig(BaseModel):
                 f"to create conditions like: row['batch_count'] >= 100"
             )
         return v
+
+    @property
+    def groups_by_count(self) -> bool:
+        from elspeth.core.expression_parser import ExpressionParser
+
+        condition = self.condition
+        return self.has_count or (condition is not None and "batch_count" in ExpressionParser(condition).static_field_reads().fields)
 
     @property
     def has_count(self) -> bool:
@@ -1229,6 +1202,13 @@ class CoalesceSettings(BaseModel):
         return self.policy == "require_all" or (self.policy == "quorum" and self.quorum_count == len(self.branches))
 
 
+def input_copy_error(source_count: int, snapshot_for_resume: bool) -> str | None:
+    """The same input-copy rule applies to a draft and to executable settings."""
+    if source_count > 1 and snapshot_for_resume is True:
+        return "Keep a copy of the input works with one input only. Take the switch off, or use one input."
+    return None
+
+
 class SourceSettings(BaseModel):
     """Source plugin configuration per architecture.
 
@@ -1606,6 +1586,11 @@ class SinkSettings(BaseModel):
         ),
     )
 
+    @model_validator(mode="after")
+    def _validate_csv_headers(self) -> "SinkSettings":
+        validate_raw_csv_headers(self.plugin, self.options)
+        return self
+
     @field_validator("on_write_failure")
     @classmethod
     def validate_on_write_failure(cls, v: str) -> str:
@@ -1936,7 +1921,7 @@ class RateLimitSettings(BaseModel):
     Example YAML:
         rate_limit:
           enabled: true
-          default_requests_per_minute: 60
+          default_requests_per_minute: 200
           persistence_path: ./rate_limits.db
           services:
             openai:
@@ -1948,7 +1933,9 @@ class RateLimitSettings(BaseModel):
     model_config = {"frozen": True, "extra": "forbid"}
 
     enabled: bool = Field(default=True, description="Enable rate limiting for external calls")
-    default_requests_per_minute: int = Field(default=60, gt=0, description="Requests per minute unless overridden for a service")
+    default_requests_per_minute: int = Field(
+        default=DEFAULT_REQUESTS_PER_MINUTE, gt=0, description="Requests per minute unless overridden for a service"
+    )
     default_limiter_wait_seconds: float | None = Field(
         default=None,
         strict=True,
@@ -2358,27 +2345,6 @@ class ElspethSettings(BaseModel):
             )
         return self
 
-    @model_validator(mode="before")
-    @classmethod
-    def reject_legacy_source_field(cls, data: Any) -> Any:
-        """Reject the singular ``source:`` YAML key per ADR-025 §1.
-
-        ELSPETH's source surface is plural by contract. The legacy
-        ``source: { ... }`` shape is deleted, not deprecated. A YAML
-        config that supplies ``source:`` instead of ``sources:`` is a
-        configuration error; the operator must rewrite as
-        ``sources:\\n  <name>: { ... }``.
-        """
-        if type(data) is not dict:
-            return data
-        if "source" in data and data["source"] is not None:
-            raise ValueError(
-                "Configuration uses the deleted singular 'source:' field. "
-                "Per ADR-025 the source surface is plural; rewrite as "
-                "'sources:\\n  <name>: { ... }' (e.g. 'sources: { primary: { plugin: ... } }')."
-            )
-        return data
-
     @model_validator(mode="after")
     def validate_export_sink_exists(self) -> "ElspethSettings":
         """Ensure export.sink references a defined sink when enabled."""
@@ -2454,6 +2420,9 @@ class ElspethSettings(BaseModel):
                 raise ValueError(f"Source name '{source_name}' is reserved. Reserved source/edge labels: {sorted(_RESERVED_EDGE_LABELS)}")
             if source_name.startswith("__"):
                 raise ValueError(f"Source name '{source_name}' starts with '__', which is reserved for system edges")
+            options = v[source_name].options
+            if "snapshot_for_resume" in options and (message := input_copy_error(len(v), options["snapshot_for_resume"])):
+                raise PydanticCustomError("input_copy_requires_one_source", message)
         return v
 
     @field_validator("queues")
@@ -2539,14 +2508,18 @@ class ElspethSettings(BaseModel):
 _ENV_VAR_PATTERN = ENV_VAR_REFERENCE_PATTERN
 
 
-def _expand_env_string(value: str) -> str:
+def _expand_env_string(value: str, *, secret_reader: Callable[[str], str | None] | None = None) -> str:
     """Expand ${VAR} patterns in a string."""
     import os
 
     def replacer(match: re.Match[str]) -> str:
         var_name = match.group(1)
         default = match.group(2)  # None if no default specified
-        if var_name in os.environ:
+        if secret_reader is not None:
+            secret_value = secret_reader(var_name)
+            if secret_value is not None:
+                return secret_value
+        elif var_name in os.environ:
             return os.environ[var_name]
         if default is not None:
             return default
@@ -2575,23 +2548,50 @@ def _expand_env_string(value: str) -> str:
     test_ref="tests/unit/core/test_config.py::TestExpandEnvValueBoundary::test_missing_env_var_without_default_raises",
     test_fingerprint="bca4e57aab8ee1e94e9cfb9b5e03625eae52368d2598c06ae9cbd93fcbd2a3a5",
 )
-def _expand_env_value(value: Any) -> Any:
+def _expand_env_value(
+    value: Any,
+    *,
+    path: tuple[str | int, ...] = (),
+    secret_paths: frozenset[tuple[str | int, ...]] = frozenset(),
+    secret_reader: Callable[[str], str | None] | None = None,
+) -> Any:
     """Expand env vars in a single raw-config value (recursive)."""
     if type(value) is LoweredLLMProfileAlias:
         # Preserve only the exact nominal proof produced by the trusted
         # profile-lowering pass immediately before environment expansion.
         return value
     if isinstance(value, str):
-        return _expand_env_string(value)
+        return _expand_env_string(value, secret_reader=secret_reader if path in secret_paths else None)
     elif isinstance(value, dict):
-        return {k: _expand_env_value(v) for k, v in value.items()}
+        return {
+            k: _expand_env_value(
+                v,
+                path=(*path, str(k)),
+                secret_paths=secret_paths,
+                secret_reader=secret_reader,
+            )
+            for k, v in value.items()
+        }
     elif isinstance(value, list):
-        return [_expand_env_value(item) for item in value]
+        return [
+            _expand_env_value(
+                item,
+                path=(*path, index),
+                secret_paths=secret_paths,
+                secret_reader=secret_reader,
+            )
+            for index, item in enumerate(value)
+        ]
     else:
         return value
 
 
-def _expand_env_vars(config: dict[str, Any]) -> dict[str, Any]:
+def _expand_env_vars(
+    config: dict[str, Any],
+    *,
+    secret_paths: frozenset[tuple[str | int, ...]] = frozenset(),
+    secret_reader: Callable[[str], str | None] | None = None,
+) -> dict[str, Any]:
     """Recursively expand ${VAR} and ${VAR:-default} patterns in config values.
 
     Args:
@@ -2600,7 +2600,15 @@ def _expand_env_vars(config: dict[str, Any]) -> dict[str, Any]:
     Returns:
         New dict with environment variables expanded
     """
-    return {k: _expand_env_value(v) for k, v in config.items()}
+    return {
+        k: _expand_env_value(
+            v,
+            path=(str(k),),
+            secret_paths=secret_paths,
+            secret_reader=secret_reader,
+        )
+        for k, v in config.items()
+    }
 
 
 def _lower_llm_profile_node_options(
@@ -2846,19 +2854,23 @@ def _fingerprint_process_value(
     *,
     have_key: bool,
     fail_if_no_key: bool,
+    every_string: bool = False,
 ) -> tuple[str, Any, bool]:
     """Process a single raw-options value, returning (new_key, new_value, was_secret)."""
     from elspeth.core.security import secret_fingerprint
 
     if isinstance(value, dict):
-        return key, _recurse(value, have_key=have_key, fail_if_no_key=fail_if_no_key), False
+        return key, _recurse(value, have_key=have_key, fail_if_no_key=fail_if_no_key, every_string=every_string), False
     elif isinstance(value, list):
         return (
             key,
-            [_fingerprint_process_value("", item, have_key=have_key, fail_if_no_key=fail_if_no_key)[1] for item in value],
+            [
+                _fingerprint_process_value("", item, have_key=have_key, fail_if_no_key=fail_if_no_key, every_string=every_string)[1]
+                for item in value
+            ],
             False,
         )
-    elif isinstance(value, str) and is_secret_field(key):
+    elif isinstance(value, str) and (every_string or is_secret_field(key)):
         # This is a secret field
         if have_key:
             fp = secret_fingerprint(value)
@@ -2893,13 +2905,13 @@ def _fingerprint_process_value(
     test_ref="tests/unit/core/test_config.py::TestFingerprintSecretsBoundary::test_fingerprint_collision_raises",
     test_fingerprint="8c2d9016e282ea20471e25f39ae477b685c113b0d8bd44e3a584d0548407d753",
 )
-def _recurse(d: dict[str, Any], *, have_key: bool, fail_if_no_key: bool) -> dict[str, Any]:
+def _recurse(d: dict[str, Any], *, have_key: bool, fail_if_no_key: bool, every_string: bool = False) -> dict[str, Any]:
     """Fingerprint every secret field in one raw-options mapping node."""
     # Detect collision: a secret field and its _fingerprint counterpart both present.
     # Without this check, the pre-existing _fingerprint value would silently overwrite
     # the computed HMAC, allowing an attacker to inject a fake fingerprint.
     for key in d:
-        if isinstance(d[key], str) and is_secret_field(key):
+        if isinstance(d[key], str) and (every_string or is_secret_field(key)):
             fp_key = f"{key}_fingerprint"
             if fp_key in d:
                 raise SecretFingerprintError(
@@ -2909,7 +2921,9 @@ def _recurse(d: dict[str, Any], *, have_key: bool, fail_if_no_key: bool) -> dict
                 )
     result = {}
     for key, value in d.items():
-        new_key, new_value, _was_secret = _fingerprint_process_value(key, value, have_key=have_key, fail_if_no_key=fail_if_no_key)
+        new_key, new_value, _was_secret = _fingerprint_process_value(
+            key, value, have_key=have_key, fail_if_no_key=fail_if_no_key, every_string=every_string
+        )
         result[new_key] = new_value
     return result
 
@@ -2918,6 +2932,7 @@ def _fingerprint_secrets(
     options: dict[str, Any],
     *,
     fail_if_no_key: bool = True,
+    every_string: bool = False,
 ) -> dict[str, Any]:
     """Recursively replace secret fields with their fingerprints.
 
@@ -2929,6 +2944,7 @@ def _fingerprint_secrets(
         fail_if_no_key: If True, raise if ELSPETH_FINGERPRINT_KEY not set
                         and secrets are found. If False, redact secrets
                         without fingerprinting (for dev mode).
+        every_string: Treat every string as a secret, whatever its key.
 
     Returns:
         New dict with secrets replaced by fingerprints (or redacted)
@@ -2943,7 +2959,7 @@ def _fingerprint_secrets(
     # get_fingerprint_key raises from — no exception swallowing here.
     have_key = fingerprint_key_available()
 
-    return _recurse(options, have_key=have_key, fail_if_no_key=fail_if_no_key)
+    return _recurse(options, have_key=have_key, fail_if_no_key=fail_if_no_key, every_string=every_string)
 
 
 def _sanitize_dsn(
@@ -3313,7 +3329,7 @@ def _fingerprint_config_for_audit(
     - transforms[*].options
     - collectors[*].options
     - aggregations[*].options
-    - telemetry.exporters[*].options
+    - telemetry.exporters[*].options (every string nested below a top-level option)
     - collection_probes[*].provider_config
     - landscape.url (DSN password)
 
@@ -3409,7 +3425,11 @@ def _fingerprint_config_for_audit(
         if type(exporters) is list:
             for exporter in exporters:
                 if type(exporter) is dict and "options" in exporter and type(exporter["options"]) is dict:
-                    exporter["options"] = _fingerprint_secrets(exporter["options"], fail_if_no_key=fail_if_no_key)
+                    options = exporter["options"]
+                    # The place decides, not the key: an exporter's nested mappings hold what it sends to authenticate.
+                    nested = {name: value for name, value in options.items() if isinstance(value, (dict, list))}
+                    options = options | _fingerprint_secrets(nested, fail_if_no_key=fail_if_no_key, every_string=True)
+                    exporter["options"] = _fingerprint_secrets(options, fail_if_no_key=fail_if_no_key)
 
     # === Collection probe provider config ===
     # Not named `options`, but the same free-form arbitrary-key mapping: the

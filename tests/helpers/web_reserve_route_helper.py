@@ -89,10 +89,11 @@ def code_for(tree, owners):
 
 
 GRAMMARS = {
-    "_handle_convergence_error": "9e12f23964ad54ac563864d41e85be57c01af20dd130bcce3e1464f73e15a07d",
-    "_handle_plugin_crash": "40972d10e55958ef46a399227acce4b7051a2ada2d002ca9c470c64092e920c4",
-    "_handle_runtime_preflight_failure": "05d407fe6c105ba54eaafe2fa12dc501ccfc8215746902d3180c4a9c6653c79d",
-    "_run_composer_turn": "a9874619b0243f0839386455c0d29edb970f9c0cd1ffb7ea063efa72549354b7",
+    "_handle_convergence_error": "86a5dc2e4ec83fbc5187bd1a3879f3bea533cd02c61504ded2beeff091b85fdf",
+    "_handle_plugin_crash": "736bc091d8918471df8ebe9968672f556e5a2cef9ede5584421651a7d2a08c2a",
+    "_handle_runtime_preflight_failure": "0011e2e22ab47027a10cf7388f367d65a0d6caa9fbc72cf8cbca1baeaeb1d233",
+    # The stored-data error the turn re-raises has a new class name.
+    "_run_composer_turn": "20ff3ac2341347723d7f69e707ac63cf1c809224f1c36ef5c2e905622c77e709",
 }
 IMPORT_GRAMMARS = {
     "src/elspeth/web/sessions/routes/_helpers.py|elspeth.web.required_work": "24c410aedf7d87072b30e0483a70191b9729d6d67166d1ef15b55ff0013b5199",
@@ -259,7 +260,8 @@ def _route1_local_contracts(units):
 
 
 WRAPPER_GRAMMARS = {
-    "_required_audit": "e50654c29de2338935e22a293612577a4d061f28fde897251b2defe70ca3e058",
+    # The stored-data error it re-raises has a new class name.
+    "_required_audit": "d13986edf69019b1a0c74d64ac0a3fa149937e9102ea43fb8107357c3a5d122d",
     "_join_freeform_owned_task": "a54704223659523840dc2a5d36040a795313f7043f66475e17b8d49486bb4040",
 }
 

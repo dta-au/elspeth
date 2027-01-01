@@ -115,9 +115,11 @@ def test_resumes_mapped_and_source_quarantine_headers(
             from elspeth import cli
             from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
             from elspeth.core.payload_store import FilesystemPayloadStore
+            from elspeth.core.security.command_accesses import command_accesses
             from elspeth.engine.orchestrator.preflight import SinkEffectExecutionPurpose
 
-            settings, _ = cli._load_settings_with_secrets(settings_path)
+            with command_accesses("resume"):
+                settings = cli._load_settings_with_secrets(settings_path).settings
             purpose = SinkEffectExecutionPurpose.RESUME
             plugins = cli._instantiate_plugins_for_runtime_preflight(settings, purpose=purpose)
             cli._configure_execution_sinks_for_resume(plugins.sinks)
@@ -553,12 +555,15 @@ def test_existing_append_target_resumes_with_mapped_headers_before_first_write(
             from elspeth import cli
             from elspeth.contracts.types import SinkName
             from elspeth.core.landscape.factory import RecorderFactory
-            from elspeth.engine.executors.sink import validate_original_header_target
-            from elspeth.engine.orchestrator.preflight import SinkEffectExecutionPurpose
 
             # This cut also leaves the source unsealed, which independently
             # prevents a full resume. Exercise the same target preflight directly.
-            cfg, _ = cli._load_settings_with_secrets(settings)
+            from elspeth.core.security.command_accesses import command_accesses
+            from elspeth.engine.executors.sink import validate_original_header_target
+            from elspeth.engine.orchestrator.preflight import SinkEffectExecutionPurpose
+
+            with command_accesses("resume"):
+                cfg = cli._load_settings_with_secrets(settings).settings
             plugins = cli._instantiate_plugins_for_runtime_preflight(cfg, purpose=SinkEffectExecutionPurpose.RESUME)
             graph = cli._build_resume_graph(cfg, plugins)
             sink_id = graph.get_sink_id_map()[SinkName("out")]

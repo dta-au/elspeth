@@ -27,7 +27,7 @@ from elspeth.web.composer.context_budget import (
 from elspeth.web.composer.context_budget_history import ContextBudgetHistory, MeasuredDensity, MeasuredRate
 from tests.unit.web.composer.test_context_budget_history import _COMPOSER, _audit_row, _call
 
-# A recorded 0.8.17 session (one model, sizes and audit budget fields only). Its first shed:
+# A recorded session (one model, sizes and audit budget fields only). Its first shed:
 # a 518,623 B request whose live anchor was 108,710 tokens for 481,960 B (4.43 B/token), with
 # 307,443 B shared; leaving out the earlier turns saved at least 8,625 B. The provider later
 # counted that request at 115,258 tokens, 58% of the 200,000 setting.
@@ -80,6 +80,31 @@ def test_the_recorded_first_shed_keeps_the_earlier_turns_at_the_measured_rate() 
     assert measured.estimated_tokens_before > 115_258
     assert measured.pricing.authored_refuted is True
     assert measured.bytes_per_token_used == _RECORDED_DENSITY * CONTEXT_BUDGET_MEASURED_MARGIN
+
+
+@pytest.mark.parametrize(
+    ("anchor_bytes", "request_bytes", "expected_tokens"),
+    [(146_064, 163_726, 49_819), (146_191, 163_853, 49_814)],
+)
+def test_planner_schema_lookup_prices_the_whole_request_at_the_measured_rate(
+    anchor_bytes: int, request_bytes: int, expected_tokens: int
+) -> None:
+    # Both lookups add the same number of bytes. A longer shared prompt changes
+    # the measured density, so the byte estimate changes even with identical growth.
+    decision = decide_context_budget(
+        policy=_RECORDED_POLICY,
+        request_bytes=request_bytes,
+        segments=(),
+        previously_shed=frozenset(),
+        anchor_tokens=40_000,
+        anchor_wire_bytes=anchor_bytes,
+        anchor_shared_bytes=anchor_bytes - 26,  # Only the messages and tools count as shared, excluding the JSON framing.
+        anchor_status="anchored",
+        measured_bytes_per_token=anchor_bytes / 40_000,
+    )
+
+    assert decision.pricing.mode == "authored_prefix"
+    assert decision.estimated_tokens_after == expected_tokens
 
 
 def test_release_at_a_turn_boundary_is_the_same_as_on_the_call_after_it() -> None:
@@ -141,10 +166,10 @@ def test_stored_history_keeps_the_newest_plausible_density_per_model_and_dialect
     rows = [
         _audit_row(1, _dialect_call(None, total_bytes=4_000, prompt_tokens=1_000)),
         _audit_row(2, _dialect_call(None, total_bytes=4_400, prompt_tokens=1_000)),
-        # Newer, but failed, implausible (9 B/token) or without a stored size: none gives a density.
+        # Newer, but failed, implausible (9 B/token) or without a token count.
         _audit_row(3, _dialect_call(None, status="api_error", total_bytes=5_000, prompt_tokens=1_000)),
         _audit_row(4, _dialect_call(None, total_bytes=9_000, prompt_tokens=1_000)),
-        _audit_row(5, _dialect_call(None, total_bytes=None, prompt_tokens=1_000)),
+        _audit_row(5, _dialect_call(None, total_bytes=4_100, prompt_tokens=None)),
         _audit_row(6, _dialect_call(None, total_bytes=3_500, prompt_tokens=1_000, model=other_model)),
         _audit_row(7, _dialect_call(ToolContractDialect.NONE.value, total_bytes=2_500, prompt_tokens=1_000)),
     ]
@@ -171,9 +196,13 @@ def test_a_density_from_this_exchange_is_named_a_live_call_and_wins_over_the_sto
     assert history.measured_rate(calls=(), model=_COMPOSER, dialect=None) == MeasuredRate(4.4, "stored_call")
 
 
-def test_a_record_without_a_dialect_key_is_read_as_dialect_free() -> None:
+def test_an_explicit_null_dialect_is_dialect_free() -> None:
     history = ContextBudgetHistory.from_records([_audit_row(1, _call(total_bytes=4_000, prompt_tokens=1_000))])
     assert history.measured == (MeasuredDensity(_COMPOSER, None, 4.0),)
+    damaged = _call()
+    del damaged["tool_contract_dialect"]
+    with pytest.raises(AuditIntegrityError, match="tool_contract_dialect"):
+        ContextBudgetHistory.from_records([_audit_row(1, damaged)])
 
 
 def test_a_stored_dialect_outside_the_vocabulary_is_corruption() -> None:

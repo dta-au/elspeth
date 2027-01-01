@@ -21,17 +21,20 @@ from elspeth.web.interpretation_state import (
     PROMPT_TEMPLATE_PARTS_KEY,
     RAW_HTML_CLEANUP_USER_TERM,
     SOURCE_AUTHORING_KEY,
+    DecisionValuesMissingError,
     InterpretationReviewPending,
     approved_prompt_artifact_hash_from_options,
     interpretation_sites,
     materialize_state_for_authoring,
     materialize_state_for_execution,
     pipeline_decision_artifact_hash,
-    prompt_shield_recommendation_warning_pairs,
+    pipeline_decision_facts,
+    prompt_shield_recommendation_warning_groups,
     prompt_structure_hash_from_options,
     raw_html_cleanup_review_contract_error,
     strip_authoring_options,
     vague_term_wiring_count,
+    with_prompt_shield_reviews,
 )
 from tests.helpers.composer_graphs import state_of
 
@@ -359,16 +362,15 @@ def test_interpretation_sites_reports_legacy_and_structured_pending_sites() -> N
     assert structured_sites[1].kind is InterpretationKind.LLM_PROMPT_TEMPLATE
 
 
-def test_legacy_interpretation_requirement_missing_kind_defaults_to_vague_term() -> None:
+def test_interpretation_requirement_missing_kind_is_refused() -> None:
     options = _pending_options()
     requirement = dict(options[INTERPRETATION_REQUIREMENTS_KEY][0])  # type: ignore[index]
     del requirement["kind"]
     options[INTERPRETATION_REQUIREMENTS_KEY] = [requirement]
     state = _state_with_llm(options)
 
-    sites = interpretation_sites(state)
-
-    assert sites[0].kind is InterpretationKind.VAGUE_TERM
+    with pytest.raises(KeyError, match="kind"):
+        interpretation_sites(state)
 
 
 def test_interpretation_requirement_non_string_kind_still_fails_closed() -> None:
@@ -699,7 +701,7 @@ def test_gate_routed_web_scrape_into_llm_warns_without_prompt_shield() -> None:
     # an unshielded LLM-over-scrape surfaces a warning and still composes.
     state = _state_with_web_scrape_gate_to_llm()
 
-    warning_pairs = prompt_shield_recommendation_warning_pairs(state)
+    warning_pairs = prompt_shield_recommendation_warning_groups(state)
     result = materialize_state_for_execution(state)
 
     assert warning_pairs
@@ -711,22 +713,17 @@ def test_gate_routed_web_scrape_into_llm_warns_without_prompt_shield() -> None:
     assert all(site.user_term != PROMPT_SHIELD_USER_TERM for site in result.sites)
 
 
-def test_web_scrape_fed_llm_keeps_untrusted_content_drafts_verbatim() -> None:
-    """The untrusted-producer branch is a genuine security advisory: its wording
-    must stay byte-identical in both availability states — the local-content
-    split must never soften a real scrape graph's card."""
-    from elspeth.web.interpretation_state import (
-        PROMPT_SHIELD_AVAILABLE_DRAFT,
-        PROMPT_SHIELD_WARNING_DRAFT,
-    )
+@pytest.mark.parametrize("available", [False, True])
+def test_text_shield_cards_follow_the_selection(available: bool) -> None:
+    from tests.unit.web.composer.test_optional_shield_cards import _cards
+    from tests.unit.web.composer.test_planner_authoring_aids import _trained_view
 
-    state = _state_with_web_scrape_gate_to_llm()
-
-    pairs_c = prompt_shield_recommendation_warning_pairs(state, shield_available=False)
-    assert any(PROMPT_SHIELD_WARNING_DRAFT in message for _component, message in pairs_c)
-
-    pairs_b = prompt_shield_recommendation_warning_pairs(state, shield_available=True)
-    assert any(PROMPT_SHIELD_AVAILABLE_DRAFT in message for _component, message in pairs_b)
+    _, base = _trained_view()
+    snapshot = base if available else replace(base, selected=())
+    advice = "You can add a prompt shield before this step or go on." if available else "You can go on."
+    for state in (_state_with_web_scrape_gate_to_llm(), _state_with_plain_llm_only()):
+        [draft] = _cards(with_prompt_shield_reviews(state, snapshot))
+        assert draft == f"Whoever writes the text could steer the model toward a decision that benefits them. {advice}"
 
 
 @pytest.mark.parametrize(
@@ -780,7 +777,7 @@ def test_untrusted_producers_use_provenance_neutral_content_draft(
         llm_input = "remote_content"
     nodes.append(_llm(input_stream=llm_input))
 
-    warning_pairs = prompt_shield_recommendation_warning_pairs(_state(tuple(nodes)))
+    warning_pairs = prompt_shield_recommendation_warning_groups(_state(tuple(nodes)))
 
     assert any(PROMPT_SHIELD_WARNING_DRAFT in message for _component, message in warning_pairs)
     message = next(message for component, message in warning_pairs if component == "node:classify")
@@ -790,35 +787,10 @@ def test_untrusted_producers_use_provenance_neutral_content_draft(
         assert all(term not in message.casefold() for term in ("fetch", "internet", "remote"))
 
 
-def test_refiner_upgrades_local_content_draft_variant() -> None:
-    """C->B upgrade must stay variant-aligned: a local-content warning upgrades
-    to the local-content B draft, never to producer-specific wording."""
-    from elspeth.web.interpretation_state import (
-        PROMPT_SHIELD_AVAILABLE_DRAFT,
-        PROMPT_SHIELD_LOCAL_CONTENT_AVAILABLE_DRAFT,
-        PROMPT_SHIELD_LOCAL_CONTENT_WARNING_DRAFT,
-        refine_prompt_shield_warnings_for_availability,
-    )
-
-    refined = refine_prompt_shield_warnings_for_availability(
-        [
-            {
-                "component": "node:rate_node",
-                "message": f"lead {PROMPT_SHIELD_LOCAL_CONTENT_WARNING_DRAFT}",
-                "severity": "medium",
-            }
-        ],
-        shield_available=True,
-    )
-    assert PROMPT_SHIELD_LOCAL_CONTENT_AVAILABLE_DRAFT in refined[0]["message"]
-    assert PROMPT_SHIELD_AVAILABLE_DRAFT not in refined[0]["message"]
-    assert PROMPT_SHIELD_LOCAL_CONTENT_WARNING_DRAFT not in refined[0]["message"]
-
-
 def test_gate_routed_web_scrape_through_prompt_shield_emits_no_warning() -> None:
     state = _state_with_web_scrape_gate_shield_to_llm()
 
-    warning_pairs = prompt_shield_recommendation_warning_pairs(state)
+    warning_pairs = prompt_shield_recommendation_warning_groups(state)
 
     assert warning_pairs == ()
 
@@ -983,7 +955,7 @@ def test_prompt_shield_before_web_scrape_does_not_bless_downstream_llm() -> None
         )
     )
 
-    warning_pairs = prompt_shield_recommendation_warning_pairs(state)
+    warning_pairs = prompt_shield_recommendation_warning_groups(state)
 
     assert warning_pairs
     message = next(message for component, message in warning_pairs if component == "node:classify")
@@ -1004,7 +976,7 @@ def test_queue_fan_in_untrusted_on_any_predecessor_marks_downstream_untrusted() 
         )
     )
 
-    warning_pairs = prompt_shield_recommendation_warning_pairs(state)
+    warning_pairs = prompt_shield_recommendation_warning_groups(state)
 
     assert warning_pairs
     message = next(msg for component, msg in warning_pairs if component == "node:classify")
@@ -1027,7 +999,7 @@ def test_textract_upstream_marks_downstream_llm_as_consuming_untrusted_content()
         )
     )
 
-    warning_pairs = prompt_shield_recommendation_warning_pairs(state)
+    warning_pairs = prompt_shield_recommendation_warning_groups(state)
 
     assert warning_pairs
     message = next(msg for component, msg in warning_pairs if component == "node:classify")
@@ -1054,7 +1026,7 @@ def test_inline_textract_upstream_marks_downstream_llm_as_consuming_untrusted_co
     )
     state = _state((inline, _llm()))
 
-    warning_pairs = prompt_shield_recommendation_warning_pairs(state)
+    warning_pairs = prompt_shield_recommendation_warning_groups(state)
 
     assert warning_pairs
     message = next(msg for component, msg in warning_pairs if component == "node:classify")
@@ -1071,7 +1043,7 @@ def test_untrusted_producer_lead_names_the_actual_producer_not_web_scrape() -> N
         )
     )
 
-    message = next(msg for component, msg in prompt_shield_recommendation_warning_pairs(state) if component == "node:classify")
+    message = next(msg for component, msg in prompt_shield_recommendation_warning_groups(state) if component == "node:classify")
 
     assert "web_scrape" not in message
 
@@ -1085,16 +1057,16 @@ def test_web_scrape_untrusted_lead_uses_shared_provenance_neutral_wording() -> N
         )
     )
 
-    message = next(msg for component, msg in prompt_shield_recommendation_warning_pairs(state) if component == "node:classify")
+    message = next(msg for component, msg in prompt_shield_recommendation_warning_groups(state) if component == "node:classify")
 
     assert (
         "consumes untrusted or externally controlled upstream content produced by web_scrape without an authorized "
-        "prompt-injection shield between them. " in message
+        "prompt-injection shield between them — " in message
     )
 
 
 def test_shield_between_textract_and_llm_is_silent() -> None:
-    """An authorized shield downstream of the extraction sanitizes it (State A)."""
+    """An authorized shield downstream of the extraction sanitizes it: no warning."""
     state = _state(
         (
             _textract("extract", input_stream="rows", on_success="extracted"),
@@ -1103,7 +1075,28 @@ def test_shield_between_textract_and_llm_is_silent() -> None:
         )
     )
 
-    assert prompt_shield_recommendation_warning_pairs(state) == ()
+    assert prompt_shield_recommendation_warning_groups(state) == ()
+
+
+def test_prompt_shield_before_ordinary_step_uses_same_direct_gap_for_warning_and_card() -> None:
+    from tests.unit.web.composer.test_optional_shield_cards import _cards
+    from tests.unit.web.composer.test_planner_authoring_aids import _trained_view
+
+    state = _state(
+        (
+            _shield("shield", input_stream="rows", on_success="checked"),
+            _passthrough("tidy", input_stream="checked", on_success="inbound"),
+            _llm(),
+        )
+    )
+
+    ((component, message),) = prompt_shield_recommendation_warning_groups(state)
+    assert component == "node:classify"
+    assert "needs to stand directly before the model step" in message
+    assert "after 'tidy'" in message
+    _, snapshot = _trained_view()
+    [draft] = _cards(with_prompt_shield_reviews(state, snapshot))
+    assert draft.endswith("You can add a prompt shield before this step or go on.")
 
 
 def test_queue_fan_in_shield_authorized_only_when_all_predecessors_shielded() -> None:
@@ -1120,13 +1113,13 @@ def test_queue_fan_in_shield_authorized_only_when_all_predecessors_shielded() ->
         )
     )
 
-    warning_pairs = prompt_shield_recommendation_warning_pairs(partially_shielded)
+    warning_pairs = prompt_shield_recommendation_warning_groups(partially_shielded)
 
     assert warning_pairs, "an unshielded predecessor path must still surface the shield advisory"
     message = next(msg for component, msg in warning_pairs if component == "node:classify")
     assert "consumes untrusted or externally controlled upstream content produced by web_scrape" in message
 
-    # When EVERY predecessor path is shielded, State A is silent.
+    # When EVERY predecessor path is shielded, there is no warning.
     fully_shielded = _state(
         (
             _web_scrape("scrape_a", input_stream="rows_a", on_success="scraped_a"),
@@ -1138,7 +1131,7 @@ def test_queue_fan_in_shield_authorized_only_when_all_predecessors_shielded() ->
         )
     )
 
-    assert prompt_shield_recommendation_warning_pairs(fully_shielded) == ()
+    assert prompt_shield_recommendation_warning_groups(fully_shielded) == ()
 
 
 def test_row_union_requires_every_branch_to_be_prompt_shielded() -> None:
@@ -1153,7 +1146,7 @@ def test_row_union_requires_every_branch_to_be_prompt_shielded() -> None:
         )
     )
 
-    warning_pairs = prompt_shield_recommendation_warning_pairs(partially_shielded)
+    warning_pairs = prompt_shield_recommendation_warning_groups(partially_shielded)
 
     assert warning_pairs
     message = next(message for component, message in warning_pairs if component == "node:classify")
@@ -1171,7 +1164,7 @@ def test_row_union_requires_every_branch_to_be_prompt_shielded() -> None:
         )
     )
 
-    assert prompt_shield_recommendation_warning_pairs(fully_shielded) == ()
+    assert prompt_shield_recommendation_warning_groups(fully_shielded) == ()
 
 
 def test_row_union_artifact_hash_covers_every_branch_path() -> None:
@@ -1215,7 +1208,7 @@ def test_queue_fan_in_one_unknown_predecessor_emits_conservative_warning() -> No
         )
     )
 
-    warning_pairs = prompt_shield_recommendation_warning_pairs(state)
+    warning_pairs = prompt_shield_recommendation_warning_groups(state)
 
     assert warning_pairs, "an unknown predecessor path must not be treated as proven-shielded"
     assert any(component == "node:classify" for component, _msg in warning_pairs)
@@ -1307,57 +1300,26 @@ def test_plain_unshielded_llm_warns_always_on() -> None:
     # Always-on: an llm node with no upstream producer and no shield still
     # surfaces the advisory (State C default). The pre-change code returned () here.
     state = _state_with_plain_llm_only()
-    warning_pairs = prompt_shield_recommendation_warning_pairs(state)
+    warning_pairs = prompt_shield_recommendation_warning_groups(state)
     assert warning_pairs
     assert any(component == "node:rate_node" for component, _message in warning_pairs)
 
 
-def test_prompt_shield_warning_uses_available_draft_in_state_b() -> None:
-    """A fetch-less graph gets the LOCAL-CONTENT drafts in both states.
-
-    The producer-specific constants assert a declared untrusted-content
-    producer; on this graph (plain llm over operator-supplied rows, no upstream
-    producer) that claim is false, and the staged review
-    card carries the draft alone — so the draft itself must tell the truth
-    (build-review finding L2, session 94bdae4f).
-    """
-    from elspeth.web.interpretation_state import (
-        PROMPT_SHIELD_LOCAL_CONTENT_AVAILABLE_DRAFT,
-        PROMPT_SHIELD_LOCAL_CONTENT_WARNING_DRAFT,
-    )
-
-    state = _state_with_plain_llm_only()
-    pairs_b = prompt_shield_recommendation_warning_pairs(state, shield_available=True)
-    assert pairs_b
-    assert any(PROMPT_SHIELD_LOCAL_CONTENT_AVAILABLE_DRAFT in message for _component, message in pairs_b)
-    assert all("external-content fetch step and this LLM" not in message for _component, message in pairs_b)
-
-    pairs_c = prompt_shield_recommendation_warning_pairs(state, shield_available=False)
-    assert pairs_c
-    assert any(PROMPT_SHIELD_LOCAL_CONTENT_WARNING_DRAFT in message for _component, message in pairs_c)
-    assert any("Shield installation is optional and may be declined by the user." in message for _component, message in pairs_c)
-
-
-@pytest.mark.parametrize("shield_available", [False, True])
-def test_operator_upload_does_not_exempt_external_text_from_required_shield_recommendation(shield_available: bool) -> None:
-    from elspeth.web.interpretation_state import refine_prompt_shield_warnings_for_availability
-
+def test_operator_upload_does_not_exempt_external_text_from_required_shield_recommendation() -> None:
     validation = _state_with_plain_llm_only().validate()
-    warnings = refine_prompt_shield_warnings_for_availability(
-        [{"component": entry.component, "message": entry.message, "severity": entry.severity} for entry in validation.warnings],
-        shield_available=shield_available,
-    )
-    warning = next(entry for entry in warnings if entry["component"] == "node:rate_node" and "prompt-injection shield" in entry["message"])
-    message = warning["message"]
+    [warning] = [
+        entry for entry in validation.warnings if entry.component == "node:rate_node" and "prompt-injection shield" in entry.message
+    ]
+    message = warning.message
 
-    assert "Operator-supplied or uploaded data is not necessarily trusted." in message
-    assert "If this LLM consumes untrusted or externally controlled text" in message
-    assert "stage the required prompt-injection-shield recommendation decision card" in message
-    assert "Shield installation is optional and may be declined by the user." in message
-    assert "Trusted internal-only values do not require this recommendation." in message
-    assert "Continue authoring while review is pending" in message
-    assert "pending review does not approve or execute the pipeline" in message
-    assert warning["severity"] == "medium"
+    assert "whoever wrote the text, even in an upload, could steer the model" in message
+    assert "no authorized prompt-injection shield" in message
+    assert message.count(".") == 1
+    assert message.endswith("but you can go on.")
+    assert "external-content fetch step and this LLM" not in message
+    assert "producer" not in message
+    assert "stage" not in message
+    assert warning.severity == "medium"
 
 
 def test_field_mapper_projection_without_web_scrape_raw_fields_does_not_create_cleanup_review_site() -> None:
@@ -2079,6 +2041,22 @@ def test_web_scrape_http_identity_hash_changes_when_identity_changes() -> None:
     assert hash_a != hash_b
 
 
+@pytest.mark.parametrize("hosts", ["10.0.0.0/8", [1], ["10.0.0.0/8", False], {"public_only": True}])
+def test_wrong_allowed_hosts_names_the_accepted_forms(hosts: object) -> None:
+    state = _state_with_web_scrape_identity_node(allowed_hosts=hosts)
+    with pytest.raises(DecisionValuesMissingError, match="invalid allowed_hosts") as error:
+        pipeline_decision_facts(state.nodes[0], state, user_term="web_scrape_http_identity")
+    refusal = error.value.refusal
+    assert refusal and all(part in refusal for part in ("fetch_pages", "public_only", "allow_private", "list", "CIDR"))
+    assert "10.0.0.0" not in refusal
+
+
+def test_empty_allowed_hosts_is_missing() -> None:
+    state = _state_with_web_scrape_identity_node(allowed_hosts=[])
+    with pytest.raises(DecisionValuesMissingError, match="has no allowed hosts"):
+        pipeline_decision_facts(state.nodes[0], state, user_term="web_scrape_http_identity")
+
+
 def test_web_scrape_http_identity_hash_treats_omitted_allowed_hosts_as_public_only() -> None:
     state_explicit = _state_with_web_scrape_identity_node(allowed_hosts="public_only")
     state_omitted = _state_with_web_scrape_identity_node(allowed_hosts=None)
@@ -2122,7 +2100,7 @@ def test_prompt_shield_warning_is_advisory_not_blocking() -> None:
     # structured user_term field, never the message body (elspeth-9665dcca32).
     assert "prompt-injection" in warning_text
     assert "prompt_injection_shield_recommendation" not in warning_text
-    assert "continuing without it is allowed" in warning_text
+    assert "the writer could steer the model, but you can go on." in warning_text
 
     materialized = materialize_state_for_execution(state)
     assert isinstance(materialized, CompositionState)
@@ -2201,6 +2179,7 @@ def _vague_requirement(*, term: str = "cool", status: str = "pending") -> dict[s
         "draft": "visually appealing",
         "event_id": None,
         "accepted_value": None,
+        "accepted_artifact_hash": None,
         "resolved_prompt_template_hash": None,
     }
 
@@ -2272,55 +2251,6 @@ def test_wiring_count_wrong_term_is_unresolvable() -> None:
         "prompt_template": "Rate how {{interpretation:important}} this row is.",
     }
     assert vague_term_wiring_count(options, user_term="cool") == 0
-
-
-# ---------------------------------------------------------------------------
-# prompt_shield_state_for_node — A/B/C state helper
-# ---------------------------------------------------------------------------
-
-
-def test_prompt_shield_state_for_node_returns_A_when_shielded() -> None:
-    from elspeth.web.interpretation_state import prompt_shield_state_for_node
-
-    state = _state_with_web_scrape_gate_shield_to_llm()
-    llm = next(n for n in state.nodes if n.plugin == "llm")
-    assert prompt_shield_state_for_node(llm, state, shield_available=True) == "A"
-    assert prompt_shield_state_for_node(llm, state, shield_available=False) == "A"
-
-
-def test_prompt_shield_state_for_node_B_vs_C() -> None:
-    from elspeth.web.interpretation_state import prompt_shield_state_for_node
-
-    state = _state_with_plain_llm_only()
-    llm = next(n for n in state.nodes if n.plugin == "llm")
-    assert prompt_shield_state_for_node(llm, state, shield_available=True) == "B"
-    assert prompt_shield_state_for_node(llm, state, shield_available=False) == "C"
-
-
-# refine_prompt_shield_warnings_for_availability — B-vs-C post-processor
-# ---------------------------------------------------------------------------
-
-
-def test_refine_prompt_shield_warnings_rewrites_c_to_b_when_available() -> None:
-    from elspeth.web.interpretation_state import (
-        PROMPT_SHIELD_AVAILABLE_DRAFT,
-        PROMPT_SHIELD_WARNING_DRAFT,
-        refine_prompt_shield_warnings_for_availability,
-    )
-
-    c_warnings = [
-        {"component": "node:rate_node", "message": f"lead {PROMPT_SHIELD_WARNING_DRAFT}", "severity": "medium"},
-        {"component": "node:other", "message": "unrelated warning", "severity": "medium"},
-    ]
-    refined = refine_prompt_shield_warnings_for_availability(c_warnings, shield_available=True)
-    shield = [w for w in refined if w["component"] == "node:rate_node"]
-    assert shield
-    assert PROMPT_SHIELD_AVAILABLE_DRAFT in shield[0]["message"]
-    assert PROMPT_SHIELD_WARNING_DRAFT not in shield[0]["message"]
-    other = [w for w in refined if w["component"] == "node:other"]
-    assert other[0]["message"] == "unrelated warning"
-    unchanged = refine_prompt_shield_warnings_for_availability(c_warnings, shield_available=False)
-    assert any(PROMPT_SHIELD_WARNING_DRAFT in w["message"] for w in unchanged)
 
 
 def test_pipeline_decision_semantics_rejects_unregistered_user_term() -> None:
@@ -2782,14 +2712,24 @@ def test_coerce_requirement_rejects_non_string_draft() -> None:
     from elspeth.web.interpretation_state import _coerce_requirement
 
     with pytest.raises(TypeError, match="interpretation requirement draft must be a string or None"):
-        _coerce_requirement(value={"id": "req-1", "user_term": "x", "status": "pending", "draft": 123})
+        _coerce_requirement(value={**_vague_requirement(), "id": "req-1", "user_term": "x", "status": "pending", "draft": 123})
 
 
 def test_coerce_requirement_rejects_non_string_event_id() -> None:
     from elspeth.web.interpretation_state import _coerce_requirement
 
     with pytest.raises(TypeError, match="interpretation requirement event_id must be a string or None"):
-        _coerce_requirement(value={"id": "req-1", "user_term": "x", "status": "pending", "event_id": 123})
+        _coerce_requirement(value={**_vague_requirement(), "id": "req-1", "user_term": "x", "status": "pending", "event_id": 123})
+
+
+@pytest.mark.parametrize("accepted_value", [5, True, ["yes"], {"value": "yes"}])
+def test_coerce_requirement_rejects_a_pending_row_with_an_accepted_value_that_is_not_text(accepted_value: object) -> None:
+    from elspeth.web.interpretation_state import _coerce_requirement
+
+    row = _vague_requirement()
+    assert _coerce_requirement(row)["accepted_value"] is None
+    with pytest.raises(TypeError, match="accepted_value must be a string or None"):
+        _coerce_requirement({**row, "accepted_value": accepted_value})
 
 
 def test_coerce_requirement_rejects_resolved_without_string_accepted_value() -> None:
@@ -2803,7 +2743,7 @@ def test_coerce_requirement_rejects_resolved_without_string_accepted_value() -> 
     from elspeth.web.interpretation_state import _coerce_requirement
 
     with pytest.raises(TypeError, match="resolved interpretation requirement must carry accepted_value"):
-        _coerce_requirement(value={"id": "req-1", "user_term": "x", "status": "resolved", "accepted_value": 123})
+        _coerce_requirement(value={**_vague_requirement(), "id": "req-1", "user_term": "x", "status": "resolved", "accepted_value": 123})
 
 
 def test_render_prompt_parts_substitutes_resolved_accepted_value() -> None:
@@ -3012,11 +2952,11 @@ def test_multi_query_review_draft_shows_the_live_prompts_and_marks_the_dead_slot
 
 def test_well_formed_multi_query_review_anchors_are_pinned() -> None:
     """A moved anchor reopens every resolved multi-query review, so it moves only
-    with what the review covers. Measured when each query's input fields joined it."""
+    with what the review covers. Each query binds its input fields in declaration order."""
     from elspeth.web.interpretation_state import prompt_review_anchor_hash_from_options
 
     assert (
-        prompt_review_anchor_hash_from_options(_multi_query_options()) == "31c044c6bc26fec877b13017206c21eb314b45077c06a033d8deccd4e39db72c"
+        prompt_review_anchor_hash_from_options(_multi_query_options()) == "0cc74306c1fc706c4a0869fe45c5d77fb503f60229c0a1267cf4c9f84d7b17fb"
     )
     queries = {
         "good_pair": {
@@ -3027,7 +2967,7 @@ def test_well_formed_multi_query_review_anchors_are_pinned() -> None:
     }
     assert (
         prompt_review_anchor_hash_from_options(_multi_query_options(queries=queries))
-        == "beabf92fc305061b24127e8e360b497fd082bf28be65f9f0a0246768c81d2333"
+        == "784baa3b2244036a973aa7801bf3d271eb517877dc80471c23a6b6ead0301fea"
     )
     list_form = {
         "prompt_template": "Dead node prompt",
@@ -3036,7 +2976,7 @@ def test_well_formed_multi_query_review_anchors_are_pinned() -> None:
             {"name": "two", "input_fields": {"a": "b"}},
         ],
     }
-    assert prompt_review_anchor_hash_from_options(list_form) == "0b489b36418b4e0a4bb4840a38f30e589f2754a7e4ea7933d6dac55d155feb50"
+    assert prompt_review_anchor_hash_from_options(list_form) == "1dfd8681068dd09a15e7d9b21868ab55df48d48839e93c602100e6a3f94a3497"
 
 
 @pytest.mark.parametrize("bad_template", [["not", "text"], 7, {"nested": "x"}])
@@ -3107,14 +3047,16 @@ def test_multi_query_review_covers_the_field_behind_each_variable() -> None:
     base = options({"text": "note", "about": 'a "b"\nc'})
     draft = prompt_review_draft_from_options(base)
     assert draft is not None
-    assert 'Query \'own\':\nReads: row.about = "a \\"b\\"\\nc", row.text = "note"\nIs this kind? {{ row.text }}\n' in draft
+    reads = 'Reads: row.text = "note", row.about = "a \\"b\\"\\nc"'
+    assert f"Query 'own':\n{reads}\nIs this kind? {{{{ row.text }}}}\n" in draft
     assert "Query 'shared': uses the node-level prompt_template (below).\nReads: row.text = \"note\"\n" in draft
 
-    # Another field behind the same text is another review; the order of the pairs is not.
+    # A template can iterate the inputs, so both field identity and order matter.
     anchor = prompt_review_anchor_hash_from_options(base)
     assert prompt_review_anchor_hash_from_options(options({"text": "private_note", "about": 'a "b"\nc'})) != anchor
     turned = options({"about": 'a "b"\nc', "text": "note"})
-    assert (prompt_review_anchor_hash_from_options(turned), prompt_review_draft_from_options(turned)) == (anchor, draft)
+    assert prompt_review_anchor_hash_from_options(turned) != anchor
+    assert prompt_review_draft_from_options(turned) == draft.replace(reads, 'Reads: row.about = "a \\"b\\"\\nc", row.text = "note"')
 
     ordered = options({"text": "note", "about": 'a "b"\nc'}, query_input_mode="ordered")
     assert prompt_review_anchor_hash_from_options(ordered) != anchor

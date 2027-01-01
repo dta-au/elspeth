@@ -208,6 +208,7 @@ def test_rewritten_text_failure_warns_without_sampling() -> None:
     with patch.object(ExpressionParser, "evaluate", autospec=True) as evaluate:
         (found,) = _diagnostics(b"amount\n5\n", step, _gate("row['amount'] + 1 > 0", reads="after"))
     evaluate.assert_not_called()
+    # No sampled row failed, so the evidence names none.
     assert found["severity"] == "warning" and "sample_row_index" not in found["evidence_locator"]
     assert "does not stop the run" in found["message"]
 

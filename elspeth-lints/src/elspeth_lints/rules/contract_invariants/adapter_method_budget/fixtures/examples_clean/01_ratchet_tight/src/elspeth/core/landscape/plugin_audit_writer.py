@@ -41,6 +41,9 @@ class PluginAuditWriterAdapter:
     def method_11(self) -> None:
         return None
 
+    def method_12(self) -> None:
+        return None
+
     @staticmethod
     def decorated_public_surface() -> None:
         return None

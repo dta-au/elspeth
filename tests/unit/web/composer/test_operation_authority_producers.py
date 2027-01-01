@@ -127,7 +127,7 @@ async def test_planner_preserves_authority_through_discovery_and_inline_publicat
         assert observed
         assert all(item.session_operation_context is context for item in observed)
         assert all(item.session_operation_authority is authority for item in observed)
-        assert proposal.proposal.to_dict()["pipeline"]["source"]["blob_id"]
+        assert proposal.proposal.pipeline["source"]["blob_id"]
     finally:
         authority.release(context)
         engine.dispose()

@@ -11,7 +11,7 @@ import pytest
 
 from elspeth.contracts import CallStatus
 from elspeth.contracts.call_mode import ReplayCallEvidence
-from elspeth.contracts.enums import RunMode
+from elspeth.contracts.enums import CallEffect, RunMode
 from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, LimiterWaitInterrupted
 from elspeth.core.security.web import SSRFSafeRequest
 from elspeth.plugins.infrastructure.clients import http as client_http
@@ -89,6 +89,7 @@ def test_wait_and_dispatch_have_disjoint_measurements(path, outcome, verify, mon
         ),
         closing(
             AuditedHTTPClient(
+                post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=recorder,
                 state_id="state",
@@ -178,6 +179,7 @@ def test_reusing_timing_resets_both_measurements_before_admission(pinned, second
         ),
         closing(
             AuditedHTTPClient(
+                post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=recorder,
                 state_id="state",
@@ -238,6 +240,7 @@ def test_replay_copies_timing_without_acquiring(pinned, outcome, latency, wait):
         patch.object(client_http, "deadline_bound_client", side_effect=AssertionError("unexpected network client")),
         closing(
             AuditedHTTPClient(
+                post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=execution,
                 state_id="state",

@@ -130,19 +130,27 @@ def test_another_plugin_never_inherits_options(blob_env: dict[str, Any]) -> None
     assert refused.updated_state is bound.updated_state
 
 
-def test_what_the_server_derived_from_the_earlier_file_does_not_carry_over(blob_env: dict[str, Any]) -> None:
+def test_a_stored_tab_needs_an_explicit_replacement(blob_env: dict[str, Any]) -> None:
     tabbed = _upload_csv(blob_env, "a.tsv", "order_id\ttotal\n1\t10\n")
     plain = _upload_csv(blob_env, "b.csv", "order_id,total\n2,20\n")
     bound = _bind(blob_env, _SINGLE, tabbed, _empty_state(), options={"schema": {"mode": "observed"}})
     assert _options(bound)["delimiter"] == "\t"
-    assert "delimiter" not in _options(_bind(blob_env, _SINGLE, plain, bound.updated_state))
+    rebound = _execute(_SINGLE, {"blob_id": plain, "on_success": "rows"}, bound.updated_state, blob_env)
+    assert not rebound.success and rebound.updated_state is bound.updated_state
+    assert rebound.validation.errors[0].message == (
+        "Nothing was changed. The kept delimiter does not split the file. "
+        "To split the columns, send all options except blob_ref and set delimiter to ','. "
+        "To keep one column, send all options except blob_ref with the original delimiter."
+    )
+    retry = {"schema": {"mode": "observed"}, "delimiter": ","}
+    assert _options(_bind(blob_env, _SINGLE, plain, bound.updated_state, options=retry))["delimiter"] == ","
 
     # The user's promise about the first file's columns stays with that file.
     source = bound.updated_state.sources["source"]
     promised = replace(source, options={**source.options, "schema": {"mode": "observed", "guaranteed_fields": ["order_id"]}})
     state = replace(bound.updated_state, sources={"source": promised})
     assert _options(_bind(blob_env, _SINGLE, tabbed, state))["schema"] == {"mode": "observed", "guaranteed_fields": ["order_id"]}
-    assert _options(_bind(blob_env, _SINGLE, plain, state))["schema"] == {"mode": "observed"}
+    assert _options(_bind(blob_env, _SINGLE, plain, state, options=retry))["schema"] == {"mode": "observed"}
 
 
 def test_rebind_texts_state_the_options_rule() -> None:
@@ -150,38 +158,52 @@ def test_rebind_texts_state_the_options_rule() -> None:
         assert _REBIND_OPTIONS_NOTE in _description(tool)
         # Only the single binding checks what it keeps (test_source_rebind_fit.py).
         assert (_REBIND_FIT_NOTE in _description(tool)) is (tool == _SINGLE)
-    assert "a source of the same plugin keeps its configured options" in _skill("pipeline_composer")
+    skill = _skill("pipeline_composer")
+    assert "reuse settings with the same plugin" in skill
+    assert "File-specific settings and column guarantees can drop" in skill
+    assert "refuses detected header mismatches by name" in skill
 
 
 def test_a_file_the_composer_wrote_needs_the_single_binding(blob_env: dict[str, Any]) -> None:
-    uploaded = _upload_csv(blob_env, "a.csv", "order_id\n1\n")
-    updated = blob_tools.execute_tool(
-        "update_blob",
-        {"blob_id": uploaded, "content": "order_id\n7\n"},
-        _empty_state(),
-        create_catalog_service(),
-        data_dir=blob_env["data_dir"],
-        session_engine=blob_env["engine"],
-        session_id=blob_env["session_id"],
-        session_operation_context=blob_env["operation"],
-        session_operation_authority=blob_env["authority"],
-        user_message_id="user-message-1",
-        user_message_content="Correct the file.",
-        composer_model_identifier="openai/gpt-5-mini",
-        composer_model_version="gpt-5-mini-2026-05-01",
-        composer_provider="openai",
-        composer_skill_hash="a" * 64,
-        tool_arguments_hash="b" * 64,
-    )
+    def rewrite(blob_id: str) -> ToolResult:
+        return blob_tools.execute_tool(
+            "update_blob",
+            {"blob_id": blob_id, "content": "order_id\n7\n"},
+            _empty_state(),
+            create_catalog_service(),
+            data_dir=blob_env["data_dir"],
+            session_engine=blob_env["engine"],
+            session_id=blob_env["session_id"],
+            session_operation_context=blob_env["operation"],
+            session_operation_authority=blob_env["authority"],
+            user_message_id="user-message-1",
+            user_message_content="Correct the file.",
+            composer_model_identifier="openai/gpt-5-mini",
+            composer_model_version="gpt-5-mini-2026-05-01",
+            composer_provider="openai",
+            composer_skill_hash="a" * 64,
+            tool_arguments_hash="b" * 64,
+        )
+
+    original = _upload_csv(blob_env, "original.csv", "order_id\n1\n")
+    protected = rewrite(original)
+    assert not protected.success
+    assert "Use create_blob to save changed content as a new file and connect that file." in protected.validation.errors[0].message
+    # Start with a verbatim copy so only the rewrite introduces model-authored content.
+    copy = blob_tools._create_blob(blob_env, filename="a.csv", mime_type="text/csv", content="order_id\n1\n")
+    assert copy.success
+    copy_id = copy.data["blob_id"]
+    assert copy_id != original
+    updated = rewrite(copy_id)
     assert updated.success is True
     assert (updated.data["filename"], updated.data["mime_type"]) == ("a.csv", "text/csv")
-    arguments = {"blob_ids": [uploaded], "on_success": "rows", "on_validation_failure": "discard"}
+    arguments = {"blob_ids": [copy_id], "on_success": "rows", "on_validation_failure": "discard"}
     refused = _execute(_PLURAL, arguments, _empty_state(), blob_env)
     assert refused.validation.errors[0].error_code == "source_blob_review_required"
-    bound = _bind(blob_env, _SINGLE, uploaded, _empty_state(), options={"schema": {"mode": "observed"}})
+    bound = _bind(blob_env, _SINGLE, copy_id, _empty_state(), options={"schema": {"mode": "observed"}})
     assert [row["kind"] for row in _options(bound)[INTERPRETATION_REQUIREMENTS_KEY]] == ["invented_source"]
 
-    assert "Files you wrote are refused; bind one of those with set_source_from_blob." in _description(_PLURAL)
+    assert "LLM-authored files are refused. Try set_source_from_blob if supported." in _description(_PLURAL)
     assert "makes the file yours, not the user's" in _description("update_blob")
 
 
@@ -257,15 +279,19 @@ def test_the_echo_omits_review_status_and_the_component_read_has_it(tmp_path: Pa
     rows = echoed["options"][INTERPRETATION_REQUIREMENTS_KEY]
     assert rows
     assert not any({"id", "status"} & row.keys() for row in rows)
+    assert deep_thaw(edited.applied_component["prompt_reviews"]) == [
+        {"node_id": "classify", "kind": "llm_prompt_template", "user_term": "llm_prompt_template:classify"}
+    ]
 
     pointer = {"component": "classify", "field_path": f"/options/{INTERPRETATION_REQUIREMENTS_KEY}"}
     read = execute_tool("get_pipeline_state", pointer, edited.updated_state, catalog, data_dir=str(tmp_path))
     assert '"status":"pending"' in str(read.to_dict()).replace(" ", "").replace("\\", "")
 
     skill = _skill("pipeline_composer")
-    assert "in authoring form, without `id` or `status`" in skill
+    assert "Structured prompt reviews appear in `applied_component.prompt_reviews`" in skill
+    assert "Review rows omit `id` and `status`" in skill
     assert "`outputs`, `edges` as stored)" not in skill
-    assert "its review rows omit `id` and `status`" in _skill("pipeline_capabilities")
+    assert "Review rows omit `id` and `status`" in _skill("pipeline_capabilities")
 
 
 def test_every_literal_model_gets_its_own_review(tmp_path: Path) -> None:
@@ -285,11 +311,11 @@ def test_skill_texts_state_the_tool_limits() -> None:
     # Each line pairs with the behaviour test named beside it.
     for text, taught in (
         # test_interpretation_events_service.py: opted-out reviews resolve without a card.
-        (composer, "unless they turned review off for this session; a prompt held in a file needs their approval even then"),
+        (composer, "Opt-out can resolve inline reviews automatically. Prompt files always need user approval."),
         # test_authoring_reconciliation.py::test_named_blob_source_reports_round_trip_unavailable
         (composer, "(`round_trip_unavailable`): read the step by its id instead"),
         # test_explicit_approval_containment.py: "can no longer be accepted"
-        (composer, "accepting is refused: ask the user to reject it"),
+        (composer, "accepting is refused: ask the user to reject it, then propose again."),
         # test_request_interpretation_review_tool.py: accepts a named source component.
         (composer, 'or `"source:<name>"` for a named source'),
         (composer, 'use `on_miss: "null"` (that string; a bare `null` means unset'),
@@ -375,7 +401,6 @@ def test_the_bare_name_repair_works_for_a_query_in_a_real_session(tmp_path: Path
 
     def codes(template: str) -> list[str | None]:
         args = _structured_llm_args(tmp_path)
-        args["source"]["options"]["path"] = str(tmp_path / "blobs" / session_id / "input.csv")
         options = args["nodes"][0]["options"]
         (query,) = options["queries"]
         query |= {"input_fields": {"body": "text"}, "template": template}

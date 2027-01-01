@@ -27,7 +27,7 @@ from __future__ import annotations
 import asyncio
 import time
 import unicodedata
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -51,6 +51,7 @@ from elspeth.web.composer.prompt_guard import PromptGuardMount
 from elspeth.web.composer.provider_errors import PROVIDER_REQUEST_FAILURES, ProviderTransportEncodingFailure, classify_provider_failure
 from elspeth.web.composer.provider_gateway import _apply_endpoint_kwargs
 from elspeth.web.composer.provider_quota import ProviderCallCustody, provider_call_scope, required_provider_audit_scope
+from elspeth.web.composer.provider_request_kwargs import ProviderRequestKwargs, ProviderRequestOptions
 from elspeth.web.coordination.quota_authority import TokenUsageEntry
 from elspeth.web.required_work import RequiredWorkRole, RequiredWorkSource
 from elspeth.web.validation import _redact_sensitive_content, reject_credential_material
@@ -368,6 +369,10 @@ async def _join_auto_title_custody_task[T](
         raise
 
 
+class _AutoTitleKwargs(ProviderRequestOptions):
+    messages: tuple[ComposerMessage, ...]
+
+
 async def maybe_auto_title_session(
     *,
     service: SessionServiceProtocol,
@@ -406,7 +411,7 @@ async def maybe_auto_title_session(
         SystemMessage(_AUTO_TITLE_SYSTEM_PROMPT, trust=PromptGuardTrust.INSTRUCTION),
         UserMessage(_build_auto_title_user_content(user_message)),
     )
-    kwargs: dict[str, Any] = {
+    kwargs: _AutoTitleKwargs = {
         "model": model,
         "messages": audit_messages,
         "max_tokens": _AUTO_TITLE_MAX_TOKENS,
@@ -444,7 +449,7 @@ async def _maybe_auto_title_session_required(
     temperature: float | None,
     seed: int | None,
     session_operation_context: SessionOperationContext,
-    kwargs: Mapping[str, Any],
+    kwargs: _AutoTitleKwargs,
     audit_messages: Sequence[ComposerMessage],
     provider_custody: ProviderCallCustody,
     prompt_guard_mount: PromptGuardMount | None,
@@ -462,7 +467,7 @@ async def _maybe_auto_title_session_required(
         raise AuditIntegrityError("Auto-title request and audit messages must share their owned identity")
     projected_messages = lower_for_provider(audit_messages)
     wire_messages, evidence = projected_messages.messages, projected_messages.evidence
-    wire_kwargs = {**kwargs, "messages": evidence.for_transport(wire_messages)}
+    wire_kwargs: ProviderRequestKwargs = {**kwargs, "messages": evidence.for_transport(wire_messages)}
     started_at = datetime.now(UTC)
     started_ns = time.monotonic_ns()
     response: Any = None

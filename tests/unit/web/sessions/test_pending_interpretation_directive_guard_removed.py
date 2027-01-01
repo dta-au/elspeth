@@ -7,6 +7,8 @@ from uuid import uuid4
 
 import pytest
 
+from elspeth.contracts.composer_interpretation import InterpretationKind
+from elspeth.web.composer.tools._common import _pending_interpretation_requirement
 from elspeth.web.sessions.pending_interpretation import _patch_llm_transform_prompt
 from elspeth.web.sessions.protocol import CompositionStateRecord, InterpretationPlaceholderConsumedError
 
@@ -19,7 +21,7 @@ def _state(options: dict[str, object]) -> CompositionStateRecord:
         nodes=[{"id": "n1", "node_type": "transform", "plugin": "llm", "options": options}],
         edges=None,
         outputs=None,
-        metadata_=None,
+        metadata_={"name": "Draft", "description": ""},
         is_valid=True,
         validation_errors=None,
         created_at=datetime.now(UTC),
@@ -31,7 +33,7 @@ def _state(options: dict[str, object]) -> CompositionStateRecord:
     "prefix",
     ["Describe the user's role:", "Classify each row by operating system:", "Use these instructions:"],
 )
-@pytest.mark.parametrize("structured", [False, True], ids=["legacy-placeholder", "structured-parts"])
+@pytest.mark.parametrize("structured", [False, True], ids=["inline-placeholder", "structured-parts"])
 def test_accepted_prose_resolves(prefix: str, structured: bool) -> None:
     accepted = "a concise answer"
     options: dict[str, object] = {"prompt_template": f"{prefix} {{{{interpretation:term}}}}"}
@@ -41,7 +43,7 @@ def test_accepted_prose_resolves(prefix: str, structured: bool) -> None:
             {"kind": "interpretation_ref", "requirement_id": "req-1"},
         ]
         options["interpretation_requirements"] = [
-            {"id": "req-1", "kind": "vague_term", "user_term": "term", "status": "pending", "draft": "draft"}
+            _pending_interpretation_requirement(requirement_id="req-1", kind=InterpretationKind.VAGUE_TERM, user_term="term", draft="draft")
         ]
 
     try:

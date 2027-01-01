@@ -35,7 +35,10 @@ async def test_rejected_marker_then_corrected_same_discovery_executes_once(
             recorder=recorder,
             model_overrides={"tool_contract_dialect": ToolContractDialect.OPENAI_STRICT},
         )
-    assert [(call.args[0], call.args[1]) for call in execute.call_args_list] == [("get_expression_grammar", {}), ("list_sources", {})]
+    assert [(call.args[0], call.args[1].to_wire()) for call in execute.call_args_list] == [
+        ("get_expression_grammar", {}),
+        ("list_sources", {}),
+    ]
     first_tool_messages = [message for message in completion.requests[1]["messages"] if message["role"] == "tool"]
     error = json.loads(first_tool_messages[0]["content"])
     assert error["success"] is False
@@ -145,6 +148,37 @@ async def test_six_identical_argument_rejections_stop_before_global_budget(tmp_p
     assert caught.value.code == "discovery_cycle"
     assert len(completion.requests) == len(recorder.invocations) == 6
     assert all(invocation.status.value == "arg_error" for invocation in recorder.invocations)
+    # A record that names no request says why. The attempt that ends planning says it like the five before it.
+    records = [(attempt.requested_information, attempt.rejection_codes) for attempt in recorder.planner_attempts]
+    assert records == [((), ("invalid_wire_envelope",))] * 6
+    assert [attempt.planner_code for attempt in recorder.planner_attempts] == [None] * 5 + ["discovery_cycle"]
+
+
+@pytest.mark.asyncio
+async def test_six_identical_argument_rejections_hand_over_to_the_senior_model(tmp_path: Path, tool_context: ToolContext) -> None:
+    completion = _ScriptedCompletion(
+        *[_response(("list_sources", {"bad": 1})) for _ in range(6)],
+        _response(("list_sinks", {})),
+        _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
+    )
+    recorder = BufferingRecorder()
+    await _plan(
+        tmp_path=tmp_path,
+        tool_context=tool_context,
+        completion=completion,
+        recorder=recorder,
+        budget=_budget(max_total_provider_calls=12),
+        model_overrides={
+            "max_discovery_turns": 10,
+            "escape_hatch_model": "openrouter/advisor-under-test",
+            "escape_hatch_provider": "openrouter",
+        },
+    )
+
+    assert [request["model"] == "openrouter/advisor-under-test" for request in completion.requests] == [False] * 6 + [True] * 2
+    assert [attempt.planner_code for attempt in recorder.planner_attempts] == [None] * 5 + ["discovery_cycle", None, None]
+    # A read of the senior model runs, and the senior model goes on with its answer.
+    assert [(row.tool_name, row.status.value) for row in recorder.invocations[6:7]] == [("list_sinks", "success")]
 
 
 @pytest.mark.asyncio

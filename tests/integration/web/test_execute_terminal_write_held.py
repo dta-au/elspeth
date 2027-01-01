@@ -46,6 +46,7 @@ from elspeth.web.sessions.models import run_events_table, runs_table, session_op
 from elspeth.web.sessions.protocol import SESSION_TERMINAL_RUN_STATUS_VALUES, CompositionStateData
 from elspeth.web.sessions.telemetry import _FakeCounter
 from tests.fixtures.identities import wire_test_pipeline_user_authority
+from tests.helpers.web_sources import connected_draft
 from tests.integration.web.conftest import _save_composition_state_with_compose_authority
 from tests.unit.web.execution.test_loop_bridge import _ImpatientFuture
 
@@ -267,7 +268,9 @@ class _HeldRun:
         """The run's status in the audit store, as recovery reads it."""
         from elspeth.web.execution.recovery import observe_run
 
-        observation = observe_run(str(self.settings.landscape_url), self.run_id, create_tables=False)
+        observation = observe_run(
+            str(self.settings.landscape_url), self.run_id, create_tables=False, passphrase=self.settings.landscape_passphrase
+        )
         return None if observation.status is None else observation.status.value
 
     def terminal_writes(self) -> list[tuple[str, str]]:
@@ -324,9 +327,11 @@ async def _run_with_a_held_write(
     give_up_seconds: float | None = None,
     deployment: ActivationTarget | None = None,
     snapshot_for_resume: bool = False,
+    passphrase: str | None = None,
     through_a_transform: bool = False,
     pipeline: Callable[[Path, Path], CompositionState] | None = None,
     plugins: tuple[str, ...] = (),
+    before_start: Callable[[_HeldRun], Coroutine[Any, Any, None]] | None = None,
 ) -> AsyncIterator[_HeldRun]:
     """Start a run whose first write of the ``hold`` kind is held until ``release`` is set.
 
@@ -350,6 +355,7 @@ async def _run_with_a_held_write(
     settings = WebSettings(
         data_dir=tmp_path,
         landscape_url=f"sqlite:///{tmp_path}/runs/audit.db",
+        landscape_passphrase=passphrase,
         payload_store_path=tmp_path / "payloads",
         deployment_target="linux-systemd" if deployment else "default",
         deployment_state_mode="sqlite-single" if deployment else "auto",
@@ -367,7 +373,7 @@ async def _run_with_a_held_write(
         if deployment is not None:
             enroll(settings, deployment)
             active = app_lifetime.enter_context(deployment.launch())
-            active.verify_existing(landscape_url=settings.get_landscape_url())
+            active.verify_existing(landscape_url=settings.get_landscape_url(), passphrase=settings.landscape_passphrase)
         app = create_app(settings=settings)
         app.state.auth_provider.create_user("testuser", "testpass123", display_name="Test User")
         wire_test_pipeline_user_authority(app, identity_id="testuser", engine=app.state.session_engine)
@@ -423,7 +429,7 @@ async def _run_with_a_held_write(
         if pipeline is not None:
             declared = pipeline(blob_dir, output_file.parent)
             output_file = Path(declared.outputs[0].options["path"])
-        state = declared.to_dict()
+        state = await connected_draft(app.state.session_engine, tmp_path, session_id, declared)
         session_service = app.state.session_service
         await _save_composition_state_with_compose_authority(
             session_service,
@@ -532,6 +538,8 @@ async def _run_with_a_held_write(
             real_record_failure(original)
 
         monkeypatch.setattr(lease_registry, "record_failure", record_failure)
+        if before_start is not None:
+            await before_start(run)
         try:
             started = await client.post(f"/api/sessions/{session_id}/execute", headers=headers)
             assert started.status_code == 202, started.text

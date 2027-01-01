@@ -38,6 +38,7 @@ from elspeth.web.composer.audit import (
     finish_success,
     rebind_dispatch_arguments,
 )
+from elspeth.web.composer.call_arguments import CustodySafeArguments
 from elspeth.web.composer.protocol import ToolArgumentError
 from tests.helpers.tool_calls import begin_dispatch
 
@@ -109,7 +110,7 @@ class TestOpeningHelpers:
         audit, failure = begin_dispatch_or_arg_error(
             "tc",
             "set_metadata",
-            _ARGUMENTS,
+            CustodySafeArguments.of_call("set_metadata", _ARGUMENTS),
             version_before=1,
             actor="assistant",
             strict_sent=strict_sent,
@@ -127,7 +128,7 @@ class TestOpeningHelpers:
         audit, failure = begin_dispatch_or_arg_error(
             "tc",
             "set_metadata",
-            {"patch": {"name": float("nan")}},
+            CustodySafeArguments.of_call("set_metadata", {"patch": {"name": float("nan")}}),
             version_before=1,
             actor="assistant",
             strict_sent=strict_sent,
@@ -138,13 +139,17 @@ class TestOpeningHelpers:
         assert _facts(audit) == (strict_sent, wire_conformant)
 
     def test_begin_dispatch_or_arg_error_defaults_to_unknown(self) -> None:
-        audit, _ = begin_dispatch_or_arg_error("tc", "set_metadata", _ARGUMENTS, version_before=1, actor="assistant")
+        audit, _ = begin_dispatch_or_arg_error(
+            "tc", "set_metadata", CustodySafeArguments.of_call("set_metadata", _ARGUMENTS), version_before=1, actor="assistant"
+        )
 
         assert _facts(audit) == (None, None)
 
     @pytest.mark.parametrize(("strict_sent", "wire_conformant"), _FACT_PAIRS)
     def test_rebind_keeps_the_facts(self, strict_sent: bool | None, wire_conformant: bool | None) -> None:
-        rebound = rebind_dispatch_arguments(_open(strict_sent, wire_conformant), {"patch": {"name": "rebound"}})
+        rebound = rebind_dispatch_arguments(
+            _open(strict_sent, wire_conformant), CustodySafeArguments.of_call("set_metadata", {"patch": {"name": "rebound"}})
+        )
 
         assert _facts(rebound) == (strict_sent, wire_conformant)
 

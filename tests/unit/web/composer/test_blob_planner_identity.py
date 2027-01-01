@@ -4,6 +4,7 @@ import pytest
 
 from elspeth.core.canonical import canonical_json
 from elspeth.web.composer.pipeline_planner import PlannerInformationManifest, _ParsedToolCall, planner_discovery_information_keys
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from tests.fixtures.resource_identity import BLOB_UUID, UUID_SPELLINGS, uuid_spelling
 
 
@@ -19,10 +20,12 @@ from tests.fixtures.resource_identity import BLOB_UUID, UUID_SPELLINGS, uuid_spe
 )
 def test_planner_fact_keys_collapse_equivalent_selectors(spelling, tool, prefix, suffix):
     arguments = {"blob_id": uuid_spelling(BLOB_UUID, spelling)}
-    call = _ParsedToolCall(call_id="identity", name=tool, arguments=arguments, raw_arguments=canonical_json(arguments))
+    call = _ParsedToolCall(
+        call_id="identity", name=tool, arguments=ReceivedToolArguments(arguments), raw_arguments=canonical_json(arguments)
+    )
     expected = prefix + (BLOB_UUID if suffix is None else canonical_json(suffix))
     assert planner_discovery_information_keys(call) == (expected,)
-    assert call.arguments["blob_id"] == arguments["blob_id"]
+    assert call.arguments.value["blob_id"] == arguments["blob_id"]
 
 
 @pytest.mark.parametrize("tool", ["get_blob_metadata", "inspect_source", "get_blob_content", "read_attachment"])
@@ -39,7 +42,9 @@ def test_planner_fact_keys_collapse_equivalent_selectors(spelling, tool, prefix,
     ],
 )
 def test_invalid_blob_arguments_supply_no_planner_fact(tool, arguments):
-    call = _ParsedToolCall(call_id="invalid", name=tool, arguments=arguments, raw_arguments=canonical_json(arguments))
+    call = _ParsedToolCall(
+        call_id="invalid", name=tool, arguments=ReceivedToolArguments(arguments), raw_arguments=canonical_json(arguments)
+    )
     keys = planner_discovery_information_keys(call)
     assert keys == ()
     for available in (True, False):
@@ -52,7 +57,9 @@ def test_invalid_blob_arguments_supply_no_planner_fact(tool, arguments):
 def test_distinct_blob_ids_remain_distinct_planner_facts(tool):
     def keys(arguments):
         return planner_discovery_information_keys(
-            _ParsedToolCall(call_id="distinct", name=tool, arguments=arguments, raw_arguments=canonical_json(arguments))
+            _ParsedToolCall(
+                call_id="distinct", name=tool, arguments=ReceivedToolArguments(arguments), raw_arguments=canonical_json(arguments)
+            )
         )
 
     assert keys({"blob_id": BLOB_UUID}) != keys({"blob_id": "bcdefabc-defa-4bcd-8efa-bcdefabcdefa"})

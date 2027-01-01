@@ -24,6 +24,16 @@ async function parseApiError(
 }
 
 describe("parseResponse execution error envelopes", () => {
+  it("renders message-only errors without treating kind as an error code", async () => {
+    const error = await parseApiError(
+      { kind: "vague_term", message: "Review the selected input." },
+      422,
+      "Unprocessable Entity",
+    );
+    expect(error.error_type).toBeUndefined();
+    expect(error.detail).toBe("Review the selected input.");
+  });
+
   it("normalises the backend blob-source-path envelope to useful ApiError detail", async () => {
     const message =
       "Composer-stored blob source path is not structurally valid for the bound blob. " +
@@ -31,9 +41,8 @@ describe("parseResponse execution error envelopes", () => {
 
     const error = await parseApiError(
       {
-        kind: "blob_source_path_mismatch",
-        issue: "retired-ticket-reference",
-        message,
+        error_type: "blob_source_path_mismatch",
+        detail: message,
       },
       500,
       "Internal Server Error",
@@ -54,8 +63,8 @@ describe("parseResponse execution error envelopes", () => {
 
     const error = await parseApiError(
       {
-        kind: "interpretation_placeholder_unresolved",
-        message,
+        error_type: "interpretation_placeholder_unresolved",
+        detail: message,
         placeholders: [{ node_id: "rate_node", term: "cool" }],
         interpretation_sites: [
           {
@@ -99,14 +108,14 @@ describe("parseResponse execution error envelopes", () => {
         error_code: null,
       },
     ],
-  ])("preserves %s errors and uses their message when the legacy envelope has no detail", async (_label, kind, entry) => {
+  ])("preserves %s errors and uses their message when there is no detail", async (_label, errorType, entry) => {
     const error = await parseApiError(
-      { kind, errors: [entry] },
+      { error_type: errorType, errors: [entry] },
       422,
       "Unprocessable Entity",
     );
 
-    expect(error.error_type).toBe(kind);
+    expect(error.error_type).toBe(errorType);
     expect(error.detail).toBe(entry.message);
     expect(error.errors).toEqual([entry]);
   });
@@ -171,7 +180,7 @@ describe("parseResponse execution error envelopes", () => {
     };
     const error = await parseApiError(
       {
-        kind: "pipeline_validation_failure",
+        error_type: "pipeline_validation_failure",
         errors: [null, "not-an-object", { message: 7 }, valid],
       },
       422,

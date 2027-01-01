@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Final, cast
 
+from elspeth.contracts.composer_provider_request import FunctionTool, ProviderMessage
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.canonical import stable_hash
 from elspeth.web.composer.authority_hashing import canonical_json_and_hash
@@ -184,8 +185,8 @@ class PlannerCapabilityManifest:
 
 def build_planner_capability_manifest(
     *,
-    messages: Sequence[Mapping[str, Any]],
-    tools: Sequence[Mapping[str, Any]],
+    messages: Sequence[ProviderMessage],
+    tools: Sequence[FunctionTool],
     canonical_schema: Mapping[str, Any],
     capability_schema: Mapping[str, Any] | None = None,
     tool_surface: str = "full",
@@ -211,7 +212,7 @@ def build_planner_capability_manifest(
         raise AuditIntegrityError("planner capability core must occur exactly once")
 
     try:
-        tool_names = tuple(cast(str, tool["function"]["name"]) for tool in tools)
+        tool_names = tuple(tool["function"]["name"] for tool in tools)
     except (KeyError, TypeError) as exc:
         raise AuditIntegrityError("planner advertised tool definitions are malformed") from exc
     terminal_names = (*PLANNER_RECOVERY_TOOL_NAMES, PLANNER_TERMINAL_TOOL_NAME)

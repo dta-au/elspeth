@@ -67,6 +67,7 @@ TRANSFORM_REASON_TEXT: Mapping[TransformErrorCategory, str] = {
     "malformed_response": "The service response had an unexpected format.",
     "missing_output_field": "A required output field was missing.",
     "response_truncated": "The response ended before it was complete.",
+    "unexpected_finish_reason": "The model ended its answer for an unexpected reason.",
     "batch_error": "An error occurred during batch processing.",
     "batch_create_failed": "The batch could not be created.",
     "batch_failed": "The batch failed.",

@@ -13,6 +13,7 @@ from sqlalchemy import event, select
 from sqlalchemy.engine import Connection
 from tests.fixtures.landscape import expire_sink_effect_lease, leader_coordination_token, make_factory
 from tests.helpers.postgres_target import postgres_test_target
+from tests.unit.core.landscape.test_sink_call_dispatch import assert_sink_dispatch
 from tests.unit.core.landscape.test_sink_effect_finalization import _prepared, _request
 from tests.unit.core.landscape.test_sink_effect_lifecycle import _claim, _plan, _reserved
 
@@ -32,6 +33,11 @@ def db() -> Iterator[LandscapeDB]:
             yield database
         finally:
             database.close()
+
+
+@pytest.mark.parametrize("lost", [True, False])
+def test_postgres_sink_dispatch(db: LandscapeDB, lost: bool) -> None:
+    assert_sink_dispatch(db, lost=lost)
 
 
 def _after_target_wait[T](

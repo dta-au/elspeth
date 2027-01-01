@@ -1,8 +1,10 @@
 # 12 — Privacy impact assessment
 
-**Status:** reusable product assessment complete; deployment record open ·
+**Status:** reviewed by AI, not by a person; deployment record open ·
 **Product source compared with:** ELSPETH `0.8.21` @
-`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28) ·
+`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28);
+selected checks for `0.8.22` @
+`dba8eb08cdb654b26b9420fbf0b5f4b88f2e045d` (2026-12-31) and `b64331d190` ·
 **Owner:** DTA Cloud Engineering
 
 This document supplies a reusable privacy impact assessment (PIA) method and
@@ -41,7 +43,7 @@ The deployment assessor must:
 9. record privacy impacts and recommendations in §§ 11–12; and
 10. obtain the required acceptance and re-assess on the triggers in § 13.
 
-Product facts in this document apply to the reviewed source. Deployment facts
+Product facts in this document apply to the source identified above. Deployment facts
 must be supported by configuration, provider terms, contracts, data samples,
 operating procedures and stakeholder consultation. Evidence about audit and
 access controls is cross-linked to [06 — Identity and access](06-identity-and-access.md),
@@ -118,11 +120,12 @@ record is personal information.
 | Authentication and administrative events | Web authentication and admin actions | Security monitoring and accountability | Landscape `auth_events` | Authorised audit readers, exports and monitoring | Audit metadata has no product-wide automatic expiry | Personal activity and device/network metadata [EV-807] |
 | Audit-grade read and workflow-inspection access evidence | Audit-grade transcript reads and governed workflow inspection | Accountability for access to sensitive Composer evidence | Sessions `audit_access_log` (reader, path, allowlisted query arguments, literal `request.client.host`, timestamp and writer) | Restricted service/audit access and authorised operators | Cascades only with physical session deletion; retained by durable-history soft archive; no standalone product expiry or purge | Necessarily personal: identifies the reader and can contain a literal network address [EV-308] [EV-811] [EV-813] |
 | Composer messages and raw/tool audit rows | Authors, providers and tools | Pipeline authoring, audit and recovery | Sessions `chat_messages` and related receipt rows | Authors, authorised reviewers, share-link readers within exposed view, provider during composition | Immutable while the session exists; durable-history session soft-archives, no-durable session can be physically deleted | Frequently personal if users discuss people or upload content [EV-808] |
-| Composition states, proposals, reviews and approvals | Authoring and governance actions | Versioning, decision evidence and execution admission | Sessions composition, proposal, interpretation, review, approval and library tables | Authors, reviewers, approvers, share-link readers within exposed view | Durable governance history causes soft archive rather than physical session deletion | Can identify authors/reviewers and contain content-derived information |
-| Uploads, managed blobs and session files | User upload or Composer `create_blob` | Authoring inputs and pipeline processing | Managed blob/session directories plus custody metadata | Planner when read, pipeline plugins, reviewers and configured sinks | Physical session deletion purges the blob directory. Durable-history soft archive retains blob metadata and raw files; archived-session blob routes are unavailable, so there is no supported post-archive per-blob purge or automatic expiry | May contain arbitrary personal or sensitive information [EV-808] |
+| Composition states, proposals, reviews and approvals | Authoring and governance actions | Versioning, decision evidence and execution admission | Sessions composition, proposal, interpretation, review, approval and library tables | Authors, reviewers, approvers, authorised link holders, library curators and signed-in users for accepted library entries | Durable governance history causes soft archive rather than physical session deletion | Can identify authors/reviewers and contain content-derived information |
+| Uploads, managed blobs and session files | User upload or a file created by Composer | Authoring inputs and pipeline processing | Managed blob/session directories plus custody metadata | Planner (file excerpts or a whole attachment within the response limit), advisor (current-turn tool records), pipeline plugins, reviewers and configured sinks. See [02 F6–F7](02-data-flows-and-trust-boundaries.md#3-product-flows) [EV-015] | Physical session deletion purges the blob directory. Durable-history soft archive retains blob metadata and raw files; archived-session blob routes are unavailable, so there is no supported post-archive per-blob purge or automatic expiry | May contain arbitrary personal or sensitive information [EV-015] [EV-808] |
 | Source rows, documents and quarantine records | Source systems, files, APIs and users | Pipeline processing and error handling | In-memory processing, payload store, Landscape row/token/error records and configured working storage | Transforms, LLM/search/safety services, sinks, operators and exports | Stored payload files cannot currently be removed. Destination policies apply to other copies | May contain arbitrary personal or sensitive information |
 | Pipeline outputs and sink effects | Transforms, models and deterministic steps | Deliver pipeline results | Landscape evidence, payload store and configured sinks | Sink recipients, reviewers and exports | Sink copies follow destination policy; ELSPETH preserves effect/audit evidence | May contain original, derived or model-generated personal information |
 | External-call requests and responses | Pipeline and connected services | LLM, retrieval, web, document analysis and other transforms | Landscape `calls` metadata plus payload store | Configured provider/service; authorised audit readers | Stored payload files cannot currently be removed. Landscape retains hashes and metadata | Often content-rich and potentially personal [EV-809] [EV-810] |
+| Composer prompt guard | User messages and untrusted pipeline and tool text | Check for prompt injection before planner and advisor requests | Azure AI Content Safety Prompt Shields | Operator-configured service for each role | Confirm provider terms and retention | May include personal information in messages or files [EV-520] |
 | Composer/provider call evidence | Planner, advisor and session-title calls | Authoring, advice and usage accounting | Sessions transcript/audit rows and token ledger | Provider and authorised session/audit readers | Follows session archive/delete mechanics; provider copy is separate | User messages and model output may be personal |
 | Token and quota usage | Composer and Web-run AI calls | Cost/quota enforcement and accountability | Sessions token ledger and provider-attempt tables | User/admin views and audit | Usage history makes a session durable; schedule is deployment-defined | Links activity and consumption to identities |
 | Shareable-review capability and access evidence | Author/reviewer workflow | Inspection and optional import | Sessions events, Landscape grants, review snapshots and frozen files | Active signed-in link holders. Import also requires permission and the `user` role | Expiry and global signing-key rotation end link access. Imported copies remain independent | Can expose pipeline content and identify participants [EV-811] |
@@ -249,7 +252,7 @@ observations identify questions and mechanics; they are not legal findings.
 ## 8. Disclosure and cross-border record
 
 The product flow classes include identity providers; Composer planner,
-advisor and session-title providers; pipeline LLMs; document-analysis,
+advisor, prompt guard and title providers; pipeline LLMs; document-analysis,
 search, prompt-shield and content-safety services; web fetch targets; sinks;
 tracing and telemetry; shareable-review holders; exports; and local MCP audit
 analysis. Cross-link model/provider suitability to
@@ -376,7 +379,7 @@ documents a reasoned alternative:
 8. prohibit unapproved sensitive-information use and review unexpected
    personal information under an unsolicited-information procedure;
 9. treat model-generated personal information as unverified until an
-   authoritative source or trained reviewer confirms it; and
+   authoritative source or trained reviewer confirms it;
 10. connect privacy complaints and breaches to the incident-response plan,
     provider notification and affected-person communication; and
 11. before enabling authenticated Web use, approve or remediate literal

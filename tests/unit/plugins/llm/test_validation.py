@@ -373,3 +373,10 @@ class TestOutputFieldTypeBinding:
             assert err is None, (value, err)
             assert type(parsed) is bound, (field_type, value, type(parsed), bound)
             assert parsed == value
+
+
+def test_a_repeated_key_in_the_answer_is_refused_without_its_name() -> None:
+    field = OutputFieldConfig(suffix="amount", type=OutputFieldType.INTEGER)
+    fields, reason = extract_structured_fields('{"amount": 100, "amount": 5}', [field])
+    assert fields == {} and reason is not None
+    assert reason["reason"] == "json_parse_failed" and reason["error"] == "A JSON key appears twice in one object"

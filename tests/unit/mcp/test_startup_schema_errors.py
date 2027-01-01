@@ -131,9 +131,14 @@ async def test_attempt_evidence_is_labelled_in_the_tool_list_a_client_reads(tmp_
 
     error_analysis = descriptions["get_error_analysis"]
     assert error_analysis is not None
-    assert "sample_details are raw transform-error ATTEMPT records" in error_analysis
-    assert "never a failure count" in error_analysis
+    assert "sample_details shows up to five deciding errors" in error_analysis
+    assert "terminally failed tokens" in error_analysis
+    errors = descriptions["get_errors"]
+    assert errors is not None and "recovered" in errors and "samples" in errors
+    diagnosis = descriptions["diagnose"]
+    assert diagnosis is not None and "heartbeat" in diagnosis and "sample" in diagnosis
     failure_context = descriptions["get_failure_context"]
     assert failure_context is not None
     assert "transform_errors lists transform-error ATTEMPT records" in failure_context
-    assert "never failed-token counts" in failure_context
+    assert "counts cover the run" in failure_context
+    assert "sample_limit" in failure_context

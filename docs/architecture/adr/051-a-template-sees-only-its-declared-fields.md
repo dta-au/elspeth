@@ -2,6 +2,9 @@
 
 **Date:** 2026-09-26
 **Status:** Accepted
+
+> 2027-01-01 — The review notes are private. See the public [template projection](../../../tests/unit/plugins/infrastructure/test_template_projection.py) and [query projection](../../../tests/unit/plugins/transforms/rag/test_query_template_projection.py) tests for the cases.
+
 **Deciders:** ELSPETH maintainer (lane-owner decision Q5 on elspeth-5887fb7928 S0, 2026-09-26, under the operator's standing delegation of calls that follow from existing rulings; amended by the two-seat specialist review the same day)
 **Review evidence:** `.claude/lanes/5887-batch-row/specialist-q5-architecture.md`, `.claude/lanes/5887-batch-row/specialist-q5-template-safety.md`, and the three S0 red-team rounds `review-S0-sandbox-r1..r3.md` (1, then 7, then 19 new escape shapes against the static gate)
 **Tags:** template, llm, rag, confidentiality, declaration-contract, audit-integrity, composer-runtime-parity

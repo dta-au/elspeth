@@ -15,6 +15,7 @@ from elspeth.web.composer.state import CompositionState
 from elspeth.web.sessions.composer_operations import COMPOSER_SHUTDOWN
 from elspeth.web.sessions.protocol import CompositionStateData
 from tests.helpers.composer_operations import SettledComposerOperation, current_head_state_id, submit_and_settle
+from tests.helpers.stored_tool_turn import store_tool_turn
 from tests.unit.web.sessions.test_freeform_route_custody import _file_app
 from tests.unit.web.sessions.test_routes import (
     _compose_session_operation_context,
@@ -42,23 +43,7 @@ async def test_partial_tool_turn_retries_from_current_state_without_replaying_to
             state = await _save_test_composition_state(
                 service, session_id, CompositionStateData(metadata_={"name": "Already set", "description": ""}), provenance="tool_call"
             )
-            assistant = await service.add_message(
-                session_id,
-                "assistant",
-                narration,
-                writer_principal="compose_loop",
-                tool_calls=[{"id": "call_done", "type": "function", "function": {"name": "set_metadata", "arguments": "{}"}}],
-                composition_state_id=state.id,
-            )
-            await service.add_message(
-                session_id,
-                "tool",
-                '{"success":true}',
-                writer_principal="compose_loop",
-                tool_call_id="call_done",
-                parent_assistant_id=assistant.id,
-                composition_state_id=state.id,
-            )
+            await store_tool_turn(service, session_id, narration, call_id="call_done", name="set_metadata", state_id=state.id)
             before = await service.get_messages(session_id, limit=None)
             settled = await submit_and_settle(
                 client,

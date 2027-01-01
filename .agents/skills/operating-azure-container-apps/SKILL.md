@@ -35,12 +35,12 @@ procedures are `docs/runbooks/azure-container-apps-cold-install.md`,
 `docs/runbooks/azure-container-apps-existing-service-redeploy.md` and
 `docs/runbooks/azure-container-apps-deployment.md`.
 
-> **Status.** The implemented ACA slice received desktop acceptance:
-> `elspeth-5ec3befc1a` closed on 2026-09-10. The supported configuration retains
+> **Status.** The desktop acceptance review closed on 2026-09-10.
+> The supported configuration retains
 > Single/sticky routing, with PostgreSQL progress and shared budgets verified
 > through local mechanism/integration evidence. No live cloud
 > acceptance is claimed. A future receipt at
-> `docs/operator/evidence/azure-container-apps/0.8.21.json` must come from actual
+> `docs/operator/evidence/azure-container-apps/0.8.22.json` must come from actual
 > operator execution; it is no longer a closure or documentation-promotion gate.
 
 ## Scope first
@@ -103,13 +103,11 @@ the selected worktree with an explicit `PYTHONPATH` covering `src` and
 11. **Do not run the full suite by reflex.** Run the tests covering the
     changed surface; the full suite runs once when the body of work is done.
 
-## Historical existing-service workflow — held
+For separate maintenance of an existing installation, follow
+[One-time credential isolation](../../../docs/runbooks/azure-container-apps-existing-service-redeploy.md#one-time-credential-isolation).
+Keep the installed image and stores in place.
 
-For an older shared-identity installation, complete the existing-service
-runbook's **One-time credential isolation migration** first: rotate the owner
-password, remove old owner secrets from the runtime vault, revoke old access
-and deploy the full workload configuration. New parameters and an image-only
-update cannot revoke credentials already exposed by the old vault.
+## Historical existing-service workflow — held
 
 Load [the command cheat sheet](references/command-cheatsheet.md) and follow
 it in order.

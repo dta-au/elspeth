@@ -12,20 +12,9 @@
 //  1. pendingBySession[sid][eventId] — InterpretationEvent
 //     Active "review me" affordances.  Cleared on resolve/opt-out.
 //
-//  2. resolvedCountBySession[sid] — { accepted_as_drafted, amended, opted_out }
-//     Audit-readiness-panel counters.  We don't keep the full resolved
-//     event list in memory for the readiness panel (it only needs counts);
-//     the wire route is the source of truth for individual resolved rows.
-//
-//  2a. resolvedBySession[sid] — InterpretationEvent[]
-//     Resolved events kept in memory for the Phase 6B NarrativeResults
-//     overlay (19b-phase-6b-frontend.md Task 6, load-bearing run-window
-//     filter). The overlay needs to filter resolved events to the active
-//     run's wall-clock window so it does not surface resolutions from
-//     prior runs in the same session. The audit-readiness panel
-//     deliberately reads `resolvedCountBySession`, not this slice — the
-//     two surfaces have different invariants and the count-only view
-//     remains canonical for the readiness gauge.
+//  2. resolvedBySession holds the session history, including policy markers.
+//     resolvedCountBySession counts human decisions and automatic settlements.
+//     NarrativeResults additionally filters approvals to the run window.
 //
 //  3. optedOutBySession[sid] — boolean
 //     Mirror of sessions.interpretation_review_disabled.  Opting out
@@ -44,6 +33,7 @@
 
 import { create, type StoreApi } from "zustand";
 import * as api from "@/api/client";
+import { fetchInterpretationHistory } from "@/api/interpretationHistory";
 import type { CompositionState } from "@/types/api";
 import type {
   InterpretationEvent,
@@ -72,35 +62,57 @@ const EMPTY_COUNTS: ResolvedCounts = {
   opted_out: 0,
 };
 
-/**
- * The resolved rows that represent an operator approval — the ONLY rows a
- * rendering surface may present as "the operator accepted this
- * interpretation" (ChatPanel's "Got it — using your interpretation of
- * <term>." confirmation, NarrativeResults' per-term overlay).
- *
- * Classification is by `choice`, never by field presence. The
- * surface-specific `auto_interpreted_opt_out` shape is REQUIRED by the
- * backend CHECK constraint (ck_interpretation_events_opt_out_shape) to
- * carry a non-null `user_term` and `tool_call_id` — the audit trail must
- * record exactly what was baked without review — so "has a term" marks a
- * DECLINED review as readily as an approved one (elspeth-3a8a843c47).
- * `choice` is exact in both directions: the resolve endpoint admits only
- * `accepted_as_drafted` and `amended`, and every auto_interpreted_* source
- * is CHECK-forced to `choice='opted_out'`.
- */
-export function selectApprovedInterpretations(
-  events: readonly InterpretationEvent[],
-): InterpretationEvent[] {
-  return events.filter(
-    (event) =>
-      event.choice === "accepted_as_drafted" || event.choice === "amended",
-  );
+function isApproval(event: InterpretationEvent) {
+  return event.interpretation_source === "user_approved" && event.kind !== null &&
+    (event.choice === "accepted_as_drafted" || event.choice === "amended");
+}
+
+/** History needs the recorded value and time in addition to the decision identity. */
+export function interpretationHistory(events: readonly InterpretationEvent[]) {
+  const approved: InterpretationEvent[] = [];
+  const automatic: InterpretationEvent[] = [];
+  const counts = { ...EMPTY_COUNTS };
+  let damaged = 0;
+  let optedOut = false;
+  for (const event of events) {
+    const choice = event.choice;
+    if (choice === "pending" || choice === "superseded" || choice === "abandoned") continue;
+    const source = event.interpretation_source;
+    if (choice === "opted_out" && source === "auto_interpreted_opt_out" && event.kind === null) {
+      optedOut = true;
+      continue;
+    }
+    const noSurface = source === "auto_interpreted_no_surfaces";
+    const human = isApproval(event);
+    const auto = choice === "opted_out" && (source === "auto_interpreted_opt_out" || noSurface);
+    const validValue = noSurface
+      ? event.user_term === null && event.accepted_value === null
+      : typeof event.user_term === "string" && typeof event.accepted_value === "string";
+    if ((!human && !auto) || event.kind === null || !event.resolved_at || !Number.isFinite(Date.parse(event.resolved_at)) || !validValue) {
+      damaged++;
+      continue;
+    }
+    counts[choice]++;
+    (human ? approved : automatic).push(event);
+  }
+  return { approved, automatic, counts, damaged, optedOut };
+}
+
+export function selectApprovedInterpretations(events: readonly InterpretationEvent[]) {
+  return events.filter(isApproval);
+}
+
+interface RefreshOrder {
+  started: number;
+  applied: number;
+  history?: { request: number; result: "loading" | "failed" | number };
+  lastOmitted?: number; // Follows the displayed history even while a newer request is loading.
 }
 
 interface InterpretationEventsState {
   /** Both snapshot endpoints share a session lifetime and request order. */
   refreshRequestBySession: Record<string, symbol>;
-  refreshOrderBySession: Record<string, { started: number; applied: number }>;
+  refreshOrderBySession: Record<string, RefreshOrder>;
   refreshFailedBySession: Record<string, boolean>;
   /** Every terminal choice suppresses cards, including uncounted retirements. */
   terminalIdsBySession: Record<string, ReadonlySet<string>>;
@@ -134,7 +146,8 @@ interface InterpretationEventsState {
    * terminal server-side, so under any GET/POST response interleaving a
    * row may only ever be added once, never removed or doubled. Rows a
    * snapshot merges in keep API order; local-only rows (resolved after
-   * the snapshot's GET) follow them.
+   * the snapshot's GET) follow them. Explicit omissions are separate
+   * from races and withdraw the unreadable value from display.
    */
   resolvedBySession: Record<string, InterpretationEvent[]>;
   optedOutBySession: Record<string, boolean>;
@@ -156,8 +169,8 @@ interface InterpretationEventsState {
    *
    * Calls GET /interpretations?status=all and partitions the result:
    *   - pending rows → pendingBySession[sessionId]
-   *   - non-pending rows → counted into resolvedCountBySession[sessionId]
-   *   - auto_interpreted_opt_out row → optedOutBySession[sessionId] = true
+   *   - approvals and automatic decisions → resolvedCountBySession[sessionId]
+   *   - session opt-out marker → optedOutBySession[sessionId] = true
    *
    * Used on session load to bootstrap the per-session view in one round-trip.
    */
@@ -185,11 +198,8 @@ interface InterpretationEventsState {
   /**
    * Record the per-session opt-out decision.
    *
-   * On success: flips optedOutBySession[sessionId] to true, clears
-   * pendingBySession[sessionId], increments the opted_out counter by 1
-   * (representing the opt-out event itself; subsequent auto-baked
-   * opt-out rows are NOT pre-counted here — the audit-readiness panel
-   * fetches /opt_out_summary on demand).
+   * Record the preference and refresh outstanding cards. Only subsequent
+   * settlements count as automatic decisions, available via /opt_out_summary.
    *
    * On error: throws; event projections are untouched.
    */
@@ -208,63 +218,13 @@ interface InterpretationEventsState {
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
-/**
- * Increment the per-session resolved counter for the given choice.
- * Returns a new record (immutable update).  Unknown choice values throw
- * (offensive: the wire-side InterpretationChoice union is closed; an
- * unknown value here is a bug in the API client or the backend, not
- * a user-data issue).
- */
-function incrementResolvedCount(
-  prev: Record<string, ResolvedCounts>,
-  sessionId: string,
-  choice: InterpretationEvent["choice"],
-): Record<string, ResolvedCounts> {
-  const current = prev[sessionId] ?? EMPTY_COUNTS;
-  let next: ResolvedCounts;
-  switch (choice) {
-    case "accepted_as_drafted":
-      next = { ...current, accepted_as_drafted: current.accepted_as_drafted + 1 };
-      break;
-    case "amended":
-      next = { ...current, amended: current.amended + 1 };
-      break;
-    case "opted_out":
-      next = { ...current, opted_out: current.opted_out + 1 };
-      break;
-    case "pending":
-      // Pending is not a resolved state; the caller should not have
-      // dispatched here.  Throw offensively
-      // (docs/guides/data-trust-and-error-handling.md §The Decision Test:
-      // bug in our code → let it crash with a meaningful message).
-      throw new Error(
-        "incrementResolvedCount: 'pending' is not a resolved state",
-      );
-    case "abandoned":
-      // Abandoned is a Phase-11 orphan-cleanup outcome written by the
-      // session-end job, not by user resolve actions.  It does not flow
-      // through resolveEvent / optOut; if we ever see it here, the
-      // call site is wrong.
-      throw new Error(
-        "incrementResolvedCount: 'abandoned' is not produced by user action",
-      );
-    case "superseded":
-      // Superseded is written by the backend state-commit sweep when a
-      // later commit extinguishes the reviewed site — never by a user
-      // resolve action; if we ever see it here, the call site is wrong.
-      throw new Error(
-        "incrementResolvedCount: 'superseded' is not produced by user action",
-      );
-    default: {
-      // Exhaustiveness check: a future widening of InterpretationChoice
-      // turns this into a compile error.
-      const _exhaustive: never = choice;
-      throw new Error(
-        `incrementResolvedCount: unhandled choice ${String(_exhaustive)}`,
-      );
-    }
+function incrementApproval(prev: Record<string, ResolvedCounts>, sessionId: string, event: InterpretationEvent) {
+  const choice = event.choice;
+  if ((choice !== "accepted_as_drafted" && choice !== "amended") || !isApproval(event)) {
+    throw new Error("Invalid interpretation approval");
   }
-  return { ...prev, [sessionId]: next };
+  const counts = prev[sessionId] ?? EMPTY_COUNTS;
+  return { ...prev, [sessionId]: { ...counts, [choice]: counts[choice] + 1 } };
 }
 
 function withMutationRequest(
@@ -321,20 +281,28 @@ async function loadSnapshot(
     refreshRequestBySession: { ...start.refreshRequestBySession, [sessionId]: lifetime },
     refreshOrderBySession: {
       ...start.refreshOrderBySession,
-      [sessionId]: { started: request, applied: prior?.applied ?? 0 },
+      [sessionId]: {
+        started: request, applied: prior?.applied ?? 0,
+        history: status === "all" ? { request, result: "loading" } : prior?.history,
+        lastOmitted: prior?.lastOmitted,
+      },
     },
   });
   let events: InterpretationEvent[];
+  let omitted: string[] = [];
   try {
-    events = await api.listInterpretationEvents(sessionId, status);
+    if (status === "pending") events = await api.listInterpretationEvents(sessionId, status);
+    else ({ events, omitted_ids: omitted } = await fetchInterpretationHistory(sessionId));
   } catch (error) {
     const state = get();
-    if (
-      status === "all" &&
-      state.refreshRequestBySession[sessionId] === lifetime &&
-      state.refreshOrderBySession[sessionId].started === request
-    ) {
-      set({ refreshFailedBySession: { ...state.refreshFailedBySession, [sessionId]: true } });
+    if (state.refreshRequestBySession[sessionId] === lifetime) {
+      const order = state.refreshOrderBySession[sessionId];
+      if (order.history?.request === request) {
+        set({ refreshOrderBySession: {
+          ...state.refreshOrderBySession, [sessionId]: { ...order, history: { request, result: "failed" } },
+        } });
+      }
+      if (order.started === request) set({ refreshFailedBySession: { ...state.refreshFailedBySession, [sessionId]: true } });
     }
     throw error;
   }
@@ -344,9 +312,14 @@ async function loadSnapshot(
   function accept(state: InterpretationEventsState) {
     if (state.refreshRequestBySession[sessionId] !== lifetime) return null;
     const order = state.refreshOrderBySession[sessionId];
-    if (order.applied >= request) return null;
+    const latestHistory = order.history?.request === request;
+    if (order.applied >= request && !latestHistory) return null;
     return {
-      refreshOrderBySession: { ...state.refreshOrderBySession, [sessionId]: { ...order, applied: request } },
+      refreshOrderBySession: { ...state.refreshOrderBySession, [sessionId]: {
+        ...order, applied: Math.max(request, order.applied),
+        history: latestHistory ? { request, result: omitted.length } : order.history,
+        lastOmitted: status === "all" ? omitted.length : order.lastOmitted,
+      } },
       // An earlier list may lack the card the failed newest request was for,
       // so only the newest request takes the notice away.
       refreshFailedBySession: order.started === request
@@ -354,7 +327,7 @@ async function loadSnapshot(
         : state.refreshFailedBySession,
     };
   }
-  return { events, accept, pendingAtStart };
+  return { events, accept, pendingAtStart, omitted, request };
 }
 
 // ── Store ────────────────────────────────────────────────────────────────────
@@ -405,7 +378,7 @@ export const useInterpretationEventsStore = create<InterpretationEventsState>(
     },
 
     async refreshAll(sessionId: string) {
-      const { events, accept, pendingAtStart } = await loadSnapshot(set, get, sessionId, "all");
+      const { events, accept, pendingAtStart, omitted, request } = await loadSnapshot(set, get, sessionId, "all");
       const pendingMap: Record<string, InterpretationEvent> = {};
       // Resolved-event list for the Phase 6B NarrativeResults overlay.
       // Preserves API order (chronological); the consumer (NarrativeResults)
@@ -413,11 +386,7 @@ export const useInterpretationEventsStore = create<InterpretationEventsState>(
       // that the counts surface tracks; 'abandoned' rows are skipped here
       // for the same reason they're skipped from counts.
       const resolvedList: InterpretationEvent[] = [];
-      let optedOutFromHistory = false;
       for (const event of events) {
-        if (event.interpretation_source === "auto_interpreted_opt_out") {
-          optedOutFromHistory = true;
-        }
         if (event.choice === "pending") {
           pendingMap[event.id] = event;
         } else if (
@@ -435,45 +404,23 @@ export const useInterpretationEventsStore = create<InterpretationEventsState>(
         const refresh = accept(state);
         if (!refresh) return state;
         const terminalIds = new Set(state.terminalIdsBySession[sessionId]);
+        for (const id of omitted) terminalIds.add(id);
         for (const event of events) {
           if (event.choice !== "pending") terminalIds.add(event.id);
         }
-        // The resolved slice is write-MONOTONIC (elspeth-292505e1c3):
-        // resolution is terminal server-side (resolved rows are audit
-        // records, never deleted), so a row present locally but missing
-        // from this snapshot resolved AFTER the GET was serviced — the
-        // unlocked backend read means this refreshAll (fired void from
-        // compose-completion paths) can race a click-handler resolveEvent
-        // in either direction. Union by id: a stale snapshot may only
-        // fail to add rows, never subtract them. Same idiom as the
-        // sticky optedOutBySession merge below.
-        const snapshotIds = new Set(resolvedList.map((event) => event.id));
-        const localOnlyResolved = (
-          state.resolvedBySession[sessionId] ?? []
-        ).filter((event) => !snapshotIds.has(event.id));
-        const mergedResolved = [...resolvedList, ...localOnlyResolved];
-
-        // Pending and counts DERIVE from the merged resolved set, not the
-        // raw snapshot: a card whose row resolved after this GET must not
-        // resurrect (re-clicking it would 409), and its count must not
-        // drop out of the gauge until the next refresh.
-        const counts: ResolvedCounts = { ...EMPTY_COUNTS };
-        for (const event of mergedResolved) {
-          if (
-            event.choice === "accepted_as_drafted" ||
-            event.choice === "amended" ||
-            event.choice === "opted_out"
-          ) {
-            counts[event.choice] += 1;
-          }
-        }
+        // Preserve concurrent POSTs, but retire any explicitly unreadable row.
+        const snapshotIds = new Set([...omitted, ...resolvedList.map(event => event.id)]);
+        const localOnly = (state.resolvedBySession[sessionId] ?? []).filter(event => !snapshotIds.has(event.id));
+        const mergedResolved = [...resolvedList, ...localOnly];
+        const { counts, optedOut: optedOutFromHistory } = interpretationHistory(mergedResolved);
         const nextPending: Record<string, InterpretationEvent> = {};
         // Inline compose receipts received after the GET began are absent
         // from its snapshot. Preserve them, unless a terminal row retires them.
         for (const [id, event] of Object.entries(state.pendingBySession[sessionId] ?? {})) {
           if (pendingAtStart[id] !== event && inlineCards.has(event)) pendingMap[id] = event;
         }
-        for (const [id, event] of Object.entries(pendingMap)) {
+        const current = state.refreshOrderBySession[sessionId].applied > request ? state.pendingBySession[sessionId] : pendingMap;
+        for (const [id, event] of Object.entries(current ?? {})) {
           if (!terminalIds.has(id)) {
             nextPending[id] = event;
           }
@@ -526,7 +473,6 @@ export const useInterpretationEventsStore = create<InterpretationEventsState>(
         }));
         throw error;
       }
-      const resolvedChoice = response.event.choice;
       const resolvedEvent = response.event;
 
       set((state) => {
@@ -576,11 +522,7 @@ export const useInterpretationEventsStore = create<InterpretationEventsState>(
           },
           resolvedCountBySession: alreadyDelivered
             ? state.resolvedCountBySession
-            : incrementResolvedCount(
-                state.resolvedCountBySession,
-                sessionId,
-                resolvedChoice,
-              ),
+            : incrementApproval(state.resolvedCountBySession, sessionId, resolvedEvent),
           resolvedBySession: {
             ...state.resolvedBySession,
             [sessionId]: nextResolved,
@@ -607,6 +549,12 @@ export const useInterpretationEventsStore = create<InterpretationEventsState>(
         throw error;
       }
 
+      // Opt-out changes the policy. Only a server snapshot can retire a card.
+      if (get().mutationRequests.has(request) && !get().optedOutBySession[sessionId] &&
+          Object.keys(get().pendingBySession[sessionId] ?? {}).length > 0) {
+        // A failed read leaves the cards and the retry notice in place.
+        await get().refreshPending(sessionId).catch(() => undefined);
+      }
       set((state) => {
         if (!state.mutationRequests.has(request)) return state;
         const mutationRequests = withoutMutationRequest(state.mutationRequests, request);
@@ -614,16 +562,6 @@ export const useInterpretationEventsStore = create<InterpretationEventsState>(
         return {
           mutationRequests,
           optedOutBySession: { ...state.optedOutBySession, [sessionId]: true },
-          // Clear the cards of the session: the next message settles most of
-          // them. What the server still lists after that is shown again; the
-          // panel owns the lazy opt-out summary fetch.
-          pendingBySession: { ...state.pendingBySession, [sessionId]: {} },
-          // Count the opt-out event itself.
-          resolvedCountBySession: incrementResolvedCount(
-            state.resolvedCountBySession,
-            sessionId,
-            "opted_out",
-          ),
         };
       });
     },

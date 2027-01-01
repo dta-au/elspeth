@@ -27,6 +27,8 @@ must not download it. To rotate it, retrieve the official bytes into a review
 worktree, inspect every X.509 certificate, update **every** site where the
 SHA-256 (or certificate count) appears — all in the same commit:
 
+- This README (retrieval date, SHA-256 and certificate count)
+- `tests/unit/web/test_aws_rds_trust.py` (certificate count)
 - `src/elspeth/web/aws_rds_trust.py` (`AWS_RDS_GLOBAL_BUNDLE_SHA256`,
   `AWS_RDS_GLOBAL_BUNDLE_CERTIFICATE_COUNT`)
 - `deploy/aws-ecs/trust/global-bundle.pem.sha256` (the sidecar)
@@ -36,6 +38,10 @@ SHA-256 (or certificate count) appears — all in the same commit:
 - `deploy/aws-ecs/terraform/README.md` (admission section)
 - `tests/unit/web/test_aws_ecs_runbook_contract.py` (documentation contract)
 - the active implementation-plan document, if one is in flight
+
+If the selected root changes, update its identifier in `Dockerfile`,
+`src/elspeth/web/aws_rds_trust.py`, `deploy/aws-ecs/terraform/modules/scenario/locals.tf`
+and the tests that name it, including `tests/unit/deployment/test_aws_ecs_terraform_package.py`.
 
 `.github/workflows/build-push.yaml` reads the expected digest from the
 committed sidecar and needs no edit for that value, but its acceptance job

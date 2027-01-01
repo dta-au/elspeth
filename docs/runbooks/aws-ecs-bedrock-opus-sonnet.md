@@ -90,7 +90,7 @@ export SONNET_BASE_MODEL="anthropic.claude-sonnet-4-6"
 export OPUS_INFERENCE_PROFILE="global.anthropic.claude-opus-4-6-v1"
 export SONNET_INFERENCE_PROFILE="global.anthropic.claude-sonnet-4-6"
 
-WORK_DIR=$(mktemp -d)
+WORK_DIR=$(mktemp -d -p "${TMPDIR:?export a private working directory}" elspeth-bedrock.XXXXXXXX)
 trap 'rm -rf "$WORK_DIR"' EXIT
 
 ACCOUNT_ID=$(aws sts get-caller-identity \
@@ -207,7 +207,15 @@ PREVIOUS_TASK_DEFINITION=$(aws ecs describe-services \
   --services "$ECS_SERVICE" \
   --query 'services[0].taskDefinition' \
   --output text)
-test -n "$PREVIOUS_TASK_DEFINITION" && test "$PREVIOUS_TASK_DEFINITION" != None
+test -n "$PREVIOUS_TASK_DEFINITION"
+test "$PREVIOUS_TASK_DEFINITION" != None
+printf '%s\n' "$PREVIOUS_TASK_DEFINITION"
+```
+
+Record this task-definition ARN with the account, region, cluster and service
+before continuing. Keep the record outside `WORK_DIR`, which is removed on exit.
+
+```bash
 
 aws ecs describe-task-definition \
   --profile "$AWS_PROFILE" \
@@ -576,7 +584,7 @@ failure.
 
 ### Bedrock call through the deployed task role
 
-Use the application runs below to verify invocation. In 0.8.21 the standalone
+Use the application runs below to verify invocation. In 0.8.22 the standalone
 `verify-bedrock` command exits 1 before calling the model because it has no
 Composer session in which to record the prompt guard check.
 
@@ -606,6 +614,10 @@ the real Composer service path rather than only raw Bedrock transport. Merely
 seeing two aliases in the UI is not sufficient.
 
 ## Rollback
+
+If the shell closed, restore the profile, region, cluster, service and
+`PREVIOUS_TASK_DEFINITION` from the change record and verify the account.
+Use the recorded ARN for this same-release configuration change only.
 
 This change does not alter either database schema. If startup, readiness, or a
 live model call fails, roll the service back to the captured task definition:

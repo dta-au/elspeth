@@ -29,10 +29,12 @@ from urllib.parse import quote
 from sqlalchemy import ColumnElement, Engine, create_engine, event, func, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.engine.interfaces import DBAPIConnection
+from sqlalchemy.pool import ConnectionPoolEntry
 
 from elspeth.contracts.database_url import parse_database_url
 from elspeth.contracts.url import require_sqlite_filename
 from elspeth.core.landscape.connection_keepalive import keep_connections_alive
+from elspeth.core.landscape.unanswered import record_write_refusal
 from elspeth.core.sqlite_inspection import static_sqlite_read
 
 _SESSION_WRITE_INTENT_OPTION = "elspeth_session_write_intent"
@@ -128,6 +130,7 @@ def create_session_engine(url: str, *, read_only: bool = False, **kwargs: Any) -
     engine = create_engine(parsed, **kwargs)
 
     try:
+        event.listen(engine, "handle_error", record_write_refusal)
         if engine.dialect.name != "sqlite":
             keep_connections_alive(engine)
             return engine
@@ -135,7 +138,7 @@ def create_session_engine(url: str, *, read_only: bool = False, **kwargs: Any) -
         @event.listens_for(engine, "connect")
         def _configure_sqlite_session(
             dbapi_conn: DBAPIConnection,
-            _record: object,  # SQLAlchemy internal _ConnectionRecord; unused
+            _record: ConnectionPoolEntry,  # unused
         ) -> None:
             cursor = dbapi_conn.cursor()
             try:

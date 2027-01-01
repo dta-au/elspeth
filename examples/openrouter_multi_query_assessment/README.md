@@ -3,6 +3,10 @@
 This example demonstrates the unified `llm` transform (with `provider: openrouter`), which
 evaluates multiple case studies against multiple criteria using OpenRouter's unified LLM API.
 
+This example sends case texts to OpenRouter, an external service.
+Use only invented cases. Do not send real health or personal information.
+The scores demonstrate the pipeline and provide no clinical advice.
+
 ## Why OpenRouter?
 
 OpenRouter provides access to **100+ LLM models** through a single API:
@@ -47,11 +51,13 @@ Each query also adds `<query>_llm_response`, `<query>_llm_response_usage` and `<
 
 ## Running
 
-Set `ELSPETH_FINGERPRINT_KEY` for audit fingerprints.
+Follow the [OpenRouter setup](../README.md#openrouter-llm-real-api--requires-openrouter_api_key).
+Confirm the account budget before sending case data to OpenRouter and the model
+provider. `settings.yaml` and `settings_journal.yaml` each schedule 30 paid queries,
+`settings_overflow.yaml` schedules 200 and `settings_stress.yaml` schedules 5,000. Retries can cost more.
 
 ```bash
-# Set OpenRouter API key (get one at https://openrouter.ai/keys)
-export OPENROUTER_API_KEY="sk-or-v1-..."
+umask 077
 
 # Run the pipeline
 uv run elspeth run -s examples/openrouter_multi_query_assessment/settings.yaml --execute
@@ -69,26 +75,8 @@ The journal is disabled by default. See [JSONL Change Journal](../../docs/refere
 
 ## Model Selection
 
-Change the model in `settings.yaml` to use different providers:
-
-```yaml
-# Best quality (Claude 3 Opus)
-model: "anthropic/claude-3-opus"
-
-# Balanced quality/speed (Claude 3.5 Sonnet) - DEFAULT
-model: "anthropic/claude-3-5-sonnet"
-
-# Fast and capable (GPT-4o)
-model: "openai/gpt-4o"
-
-# Cost-effective (Llama 3.1 70B)
-model: "meta-llama/llama-3.1-70b-instruct"
-
-# Budget option (Llama 3.1 8B)
-model: "meta-llama/llama-3.1-8b-instruct"
-```
-
-See [OpenRouter Models](https://openrouter.ai/models) for the full list.
+The supplied settings use `anthropic/claude-sonnet-4.6`. Choose a model in ELSPETH’s built-in catalogue. Check the
+[model list and prices](https://openrouter.ai/models) before changing `model`.
 
 ## Customization
 

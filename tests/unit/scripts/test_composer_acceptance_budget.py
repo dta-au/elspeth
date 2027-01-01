@@ -15,6 +15,7 @@ import pytest
 from scripts.composer_acceptance.budget import ProviderBudget, ProviderBudgetExceeded, observe_provider_requests
 
 from elspeth.contracts.audit_protocols import CallRecorder
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.malformed_response import ResponseRefusedReason
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient, HTTPResponseBodyRefused
 
@@ -87,6 +88,7 @@ def _runtime_response(budget: ProviderBudget, chunks: Iterator[bytes], *, limit:
         return httpx.Response(200, headers={"content-encoding": encoding}, stream=_SingleUseBody(chunks), request=request)
 
     audited = AuditedHTTPClient(
+        post_effect=CallEffect.CHANGES,
         execution=Mock(spec=CallRecorder),
         state_id="state-1",
         run_id="run-1",

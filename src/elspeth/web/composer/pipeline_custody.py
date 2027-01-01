@@ -11,29 +11,31 @@ from __future__ import annotations
 
 import hmac
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
-from datetime import datetime
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
 from pydantic import JsonValue
-from sqlalchemy import Engine
+from sqlalchemy import Engine, select
 
 from elspeth.contracts.blobs import (
     AllowedMimeType,
     BlobContentMissingError,
+    BlobQuotaExceededError,
     BlobRecord,
+    IdentityStorageQuotaExceededError,
     InlineCustodyRequest,
 )
 from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, EffectOrigin
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.blobs.service import (
     BlobServiceImpl,
+    _blob_custody_session_lock,
     _normalized_inline_custody_fields,
     _persist_blob_content,
     content_hash,
@@ -43,13 +45,15 @@ from elspeth.web.blobs.service import (
     sanitize_filename,
 )
 from elspeth.web.composer.authority_hashing import canonical_json_and_hash, composer_authority_hash, project_composer_authority_payload
-from elspeth.web.sessions.protocol import SessionOperationAuthority
+from elspeth.web.composer.call_arguments import CustodySafeArguments
+from elspeth.web.composer.inline_content import INLINE_CONTENT_MARKER
+from elspeth.web.composer.received_arguments import DispatchableArguments
+from elspeth.web.coordination.quota_authority import session_storage_bytes_on_connection, storage_bytes_used_on_connection
+from elspeth.web.sessions.models import blobs_table
+from elspeth.web.sessions.protocol import SessionOperationAuthority, SessionOperationMutationTransaction
 
 if TYPE_CHECKING:
     from elspeth.web.composer.tools.blobs import _PreparedBlobCreate
-
-
-_AUDIT_REDACTION_MARKER = "[redacted inline content held for custody]"
 
 
 def _detached_json(value: Any) -> Any:
@@ -59,34 +63,6 @@ def _detached_json(value: Any) -> Any:
     if type(value) is list:
         return [_detached_json(child) for child in value]
     return value
-
-
-def inline_custody_audit_projection(arguments: Mapping[str, Any]) -> Mapping[str, Any]:
-    """Return an audit-safe projection before candidate validation begins.
-
-    Malformed drafts still open a dispatch audit.  Replacing the entire
-    untrusted ``content`` value up front prevents an invalid draft from
-    leaking bytes through ``DispatchAudit`` before the redaction manifest can
-    validate the surrounding shape.
-    """
-    projected_value = _detached_json(dict(arguments))
-    if type(projected_value) is not dict:
-        raise AuditIntegrityError("Pipeline custody audit projection must remain an object")
-    projected = projected_value
-
-    def _redact(value: Any) -> None:
-        if type(value) is dict:
-            for key, child in value.items():
-                if key == "inline_blob":
-                    value[key] = _AUDIT_REDACTION_MARKER
-                else:
-                    _redact(child)
-        elif type(value) is list:
-            for child in value:
-                _redact(child)
-
-    _redact(projected)
-    return projected
 
 
 def inline_custody_manifest_redaction_input(arguments: Mapping[str, Any]) -> dict[str, JsonValue]:
@@ -104,11 +80,11 @@ def inline_custody_manifest_redaction_input(arguments: Mapping[str, Any]) -> dic
     def _restore(value: Any) -> None:
         if type(value) is dict:
             for key, child in value.items():
-                if key == "inline_blob" and child == _AUDIT_REDACTION_MARKER:
+                if key == "inline_blob" and child == INLINE_CONTENT_MARKER:
                     value[key] = {
                         "filename": "redacted-inline-content",
                         "mime_type": "text/plain",
-                        "content": _AUDIT_REDACTION_MARKER,
+                        "content": INLINE_CONTENT_MARKER,
                     }
                 else:
                     _restore(child)
@@ -118,17 +94,6 @@ def inline_custody_manifest_redaction_input(arguments: Mapping[str, Any]) -> dic
 
     _restore(restored)
     return cast(dict[str, JsonValue], restored)
-
-
-def _contains_inline_blob(value: Any) -> bool:
-    """Find leftover inline content, treating a JSON null as an absent binding."""
-    if type(value) is dict:
-        if "inline_blob" in value and value["inline_blob"] is not None:
-            return True
-        return any(_contains_inline_blob(child) for child in value.values())
-    if type(value) is list:
-        return any(_contains_inline_blob(child) for child in value)
-    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,7 +108,7 @@ class PipelineCustodyPreparation:
     this recorded ceiling nothing would trip if they diverged.
     """
 
-    arguments: Mapping[str, Any]
+    arguments: CustodySafeArguments
     authority_arguments_canonical: str
     arguments_digest: EffectArgumentsDigest
     request: InlineCustodyRequest
@@ -154,29 +119,40 @@ class PipelineCustodyPreparation:
     def __post_init__(self) -> None:
         if type(self.max_storage_per_session) is not int or self.max_storage_per_session <= 0:
             raise AuditIntegrityError("Pipeline custody max_storage_per_session must be a positive exact integer")
-        freeze_fields(self, "arguments")
 
 
-def _validate_prepared_inline_blob(
-    inline_blob: Mapping[str, Any],
-    prepared: _PreparedBlobCreate,
-) -> None:
+@dataclass(frozen=True, slots=True)
+class _DraftInlineContent:
+    """The inline file of a draft, as far as custody compares it with the prepared file."""
+
+    content: str = field(repr=False)
+    mime_type: str
+    filename: str
+    description: str | None
+
+    @classmethod
+    def parse(cls, inline_blob: Mapping[str, Any]) -> _DraftInlineContent:
+        """Read the four fields of an authored ``inline_blob`` or refuse it."""
+        content = inline_blob["content"] if "content" in inline_blob else None
+        mime_type = inline_blob["mime_type"] if "mime_type" in inline_blob else None
+        filename = inline_blob["filename"] if "filename" in inline_blob else None
+        description = inline_blob["description"] if "description" in inline_blob else None
+        if type(content) is not str:
+            raise AuditIntegrityError("Pipeline custody inline content must be a string")
+        if type(mime_type) is not str:
+            raise AuditIntegrityError("Pipeline custody inline MIME type must be a string")
+        if type(filename) is not str:
+            raise AuditIntegrityError("Pipeline custody inline filename must be a string")
+        if description is not None and type(description) is not str:
+            raise AuditIntegrityError("Pipeline custody inline description must be a string or null")
+        return cls(content, mime_type, filename, description)
+
+
+def _validate_prepared_inline_blob(inline: _DraftInlineContent, prepared: _PreparedBlobCreate) -> None:
     """Fail closed unless candidate bytes exactly match removed arguments."""
-    inline_content = inline_blob["content"] if "content" in inline_blob else None
-    inline_mime_type = inline_blob["mime_type"] if "mime_type" in inline_blob else None
-    inline_filename = inline_blob["filename"] if "filename" in inline_blob else None
-    inline_description = inline_blob["description"] if "description" in inline_blob else None
-    if type(inline_content) is not str:
-        raise AuditIntegrityError("Pipeline custody inline content must be a string")
-    if type(inline_mime_type) is not str:
-        raise AuditIntegrityError("Pipeline custody inline MIME type must be a string")
-    if type(inline_filename) is not str:
-        raise AuditIntegrityError("Pipeline custody inline filename must be a string")
-    if inline_description is not None and type(inline_description) is not str:
-        raise AuditIntegrityError("Pipeline custody inline description must be a string or null")
     try:
-        inline_bytes = inline_content.encode("utf-8")
-        inline_safe_filename = sanitize_filename(inline_filename)
+        inline_bytes = inline.content.encode("utf-8")
+        inline_safe_filename = sanitize_filename(inline.filename)
     except (UnicodeEncodeError, ValueError) as exc:
         raise AuditIntegrityError("Pipeline custody inline candidate metadata is invalid") from exc
 
@@ -185,11 +161,11 @@ def _validate_prepared_inline_blob(
         raise AuditIntegrityError("Pipeline custody prepared content hash does not match prepared bytes")
     if not hmac.compare_digest(inline_bytes, prepared.content_bytes):
         raise AuditIntegrityError("Pipeline custody prepared bytes do not match inline arguments")
-    if inline_mime_type != prepared.mime_type:
+    if inline.mime_type != prepared.mime_type:
         raise AuditIntegrityError("Pipeline custody prepared MIME type does not match inline arguments")
     if inline_safe_filename != prepared.filename:
         raise AuditIntegrityError("Pipeline custody prepared filename does not match inline arguments")
-    if inline_description != prepared.description:
+    if inline.description != prepared.description:
         raise AuditIntegrityError("Pipeline custody prepared description does not match inline arguments")
 
 
@@ -207,7 +183,7 @@ def prompt_call_arguments_hash(arguments: Mapping[str, JsonValue], prepared_sour
         inline_blob = source.get("inline_blob")
         if type(inline_blob) is not dict:
             raise AuditIntegrityError("Pipeline custody requires canonical source.inline_blob arguments")
-        _validate_prepared_inline_blob(inline_blob, prepared_source)
+        _validate_prepared_inline_blob(_DraftInlineContent.parse(inline_blob), prepared_source)
         # Preserve every declared field of the original call. Only the source
         # bytes are replaced; source creation itself keeps its own identity.
         del inline_blob["content"]
@@ -215,8 +191,27 @@ def prompt_call_arguments_hash(arguments: Mapping[str, JsonValue], prepared_sour
     return composer_authority_hash(skeleton)
 
 
+def _inline_request(session_uuid: UUID, item: _PreparedBlobCreate) -> InlineCustodyRequest:
+    if type(item.description) not in {str, type(None)}:
+        raise AuditIntegrityError("Prepared inline custody description must be str or None")
+    return InlineCustodyRequest(
+        session_id=session_uuid,
+        filename=item.filename,
+        content=item.content_bytes,
+        mime_type=cast(AllowedMimeType, item.mime_type),
+        source_description=item.description,
+        creation_modality=item.creation_modality,
+        created_from_message_id=item.created_from_message_id or "",
+        creating_model_identifier=item.creating_model_identifier,
+        creating_model_version=item.creating_model_version,
+        creating_provider=item.creating_provider,
+        creating_composer_skill_hash=item.creating_composer_skill_hash,
+        creating_arguments_hash=item.creating_arguments_hash,
+    )
+
+
 def prepare_pipeline_custody(
-    arguments: Mapping[str, Any],
+    arguments: DispatchableArguments,
     prepared: _PreparedBlobCreate | None,
     *,
     session_id: str,
@@ -241,27 +236,9 @@ def prepare_pipeline_custody(
     if str(session_uuid) != session_id:
         raise AuditIntegrityError("Pipeline custody session_id must be a canonical UUID string")
 
-    safe_arguments = _detached_json(dict(arguments))
+    safe_arguments = arguments.to_wire()
     if prepared is None and not prompt_blobs:
         raise AuditIntegrityError("Pipeline custody requires at least one prepared file")
-
-    def _request(item: _PreparedBlobCreate) -> InlineCustodyRequest:
-        if type(item.description) not in {str, type(None)}:
-            raise AuditIntegrityError("Prepared inline custody description must be str or None")
-        return InlineCustodyRequest(
-            session_id=session_uuid,
-            filename=item.filename,
-            content=item.content_bytes,
-            mime_type=cast(AllowedMimeType, item.mime_type),
-            source_description=item.description,
-            creation_modality=item.creation_modality,
-            created_from_message_id=item.created_from_message_id or "",
-            creating_model_identifier=item.creating_model_identifier,
-            creating_model_version=item.creating_model_version,
-            creating_provider=item.creating_provider,
-            creating_composer_skill_hash=item.creating_composer_skill_hash,
-            creating_arguments_hash=item.creating_arguments_hash,
-        )
 
     requests: list[InlineCustodyRequest] = []
     prompt_markers: list[dict[str, str]] = []
@@ -272,7 +249,7 @@ def prepare_pipeline_custody(
         inline_blob = source["inline_blob"] if "inline_blob" in source else None
         if type(inline_blob) is not dict:
             raise AuditIntegrityError("Pipeline custody requires canonical source.inline_blob arguments")
-        _validate_prepared_inline_blob(inline_blob, prepared)
+        _validate_prepared_inline_blob(_DraftInlineContent.parse(inline_blob), prepared)
         if "blob_id" in source and source["blob_id"] is not None:
             raise AuditIntegrityError("Pipeline custody refuses source arguments containing both blob_id and inline_blob")
         options = source["options"] if "options" in source else None
@@ -280,7 +257,7 @@ def prepare_pipeline_custody(
             raise AuditIntegrityError("Pipeline custody requires canonical source.options arguments")
         if type(options) is dict and "blob_ref" in options:
             raise AuditIntegrityError("Pipeline custody refuses caller-authored source.options.blob_ref")
-        source_request = _request(prepared)
+        source_request = _inline_request(session_uuid, prepared)
         requests.append(source_request)
         del source["inline_blob"]
         source["blob_id"] = str(inline_custody_blob_id(source_request))
@@ -317,8 +294,8 @@ def prepare_pipeline_custody(
         member = container.get(keys[-1])
         if type(member) is not dict or type(member.get("inline_blob")) is not dict:
             raise AuditIntegrityError("Pipeline custody prompt inline_blob is missing")
-        _validate_prepared_inline_blob(member["inline_blob"], item)
-        prompt_request = _request(item)
+        _validate_prepared_inline_blob(_DraftInlineContent.parse(member["inline_blob"]), item)
+        prompt_request = _inline_request(session_uuid, item)
         requests.append(prompt_request)
         marker = {
             "blob_ref": str(inline_custody_blob_id(prompt_request)),
@@ -327,8 +304,6 @@ def prepare_pipeline_custody(
         }
         container[keys[-1]] = marker
         prompt_markers.append(marker)
-    if _contains_inline_blob(safe_arguments):
-        raise AuditIntegrityError("Pipeline custody rewrite left an inline_blob member in proposal arguments")
     if prompt_markers:
         identity_hash = prompt_arguments_hash or composer_authority_hash(safe_arguments)
         source_count = 1 if prepared is not None else 0
@@ -349,7 +324,7 @@ def prepare_pipeline_custody(
             raise AuditIntegrityError("Pipeline custody identity changed after safe argument hashing")
         rebound.append(final_request)
     return PipelineCustodyPreparation(
-        arguments=safe_arguments,
+        arguments=CustodySafeArguments.of_rewritten(safe_arguments),
         authority_arguments_canonical=authority_canonical,
         arguments_digest=arguments_digest,
         request=rebound[0],
@@ -357,6 +332,109 @@ def prepare_pipeline_custody(
         max_storage_per_session=max_storage_per_session,
         additional_requests=tuple(rebound[1:]),
     )
+
+
+def storage_quota_message(used: int, needed: int, limit: int) -> str:
+    return (
+        f"Storage quota exceeded. {used} bytes used, {needed} bytes needed for new files, limit {limit} bytes. "
+        "No new files were saved. Shorten the files or delete unused files you created."
+    )
+
+
+def pipeline_quota_message(
+    error: BlobQuotaExceededError,
+    preparation: PipelineCustodyPreparation,
+    engine: Engine,
+    *,
+    direct_source: _PreparedBlobCreate | None = None,
+) -> str:
+    """Report the complete request after rollback, excluding repeated and previously settled files."""
+    sizes = {inline_custody_blob_id(item): len(item.content) for item in (preparation.request, *preparation.additional_requests)}
+    if direct_source is not None:
+        sizes[UUID(direct_source.blob_id)] = len(direct_source.content_bytes)
+    used = error.current_bytes
+    if len(sizes) > 1:
+        sid = str(preparation.request.session_id)
+        with engine.connect() as connection:
+            existing = connection.scalars(
+                select(blobs_table.c.id).where(blobs_table.c.session_id == sid, blobs_table.c.id.in_([str(key) for key in sizes]))
+            )
+            for key in existing:
+                del sizes[UUID(key)]
+            # The quota evidence includes reservations made earlier in this
+            # transaction. Report usage after rollback for the same limit.
+            if type(error) is IdentityStorageQuotaExceededError:
+                used = storage_bytes_used_on_connection(connection, identity_id=error.identity_id if error.scope == "identity" else None)
+            elif type(error) is BlobQuotaExceededError:
+                used = session_storage_bytes_on_connection(connection, session_id=sid)
+            else:
+                raise error
+    return storage_quota_message(used, sum(sizes.values()), error.limit_bytes)
+
+
+def reserve_pipeline_files(
+    preparation: PipelineCustodyPreparation,
+    *,
+    engine: Engine,
+    data_dir: str | Path,
+    origin: EffectOrigin,
+    context: SessionOperationContext,
+    authority: SessionOperationAuthority,
+    direct_source: _PreparedBlobCreate | None = None,
+) -> None:
+    """Reserve the entire call before publishing any file.
+
+    One fenced transaction rolls back every new reservation on quota refusal.
+    Existing deterministic files cost nothing on retry. The direct tool's
+    source keeps its fresh ID and must be new at this first reservation.
+    """
+    if not preparation.additional_requests and direct_source is None:
+        return
+    session = preparation.request.session_id
+    pending: list[tuple[BlobRecord, bool]] = []
+    requests = [(request, inline_custody_blob_id(request), True) for request in (preparation.request, *preparation.additional_requests)]
+    if direct_source is not None:
+        requests.insert(0, (_inline_request(session, direct_source), UUID(direct_source.blob_id), False))
+    for request, key, reusable in requests:
+        fields = _normalized_inline_custody_fields(request)
+        path = inline_custody_storage_path(Path(data_dir), session_id=fields["session_id"], blob_id=str(key), filename=fields["filename"])
+        pending.append(
+            (
+                BlobRecord(
+                    id=key,
+                    session_id=request.session_id,
+                    filename=fields["filename"],
+                    mime_type=fields["mime_type"],
+                    size_bytes=fields["size_bytes"],
+                    content_hash=fields["content_hash"],
+                    storage_path=str(path),
+                    created_at=datetime.now(UTC),
+                    created_by="assistant",
+                    status="pending",
+                    source_description=fields["source_description"],
+                    creation_modality=request.creation_modality,
+                    created_from_message_id=fields["created_from_message_id"],
+                    creating_model_identifier=fields["creating_model_identifier"],
+                    creating_model_version=fields["creating_model_version"],
+                    creating_provider=fields["creating_provider"],
+                    creating_composer_skill_hash=fields["creating_composer_skill_hash"],
+                    creating_arguments_hash=fields["creating_arguments_hash"],
+                ),
+                reusable,
+            )
+        )
+
+    def reserve(transaction: SessionOperationMutationTransaction) -> None:
+        for record, reusable in pending:
+            transaction.blobs.reserve_blob(
+                record=record, max_storage_per_session=preparation.max_storage_per_session, idempotent=reusable, origin=origin
+            )
+
+    service = BlobServiceImpl(engine, Path(data_dir), session_operation_authority=authority)
+    with _blob_custody_session_lock(engine, str(session)):
+        service._reconcile_blob_deletions_locked(context)
+        service._reconcile_abandoned_creations_locked(context)
+        authority.mutate(context, reserve)
 
 
 async def finalize_pipeline_custody(
@@ -385,6 +463,16 @@ async def finalize_pipeline_custody(
         max_storage_per_session=max_storage_per_session,
         session_operation_authority=session_operation_authority,
     )
+    if preparation.additional_requests:
+        await run_sync_in_worker(
+            reserve_pipeline_files,
+            preparation,
+            engine=engine,
+            data_dir=data_dir,
+            origin=origin,
+            context=session_operation_context,
+            authority=session_operation_authority,
+        )
     records: list[BlobRecord] = []
     for request in (preparation.request, *preparation.additional_requests):
         record = await service.reserve_inline_custody(

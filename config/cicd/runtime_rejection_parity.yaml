@@ -844,16 +844,6 @@ sites:
   disposition: not_authorable
   note: '`collection_probes` is not among the keys _generate_pipeline_dict emits (yaml_generator.py:409);
     it always takes its empty default (config.py:2176), which this validator admits.'
-- key: 776463e24d99af80
-  path: src/elspeth/core/config.py
-  qualname: ElspethSettings.reject_legacy_source_field
-  exception: ValueError
-  message: 'Configuration uses the deleted singular ''source:'' field. Per ADR-025 the source surface
-    is plural; rewrite as ''sources:\n <name>: { ... }'' (e.g. ''sources: { pri'
-  ordinal: 0
-  disposition: not_authorable
-  note: The generator emits the plural `sources` mapping unconditionally (yaml_generator.py:204-206) and
-    has no code path that writes a singular `source:` key, so config.py:2034 cannot fire.
 - key: 479c002a2fa26a75
   path: src/elspeth/core/config.py
   qualname: ElspethSettings.validate_export_sink_exists
@@ -940,6 +930,16 @@ sites:
   note: Stage 1 rejects a composition with no outputs at state.py:5045; the generator also omits the `sinks`
     key entirely when outputs are empty (yaml_generator.py:341), so the runtime never sees an explicit
     empty mapping.
+- key: 0d0d3434d98fbe6a
+  path: src/elspeth/core/config.py
+  qualname: ElspethSettings.validate_sources_not_empty_and_named
+  exception: PydanticCustomError
+  message: input_copy_requires_one_source
+  ordinal: 0
+  disposition: mirrored
+  counterpart:
+  - input_copy_requires_one_source
+  note: Stage 1 calls the same input_copy_error predicate on each named source.
 - key: 660340faa03eb1f5
   path: src/elspeth/core/config.py
   qualname: ElspethSettings.validate_sources_not_empty_and_named
@@ -1909,16 +1909,6 @@ sites:
   disposition: mirrored
   counterpart:
   - aggregation_trigger_invalid
-- key: 28eda14355b6f21f
-  path: src/elspeth/core/config.py
-  qualname: TriggerConfig.validate_condition_expression
-  exception: ValueError
-  message: 'Trigger condition row.get() keys must be string literals. Allowed keys: row[''batch_count''],
-    row[''batch_age_seconds''].'
-  ordinal: 0
-  disposition: mirrored
-  counterpart:
-  - aggregation_trigger_invalid
 - key: 24cc364d4c88276f
   path: src/elspeth/core/config.py
   qualname: TriggerConfig.validate_condition_expression
@@ -2454,6 +2444,15 @@ sites:
   note: Spec §7 rule 4 forward walk, no-path-to-closer limb. Task 7's Stage-1 mirror covers the sink-inside
     limb only (see bound_region_sink_inside); a branch that dead-ends without ever reaching the sink OR
     the closer needs its own NodeSpec walk Stage-1 does not build. Deliberate abstention.
+- key: de32092ded0d0aef
+  path: src/elspeth/core/dag/builder.py
+  qualname: _blocking_capabilities
+  exception: FrameworkBugError
+  message: Transform plugin '{}' has an invalid policy_capabilities declaration
+  ordinal: 0
+  disposition: structural
+  note: The declaration is class-owned system code loaded from the plugin registry. Pipeline YAML and
+    Composer state select a registered plugin name and cannot supply or alter its capability declaration.
 - key: 6557fc89e6b5c8de
   path: src/elspeth/core/dag/builder.py
   qualname: _parse_contract_schema_config
@@ -2504,6 +2503,18 @@ sites:
     the comparison needs constructed outputs. The web validation and the preview refuse them with the
     code outputs_share_write_target. Recorded for 0.8.22: composer Stage 1 mirror of shared output targets;
     ratchet back to 12 when it lands.'
+- key: 383c8bbb1c5658f1
+  path: src/elspeth/core/dag/builder.py
+  qualname: _validate_blocking_control_routes
+  exception: BlockingControlSharedOutputError
+  message: <Subscript>
+  ordinal: 0
+  disposition: mirrored
+  counterpart:
+  - content_protection_error_route_shares_output
+  note: Stage 1 and the runtime builder call the same bounded route decision. The Web policy boundary
+    reports this code for authored state, including mutations, proposals and imports; runtime validation
+    also resolves instantiated output targets.
 - key: 562c0a28d56a6581
   path: src/elspeth/core/dag/builder.py
   qualname: _validate_output_schema_contract

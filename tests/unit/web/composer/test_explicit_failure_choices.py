@@ -82,7 +82,11 @@ def test_ordinary_yaml_failure_choice_is_nonblank_private_safe(kind, route):
 
 @pytest.mark.parametrize("kind", ["transforms", "aggregations", "sinks"])
 @pytest.mark.parametrize("route", ["discard", " discard ", " quarantine "])
-def test_ordinary_yaml_failure_choice_is_canonical_and_preserves_gate_discard(kind, route):
+def test_ordinary_yaml_failure_choice_is_exact_and_preserves_gate_discard(kind, route):
+    if route != route.strip():
+        with pytest.raises(RuntimeYamlImportError, match="leading or trailing whitespace"):
+            composition_state_from_runtime_yaml(_ordinary_failure_yaml(kind, route))
+        route = route.strip()
     document = yaml.safe_load(_ordinary_failure_yaml(kind, route))
     document["gates"] = [
         {"name": "gate", "input": "rows", "condition": "True", "on_error": "discard", "routes": {"true": "private_sink_marker"}}
@@ -104,7 +108,9 @@ def test_ordinary_yaml_failure_choice_is_canonical_and_preserves_gate_discard(ki
     ],
 )
 def test_unknown_yaml_named_choice_is_admitted_then_checked_against_the_graph(kind, code):
-    state = composition_state_from_runtime_yaml(_ordinary_failure_yaml(kind, " missing_sink "))
+    with pytest.raises(RuntimeYamlImportError, match="leading or trailing whitespace"):
+        composition_state_from_runtime_yaml(_ordinary_failure_yaml(kind, " missing_sink "))
+    state = composition_state_from_runtime_yaml(_ordinary_failure_yaml(kind, "missing_sink"))
     assert any(error.error_code == code and "'missing_sink'" in error.message for error in state.validate().errors)
 
 
@@ -163,7 +169,9 @@ def test_new_component_missing_choice_is_owned_semantic_rejection(tool, argument
     assert "explicit non-empty" in result.validation.errors[0].message
 
 
-@pytest.mark.parametrize(("route", "expected"), [("discard", "discard"), (" quarantine ", "quarantine"), (None, None)])
+@pytest.mark.parametrize(
+    ("route", "expected"), [("discard", "discard"), (" quarantine ", None), ("quarantine", "quarantine"), (None, None)]
+)
 def test_upsert_preserves_omitted_existing_choice_and_rejects_null_empty(route, expected):
     node = NodeSpec(
         id="step",
@@ -255,13 +263,23 @@ def test_public_yaml_omission_rejected_runtime_null_unchanged(plugin):
     assert type(NullSource({})) is NullSource
 
 
-def test_yaml_dual_spelling_compares_valid_trimmed_values():
+def test_yaml_dual_spelling_requires_both_routes_to_be_exact():
+    with pytest.raises(RuntimeYamlImportError, match="on_validation_failure has leading or trailing whitespace"):
+        _source_from_runtime_entry(
+            "source",
+            {
+                "plugin": "csv",
+                "on_success": "rows",
+                "on_validation_failure": " quarantine ",
+                "options": {"on_validation_failure": "quarantine"},
+            },
+        )
     imported = _source_from_runtime_entry(
         "source",
         {
             "plugin": "csv",
             "on_success": "rows",
-            "on_validation_failure": " quarantine ",
+            "on_validation_failure": "quarantine",
             "options": {"on_validation_failure": "quarantine"},
         },
     )
@@ -319,6 +337,12 @@ def test_splice_requires_new_choice_but_preserves_omitted_idempotent_replay(rout
     )
     refused = execute_tool("splice_transform", omitted, padded, _mock_catalog(), validate_arguments=True)
     assert not refused.success and refused.updated_state is padded
+    assert refused.validation.errors[0].error_code == "failure_route_required"
+    assert "on_error has leading or trailing whitespace. Remove it and retry" in refused.validation.errors[0].message
+    # A different, valid choice reaches the replay comparison.
+    divergent = {**arguments, "node": {**arguments["node"], "on_error": "result" if route == "discard" else "discard"}}
+    refused = execute_tool("splice_transform", divergent, inserted.updated_state, _mock_catalog(), validate_arguments=True)
+    assert not refused.success and refused.updated_state is inserted.updated_state
     assert refused.validation.errors[0].error_code == "splice_replay_conflict"
     changed = replace(
         inserted.updated_state,

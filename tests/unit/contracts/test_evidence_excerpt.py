@@ -30,14 +30,14 @@ def test_a_cut_text_says_so_and_how_long_it_was(character: str, size: int) -> No
 
 
 def test_excerpt_scrubs_before_slicing_through_a_credential() -> None:
-    text = "a" * 191 + " sk-" + "a" * 32
+    text = "a" * 191 + " sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     assert scrub_text_for_audit(text[:200]) == text[:200]
     assert scrub_text_for_audit(text) == REDACTED_SECRET_TEXT
     assert excerpt_text(text) == REDACTED_SECRET_TEXT
 
 
 def test_excerpt_rechecks_new_token_boundary_at_cut() -> None:
-    text = " " * 72 + "a" * 86 + "==a" + " " * 50
+    text = " " * 121 + "AIza" + "a" * 35 + "a" + " " * 50
     assert scrub_text_for_audit(text) == text
     assert scrub_text_for_audit(text[:160]) == REDACTED_SECRET_TEXT
     assert excerpt_text(text) == REDACTED_SECRET_TEXT
@@ -156,7 +156,13 @@ def test_field_samples_count_every_label_without_changing_input(count: int) -> N
 
 
 def test_field_samples_preserve_redaction_collisions_and_positions() -> None:
-    fields = ("score", "sk-" + "o" * 24, "Authorization: Bearer " + "o" * 24, "\ud800", "a" * 201)
+    fields = (
+        "score",
+        "sk-" + "o" * 20 + "T3Bl" + "bkFJ" + "O" * 20,
+        "Authorization: Bearer " + "o" * 24,
+        "\ud800",
+        "a" * 201,
+    )
     assert evidence_excerpt.evidence_field(fields[1]) == REDACTED_SECRET_TEXT
     assert evidence_excerpt.evidence_fields(fields) == {
         "fields": ["score", REDACTED_SECRET_TEXT, REDACTED_SECRET_TEXT, "<invalid-field>", "<invalid-field>"],

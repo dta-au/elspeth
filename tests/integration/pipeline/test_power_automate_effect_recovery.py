@@ -8,6 +8,7 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
+from typing import Never, Unpack
 from unittest.mock import patch
 
 import httpx
@@ -18,13 +19,21 @@ from sqlalchemy import select
 from typer.testing import CliRunner
 
 from elspeth.cli import app
-from elspeth.contracts.call_data import CallPayload, HTTPCallRequest
+from elspeth.contracts.call_data import HTTPCallRequest
+from elspeth.contracts.call_dispatch import CallAdmission, PendingCall
 from elspeth.contracts.enums import CallStatus, CallType
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import stable_hash
 from elspeth.core.landscape import LandscapeDB, run_coordination_repository
 from elspeth.core.landscape.execution.calls import CallAuditRepository
-from elspeth.core.landscape.schema import node_states_table, runs_table, sink_effect_members_table, sink_effects_table, token_outcomes_table
+from elspeth.core.landscape.schema import (
+    calls_table,
+    node_states_table,
+    runs_table,
+    sink_effect_members_table,
+    sink_effects_table,
+    token_outcomes_table,
+)
 from elspeth.engine.executors.sink_effects import SinkEffectCoordinator, SinkEffectExecutionSeam
 from elspeth.plugins.sources.power_automate import PowerAutomateSource
 from tests.e2e.recovery.harness import spawn_database_process_with_pause
@@ -297,30 +306,31 @@ def test_incomplete_streaming_source_refuses_resume_without_reloading(tmp_path: 
 
 def test_post_send_audit_failure_reconciles_without_republishing(tmp_path: Path) -> None:
     flow = DurablePowerAutomateFlow(tmp_path / "target.db", pages=[[{"record_id": "A", "result": "ok"}]])
-    original = CallAuditRepository.record_operation_call
+    original = CallAuditRepository.begin_call
     refused = False
 
-    def fail_write_audit(
-        self: CallAuditRepository,
-        operation_id: str,
-        call_type: CallType,
-        status: CallStatus,
-        request_data: CallPayload,
-        *args: object,
-        **kwargs: object,
-    ) -> object:
+    def fail_settlement(**outcome: object) -> Never:
         nonlocal refused
-        request = request_data
-        if isinstance(request, HTTPCallRequest) and request.json is not None and request.json.get("operation") == "write" and not refused:
-            refused = True
-            raise AuditIntegrityError("controlled post-send audit failure")
-        return original(self, operation_id, call_type, status, request_data, *args, **kwargs)
+        assert outcome["status"] is CallStatus.SUCCESS
+        refused = True
+        raise AuditIntegrityError("controlled post-send audit failure")
 
-    with flow.transport(), patch.object(CallAuditRepository, "record_operation_call", fail_write_audit):
+    def fail_write_audit(self: CallAuditRepository, **admission: Unpack[CallAdmission]) -> PendingCall:
+        pending = original(self, **admission)
+        request = admission["request_data"]
+        if isinstance(request, HTTPCallRequest) and request.json is not None and request.json.get("operation") == "write" and not refused:
+            return PendingCall(fail_settlement)
+        return pending
+
+    with flow.transport(), patch.object(CallAuditRepository, "begin_call", fail_write_audit):
         failed = invoke(tmp_path, pipeline_settings(tmp_path))
     assert failed.exit_code != 0, failed.output
     assert refused
     assert len(flow.actions()) == len(flow.requests("write")) == 1
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}", create_tables=False) as db, db.engine.connect() as connection:
+        [pending] = connection.execute(select(calls_table).where(calls_table.c.status == CallStatus.SENT)).mappings()
+        assert pending["call_type"] == CallType.HTTP
+        assert pending["request_ref"] and pending["settled_at"] is None
     with flow.transport():
         resumed = _resume(tmp_path, _run_id(tmp_path))
     assert resumed.exit_code == 0, resumed.output
@@ -432,7 +442,11 @@ def test_killed_worker_restores_snapshot_and_original_member_identity(tmp_path: 
     exercise_power_automate_process_death(tmp_path, "remote_commit")
 
 
-def exercise_power_automate_process_death(tmp_path: Path, seam_value: str) -> None:
+def test_killed_worker_waits_for_the_target_to_confirm_the_output(tmp_path: Path) -> None:
+    exercise_power_automate_process_death(tmp_path, "remote_commit", uncertain=True)
+
+
+def exercise_power_automate_process_death(tmp_path: Path, seam_value: str, *, uncertain: bool = False) -> None:
     settings = pipeline_settings(tmp_path)
     (tmp_path / "settings.yaml").write_text(yaml.safe_dump(settings))
     database_url = f"sqlite:///{tmp_path / 'landscape.db'}"
@@ -485,6 +499,23 @@ def exercise_power_automate_process_death(tmp_path: Path, seam_value: str) -> No
         patch.object(PowerAutomateSource, "load", side_effect=AssertionError("restart read source")),
         patch.object(PowerAutomateSource, "on_start", side_effect=AssertionError("restart started source")),
     ):
+        if uncertain:
+            flow.set_state(original_delivery, "conflict")
+            held = _resume(tmp_path, run_id)
+            assert held.exit_code == 4, held.output
+            assert "publish" in held.output and "row 1" in held.output and "person must check" in held.output
+            assert "run it again" not in held.output
+            assert "For a separate repair run, include only the rows you verified are missing." in held.output
+            assert len(flow.requests("write")) == 1
+            with LandscapeDB.from_url(database_url, create_tables=False) as db, db.read_only_connection() as conn:
+                from elspeth.core.landscape.schema import sink_effect_attempts_table
+
+                assert conn.scalar(select(runs_table.c.status)) == "failed"
+                assert any(f"attempt {ref}" in held.output for ref in conn.scalars(select(sink_effect_attempts_table.c.attempt_id)))
+                assert conn.scalar(
+                    select(calls_table.c.call_id).where(calls_table.c.effect_class == "changes", calls_table.c.status == "sent")
+                )
+            flow.set_state(original_delivery, "applied")
         resumed = _resume(tmp_path, run_id)
     assert resumed.exit_code == 0, resumed.output
     (final_action,) = flow.actions()

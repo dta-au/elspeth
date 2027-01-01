@@ -26,10 +26,17 @@ import elspeth.contracts.errors as contract_errors
 from elspeth import __version__
 from elspeth.cli_output import machine_document, reserve_stdout
 from elspeth.cli_payload import check_live_destination, check_source, open_run_store, payload_policy, ready_binding
-from elspeth.config_loading import load_settings, load_store_settings
-from elspeth.contracts import ExecutionResult, SecretResolutionInput
+from elspeth.config_loading import (
+    declared_cli_secret_env_names,
+    declared_cli_secret_env_paths,
+    declared_cli_secret_override_env_names,
+    load_settings,
+    load_store_settings,
+)
+from elspeth.contracts import ExecutionResult
+from elspeth.contracts.audit import SecretResolutionOccurrenceKind
 from elspeth.contracts.auth import AuthProviderType
-from elspeth.contracts.checkpoint import ResumeRefusalCause
+from elspeth.contracts.checkpoint import RESUME_NOTICE, ResumeRefusalCause
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
 from elspeth.contracts.database_url import InvalidDatabaseURL, database_url_location, parse_database_url
 from elspeth.contracts.enums import RunMode, RunStatus
@@ -40,12 +47,12 @@ from elspeth.contracts.errors import (
     EmptyResumeStateError,
     GracefulShutdownError,
     IncompleteSourceResumeError,
+    ModelCheckStopped,
     RunStartStoppedError,
     RunWorkerEvictedError,
     VerificationMismatchError,
     WriteLockHeldError,
 )
-from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.payload_identity import PayloadLedgerError, RunTakenOverError
 from elspeth.contracts.preflight import PreflightResult
 from elspeth.contracts.sink_effects import SinkEffectTargetUnavailableError
@@ -58,9 +65,12 @@ from elspeth.core.dag import ExecutionGraph, GraphValidationError
 from elspeth.core.ids import generate_id
 from elspeth.core.landscape.completion_failures import read_completion_failures, reason_text
 from elspeth.core.logging import route_elspeth_logs_to_stderr
+from elspeth.core.pipeline_yaml import pipeline_loader
 from elspeth.core.secrets import refuse_deferred_secret_validation_in_run
+from elspeth.core.security.command_accesses import active_accesses, command_accesses, current_accesses
 from elspeth.core.security.config_secrets import SecretLoadError, load_secrets_from_config
 from elspeth.core.template_materialization import TemplateFileError
+from elspeth.engine.executors.sink_effects import SinkEffectUnknownError, output_notes
 from elspeth.engine.orchestrator.preflight import SinkEffectCapabilityError
 from elspeth.managed import (
     PIPELINE_COMMANDS,
@@ -69,6 +79,7 @@ from elspeth.managed import (
     admit_pipeline_stores,
     managed_pipeline_launch,
 )
+from elspeth.plugins.infrastructure.runtime_factory import OutputConfigError
 
 if TYPE_CHECKING:
     from sqlalchemy.engine import Engine
@@ -97,6 +108,8 @@ __all__ = [
     "bootstrap_and_run",
     "load_settings",  # Re-exported from config for convenience
 ]
+
+_COMMAND_SECRET_WRITE_LIMIT_SECONDS = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -522,7 +535,7 @@ def _emit_schema_compatibility_error(
                 {
                     "event": "schema_compatibility_error",
                     "error_type": type(error).__name__,
-                    "message": str(error),
+                    "message": _with_output_notes(error),
                 }
             ),
             err=True,
@@ -534,14 +547,15 @@ def _emit_schema_compatibility_error(
         fg=typer.colors.RED,
         err=True,
     )
-    typer.echo(str(error), err=True)
+    typer.echo(_with_output_notes(error), err=True)
 
 
 def _emit_payload_error(error: PayloadLedgerError, output_format: str) -> None:
     if output_format == "json":
-        typer.echo(json.dumps({"event": "payload_error", "error_type": type(error).__name__, "error": str(error)}), err=True)
+        typer.echo(json.dumps({"event": "payload_error", "error_type": type(error).__name__, "error": _with_output_notes(error)}), err=True)
     else:
-        typer.echo(str(error) if isinstance(error, RunTakenOverError) else f"Payload operation failed: {error}", err=True)
+        prefix = "" if isinstance(error, RunTakenOverError) else "Payload operation failed: "
+        typer.echo(prefix + _with_output_notes(error), err=True)
 
 
 def _emit_worker_evicted_event(error: RunWorkerEvictedError, output_format: Literal["console", "json"]) -> None:
@@ -551,13 +565,13 @@ def _emit_worker_evicted_event(error: RunWorkerEvictedError, output_format: Lite
             "event": "evicted",
             "run_id": error.run_id,
             "worker_id": error.worker_id,
-            "message": str(error),
+            "message": _with_output_notes(error),
         }
         if error.reason is not None:
             payload["reason"] = error.reason
         typer.echo(json.dumps(payload), err=True)
     else:
-        typer.echo(str(error), err=True)
+        typer.echo(_with_output_notes(error), err=True)
 
 
 @app.callback()
@@ -953,11 +967,7 @@ def _validate_existing_sqlite_db_url(db_url: str, *, source: str) -> None:
 def _recovery_database_url(database: str | None, settings: ElspethSettings, output_format: Literal["console", "json"]) -> str:
     """Check the configured target in both modes, keeping JSON stdout free of banners."""
     if database:
-        db_path = Path(database).expanduser().resolve()
-        if not db_path.exists():
-            typer.echo(f"Error: Database file not found: {db_path}", err=True)
-            raise typer.Exit(1)
-        return f"sqlite:///{db_path}"
+        return _explicit_database_url(database)
 
     db_url = settings.landscape.url
     try:
@@ -971,6 +981,15 @@ def _recovery_database_url(database: str | None, settings: ElspethSettings, outp
     return db_url
 
 
+def _explicit_database_url(database: str) -> str:
+    """Return the checked SQLite URL selected by an explicit CLI path."""
+    db_path = Path(database).expanduser().resolve()
+    if not db_path.exists():
+        typer.echo(f"Error: Database file not found: {db_path}", err=True)
+        raise typer.Exit(1)
+    return f"sqlite:///{db_path}"
+
+
 def _load_raw_yaml(config_path: Path) -> dict[str, Any]:
     """Load YAML without environment variable resolution.
 
@@ -982,7 +1001,7 @@ def _load_raw_yaml(config_path: Path) -> dict[str, Any]:
         ValueError: Parsed YAML root is not a mapping/object.
     """
     with open(config_path) as f:
-        raw_config = yaml.safe_load(f)
+        raw_config = yaml.load(f, Loader=pipeline_loader(yaml.SafeLoader))
 
     if raw_config is None:
         return {}
@@ -1002,7 +1021,8 @@ def _raw_run_mode_before_secrets(raw_config: Mapping[str, Any]) -> RunMode:
         mode = RunMode(raw_mode)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"Unsupported run_mode before secret resolution: {raw_mode!r}") from exc
-    env_modes = [value for key, value in os.environ.items() if key.casefold() == "elspeth_run_mode"]
+    env_mode_names = [key for key in os.environ if key.casefold() == "elspeth_run_mode"]
+    env_modes = [os.environ[key] for key in env_mode_names]
     if len(env_modes) > 1 or (env_modes and env_modes[0] != mode.value):
         raise ValueError("run_mode environment override must match the literal YAML value before execution")
     return mode
@@ -1027,92 +1047,141 @@ def _parse_raw_secrets_config(raw_config: Mapping[str, Any]) -> SecretsConfig:
     return SecretsConfig(**secrets_dict)
 
 
+def _open_command_access_store(url: str, passphrase: str | None, *, no_wait: bool = False) -> LandscapeDB | None:
+    """Open an existing command-selected store without creating or changing it."""
+    from elspeth.core.landscape import LandscapeDB
+
+    parsed = parse_database_url(url)
+    if parsed.get_backend_name() == "postgresql":
+        own_options = " ".join(parsed.normalized_query.get("options", ()))  # connect_args replace the options of the URL
+        postgres_connect_args = {
+            "connect_timeout": _COMMAND_SECRET_WRITE_LIMIT_SECONDS,
+            "options": f"{own_options} -c lock_timeout={_COMMAND_SECRET_WRITE_LIMIT_SECONDS * 1000}".lstrip(),
+        }
+        return LandscapeDB.from_url(url, passphrase=passphrase, create_tables=False, connect_args=postgres_connect_args)
+    if no_wait and passphrase is None:
+        return LandscapeDB.from_url(url, passphrase=passphrase, create_tables=False, connect_args={"timeout": 0.001})
+    return LandscapeDB.from_url(url, passphrase=passphrase, create_tables=False)
+
+
+def _open_command_access_store_from_settings(settings_path: Path, database: str | None) -> LandscapeDB | None:
+    """Use the ordinary store settings and the canonical non-creating open at command end."""
+    from elspeth.cli_helpers import resolve_audit_passphrase
+
+    landscape, payloads = load_store_settings(settings_path)
+    admit_pipeline_stores(landscape, payloads)
+    selected_url = landscape.url if database is None else f"sqlite:///{Path(database).expanduser().resolve()}"
+    passphrase = resolve_audit_passphrase(landscape) if landscape.backend == "sqlcipher" else None
+    return _open_command_access_store(selected_url, passphrase, no_wait=True)
+
+
+def _configure_command_access_store(config: ElspethSettings, passphrase: str | None) -> None:
+    accesses = current_accesses()
+    selected_url = accesses.store_url_override or config.landscape.url
+    accesses.set_store_opener(lambda: _open_command_access_store(selected_url, passphrase, no_wait=True))
+
+
+def _configure_command_access_store_after_load(config: ElspethSettings) -> None:
+    """Retain the effective store without resolving its passphrase ahead of the command."""
+    from elspeth.cli_helpers import resolve_audit_passphrase
+
+    accesses = current_accesses()
+    selected_url = accesses.store_url_override or config.landscape.url
+    accesses.set_store_opener(
+        lambda: _open_command_access_store(
+            selected_url,
+            resolve_audit_passphrase(config.landscape) if config.landscape.backend == "sqlcipher" else None,
+            no_wait=True,
+        )
+    )
+
+
+def _resolve_command_audit_passphrase(config: ElspethSettings) -> str | None:
+    """Resolve at the command's ordinary point and retain the value for its final audit write."""
+    from elspeth.cli_helpers import resolve_audit_passphrase
+
+    passphrase = resolve_audit_passphrase(config.landscape)
+    _configure_command_access_store(config, passphrase)
+    return passphrase
+
+
 def _load_settings_with_secrets(
     settings_path: Path,
     *,
     source_settings: object | None = None,
-) -> tuple[ElspethSettings, list[SecretResolutionInput]]:
-    """Load settings with Key Vault secret resolution.
-
-    Three-phase loading pattern:
-    1. Raw YAML parse (no ${VAR} resolution) - extract secrets config
-    2. Secret injection from Key Vault (if configured) - populate os.environ
-    3. Full Dynaconf loading (resolves ${VAR}) - now has secrets available
-
-    This function encapsulates the secret-loading flow used by run, resume,
-    and validate commands to ensure Key Vault-backed pipelines work consistently.
-
-    Args:
-        settings_path: Path to settings YAML file (must exist)
-
-    Returns:
-        Tuple of (validated ElspethSettings, list of secret resolution records)
-        Resolution records are for deferred audit recording and contain:
-        env_var_name, source, vault_url, secret_name, timestamp, latency_ms,
-        secret_value (for fingerprinting - NOT for storage)
-
-    Raises:
-        FileNotFoundError: Settings file not found
-        yaml.YAMLError: YAML syntax error
-        ValueError: Settings YAML root is not a mapping/object
-        ValidationError: Pydantic validation error (secrets config or full config)
-        SecretLoadError: Key Vault secret loading failed
-    """
-    # Phase 1: Parse YAML to extract secrets config (no ${VAR} resolution yet)
-    # NOTE: vault_url must be literal per design - ${VAR} not supported
+) -> LoadedCLISettings:
+    """Load settings while retaining value-free metadata for declared accesses."""
     raw_config = _load_raw_yaml(settings_path)
-
-    # Extract and validate secrets config
     secrets_config = _parse_raw_secrets_config(raw_config)
-
-    # A non-live run must never contact Key Vault before mode admission. The
-    # raw mode is literal here: secret expansion has not happened yet, and an
-    # unknown value cannot safely be treated as live for this early boundary.
     run_mode = _raw_run_mode_before_secrets(raw_config)
     if run_mode is not RunMode.LIVE and secrets_config.source == "keyvault":
         raise ValueError("Replay/verify cannot fetch Key Vault secrets")
     from elspeth.config_loading import load_nonlive_settings
     from elspeth.plugins.infrastructure.power_automate_nonlive import PowerAutomateArchive, has_power_automate_components
 
+    accesses = current_accesses()
     if type(source_settings) is PowerAutomateArchive:
         loaded = load_nonlive_settings(settings_path, archive=source_settings)
         admit_pipeline_settings(loaded.settings)
-        return loaded.settings, []
+        _configure_command_access_store_after_load(loaded.settings)
+        return LoadedCLISettings(loaded.settings, loaded.power_automate_nonlive)
     if run_mode is not RunMode.LIVE and has_power_automate_components(raw_config):
         raise ValueError("Power Automate nonlive loading requires admitted archive context")
 
-    # Phase 2: Load secrets from Key Vault if configured
-    # Returns resolution records for later audit recording
-    secret_resolutions = load_secrets_from_config(secrets_config)
-
-    # Phase 3: Full config loading with Dynaconf (resolves ${VAR})
-    # Now that secrets are in os.environ, Dynaconf can resolve them
-    config = load_settings(settings_path, source_settings=source_settings)
+    load_secrets_from_config(secrets_config, recorder=accesses)
+    declared_paths = declared_cli_secret_env_paths(settings_path)
+    for name in sorted(declared_cli_secret_override_env_names(declared_paths)):
+        accesses.environment(name)
+    config = load_settings(
+        settings_path,
+        source_settings=source_settings,
+        secret_env_paths=declared_paths,
+        secret_env_reader=accesses.environment,
+    )
     admit_pipeline_settings(config)
-    return config, secret_resolutions
+    _configure_command_access_store_after_load(config)
+    return LoadedCLISettings(config)
 
 
 @dataclass(frozen=True, slots=True)
 class LoadedCLISettings:
     settings: ElspethSettings
-    secret_resolutions: tuple[SecretResolutionInput, ...]
     power_automate_nonlive: PowerAutomateNonliveConstruction | None = None
 
-    def __post_init__(self) -> None:
-        freeze_fields(self, "secret_resolutions")
+
+def _record_secret_accesses(
+    kind: SecretResolutionOccurrenceKind,
+    settings: str | Path | None,
+    *,
+    database: str | None = None,
+    run_id: str | None = None,
+) -> None:
+    """Keep one command's declared accesses until its normal Landscape lifecycle."""
+    from contextlib import ExitStack
+
+    context = click.get_current_context()
+    settings_path = None if settings is None else Path(settings).expanduser()
+    selected_url = None if database is None else f"sqlite:///{Path(database).expanduser().resolve()}"
+    stack = ExitStack()
+    accesses = stack.enter_context(command_accesses(kind, run_id=run_id, store_url_override=selected_url))
+    if settings_path is not None:
+        accesses.set_store_opener(lambda: _open_command_access_store_from_settings(settings_path, database))
+    context.call_on_close(stack.close)
 
 
-def _load_runtime_settings_with_secrets(settings_path: Path, *, source_settings: object | None = None) -> LoadedCLISettings:
-    """Carry explicit offline construction authority beside ordinary settings."""
-    from elspeth.config_loading import load_nonlive_settings
-    from elspeth.plugins.infrastructure.power_automate_nonlive import PowerAutomateArchive
-
-    if type(source_settings) is PowerAutomateArchive:
-        loaded = load_nonlive_settings(settings_path, archive=source_settings)
-        admit_pipeline_settings(loaded.settings)
-        return LoadedCLISettings(loaded.settings, (), loaded.power_automate_nonlive)
-    config, resolutions = _load_settings_with_secrets(settings_path, source_settings=source_settings)
-    return LoadedCLISettings(config, tuple(resolutions))
+def _flush_command_accesses_to_existing_store(config: ElspethSettings, passphrase: str | None) -> None:
+    """Write before dependency starts when the command's normal preflight finds a store."""
+    accesses = current_accesses()
+    if not accesses.waiting_accesses:
+        return
+    try:
+        db = _open_command_access_store(config.landscape.url, passphrase, no_wait=True)
+    except Exception:
+        return
+    if db is None:
+        return
+    with db:
+        accesses.store_accesses(db, no_wait=True)
 
 
 def _execution_sinks_for_graph(
@@ -1237,6 +1306,8 @@ def _preflight_raw_settings_sink_effects(settings_path: Path, *, purpose: object
     # referencing them are deferred to the post-expansion admission gates.
     secrets_config = _parse_raw_secrets_config(raw_config)
     deferrable_env_vars = frozenset(secrets_config.mapping) if secrets_config.source == "keyvault" else frozenset()
+    # A projected replay expands nothing, so it waits for no variable.
+    deferrable_env_vars = frozenset() if projected_nonlive else deferrable_env_vars | declared_cli_secret_env_names(settings_path)
     validate_sink_effect_eligibility_from_raw_config(
         raw_config,
         purpose=purpose,
@@ -1306,10 +1377,11 @@ def run(
     Use --dry-run with console output to validate configuration without executing.
     JSON output requires --execute without --dry-run.
     """
+    refuse_deferred_secret_validation_in_run()
+    _record_secret_accesses("run", settings)
     if output_format == "json":
         route_elspeth_logs_to_stderr()
 
-    refuse_deferred_secret_validation_in_run()
     settings_path = Path(settings).expanduser()
 
     # Load and validate config with Key Vault secrets (same flow as other commands)
@@ -1320,9 +1392,16 @@ def run(
         if execute and not dry_run:
             from elspeth.engine.orchestrator.preflight import SinkEffectExecutionPurpose
 
-            _preflight_raw_settings_sink_effects(settings_path, purpose=SinkEffectExecutionPurpose.FRESH, source_settings=source_settings)
-        loaded_settings = _load_runtime_settings_with_secrets(settings_path, source_settings=source_settings)
-        config, secret_resolutions = loaded_settings.settings, list(loaded_settings.secret_resolutions)
+            _preflight_raw_settings_sink_effects(
+                settings_path,
+                purpose=SinkEffectExecutionPurpose.FRESH,
+                source_settings=source_settings,
+            )
+        loaded_settings = _load_settings_with_secrets(
+            settings_path,
+            source_settings=source_settings,
+        )
+        config = loaded_settings.settings
         _require_marked_export(config)
     except FileNotFoundError:
         typer.echo(f"Error: Settings file not found: {settings}", err=True)
@@ -1345,7 +1424,7 @@ def run(
     except PayloadLedgerError as e:
         _emit_payload_error(e, output_format)
         raise typer.Exit(1) from None
-    except (ValueError, TemplateFileError, contract_errors.OrchestrationInvariantError) as e:
+    except (ValueError, OutputConfigError, TemplateFileError, contract_errors.OrchestrationInvariantError) as e:
         typer.echo(f"Configuration error: {e}", err=True)
         raise typer.Exit(1) from None
     except SecretLoadError as e:
@@ -1438,13 +1517,13 @@ def run(
         typer.echo(f"Sink effect preflight failed: {e}", err=True)
         raise typer.Exit(1) from None
 
-    from elspeth.cli_helpers import resolve_audit_passphrase
     from elspeth.core.landscape.database import SchemaCompatibilityError
 
     try:
-        passphrase = resolve_audit_passphrase(config.landscape)
+        passphrase = _resolve_command_audit_passphrase(config)
         if config.run_mode is RunMode.LIVE:
             check_live_destination(config, passphrase=passphrase)
+            _flush_command_accesses_to_existing_store(config, passphrase)
     except SchemaCompatibilityError as e:
         _emit_schema_compatibility_error(e, output_format, operation="pre-flight check")
         raise typer.Exit(1) from None
@@ -1510,7 +1589,6 @@ def run(
             run_id=run_id,
             verbose=verbose,
             output_format=output_format,
-            secret_resolutions=secret_resolutions,
             passphrase=passphrase,
             preflight_results=preflight,
             sink_effect_modes=execution_sink_modes,
@@ -1533,6 +1611,9 @@ def run(
     except SinkEffectTargetUnavailableError as e:
         _emit_output_unavailable(e, run_id, output_format)
         raise typer.Exit(1) from e
+    except SinkEffectUnknownError as e:
+        _emit_uncertain_writes(e, run_id, output_format)
+        raise typer.Exit(4) from e
     except SchemaCompatibilityError as e:
         _emit_schema_compatibility_error(e, output_format, operation="pipeline execution")
         raise typer.Exit(1) from None
@@ -1540,9 +1621,11 @@ def run(
         if output_format == "json":
             import json as json_mod
 
-            typer.echo(json_mod.dumps({"event": "verification_mismatch", "error": str(e), "error_type": type(e).__name__}), err=True)
+            typer.echo(
+                json_mod.dumps({"event": "verification_mismatch", "error": _with_output_notes(e), "error_type": type(e).__name__}), err=True
+            )
         else:
-            typer.echo(f"Verification mismatch: {e}", err=True)
+            typer.echo(f"Verification mismatch: {_with_output_notes(e)}", err=True)
         raise typer.Exit(2) from None
     except contract_errors.TIER_1_ERRORS as e:
         # Tier 1 violations and framework bugs MUST be clearly distinguishable
@@ -1678,18 +1761,20 @@ def explain(
         # Interactive TUI
         elspeth explain --run latest --database ./audit.db
     """
+    _record_secret_accesses("explain", settings, database=database, run_id=None if run_id == "latest" else run_id)
     if json_output:
         route_elspeth_logs_to_stderr()
 
     import json as json_module
 
-    from elspeth.cli_helpers import resolve_database_url, resolve_run_id
+    from elspeth.cli_helpers import resolve_run_id
     from elspeth.core.landscape import (
         LandscapeDB,
     )
     from elspeth.core.landscape import explain as explain_lineage
     from elspeth.core.landscape.factory import RecorderFactory
-    from elspeth.core.landscape.lineage_text import LineageTextFormatter
+    from elspeth.core.landscape.lineage import DamagedAttemptError
+    from elspeth.core.landscape.lineage_text import PAYLOAD_UNCHECKED, LineageTextFormatter
     from elspeth.core.landscape.serialization import dataclass_to_dict
 
     if database is None:
@@ -1700,10 +1785,10 @@ def explain(
             typer.echo(f"Error: {message}", err=True)
         raise typer.Exit(1) from None
 
-    # Resolve database URL
-    settings_path = Path(settings) if settings else None
+    # Explain always names an existing SQLite Landscape explicitly.
     try:
-        db_url, config = resolve_database_url(database, settings_path)
+        assert database is not None
+        db_url = _explicit_database_url(database)
     except ValueError as e:
         if json_output:
             machine_document().write(json_module.dumps({"error": str(e)}))
@@ -1711,30 +1796,21 @@ def explain(
             typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(1) from None
 
-    # Resolve SQLCipher passphrase.
-    # When --database is provided without --settings, config is None because
-    # the CLI path overrides settings-based URL. If --settings was provided,
-    # resolve_database_url() loads it for passphrase resolution.
-    # Keep the fallback for older callers that may still return config=None.
-    from elspeth.cli_helpers import resolve_audit_passphrase
-
-    explain_settings = config
-    landscape_settings = config.landscape if config else None
-    if landscape_settings is None and settings_path is not None and settings_path.exists():
+    # Settings are optional. When present, declared accesses are retained for
+    # the explicitly selected Landscape until the command finishes.
+    explain_settings: ElspethSettings | None = None
+    loaded_explain_settings: LoadedCLISettings | None = None
+    if settings is not None:
         try:
-            settings_for_passphrase, _ = _load_settings_with_secrets(Path(settings_path).expanduser())
-            explain_settings = settings_for_passphrase
-            landscape_settings = settings_for_passphrase.landscape
-        except (FileNotFoundError, yaml.YAMLError, YamlParserError, YamlScannerError) as e:
-            # User explicitly provided --settings (guarded by settings_path is not None
-            # on line above), so YAML errors are fatal — don't silently proceed
-            # with passphrase=None.
+            loaded_explain_settings = _load_settings_with_secrets(Path(settings).expanduser())
+            explain_settings = loaded_explain_settings.settings
+        except (FileNotFoundError, IsADirectoryError, yaml.YAMLError, YamlParserError, YamlScannerError) as e:
             if json_output:
                 machine_document().write(json_module.dumps({"error": f"Settings YAML error: {e}"}))
             else:
                 typer.echo(f"Error loading settings: {e}", err=True)
             raise typer.Exit(1) from None
-        except (ValidationError, SecretLoadError) as e:
+        except (ValidationError, SecretLoadError, ValueError) as e:
             # Settings loaded but failed validation or secret resolution.
             # User explicitly provided --settings, so surface the error.
             if json_output:
@@ -1744,7 +1820,7 @@ def explain(
             raise typer.Exit(1) from None
 
     try:
-        passphrase = resolve_audit_passphrase(landscape_settings)
+        passphrase = None if loaded_explain_settings is None else _resolve_command_audit_passphrase(loaded_explain_settings.settings)
     except RuntimeError as e:
         if json_output:
             machine_document().write(json_module.dumps({"error": str(e)}))
@@ -1774,6 +1850,7 @@ def explain(
             else:
                 typer.echo("Error: No runs found in database", err=True)
             raise typer.Exit(1) from None
+        current_accesses().run_id = resolved_run_id
 
         # Must provide either token or row for JSON/no-tui modes
         if (json_output or no_tui) and token is None and row is None:
@@ -1801,8 +1878,7 @@ def explain(
                     row_id=row,
                     sink=sink,
                 )
-            except ValueError as e:
-                # Ambiguous row (multiple tokens) or invalid args
+            except (ValueError, DamagedAttemptError) as e:
                 if json_output:
                     machine_document().write(json_module.dumps({"error": str(e)}))
                 else:
@@ -1823,12 +1899,14 @@ def explain(
             # Output based on mode
             if json_output:
                 lineage_data = dataclass_to_dict(lineage_result)
+                if explain_settings is None:
+                    lineage_data["source_row"].update(payload_available=None, payload_note=PAYLOAD_UNCHECKED)
                 lineage_data["verification_decisions"] = [dataclass_to_dict(decision) for decision in verification_decisions]
                 machine_document().write(json_module.dumps(lineage_data, indent=2))
                 raise typer.Exit(0)
             elif no_tui:
                 formatter = LineageTextFormatter()
-                typer.echo(formatter.format(lineage_result))
+                typer.echo(formatter.format(lineage_result, payload_checked=explain_settings is not None))
                 if verification_decisions:
                     typer.echo("--- Verification decisions ---")
                     for decision in verification_decisions:
@@ -2088,7 +2166,7 @@ def _open_writable_landscape(config: ElspethSettings, *, db_url: str, passphrase
             hint="The JSONL change journal is written in plaintext even when the audit database is encrypted with SQLCipher.",
         )
 
-    return LandscapeDB.from_url(
+    db = LandscapeDB.from_url(
         db_url,
         passphrase=passphrase,
         create_tables=create_tables,
@@ -2102,6 +2180,10 @@ def _open_writable_landscape(config: ElspethSettings, *, db_url: str, passphrase
             else config.landscape.dump_to_jsonl_payload_base_path
         ),
     )
+    accesses = active_accesses()
+    if accesses is not None:
+        accesses.store_accesses(db, no_wait=True)
+    return db
 
 
 def _open_recovery_landscape(config: ElspethSettings, *, db_url: str, passphrase: str | None, execute: bool) -> LandscapeDB:
@@ -2291,17 +2373,21 @@ def _write_interrupted(
             json.dumps(
                 {
                     "event": "interrupted",
+                    **({"resume_notice": RESUME_NOTICE} if command == "Resume" else {}),
                     "run_id": exc.run_id,
                     "rows_processed": exc.rows_processed,
                     "rows_failed": exc.rows_failed if isinstance(failures, Exception) else failures.total,
                     **waiting,
-                    "message": str(exc),
+                    "message": _with_output_notes(exc),
                     **fields,
                 }
             )
         )
         return
-    typer.echo(f"\n{exc}" if isinstance(exc, RunStartStoppedError) else f"\n{command} interrupted after {exc.rows_processed} rows.")
+    stopped_at_start = isinstance(exc, (RunStartStoppedError, ModelCheckStopped))
+    typer.echo(f"\n{exc}" if stopped_at_start else f"\n{command} interrupted after {exc.rows_processed} rows.")
+    if notes := output_notes(exc):
+        typer.echo(notes)
     if isinstance(failures, Exception):
         typer.echo(f"\nRows not completed: cannot be listed — {unreadable}")
     else:
@@ -2314,7 +2400,6 @@ def _execute_pipeline_with_instances(
     plugins: PluginBundle,
     verbose: bool = False,
     output_format: Literal["console", "json"] = "console",
-    secret_resolutions: list[SecretResolutionInput] | None = None,
     passphrase: str | None = None,
     preflight_results: PreflightResult | None = None,
     sink_effect_modes: Mapping[str, str] | None = None,
@@ -2330,8 +2415,6 @@ def _execute_pipeline_with_instances(
         plugins: Pre-instantiated PluginBundle from instantiate_plugins_from_config()
         verbose: Show detailed output
         output_format: 'console' or 'json'
-        secret_resolutions: Optional list of secret resolution records from
-            load_secrets_from_config(). Passed to orchestrator for audit recording.
         passphrase: Optional SQLCipher passphrase for encrypted audit DB
         preflight_results: Optional PreflightResult from dependency resolution
             and commencement gates. Passed to orchestrator for audit recording.
@@ -2383,12 +2466,13 @@ def _execute_pipeline_with_instances(
                 payload_policy=payload_policy(config.payload_store),
                 audit_export_content_store=audit_export_content_store,
                 audit_export_content_store_resolver=audit_export_content_store_resolver,
-                secret_resolutions=secret_resolutions,
+                secret_occurrence_id=current_accesses().occurrence_id,
                 preflight_results=preflight_results,
                 sink_factory=make_sink_factory(config),
                 openrouter_catalog_sha256=catalog_sha,
                 openrouter_catalog_source=catalog_source,
             )
+            current_accesses().run_id = result.run_id
 
             failures = _completion_failures(db, result.run_id, result.status)
             if output_format == "console":
@@ -2413,14 +2497,19 @@ def bootstrap_and_run(settings_path: Path) -> RunResult:
     from elspeth.plugins.infrastructure.manager import scoped_plugin_manager
     from elspeth.plugins.infrastructure.run_mode_capabilities import build_nonlive_plugin_manager
 
-    mode, requested_plugins, source_settings = _admit_raw_cli_nonlive_run(settings_path)
-    if mode is RunMode.LIVE:
-        return _bootstrap_and_run_impl(settings_path)
-    with scoped_plugin_manager(build_nonlive_plugin_manager(requested_plugins)):
-        return _bootstrap_and_run_impl(settings_path, source_settings=source_settings)
+    with command_accesses("run"):
+        mode, requested_plugins, source_settings = _admit_raw_cli_nonlive_run(settings_path)
+        if mode is RunMode.LIVE:
+            return _bootstrap_and_run_impl(settings_path)
+        with scoped_plugin_manager(build_nonlive_plugin_manager(requested_plugins)):
+            return _bootstrap_and_run_impl(settings_path, source_settings=source_settings)
 
 
-def _bootstrap_and_run_impl(settings_path: Path, *, source_settings: object | None = None) -> RunResult:
+def _bootstrap_and_run_impl(
+    settings_path: Path,
+    *,
+    source_settings: object | None = None,
+) -> RunResult:
     """Load config, instantiate plugins, build graph, and run a sub-pipeline.
 
     This is the programmatic equivalent of ``elspeth run --execute`` used by
@@ -2428,7 +2517,6 @@ def _bootstrap_and_run_impl(settings_path: Path, *, source_settings: object | No
     shares CLI secret loading and output-directory preparation.
     """
     refuse_deferred_secret_validation_in_run()
-    from elspeth.cli_helpers import resolve_audit_passphrase
     from elspeth.engine.bootstrap import resolve_preflight
     from elspeth.engine.orchestrator.preflight import SinkEffectExecutionPurpose
     from elspeth.plugins.infrastructure.probe_factory import build_collection_probes
@@ -2436,8 +2524,11 @@ def _bootstrap_and_run_impl(settings_path: Path, *, source_settings: object | No
 
     run_id = generate_id()
     _preflight_raw_settings_sink_effects(settings_path, purpose=SinkEffectExecutionPurpose.FRESH, source_settings=source_settings)
-    loaded_settings = _load_runtime_settings_with_secrets(settings_path, source_settings=source_settings)
-    config, secret_resolutions = loaded_settings.settings, list(loaded_settings.secret_resolutions)
+    loaded_settings = _load_settings_with_secrets(
+        settings_path,
+        source_settings=source_settings,
+    )
+    config = loaded_settings.settings
     _require_marked_export(config)
     _admit_cli_nonlive_run(config)
 
@@ -2463,9 +2554,10 @@ def _bootstrap_and_run_impl(settings_path: Path, *, source_settings: object | No
     )
     graph.validate()
 
-    passphrase = resolve_audit_passphrase(config.landscape)
+    passphrase = _resolve_command_audit_passphrase(config)
     if config.run_mode is RunMode.LIVE:
         check_live_destination(config, passphrase=passphrase)
+        _flush_command_accesses_to_existing_store(config, passphrase)
 
     dir_errors = _ensure_output_directories(
         config,
@@ -2514,7 +2606,7 @@ def _bootstrap_and_run_impl(settings_path: Path, *, source_settings: object | No
                 audit_export_content_store=audit_export_content_store,
                 audit_export_content_store_resolver=audit_export_content_store_resolver,
                 preflight_results=preflight,
-                secret_resolutions=secret_resolutions,
+                secret_occurrence_id=current_accesses().occurrence_id,
                 sink_factory=make_sink_factory(config),
                 openrouter_catalog_sha256=catalog_sha,
                 openrouter_catalog_source=catalog_source,
@@ -2571,6 +2663,7 @@ def validate(
     ),
 ) -> None:
     """Validate pipeline configuration without running."""
+    _record_secret_accesses("validate", settings)
     from elspeth.plugins.infrastructure.runtime_factory import instantiate_plugins_from_config
 
     settings_path = Path(settings).expanduser()
@@ -2579,9 +2672,16 @@ def validate(
     try:
         mode, requested_plugins, source_settings = _admit_raw_cli_nonlive_run(settings_path)
         _install_nonlive_plugin_scope(mode, requested_plugins)
-        loaded_settings = _load_runtime_settings_with_secrets(settings_path, source_settings=source_settings)
-        config, _secret_resolutions = loaded_settings.settings, loaded_settings.secret_resolutions
+        loaded_settings = _load_settings_with_secrets(
+            settings_path,
+            source_settings=source_settings,
+        )
+        config = loaded_settings.settings
         _admit_cli_nonlive_run(config)
+        try:
+            _resolve_command_audit_passphrase(config)
+        except RuntimeError:
+            current_accesses().set_store_opener(lambda: None)
     except (YamlParserError, YamlScannerError) as e:
         # YAML syntax errors from Dynaconf/ruamel (malformed YAML) - show helpful message
         _format_validation_error(
@@ -2640,8 +2740,7 @@ def validate(
         )
         raise typer.Exit(1) from None
 
-    # NOTE: _secret_resolutions captured but not used for validation
-    # Validation is a dry-run check, no audit recording needed
+    # Validation accesses form their own recorded occurrence without a run association.
 
     # Instantiate plugins BEFORE graph construction
     try:
@@ -2649,7 +2748,7 @@ def validate(
             plugins = instantiate_plugins_from_config(config)
         else:
             plugins = instantiate_plugins_from_config(config, power_automate_nonlive=loaded_settings.power_automate_nonlive)
-    except ValueError as e:
+    except (ValueError, OutputConfigError) as e:
         # Plugin configuration errors (e.g., invalid schema for sink type)
         error_msg = str(e)
         _format_validation_error(
@@ -2702,12 +2801,22 @@ def validate(
         )
         raise typer.Exit(1) from None
 
+    for message in _prompt_shield_advice(config):
+        typer.echo(f"Advice: {message}")
     typer.echo("✅ Pipeline configuration valid!")
     typer.echo(f"  Sources: {', '.join(f'{name}={s.plugin}' for name, s in config.sources.items())}")
     typer.echo(f"  Transforms: {len(config.transforms)}")
     typer.echo(f"  Aggregations: {len(config.aggregations)}")
     typer.echo(f"  Sinks: {', '.join(config.sinks.keys())}")
     typer.echo(f"  Graph: {graph.node_count} nodes, {graph.edge_count} edges")
+
+
+def _prompt_shield_advice(config: ElspethSettings) -> tuple[str, ...]:
+    """Project only the validated input routes for the shared advisory, without importing YAML into a session."""
+    from elspeth.web.interpretation_state import prompt_shield_advice_state, prompt_shield_recommendation_warning_groups
+
+    state = prompt_shield_advice_state(config)
+    return tuple(message for _, message in prompt_shield_recommendation_warning_groups(state, has_card=None))
 
 
 # Plugins subcommand group
@@ -3459,9 +3568,9 @@ def _interrupted_resume_guidance(db: LandscapeDB, run_id: str, *, outputs_withou
     if end_not_recorded:
         return True, (
             "The end of this run could not be recorded. A resume is refused until this process no longer counts as working on the run, "
-            f"at most {DEFAULT_RUN_LIVENESS_WINDOW_SECONDS:.0f} seconds from now. Then resume with: elspeth resume {run_id} --execute"
+            f"at most {DEFAULT_RUN_LIVENESS_WINDOW_SECONDS:.0f} seconds from now. Then resume with: elspeth resume {run_id} --execute --settings <settings_file>"
         )
-    return True, f"Resume with: elspeth resume {run_id} --execute"
+    return True, f"Resume with: elspeth resume {run_id} --execute --settings <settings_file>"
 
 
 def _emit_interrupted_resume_guidance(
@@ -3568,19 +3677,35 @@ class _WriteLockHeldEvent(TypedDict):
     guidance: str
 
 
-def _emit_output_unavailable(error: SinkEffectTargetUnavailableError, run_id: str, output_format: str) -> None:
+def _with_output_notes(error: BaseException) -> str:
+    notes = output_notes(error)
+    return f"{error} {notes}" if notes else str(error)
+
+
+def _emit_uncertain_writes(error: SinkEffectUnknownError, run_id: str, output_format: str, *, resuming: bool = False) -> None:
+    if output_format == "json":
+        details = {"event": "error", "run_id": run_id, "error_type": type(error).__name__, "error": str(error)}
+        if resuming:
+            details["resume_notice"] = RESUME_NOTICE
+        typer.echo(json.dumps(details), err=True)
+    else:
+        typer.echo(f"Run {run_id} ({type(error).__name__}): {error}", err=True)
+
+
+def _emit_output_unavailable(error: SinkEffectTargetUnavailableError, run_id: str, output_format: str, *, resuming: bool = False) -> None:
     """Say that an output gave no answer; the run stays resumable."""
     if output_format == "json":
         event = {
             "event": "output_unavailable",
+            **({"resume_notice": RESUME_NOTICE} if resuming else {}),
             "run_id": run_id,
             "plugin": error.plugin_name,
             "cause": error.cause_type,
-            "message": str(error),
+            "message": _with_output_notes(error),
         }
         typer.echo(json.dumps(event), err=True)
     else:
-        typer.echo(f"Run {run_id}: {error}", err=True)
+        typer.echo(f"Run {run_id}: {_with_output_notes(error)}", err=True)
 
 
 def _refuse_unreadable_output(sink_name: str, plugin_name: str, error: Exception) -> NoReturn:
@@ -3611,7 +3736,7 @@ def _emit_write_lock_held(error: WriteLockHeldError, output_format: str) -> None
         payload: _WriteLockHeldEvent = {
             "event": "write_lock_held",
             "run_id": error.run_id,
-            "message": str(error),
+            "message": _with_output_notes(error),
             "registered_workers": [
                 {
                     "worker_id": worker.worker_id,
@@ -3627,7 +3752,7 @@ def _emit_write_lock_held(error: WriteLockHeldError, output_format: str) -> None
         }
         typer.echo(json.dumps(payload), err=True)
     else:
-        typer.echo(str(error), err=True)
+        typer.echo(_with_output_notes(error), err=True)
         if error.workers:
             typer.echo("Registered worker candidates (not confirmed lock holders):", err=True)
             for worker in error.workers:
@@ -3690,6 +3815,7 @@ def _emit_not_resumable_event(
     if output_format == "json":
         payload: dict[str, str] = {
             "event": "not_resumable",
+            "resume_notice": RESUME_NOTICE,
             "run_id": error.run_id,
             "reason": reason,
             "message": message,
@@ -3746,10 +3872,14 @@ def resume(
         # Resume with explicit database path
         elspeth resume run-abc123 --database ./landscape.db --execute
     """
+    refuse_deferred_secret_validation_in_run()
+    _record_secret_accesses("resume", settings_file or "settings.yaml", database=database, run_id=run_id)
     if output_format == "json":
         route_elspeth_logs_to_stderr()
+        typer.echo(json.dumps({"event": "resume_notice", "resume_notice": RESUME_NOTICE}), err=True)
+    else:
+        typer.echo(RESUME_NOTICE)
 
-    refuse_deferred_secret_validation_in_run()
     from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
 
     # Settings are REQUIRED for topology validation
@@ -3768,7 +3898,8 @@ def resume(
             from elspeth.engine.orchestrator.preflight import SinkEffectExecutionPurpose
 
             _preflight_raw_settings_sink_effects(settings_path, purpose=SinkEffectExecutionPurpose.RESUME)
-        settings_config, _secret_resolutions = _load_settings_with_secrets(settings_path)
+        loaded_resume_settings = _load_settings_with_secrets(settings_path)
+        settings_config = loaded_resume_settings.settings
     except NonResumableRunError as e:
         _emit_not_resumable_event(e, output_format)
         raise typer.Exit(1) from e
@@ -3787,15 +3918,14 @@ def resume(
     except SinkEffectCapabilityError as e:
         typer.echo(f"Sink effect preflight failed: {e}", err=True)
         raise typer.Exit(1) from None
-    except (ValueError, contract_errors.OrchestrationInvariantError) as e:
+    except (ValueError, OutputConfigError, contract_errors.OrchestrationInvariantError) as e:
         typer.echo(f"Configuration error: {e}", err=True)
         raise typer.Exit(1) from None
     except SecretLoadError as e:
         typer.echo(f"Error loading secrets: {e}", err=True)
         raise typer.Exit(1) from None
 
-    # NOTE: _secret_resolutions captured but not used for resume
-    # Resume inherits the original run's secret resolution audit records
+    # This resume attempt has its own secret-access occurrence.
 
     from elspeth.engine.orchestrator.preflight import SinkEffectExecutionPurpose
 
@@ -3830,10 +3960,8 @@ def resume(
     db_url = _recovery_database_url(database, settings_config, output_format)
 
     # Resolve SQLCipher passphrase
-    from elspeth.cli_helpers import resolve_audit_passphrase
-
     try:
-        passphrase = resolve_audit_passphrase(settings_config.landscape)
+        passphrase = _resolve_command_audit_passphrase(settings_config)
     except RuntimeError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(1) from None
@@ -3927,6 +4055,7 @@ def resume(
 
         # Display resume point information
         resume_info = {
+            "resume_notice": RESUME_NOTICE,
             "run_id": run_id,
             "can_resume": True,
             "resume_point": {
@@ -4079,8 +4208,11 @@ def resume(
             _emit_write_lock_held(e, output_format)
             raise typer.Exit(1) from e
         except SinkEffectTargetUnavailableError as e:
-            _emit_output_unavailable(e, run_id, output_format)
+            _emit_output_unavailable(e, run_id, output_format, resuming=True)
             raise typer.Exit(1) from e
+        except SinkEffectUnknownError as e:
+            _emit_uncertain_writes(e, run_id, output_format, resuming=True)
+            raise typer.Exit(4) from e
         except contract_errors.TIER_1_ERRORS as e:
             # Tier 1 violations and framework bugs MUST be clearly distinguishable
             # from config errors — same pattern as the `run` command handler.
@@ -4244,6 +4376,7 @@ def export_resume(
         # Actually resume the export
         elspeth export-resume run-abc123 --execute
     """
+    _record_secret_accesses("export_resume", settings_file or "settings.yaml", database=database, run_id=run_id)
     if output_format == "json":
         route_elspeth_logs_to_stderr()
 
@@ -4255,7 +4388,8 @@ def export_resume(
         raise typer.Exit(1)
 
     try:
-        settings_config, _secret_resolutions = _load_settings_with_secrets(settings_path)
+        loaded_export_settings = _load_settings_with_secrets(settings_path)
+        settings_config = loaded_export_settings.settings
     except FileNotFoundError:
         typer.echo(f"Error: Settings file not found: {settings_path}", err=True)
         raise typer.Exit(1) from None
@@ -4291,10 +4425,8 @@ def export_resume(
 
     db_url = _recovery_database_url(database, settings_config, output_format)
 
-    from elspeth.cli_helpers import resolve_audit_passphrase
-
     try:
-        passphrase = resolve_audit_passphrase(settings_config.landscape)
+        passphrase = _resolve_command_audit_passphrase(settings_config)
     except RuntimeError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(1) from None
@@ -4512,6 +4644,7 @@ def abandon(
         # Explicit database path
         elspeth abandon run-abc123 --database ./landscape.db --execute
     """
+    _record_secret_accesses("abandon", settings_file or "settings.yaml", database=database, run_id=run_id)
     if output_format == "json":
         route_elspeth_logs_to_stderr()
 
@@ -4527,7 +4660,8 @@ def abandon(
         raise typer.Exit(1)
 
     try:
-        settings_config, _secret_resolutions = _load_settings_with_secrets(settings_path)
+        loaded_abandon_settings = _load_settings_with_secrets(settings_path)
+        settings_config = loaded_abandon_settings.settings
     except FileNotFoundError:
         typer.echo(f"Error: Settings file not found: {settings_path}", err=True)
         raise typer.Exit(1) from None
@@ -4549,10 +4683,8 @@ def abandon(
 
     db_url = _recovery_database_url(database, settings_config, output_format)
 
-    from elspeth.cli_helpers import resolve_audit_passphrase
-
     try:
-        passphrase = resolve_audit_passphrase(settings_config.landscape)
+        passphrase = _resolve_command_audit_passphrase(settings_config)
     except RuntimeError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(1) from None
@@ -4742,6 +4874,10 @@ def join(
     pipeline config-hash compatibility.  Settings are REQUIRED — a missing or
     divergent settings file results in an admission refusal.
 
+    Live runs can add workers unless a group uses a count, an aggregation
+    or collector receives split rows or another group's output, or a merge
+    can finish early (first, partial quorum or best_effort with a timeout).
+
     Exits 0 on a clean departure after the run reaches any terminal status,
     including failed or interrupted; the departure message names the status.
     On refusal exits 1 with an actionable message.  With no live leader while
@@ -4755,10 +4891,11 @@ def join(
         # Attach with explicit settings and database
         elspeth join run-abc123 --settings ./settings.yaml --database ./landscape.db
     """
+    refuse_deferred_secret_validation_in_run()
+    _record_secret_accesses("join", settings_file or "settings.yaml", database=database, run_id=run_id)
     if output_format == "json":
         route_elspeth_logs_to_stderr()
 
-    refuse_deferred_secret_validation_in_run()
     import traceback
 
     from elspeth.contracts.errors import FollowerSeatDeadError, JoinNotReadyError, JoinRefusedError
@@ -4778,7 +4915,8 @@ def join(
         from elspeth.engine.orchestrator.preflight import SinkEffectExecutionPurpose
 
         _preflight_raw_settings_sink_effects(settings_path, purpose=SinkEffectExecutionPurpose.FOLLOWER)
-        settings_config, _secret_resolutions = _load_settings_with_secrets(settings_path)
+        loaded_join_settings = _load_settings_with_secrets(settings_path)
+        settings_config = loaded_join_settings.settings
     except FileNotFoundError:
         typer.echo(f"Error: Settings file not found: {settings_path}", err=True)
         raise typer.Exit(1) from None
@@ -4794,7 +4932,7 @@ def join(
     except SinkEffectCapabilityError as e:
         typer.echo(f"Sink effect preflight failed: {e}", err=True)
         raise typer.Exit(1) from None
-    except ValueError as e:
+    except (ValueError, OutputConfigError) as e:
         typer.echo(f"Configuration error: {e}", err=True)
         raise typer.Exit(1) from None
     except SecretLoadError as e:
@@ -4837,10 +4975,8 @@ def join(
     db_url = _recovery_database_url(database, settings_config, output_format)
 
     # Resolve SQLCipher passphrase.
-    from elspeth.cli_helpers import resolve_audit_passphrase
-
     try:
-        passphrase = resolve_audit_passphrase(settings_config.landscape)
+        passphrase = _resolve_command_audit_passphrase(settings_config)
     except RuntimeError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(1) from None
@@ -4848,6 +4984,7 @@ def join(
     # Open the database (create_tables=False — existing run must already have schema).
     try:
         db = LandscapeDB.from_url(db_url, passphrase=passphrase, create_tables=False)
+        current_accesses().store_accesses(db)
     except Exception as e:
         typer.echo(f"Error connecting to database: {e}", err=True)
         raise typer.Exit(1) from None

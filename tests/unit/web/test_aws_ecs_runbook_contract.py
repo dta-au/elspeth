@@ -198,7 +198,7 @@ def test_runbook_consumes_complete_web_plugin_policy_handoff() -> None:
     assert "resolve_bound_task_definition DOCTOR_TASK_DEFINITION" in text
     assert "resolve_bound_task_definition PAYLOAD_VERIFIER_TASK_DEFINITION" in text
     assert "resolve_bound_task_definition LOCAL_AUTH_VERIFIER_TASK_DEFINITION" in text
-    assert "resolve_bound_task_definition ROLLBACK_DOCTOR_TASK_DEFINITION" in text
+    assert "resolve_bound_task_definition ROLLBACK_DOCTOR_TASK_DEFINITION" not in text
     assert "--plugin-policy-binding-sha256" in text
     assert "target_llm" in text
     assert "selected_controls" in text
@@ -486,12 +486,7 @@ def test_runbook_pins_core_runtime_and_identity_contracts() -> None:
         "Cognito/OIDC",
         "auth.db",
         "DELETE",
-        "ELSPETH_WEB__SSO_ENDPOINT_ORIGINS",
-        "AllowedOAuthFlowsUserPoolClient",
-        "AllowedOAuthFlows",
-        "AllowedOAuthScopes",
-        "CallbackURLs",
-        "elspeth:ecs-0.8.21-closeout",
+        "elspeth:ecs-0.8.22-closeout",
         "TARGET_PLATFORM",
         "runtimePlatform",
         "linux/amd64",
@@ -684,26 +679,27 @@ def test_load_scenario_clears_every_closed_assignment_before_loading() -> None:
         assert re.search(rf"\b{name}\b", unset_block), name
 
 
-def test_runbook_pins_exact_oidc_redirect_phases_and_closed_evidence() -> None:
-    text = _text()
-    # The preflight must assert the CONFIDENTIAL client the Terraform builds.
-    # Both of these pins exist because the commit that made the client
-    # confidential updated the runbook's prose and left its executable jq
-    # asserting the public shape: hasClientSecret == false, and the load
-    # balancer root as the redirect. Prose review does not catch that and
-    # neither does a unit gate, because the jq only runs during live
-    # acceptance -- so the assertion itself is pinned here.
-    assert 'OIDC_REDIRECT_URI="${ALB_BASE_URL}/api/auth/sso/callback"' in text
-    assert "and .hasClientSecret == true" in text
-    assert '--arg callback "$OIDC_REDIRECT_URI"' in text
-    assert "STAGING_BASE_URL is the slashless origin" not in text
-    for phase in (
+def test_oidc_client_and_browser_evidence_stay_bound_to_the_declared_callback() -> None:
+    module = TERRAFORM_README.parent / "modules" / "scenario"
+    assert "ELSPETH_WEB__SSO_ENDPOINT_ORIGINS" in (module / "locals.tf").read_text(encoding="utf-8")
+    identity = " ".join((module / "storage_identity.tf").read_text(encoding="utf-8").split())
+    for setting in (
+        "generate_secret = true",
+        "allowed_oauth_flows_user_pool_client = true",
+        'allowed_oauth_flows = ["code"]',
+        'allowed_oauth_scopes = ["openid", "profile", "email"]',
+        'callback_urls = ["https://${aws_lb.web.dns_name}/api/auth/sso/callback"]',
+    ):
+        assert setting in identity
+    browser = OIDC_PLAYWRIGHT_CONFIG.parent / "tests" / "e2e"
+    assert "OIDC_BEARER_HANDOFF_FILE" in (browser / "aws-ecs-oidc.staging.spec.ts").read_text(encoding="utf-8")
+    evidence = (browser / "harness" / "oidc-evidence.ts").read_text(encoding="utf-8")
+    assert "candidate-after-rollback-refusal" not in evidence
+    for field in (
         "previous-before-candidate",
         "candidate-initial",
-        "candidate-after-rollback-refusal",
-    ):
-        assert phase in text
-    for field in (
+        "previous-after-rollback",
+        "candidate-after-redeploy",
         "subject_sha256",
         "auth_me_status",
         "session_create_status",
@@ -711,20 +707,28 @@ def test_runbook_pins_exact_oidc_redirect_phases_and_closed_evidence() -> None:
         "session_delete_status",
         "session_round_trip",
     ):
-        assert field in text
-    assert "[chromium] aws-ecs-oidc.staging.spec.ts" in text
-    for marker in (
-        "OIDC_BEARER_HANDOFF_FILE",
-        'ELSPETH_ACCEPTANCE_BEARER_TOKEN="$OIDC_BEARER_TOKEN"',
-        'run_candidate_role_check "$CANDIDATE_TASK_ARN" verify-operator-telemetry positive "$OIDC_LANDSCAPE_RUN_ID"',
-        "--landscape-run-id",
-    ):
-        assert marker in text
-    handoff = text[text.index("capture_oidc_lifecycle_handoff() {") : text.index("## ECS probe wiring")]
-    assert handoff.index("unset OIDC_BEARER_TOKEN") < handoff.index("OIDC_LANDSCAPE_RUN_ID=")
+        assert field in evidence
 
 
-def test_upgrade_runbook_refuses_epoch_23_rollback_and_collects_forward_recovery_evidence() -> None:
+def test_runbook_refuses_scenario_b_before_mutation(tmp_path: Path) -> None:
+    text = _text()
+    for function in ("activate_scenario_stack", "plan_and_apply_scenario", "provision_scenario_storage"):
+        start = text.index(f"{function}() {{")
+        definition = text[start : text.index("\n}", start) + 2]
+        result = subprocess.run(
+            ["/bin/bash", "-eu"],
+            input=f"{definition}\nACTIVE_SCENARIO_ID=B\n{function} B dir vars binding file inventory\n",
+            env={"PATH": str(tmp_path)},
+            cwd=tmp_path,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert result.returncode == 64, result.stderr
+        assert result.stderr.strip() == "compatibility_transition_unsupported"
+
+
+def test_runbook_refuses_rollback_and_checks_current_candidate() -> None:
     text = _text()
     section = text[text.index("### 7. Prove rollback refusal without crossing the schema stop") : text.index("For first/first-recovery")]
 
@@ -736,11 +740,10 @@ def test_upgrade_runbook_refuses_epoch_23_rollback_and_collects_forward_recovery
     ):
         assert forbidden not in section
     ordered = (
-        "require_compatibility_record_current",
         "rollback_permitted",
+        "require_compatibility_record_current",
         "verify_candidate_target_mapping",
         "verify_public_probes",
-        "candidate-after-rollback-refusal",
     )
     positions = [section.index(marker) for marker in ordered]
     assert positions == sorted(positions)
@@ -761,7 +764,10 @@ def test_fresh_account_https_uses_per_scenario_certificate_and_exact_browser_spk
         '--cacert "$ACCEPTANCE_TLS_CA_BUNDLE"',
         'SSL_CERT_FILE="$ACCEPTANCE_TLS_CA_BUNDLE"',
         'NODE_EXTRA_CA_CERTS="$ACCEPTANCE_TLS_CA_BUNDLE"',
-        'OIDC_TLS_SPKI_SHA256="$ACCEPTANCE_TLS_SPKI_SHA256"',
+        'openssl x509 -in "$ca_file" -pubkey -noout',
+        "openssl pkey -pubin -outform DER",
+        "openssl dgst -sha256 -binary",
+        "ACCEPTANCE_TLS_SPKI_SHA256=${!spki_name:?prepare scenario TLS first}",
     ):
         assert marker in text
     assert "--ignore-certificate-errors-spki-list=" in config
@@ -789,12 +795,21 @@ def test_fresh_account_bootstrap_is_manifest_armed_backends_initialized_and_dest
     assert bootstrap.index("arm_external_cleanup") < bootstrap.index('terraform_capture -chdir="$BOOTSTRAP_TF_DIR" apply')
     assert bootstrap.index("initialize_scenario_backend A") < text.index("### Temporary image publication")
     assert 'terraform_capture -chdir="$BOOTSTRAP_TF_DIR" plan -destroy' in cleanup
-    assert cleanup.index("if ! destroy_scenario B") < cleanup.index('if test "$scenario_a_destroyed" = 1')
-    assert cleanup.index('if test "$scenario_a_destroyed" = 1') < cleanup.index("run_orphan_sweep")
-    shared_destroy = cleanup[cleanup.index("destroy_shared_bootstrap() {") : cleanup.index("if ! destroy_scenario A")]
-    assert shared_destroy.index('terraform_capture -chdir="$BOOTSTRAP_TF_DIR" plan -destroy') < shared_destroy.index(
-        "checkpoint_cleanup shared_resource_cleanup confirmed"
+    assert "destroy_scenario B" not in cleanup
+    assert cleanup.index("unused_inventory=$(aws_capture aws s3api list-object-versions") < cleanup.index(
+        'if test "$scenario_a_destroyed" = 1'
     )
+    assert cleanup.index('if test "$scenario_a_destroyed" = 1') < cleanup.index("run_orphan_sweep")
+    shared_destroy = cleanup[cleanup.index("destroy_shared_bootstrap() {") : cleanup.index("destroy_scenario A")]
+    ordered = (
+        'terraform_capture -chdir="$BOOTSTRAP_TF_DIR" plan -destroy',
+        "approval-require-current",
+        'empty_state_bucket "$BACKEND_STATE_BUCKET"',
+        'terraform_capture -chdir="$BOOTSTRAP_TF_DIR" apply',
+        "checkpoint_cleanup shared_resource_cleanup confirmed",
+    )
+    positions = [shared_destroy.index(command) for command in ordered]
+    assert positions == sorted(positions)
 
 
 def test_container_insights_cleanup_converges_after_full_already_absent_quiet_window(tmp_path: Path) -> None:
@@ -834,7 +849,7 @@ def test_rollback_image_packages_baseline_source_with_candidate_docker_contract(
     publication = text[text.index("### Temporary image publication") : text.index("### Saved-plan apply")]
 
     ordered = (
-        'ROLLBACK_CONTEXT="$(mktemp -d -p /tmp elspeth-rollback-context.XXXXXX)"',
+        'ROLLBACK_CONTEXT="$(mktemp -d -p "$TMPDIR" elspeth-rollback-context.XXXXXX)"',
         'chmod 700 "$ROLLBACK_CONTEXT"',
         "trap 'rm -rf -- \"$ROLLBACK_CONTEXT\"' EXIT HUP INT TERM",
         'git archive "$ROLLBACK_BASELINE_SHA" | tar -x -C "$ROLLBACK_CONTEXT"',
@@ -911,9 +926,9 @@ def test_terraform_binding_hash_matches_python_canonical_json_without_newline() 
     assert 'binding_hash=$(jq -cS . "$binding_file"' not in capture
 
 
-def test_fresh_scenarios_bootstrap_schema_before_first_or_upgrade_candidate() -> None:
+def test_fresh_scenario_bootstraps_schema_before_first_candidate() -> None:
     text = _text()
-    first = text[text.index("### Fresh Scenario A database baseline") : text.index("### Fresh Scenario B upgrade baseline")]
+    first = text[text.index("### Fresh Scenario A database baseline") : text.index("## ECS probe wiring")]
     first_ordered = (
         'test "$ACTIVE_SCENARIO_ID" = A',
         '"doctor","aws-ecs","--init-schema","--json"',
@@ -923,17 +938,14 @@ def test_fresh_scenarios_bootstrap_schema_before_first_or_upgrade_candidate() ->
     assert first_positions == sorted(first_positions)
     assert '--task-definition "$CANDIDATE_TASK_DEFINITION"' not in first
 
-    section = text[text.index("### Fresh Scenario B upgrade baseline") : text.index("## ECS probe wiring")]
-    ordered = (
-        'test "$ACTIVE_SCENARIO_ID" = B',
-        '"doctor","aws-ecs","--init-schema","--json"',
+    for forbidden in (
+        "load_scenario B",
         '--task-definition "$ROLLBACK_DOCTOR_TASK_DEFINITION"',
         '--task-definition "$PREVIOUS_TASK_DEFINITION"',
-        "run_oidc_evidence previous-before-candidate",
-    )
-    positions = [section.index(marker) for marker in ordered]
-    assert positions == sorted(positions)
-    assert '--task-definition "$CANDIDATE_TASK_DEFINITION"' not in section
+        "run_oidc_evidence",
+        "candidate-after-rollback-refusal",
+    ):
+        assert forbidden not in text
 
 
 def test_runbook_pins_replacement_then_persistence_role_and_drained_local_auth_order() -> None:
@@ -973,27 +985,10 @@ def test_runbook_uses_canonical_orphan_and_two_phase_finalizer_commands() -> Non
     assert text.index("finalize_cleanup_evidence prepare") < text.index("finalize_cleanup_evidence commit")
 
 
-def test_runbook_projects_cognito_before_capture_and_persists_local_evidence_paths_first() -> None:
+def test_runbook_omits_identity_mutations_and_persists_local_evidence_paths_first() -> None:
     text = _text()
-    identity = text[text.index("provision_scenario_b_test_identity()") : text.index("render_resolved_inventory()")]
-    assert "admin-create-user" in identity
-    assert "admin-set-user-password" in identity
-    assert "admin-get-user" in identity
-    render = text[text.index("render_resolved_inventory()") : text.index("plan_and_apply_scenario()")]
-    assert render.index("provision_scenario_b_test_identity") < render.index("cognito_subject_sub = $subject")
-    cognito = text[text.index("prepare_scenario_b_oidc()") : text.index("### Real-browser OIDC evidence")]
-    assert "UserPoolClient.{clientId:ClientId" in cognito
-    assert ".UserPoolClient as $c" not in cognito
-    assert "admin-get-user" in cognito
-    assert ".sub == $subject" in cognito
-    oidc_create = text.index('OIDC_EVIDENCE_DIR="/tmp/elspeth-oidc-${ACCEPTANCE_RUN_ID}"')
-    oidc_update = text.index('--oidc-evidence-dir "$OIDC_EVIDENCE_DIR"', oidc_create)
-    oidc_run = text.index("run_oidc_evidence()", oidc_create)
-    assert oidc_create < oidc_update < oidc_run
-    browser_preflight = text.index("playwright install chromium")
-    assert browser_preflight < text.index("\narm_external_cleanup\n", browser_preflight)
-    scenario_b = text.index("load_scenario B")
-    assert scenario_b < text.index("prepare_scenario_b_oidc", scenario_b)
+    for forbidden in ("admin-create-user", "admin-set-user-password", "prepare_scenario_b_oidc", "capture_oidc_lifecycle_handoff"):
+        assert forbidden not in text
     state_create = text.index("ACCEPTANCE_STATE=$(mktemp")
     state_update = text.index('--acceptance-state-path "$ACCEPTANCE_STATE"', state_create)
     capture = text.index("aws_ecs_acceptance capture", state_create)
@@ -1062,12 +1057,12 @@ def test_runbook_binds_terraform_receipts_to_plan_bytes_and_retains_connection_e
 
 def test_runbook_validates_task_definitions_and_compatibility_before_baseline_mutation() -> None:
     text = _text()
-    for scenario, end_marker in (("A", "### Fresh Scenario B upgrade baseline"), ("B", "## ECS probe wiring")):
-        start = text.index(f"load_scenario {scenario}")
-        block = text[start : text.index(end_marker, start)]
-        assert block.index("validate_scenario_task_definitions") < block.index("bind_compatibility_record")
-        assert block.index("bind_compatibility_record") < block.index("provision_scenario_storage")
-        assert block.index("provision_scenario_storage") < block.index("--init-schema")
+    assert "load_scenario B" not in text
+    start = text.index("load_scenario A")
+    block = text[start : text.index("## ECS probe wiring", start)]
+    assert block.index("validate_scenario_task_definitions") < block.index("bind_compatibility_record")
+    assert block.index("bind_compatibility_record") < block.index("provision_scenario_storage")
+    assert block.index("provision_scenario_storage") < block.index("--init-schema")
     assert ".containers[] | select(.essential == true)" not in text
     assert "require_stopped_task_success" in text
 
@@ -1084,7 +1079,7 @@ def test_runbook_binds_bootstrap_approvals_and_terminal_receipt_lifecycle() -> N
     assert "persist_sanitized_receipt bootstrap terraform-destroy-plan" in bootstrap_destroy
     assert bootstrap_destroy.index("approval-require-current") < bootstrap_destroy.rindex('sha256sum "$plan"')
     assert bootstrap_destroy.rindex('sha256sum "$plan"') < bootstrap_destroy.index(" apply -input=false")
-    assert 'SANITIZED_ORPHAN_RECEIPT="/tmp/elspeth-orphan-${ACCEPTANCE_RUN_ID}.json"' in text
+    assert 'SANITIZED_ORPHAN_RECEIPT="$TMPDIR/elspeth-orphan-${ACCEPTANCE_RUN_ID}.json"' in text
     orphan = text[text.index("ORPHAN_RECEIPT_DIR=") : text.index('if test "${#cleanup_failures[@]}"')]
     assert "install -m 600 /dev/null" not in orphan
     assert orphan.index("mktemp") < orphan.index("run_orphan_sweep") < orphan.index("mv -fT")
@@ -1126,7 +1121,6 @@ def test_existing_service_redeploy_requires_immutable_scan_clean_identity() -> N
         'setenv("ELSPETH_WEB__OPERATOR_TELEMETRY_TASK_DEFINITION_REVISION"; $revision)',
         'command:["doctor","aws-ecs","--json"]',
         '"minimumHealthyPercent":0,"maximumPercent":100',
-        'test "$RUNNING_DIGEST" = "$SCAN_DIGEST"',
         "$ELSPETH_BASE_URL/api/health",
         "$ELSPETH_BASE_URL/api/ready",
         "ELSPETH_ACCEPTANCE_BASE_URL",
@@ -1135,6 +1129,18 @@ def test_existing_service_redeploy_requires_immutable_scan_clean_identity() -> N
 
     assert "Do not interpret an unavailable parent-index scan as a clean platform image." in normalized
     assert "direct ECS Exec inherits the task definition's static environment" in normalized
+
+
+def test_existing_service_redeploy_accepts_only_the_index_or_scanned_child() -> None:
+    text = REDEPLOY_RUNBOOK.read_text(encoding="utf-8")
+    (check,) = (line for line in text.splitlines() if line.startswith('[[ "$RUNNING_DIGEST"'))
+    for running, expected in (("index", 0), ("child", 0), ("unrelated", 1)):
+        result = subprocess.run(
+            ["bash", "-c", check],
+            env={"IMAGE_DIGEST": "index", "SCAN_DIGEST": "child", "RUNNING_DIGEST": running},
+            check=False,
+        )
+        assert result.returncode == expected
 
 
 def test_existing_service_redeploy_disables_automatic_rollback() -> None:

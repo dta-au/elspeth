@@ -65,6 +65,7 @@ from elspeth.web.execution.schemas import (
     ValidationResult,
 )
 from elspeth.web.interpretation_state import SOURCE_AUTHORING_KEY
+from elspeth.web.sessions.current_state import publish_state
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import (
     composer_completion_events_table,
@@ -372,9 +373,7 @@ def session_engine_with_row(
     state_record: CompositionStateRecord,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Insert parent sessions + composition_states rows so FK constraints on
-    composer_completion_events resolve.
-    """
+    """Publish the state the review service will read and the grant writer will verify."""
     with engine.begin() as conn:
         ensure_test_identity(conn, identity_id=session_record.user_id)
     authority = SQLiteLocalSessionOperationAuthority(engine)
@@ -408,6 +407,7 @@ def session_engine_with_row(
                 provenance="tool_call",
             )
         )
+        publish_state(conn, str(session_record.id), str(state_record.id))
     return engine
 
 
@@ -878,6 +878,7 @@ async def test_share_snapshot_uses_one_recursive_public_projection(
         "20b944e3-fd46-434f-b9a2-4fb508db30f0",
         "30b944e3-fd46-434f-b9a2-4fb508db30f0",
     }
+    authored_hash = hashlib.sha256(b"authored source canary").hexdigest()
     canary_record = replace(
         state_record,
         sources={
@@ -888,6 +889,14 @@ async def test_share_snapshot_uses_one_recursive_public_projection(
                     "path": "/srv/elspeth/blobs/alice/blob-backed.csv",
                     "blob_ref": "98b1357d-5aab-4fb3-85b4-5ad643912e84",
                     "mode": "bind_source",
+                    SOURCE_AUTHORING_KEY: {
+                        "modality": "llm_generated",
+                        "content_hash": authored_hash,
+                        "review_event_id": None,
+                        "resolved_kind": None,
+                        "path": "/srv/elspeth/blobs/alice/nested-authoring.csv",
+                        "blob_ref": "20b944e3-fd46-434f-b9a2-4fb508db30f0",
+                    },
                     "schema": {"mode": "observed"},
                 },
                 "on_validation_failure": "discard",
@@ -907,10 +916,6 @@ async def test_share_snapshot_uses_one_recursive_public_projection(
                 "on_success": "main",
                 "options": {
                     "file": "/srv/elspeth/blobs/alice/path-only.csv",
-                    SOURCE_AUTHORING_KEY: {
-                        "path": "/srv/elspeth/blobs/alice/nested-authoring.csv",
-                        "blob_ref": "20b944e3-fd46-434f-b9a2-4fb508db30f0",
-                    },
                     "custody": {
                         "persist_directory": "/srv/elspeth/indexes/alice/source-index",
                         "blob_id": "30b944e3-fd46-434f-b9a2-4fb508db30f0",
@@ -998,6 +1003,7 @@ async def test_share_snapshot_uses_one_recursive_public_projection(
         assert "blob_ref" not in serialized
         assert "blob_id" not in serialized
         assert SOURCE_AUTHORING_KEY not in serialized
+        assert authored_hash not in serialized
         assert "secret(s) in your inventory" not in serialized
 
     public_sources = stored["composition_snapshot"]["sources"]
@@ -1145,6 +1151,39 @@ async def test_mark_ready_for_review_pending_review_gets_honest_reason(
     with session_engine_with_row.connect() as conn:
         rows = conn.execute(select(composer_completion_events_table)).all()
     assert rows == []
+
+
+@pytest.mark.asyncio
+async def test_mark_ready_allows_reading_a_long_prompt_without_import(
+    session_engine_with_row,
+    payload_store,
+    signer,
+    session_record,
+    state_record,
+    session_operation_context,
+):
+    """Applying import limits here would prevent reading a valid review."""
+    from tests.unit.web.composer.test_prompt_patch_reviews import _amended_approved_state
+
+    data = _amended_approved_state(amendments={"category": "many words " * 60, "audience": "new users"}).to_dict()
+    head = replace(state_record, sources=data["sources"], nodes=data["nodes"], edges=data["edges"], outputs=data["outputs"])
+    service, _, execution, _ = _build_service(
+        engine=session_engine_with_row,
+        payload_store=payload_store,
+        signer=signer,
+        session_record=session_record,
+        state_record=head,
+        validation=_ok_validation(),
+        readiness=_readiness_snapshot(session_record.id),
+    )
+    response = await service.mark_ready_for_review(
+        session_id=session_record.id,
+        user_id=session_record.user_id,
+        username=_OWNER_USERNAME,
+        session_operation_context=session_operation_context,
+    )
+    assert response.token
+    assert execution.validate_state_await_count == 1
 
 
 @pytest.mark.asyncio
@@ -1596,9 +1635,10 @@ async def test_mark_ready_for_review_rejects_state_superseded_after_readiness_wi
 
     async def supersede_after_readiness(self, **_kwargs):  # type: ignore[no-untyped-def]
         with session_engine_with_row.begin() as conn:
+            superseding_id = str(uuid4())
             conn.execute(
                 composition_states_table.insert().values(
-                    id=str(uuid4()),
+                    id=superseding_id,
                     session_id=str(session_record.id),
                     version=state_record.version + 1,
                     source=None,
@@ -1615,6 +1655,7 @@ async def test_mark_ready_for_review_rejects_state_superseded_after_readiness_wi
                     provenance="tool_call",
                 )
             )
+            publish_state(conn, str(session_record.id), superseding_id)
         return self.snapshot
 
     monkeypatch.setattr(_FakeReadinessService, "compute_snapshot", supersede_after_readiness)
@@ -3193,6 +3234,27 @@ def test_a_number_in_a_snapshot_keeps_its_value_and_type(number: float) -> None:
     assert repr(parsed.blob["composition_snapshot"]["threshold"]) == repr(number)
 
 
+def test_parse_blob_holds_each_field_under_its_own_name() -> None:
+    """The values that a later reader checks are held as decoded, and the username keeps its spaces."""
+    blob = _v2_blob(
+        pipeline_metadata=["not checked here"],
+        composition_snapshot=7,
+        audit_readiness=None,
+        created_by_user_id=5,
+        created_by_username=" Alice ",
+        compartment_id="team-a",
+    )
+
+    assert ShareableReviewService.parse_snapshot(canonical_json(blob).encode()).blob == {
+        "pipeline_metadata": ["not checked here"],
+        "composition_snapshot": 7,
+        "audit_readiness": None,
+        "created_by_user_id": 5,
+        "created_by_username": " Alice ",
+        "compartment_id": "team-a",
+    }
+
+
 def _file_entry(**overrides: object) -> dict[str, Any]:
     entry: dict[str, Any] = dict(_v2_blob()["files"][0])
     entry.update(overrides)
@@ -3660,7 +3722,7 @@ async def test_exact_grant_is_active_before_signing_and_readers_require_it(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("defect", ["missing", "surplus", "scope", "author"])
+@pytest.mark.parametrize("defect", ["missing", "surplus", "scope", "author", "user"])
 async def test_snapshot_and_exact_grant_dependencies_must_agree(
     payload_store: ReviewStore,
     session_engine_with_row,
@@ -3679,9 +3741,10 @@ async def test_snapshot_and_exact_grant_dependencies_must_agree(
         validation=_ok_validation(),
         readiness=_readiness_snapshot(session_record.id),
     )
+    author = "different" if defect == "author" else session_record.user_id
     blob = _v2_blob(
         files=[_file_entry()] if defect == "missing" else [],
-        created_by_user_id="different" if defect == "author" else session_record.user_id,
+        created_by_user_id=5 if defect == "user" else author,
     )
     raw = canonical_json(blob).encode()
     now = datetime.now(UTC)

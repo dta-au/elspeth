@@ -19,7 +19,6 @@ vi.mock("@/api/client", () => ({
   listInterpretationEvents: vi.fn(),
   resolveInterpretation: vi.fn(),
   optOutOfInterpretations: vi.fn(),
-  getInterpretationOptOutSummary: vi.fn(),
 }));
 
 import * as api from "@/api/client";
@@ -128,7 +127,6 @@ beforeEach(() => {
   vi.mocked(api.resolveInterpretation).mockReset();
   vi.mocked(api.optOutOfInterpretations).mockReset();
   vi.mocked(api.listInterpretationEvents).mockReset();
-  vi.mocked(api.getInterpretationOptOutSummary).mockReset();
 });
 
 // ── Part A — hydration ordering ─────────────────────────────────────────────

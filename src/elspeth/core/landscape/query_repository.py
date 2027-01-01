@@ -50,6 +50,7 @@ from elspeth.core.landscape.scheduler.work_items import item_from_mapping
 from elspeth.core.landscape.schema import (
     artifacts_table,
     calls_table,
+    coalesce_effects_table,
     node_states_table,
     routing_events_table,
     rows_table,
@@ -61,11 +62,12 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
     tokens_table,
 )
+from elspeth.core.landscape.step_verification import assert_deterministic_results
 from elspeth.core.payload_ledger.files import MissingPayloadError
 from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
 from elspeth.core.payload_ledger.row_references import require_direct_on
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
-from elspeth.core.payload_ledger.uses import site_prefix
+from elspeth.core.payload_ledger.uses import require_coalesce_hashes, site_prefix
 
 logger = structlog.get_logger(__name__)
 
@@ -128,6 +130,10 @@ class QueryRepository:
         self._token_outcome_loader = token_outcome_loader
         self._scheduler_event_loader = scheduler_event_loader or SchedulerEventLoader()
         self._payload_store = payload_store
+
+    def verify_deterministic_results(self, *, source_run_id: str, current_run_id: str) -> None:
+        """Compare finalized evidence after the last drain."""
+        assert_deterministic_results(self._ops, source_run_id, current_run_id, self._payload_store)
 
     def get_rows(self, run_id: str) -> list[Row]:
         """Get all rows for a run.
@@ -385,6 +391,21 @@ class QueryRepository:
         db_rows = self._ops.execute_fetchall(query)
         return [self._token_parent_loader.load(r) for r in db_rows]
 
+    def require_coalesce_parents(self, token: Token, parent_ids: tuple[str, ...]) -> None:
+        """Both materialized and completed merges have a durable parent identity."""
+        e = coalesce_effects_table.c
+        query = select(e.step_in_pipeline, e.expected_token_data_ref, e.parent_set_hash, e.effect_hash).where(
+            e.run_id == token.run_id, e.result_token_id == token.token_id
+        )
+        effect = self._ops.execute_fetchone(query)
+        step, ref = token.step_in_pipeline, token.token_data_ref
+        if effect is None or step is None or ref is None or (step, ref) != (effect.step_in_pipeline, effect.expected_token_data_ref):
+            raise AuditIntegrityError(f"Cannot check token_parents for '{token.token_id}' without a matching coalesce_effects row.")
+        try:
+            require_coalesce_hashes(parent_ids, step, ref, effect.parent_set_hash, effect.effect_hash)
+        except AuditIntegrityError as exc:
+            raise AuditIntegrityError(f"Ordered token_parents for '{token.token_id}' do not match the hashes in coalesce_effects.") from exc
+
     def get_scheduler_events(
         self,
         *,
@@ -433,14 +454,13 @@ class QueryRepository:
 
         Returns:
             List of TokenParent models where this token is the parent.
-            Ordered by child token_id for deterministic results.
-            Note: ordinal represents the parent's position in the child's merge,
-            not a child ordering (which doesn't exist semantically).
+            A fork or expansion numbers children in emission order. For a
+            merge the sole child edge gives this parent's input position.
         """
         query = (
             select(token_parents_table)
             .where(token_parents_table.c.parent_token_id == parent_token_id)
-            .order_by(token_parents_table.c.token_id)
+            .order_by(token_parents_table.c.ordinal, token_parents_table.c.token_id)
         )
         db_rows = self._ops.execute_fetchall(query)
         return [self._token_parent_loader.load(r) for r in db_rows]

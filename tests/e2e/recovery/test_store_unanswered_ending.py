@@ -3,8 +3,8 @@
 By default the run is recorded as failed, as for any other error, and a later
 resume continues it. A caller that continues its own runs may instead ask for
 the run to be left: nothing is recorded, the seat is given up, and the run
-stays RUNNING for a successor. That applies only to an error that is the
-database not answering, and only to a run that has read all of its input.
+stays RUNNING for a successor. This covers an unanswered request or a write
+refusal, and only a run that has read all of its input.
 
 The database error in these tests is one that SQLite itself raised, delivered
 at a chosen statement of the real engine (``tests/fixtures/landscape_outage``).
@@ -30,6 +30,7 @@ from elspeth.contracts.coordination import (
     CoordinationToken,
     StoreUnansweredPolicy,
 )
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError
 from elspeth.contracts.payload_identity import PayloadLedgerError
 from elspeth.contracts.payload_policy import RunPayloadPolicy
@@ -256,6 +257,7 @@ def held_lock(tmp_path: Path) -> Iterator[Callable[[], HeldWriteLock]]:
 
 def _record_a_call(ctx: Any) -> None:
     ctx.landscape.record_call(
+        effect_class=CallEffect.READS,
         member_token=ctx.require_member_token(),
         work_item=ctx.require_work_item(),
         state_id=ctx.state_id,
@@ -811,22 +813,28 @@ def test_by_default_a_blip_records_the_run_as_failed_and_resume_accepts_it(tmp_p
     _complete_and_check_output(crashed)
 
 
-@pytest.mark.parametrize("kind", ["full", "corrupt"])
-def test_a_database_that_answered_with_an_error_is_recorded_as_failed_even_when_asked_to_leave(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: SqliteFault
+@pytest.mark.parametrize(
+    ("kind", "policy", "expected"),
+    [("corrupt", _LEAVE, RunStatus.FAILED), ("full", StoreUnansweredPolicy.FAIL, RunStatus.FAILED), ("full", _LEAVE, RunStatus.RUNNING)],
+)
+def test_a_successor_can_outlast_a_full_disk_but_damage_still_ends_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: SqliteFault, policy: StoreUnansweredPolicy, expected: RunStatus
 ) -> None:
-    """A full disk and a file that is not a database are answers. They end the run as they always did."""
+    """The next write can succeed, including a premature failure stamp."""
     crashed = _crashed_with_one_pending_row(tmp_path)
     with _successor(crashed) as first:
         fault = first.fault(kind, tmp_path / "faults")
         _during_first_transform_call(monkeypatch, fault.arm)
 
         with pytest.raises(_DATABASE_FAILURE):
-            first.resume(store_unanswered=_LEAVE)
+            first.resume(store_unanswered=policy)
 
         assert fault.raised == 1
-    assert _status(crashed) is RunStatus.FAILED
+    assert _status(crashed) is expected
     assert _seat_holder(crashed) is None
+    if expected is RunStatus.RUNNING:
+        _claims_of_the_departed_leader_run_out(crashed)
+        _complete_and_check_output(crashed)
 
 
 def test_a_plugin_error_is_recorded_as_failed_even_when_asked_to_leave(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

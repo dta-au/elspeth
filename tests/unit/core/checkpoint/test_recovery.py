@@ -466,11 +466,17 @@ def test_recovery_refuses_another_engine_release(
     with db.write_connection() as conn:
         conn.execute(update(runs_table).where(runs_table.c.run_id == run_id).values(runtime_val_manifest_json=canonical_json(manifest)))
 
+    if version is None:
+        with pytest.raises(CheckpointCorruptionError, match="manifest"):
+            recovery_manager.can_resume(run_id, graph)
+        with pytest.raises(CheckpointCorruptionError, match="manifest"):
+            recovery_manager.get_resume_point(run_id, graph)
+        return
     check = recovery_manager.can_resume(run_id, graph)
     assert not check.can_resume
     assert check.cause is ResumeRefusalCause.ENGINE_VERSION_CHANGED
     assert check.reason is not None and "Restart" in check.reason
-    assert (version or "an earlier release") in check.reason
+    assert version in check.reason
     assert __version__ in check.reason
     with pytest.raises(NonResumableRunError) as exc_info:
         recovery_manager.get_resume_point(run_id, graph)
@@ -598,18 +604,14 @@ def test_manifest_decoder_recursion_is_checkpoint_corruption(
     assert exc_info.value.__cause__ is failure
 
 
-def test_can_resume_refuses_web_search_post_without_effect_reservation(
-    db: LandscapeDB, checkpoint_manager: CheckpointManager, recovery_manager: RecoveryManager
-) -> None:
+def test_can_resume_web_search_post(db: LandscapeDB, checkpoint_manager: CheckpointManager, recovery_manager: RecoveryManager) -> None:
     graph = ExecutionGraph()
     graph.add_node("checkpoint-node", node_type=NodeType.TRANSFORM, plugin_name="web_scrape", config={"method": "POST"})
     run_id = "run-post-search-uncertain-effect"
     _create_failed_run_with_checkpoint(db, checkpoint_manager, run_id, graph=graph)
 
     check = recovery_manager.can_resume(run_id, graph)
-    assert not check.can_resume
-    assert check.cause is ResumeRefusalCause.UNCERTAIN_REMOTE_EFFECT
-    assert check.reason is not None and "POST" in check.reason
+    assert check.can_resume, check.reason
 
 
 @pytest.mark.parametrize("lifecycle_state", ["ready", "loading", "interrupted"])

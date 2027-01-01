@@ -295,6 +295,7 @@ def _valid_chat_message_kwargs() -> dict[str, object]:
 
 def _valid_composition_state_kwargs() -> dict[str, object]:
     return {
+        "declared_order": {"sources": [], "branches": {}},
         "id": "state-1",
         "session_id": "sess-1",
         "version": 1,
@@ -357,6 +358,8 @@ class TestSessionStrictCoercionRejected:
                     "name": "set_source",
                     "arguments": '{"type":"csv"}',
                 },
+                "strict_sent": None,
+                "wire_conformant": None,
             }
         ]
         resp = ChatMessageResponse(**kwargs)  # type: ignore[arg-type]
@@ -522,6 +525,7 @@ class TestSessionResponseHappyPath:
     def test_composition_state_response_with_populated_containers(self) -> None:
         kwargs = _valid_composition_state_kwargs()
         kwargs["sources"] = {"orders": {"kind": "csv"}, "refunds": {"kind": "json"}}
+        kwargs["declared_order"] = {"sources": ["orders", "refunds"], "branches": {}}
         kwargs["nodes"] = [{"id": "n1"}]
         kwargs["validation_errors"] = [{"message": "boom", "error_code": None, "component": None}]
         kwargs["validation_warnings"] = [

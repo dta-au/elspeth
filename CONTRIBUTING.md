@@ -147,7 +147,7 @@ gate that catches it lives in a test file you did not run.
   schema, SQL, session or Landscape persistence, or a lock, also run
   `pytest tests/ -m testcontainer -n 0` (Docker required; serial because the
   web acceptance fixture shares one PostgreSQL container). CI runs four
-  whole-file shards on separate runners, up to three at once. All four must pass the required
+  whole-file shards on separate runners. All four must pass the required
   `Testcontainer (PostgreSQL contention proofs)` check.
 - The default selection also deselects `timing_sensitive`; a green
   `pytest tests/` does NOT cover those tests. Run
@@ -207,13 +207,15 @@ for every plugin. Read `_declared_input_schema` and run a positive control.
 `src/elspeth` — `dict`/`Mapping`/`MutableMapping` with a `str` key and an
 `Any` or `object` value, in every position (all parameter kinds, returns,
 and `AnnAssign` at module, class or function scope, wrappers and unions
-included) — against `config/cicd/soft-mapping-census.yaml`. It runs inside
-`scripts/check_contracts.py`, so the pre-commit `Check Contracts` hook and
-CI's `Enforce contract alignment` step both enforce it. The exact counting
+included), also behind a module-level alias or with `Any`/`object` inside a
+wider value type — against `config/cicd/soft-mapping-census.yaml`. It runs inside
+`scripts/check_contracts.py`, so CI enforces it in `Enforce contract alignment`.
+The local `Check Contracts` hook runs only for [its listed inputs](.pre-commit-config.yaml)
+and skips the census increase check. Run the command below for other source edits. The exact counting
 rule is `CENSUS_METHOD` in that script and is emitted verbatim into the pin.
 Use the same base CI uses for branch pushes.
 The contracts check refuses to run without a base choice, and `--no-census-base`
-skips the increase-reason ratchet (for example, with no `origin` remote).
+skips the account of open places (for example, with no `origin` remote).
 
 ```bash
 .venv/bin/python -m scripts.check_contracts --census-base "$(git merge-base HEAD refs/remotes/origin/main)"
@@ -230,7 +232,67 @@ the soft family — converted to an owned type, or parsed at a
 counts as a removal). Rewriting `dict[str, Any]` as `Mapping[str, Any]` or
 `dict[str, object]` moves a count between columns in the same file and is
 not progress; the whitelist-rows-retired figure that credited it is not a
-score.
+score. Mappings of `JsonValue` have their own column outside `soft`: they are
+stricter than `Any` but are not a closed contract.
+
+With `--census-base` the check also accounts for every open place in the `scope`
+folders of `config/cicd/soft-mapping-increases.yaml`. An open place is a soft
+mapping, a mapping of `JsonValue`, `Any`, `object` or `JsonValue` as data in any
+other annotation (`Any | None`, `list[JsonValue]`, a field of type `Any`), a
+callable that takes or returns one or takes `...`, a `cast` to one, a `TypeAdapter`
+for one, or a class that inherits from one. Every open part of an annotation counts.
+An alias counts as what it stands for, and an alias that holds a list or a mapping of
+itself is JSON.
+
+Each open place stands on exactly one list, with its live count:
+
+- `owed`: it holds a record of ELSPETH and has no type yet;
+- `reasons`: somebody read it, and it stays open for the reason given;
+- `unsorted`: nobody has judged it. The file holds only the number per source file.
+
+The output prints the three numbers for each `scope` line. Do not call the owed
+number what is left while a place is not sorted. The unsorted number of a file may
+only fall. A new place needs a row under `owed` or `reasons`, also when another
+place of the file was typed in the same change. A row whose place is gone fails, and
+so does a deleted row whose place is still there. An owed place may get a reason
+instead of a type; the output names it. A `scope` line cannot be removed while files
+under it exist. A place that is gone fails if a new open place with its function and
+position appears in a file outside the scope: if it moved, add that file to the scope;
+if the two have nothing to do with each other, give the new one another name. If a place
+is renamed in the move, only the list of additions shows it, marked `[outside scope]`. `Any`,
+`object` and `JsonValue` may not be imported under another name.
+
+A mapping whose keys ELSPETH does not own takes one of the three named types in
+`elspeth.contracts.open_mappings`: `PluginOptions`, `JsonSchemaNode` or
+`UnparsedObject`. Each has its own column and stays in `soft`. The `open_types`
+list in `config/cicd/soft-mapping-increases.yaml` records the exact number of
+uses per file and name, anywhere in `src/elspeth`: whose data it is (`data`) and
+why its shape is not ours (`reason`). One use more or one fewer fails. Two kinds
+of data under one name in a file are two entries. A swap inside one file and
+name keeps the count, so a reviewer has to read the diff for it.
+
+A record that ELSPETH writes and reads gets a closed type, also when it comes
+back from storage: the step that turns stored bytes into a record may hold an
+open object; whatever is passed on after that step is ours. If a new site of that
+kind cannot be typed in the same change, it goes to the `owed` list with whose
+record it is (`data`), what will type it (`closes_with`) and where it is held
+(`sites`). A row is a debt, not a reason. If a place turns out to be open for good,
+move its row to `reasons`.
+
+A holder such as `ReceivedToolArguments` says where an open object comes from, not
+which keys it has. In the `scope` folders each fixed key read out of `x.value` or
+`x.to_wire()`, directly or through one local, is therefore an open place too
+(position `read`, form `key read`), counted per function. Handing the whole object
+on needs no row. The check does not follow a copy (`dict(x.value)`) or a call.
+
+The check reads annotations by name, so some open types are not counted: a key read by
+a method (`x.text("key")`), a model with `extra="allow"`, a `NewType`, the bound or
+default of a type parameter, the parameters of a generic alias, open arguments given to
+a class over a `ParamSpec` (`Handler[...]`), a star import, and an alias that is not at
+module level or is written as text.
+
+Outside the `scope` folders a new soft site shows only in the pinned counts. The
+account runs with `--census-base`, so CI applies it and the commit hook does not.
 
 **Re-pin legitimately.** Run `--write-census` and commit the regenerated
 file with the change that moved the site. Never hand-edit a count: the

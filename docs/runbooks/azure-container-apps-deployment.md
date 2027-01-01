@@ -1,5 +1,9 @@
 # Runbook: Full disposable Azure Container Apps acceptance environment
 
+> **On hold in 0.8.22.** Do not start live acceptance.
+> **Not yet met in 0.8.22:** The driver must use the selected private
+> directory for all working files. The procedure below is for reference.
+
 Deploy ELSPETH web to Azure Container Apps at replica count > 1 with Azure
 Database for PostgreSQL Flexible Server, an NFS 4.1 Azure Files share, Key
 Vault secret references, separate runtime and schema-owner managed identities, and Log Analytics;
@@ -9,23 +13,16 @@ the resource group. This runbook is the Azure equivalent of
 **evidence**, not in code: where the Azure control plane already produces a
 fact, the receipt records a sanitized projection of it.
 
-> **Status.** The implemented ACA slice received desktop acceptance:
-> `elspeth-5ec3befc1a` closed on 2026-09-10 by operator ruling. No live cloud
-> acceptance is claimed. This executable procedure can produce a future receipt
-> at `docs/operator/evidence/azure-container-apps/0.8.21.json` for the 0.8.21 release. Steps marked
+> **Status.** The desktop acceptance review closed on 2026-09-10. No live cloud
+> acceptance is claimed. A future operator run would produce a receipt
+> at `docs/operator/evidence/azure-container-apps/0.8.22.json` for the 0.8.22 release. Steps marked
 > **LIVE** require measurements from that operator run. Neither a live run nor
 > a receipt is an outstanding closure condition. See
 > [Deployment Platforms](../reference/deployment-platforms.md) for support scope.
 
-> **Temporary deployment policy:** only fresh/new stores are supported until
-> this policy is explicitly revised; there is no fixed expiry. Scenario A
-> attests initial creation only. Existing-store transitions are unsupported,
-> including old approved receipts. Compatibility receipt envelopes for an
-> unsupported scenario fail with `compatibility_transition_unsupported`;
-> records with a foreign scenario or obsolete format fail schema validation.
-> Preserve existing stores: do not delete, recreate, restamp, migrate or
-> silently modify them to satisfy the candidate. This document's examples are
-> prospective contract examples, not cloud acceptance evidence.
+> Scenario A covers initial creation only. Use new, empty stores. Leave
+> existing stores unchanged with their matching application.
+> Examples illustrate the contract and provide no evidence of a live run.
 
 The supported configuration retains `Single` revision mode, `sticky` session
 affinity and 2–4 replicas with one web process per replica. External PostgreSQL
@@ -38,8 +35,8 @@ eligible checkpoint resume, using fresh web and Landscape authority. A run that
 the next server cannot continue ends with a message for its user; unsafe
 effects, unavailable inputs and identity failures remain `recovery_required`.
 See the [handoff contract](../reference/deployment-platforms.md#durable-run-handoff).
-Integrated verification is recorded in the
-[ACA plan](https://github.com/dta-au/elspeth/blob/58b25d524d9c5a2550b0f895ea8f70e1dea9ea51/docs/plans/2026-09-10-aca-pivot-and-replica-residuals.md#final-verification).
+Local PostgreSQL tests cover run handoff in
+`tests/testcontainer/web/test_cross_process_engine_handoff_postgres.py`.
 Evidence remains limited to
 local PostgreSQL mechanism and integration evidence, with no cloud receipt or
 no-affinity deployment qualification.
@@ -49,25 +46,23 @@ no-affinity deployment qualification.
 > (environment, workload, jobs, parameter examples, KQL evidence queries and
 > the thin `scripts/acceptance.sh` driver). Every platform literal below is
 > measured in the
-> [platform facts](https://github.com/dta-au/elspeth/blob/58b25d524d9c5a2550b0f895ea8f70e1dea9ea51/docs/plans/2026-09-05-phase6b-azure-container-apps-platform-facts.md);
-> cite that file by section, never restate a fact from memory. For an ordinary
-> image rollout to an existing app use
-> [Azure Container Apps existing-service redeploy](azure-container-apps-existing-service-redeploy.md);
-> for a first installation use
+> [platform facts](https://github.com/dta-au/elspeth/blob/58b25d524d9c5a2550b0f895ea8f70e1dea9ea51/docs/plans/2026-09-05-phase6b-azure-container-apps-platform-facts.md).
+> Cite the relevant section when recording platform requirements.
+> Existing-service redeployment is [on hold](azure-container-apps-existing-service-redeploy.md).
+> For a first installation use
 > [Azure Container Apps cold install](azure-container-apps-cold-install.md).
 
 ---
 
 ## Symptoms
 
-Use this runbook when you need to:
+The acceptance procedure has three goals.
 
-- provision, exercise at replicas > 1, and destroy the disposable Azure
-  Container Apps acceptance environment for one release candidate;
-- prove schema, persistence, identity-based blob access, replica fencing,
-  run-start coordination, lease takeover and shared state visibility, while
-  recording the legacy P4b receipt's conservative limitation; or
-- produce a sanitized receipt of an actual cloud acceptance run.
+- Provision, exercise at replicas > 1, and destroy the disposable Azure
+  Container Apps acceptance environment for one release candidate.
+- Prove schema, persistence, identity-based blob access, replica fencing,
+  run-start coordination, lease takeover and shared state visibility.
+- Produce a sanitized receipt of an actual cloud acceptance run.
 
 Do not use it to publish a durable image, to operate a long-lived
 environment, to automate a destructive database reset, or to infer that Log
@@ -97,8 +92,9 @@ Analytics evidence replaces the Landscape audit record.
 - Both managed identities carry `AcrPull` on the registry and `Key Vault
   Secrets User` on the runtime vault. Only the schema-owner identity reads the owner vault.
   Only the runtime identity has `Storage Blob Data Contributor` on the
-  acceptance blob container. PostgreSQL authentication is a role password held in Key
-  Vault; Entra token authentication is excluded on the record (plan D4).
+  acceptance blob container. Key Vault holds each PostgreSQL role password
+  inside its database URL. This procedure excludes Entra token authentication
+  for PostgreSQL.
 - Every response carries `X-Elspeth-Instance` and `/api/system/status`
   reports `instance_id`, `deployment_revision` and
   `deployment_replica` (facts §2.1). The probe driver
@@ -110,19 +106,26 @@ Analytics evidence replaces the Landscape audit record.
 
 ## Prerequisites
 
-- An operator-owned, non-production subscription; `az login` with
-  `Contributor` on a disposable resource group, `Log Analytics Reader` on the
-  workspace and `Reader` on the resource group.
+- Use a non-production subscription. Sign in with rights to deploy at
+  subscription scope, create the disposable group, manage its resources,
+  assign roles there and on the registry, and read the Log Analytics workspace.
+  Contributor alone cannot assign roles.
 - An existing Azure container registry, its resource id for the `AcrPull`
   assignments and permission to copy the candidate image into it.
-- Azure CLI with the `containerapp` extension, the pinned Bicep CLI
+- Azure CLI with `containerapp` and `resource-graph`, Docker Buildx, the pinned Bicep CLI
   (facts §1.1), `jq`, `curl`, `psql`, `cosign`, Node 24/npm 11 and Playwright
   Chromium installed from reviewed locks before mutation.
-- The exact published 0.8.21 image digest (session epoch 85, Landscape epoch 57) in the registry.
+- The exact image digest in the registry. For 0.8.22 use session epoch 89
+  and Landscape epoch 59 on fresh targets.
   The epoch literals in this runbook are byte-bound to the live constants by
   `tests/unit/web/test_azure_container_apps_runbook_contract.py`.
 
 ### Protected command capture
+
+Use an operator-only directory outside Git and the system temporary directory
+for `TMPDIR`. Disable tracing. Run only with a driver that keeps all working
+files there. **Not yet met in 0.8.22:** Keep live acceptance on hold until the
+driver uses the selected private directory throughout.
 
 Start every operator shell with strict mode and protected capture. Every
 `az`, `psql`, `bicep` and `curl` call in provisioning, acceptance, diagnosis
@@ -131,6 +134,7 @@ and cleanup goes through the wrappers below; raw stderr is captured to a
 emits only a static failure class.
 
 ```bash
+set +x
 set -Eeuo pipefail
 umask 077
 export AZURE_CORE_OUTPUT=json
@@ -166,7 +170,7 @@ protected_capture() (
   local kind="$1" failure_class="$2" seconds scratch cleanup stderr_reader status
   shift 2
   seconds=$(protected_timeout_seconds "$kind") || exit 1
-  scratch=$(mktemp -d -p /tmp elspeth-capture.XXXXXX) || exit 1
+  scratch=$(mktemp -d -p "${TMPDIR:?set a private working directory}" elspeth-capture.XXXXXX) || exit 1
   printf -v cleanup 'rm -rf -- %q' "$scratch"
   trap "$cleanup" EXIT
   : >"$scratch/stderr"
@@ -201,14 +205,14 @@ curl_capture() { protected_capture http http_request_failed curl --silent --show
 psql_capture() { protected_capture psql psql_command_failed psql --no-psqlrc --quiet --tuples-only --no-align --set=ON_ERROR_STOP=1 "$@"; }
 ```
 
-`psql_capture` never receives a connection URI on its command line. The role
-being used is selected by exporting `PGHOST`, `PGPORT=5432`, `PGDATABASE`,
-`PGUSER`, `PGPASSWORD`, `PGSSLMODE=verify-full` and `PGSSLROOTCERT=system` in
-a subshell; the password is read from Key Vault into the environment and
-never echoed. Port 5432 is deliberate: the built-in PgBouncer on 6432 is not
-on ELSPETH's path (facts §4.3).
+`psql_capture` never receives a connection URI on its command line. The driver loads database URLs
+from the private `parameters/acceptance-env.json` written by `bootstrap`.
+Use PostgreSQL directly on port 5432 with `sslmode=verify-full`. Keep
+PgBouncer on port 6432 out of this path (facts §4.3). Never echo passwords.
 
 ### Inputs
+
+Export the inputs in the same shell before starting the driver. Use a new run ID and a dedicated group containing only disposable data. The `all` path deletes the group automatically, including its databases, audit records and files. Obtain approval for that cleanup before starting.
 
 ```bash
 : "${ACCEPTANCE_RUN_ID:?set a fresh run id; it tags the resource group}"
@@ -247,6 +251,8 @@ tracked placeholder example to a deployment.
 
 | Driver input | Required concrete value |
 | --- | --- |
+| `PROVISION_STORAGE_IMAGE` | Digest-pinned image for the root storage provisioner |
+| `ELSPETH_ACCEPTANCE_CANARY_TOKEN` | Unique test string that must be absent from the logs |
 | `MAIN_PARAMETERS` | Local subscription-scope ARM parameter JSON with real environment inputs |
 | `WORKLOAD_PARAMETERS` | Local production ARM parameters from the cold-install resolver |
 | `APPLICATION_PARAMETERS` | Exported path to flat application JSON completed from `application.example.json`: budgets, nonlocal auth, SSO, both Composer roles and pipeline profiles |
@@ -313,7 +319,9 @@ For a fresh SSO installation, use the staged workflow instead of `all`, which
 does not pause for first login:
 
 1. Run `environment`, `image`, `bootstrap`, `jobs`, `testcontainer`,
-   `workload-production`, then `receipts`, using
+   `workload-production`, then `receipts`. Before `receipts`, run
+   `export TESTCONTAINER_RECEIPT="$EVIDENCE_DIR/testcontainer-run.json"` in the parent shell.
+   Start each stage with
    `bash deploy/azure-container-apps/scripts/acceptance.sh <stage>` with the
    same exported inputs and `EVIDENCE_DIR`. Resume after any already completed
    stage rather than rerunning the cold-only bootstrap.
@@ -332,7 +340,7 @@ Keep the configured SSO provider throughout these stages. Neither local
 registration credentials nor an anonymous readiness response establishes an
 admitted acceptance user.
 
-### 0.8.21 fix-on-fail cycle
+### 0.8.22 fix-on-fail cycle
 
 Run each acceptance attempt against an exact candidate commit and published
 image digest. Give each attempt a fresh `ACCEPTANCE_RUN_ID` and private
@@ -375,24 +383,9 @@ before evidence collection and deletion of the disposable resource group.
 
 ## 1. Create the resource group and environment
 
-```bash
-az_capture account set --subscription "$AZURE_SUBSCRIPTION_ID"
-az_deploy_capture deployment sub what-if \
-  --location "$AZURE_LOCATION" \
-  --template-file deploy/azure-container-apps/main.bicep \
-  --parameters "@$MAIN_PARAMETERS" \
-  --parameters resourceGroupName="$RESOURCE_GROUP" acceptanceRunId="$ACCEPTANCE_RUN_ID" \
-  >"$EVIDENCE_DIR/what-if.json"
-az_deploy_capture deployment sub create \
-  --name "elspeth-acc-${ACCEPTANCE_RUN_ID}" \
-  --location "$AZURE_LOCATION" \
-  --template-file deploy/azure-container-apps/main.bicep \
-  --parameters "@$MAIN_PARAMETERS" \
-  --parameters resourceGroupName="$RESOURCE_GROUP" acceptanceRunId="$ACCEPTANCE_RUN_ID" \
-  >"$EVIDENCE_DIR/deployment.json"
-jq -S '.properties.outputs' "$EVIDENCE_DIR/deployment.json" >"$EVIDENCE_DIR/inventory.json"
-sha256sum "$EVIDENCE_DIR/inventory.json"
-```
+Run `environment`. Check `what-if.json`, `deployment.json` and the resulting
+`inventory.json` in your private evidence directory.
+Verify the inventory checksum with `sha256sum -c "$EVIDENCE_DIR/inventory.sha256"`.
 
 The resource group is tagged `elspeth.acceptance-run-id`. The environment
 deployment creates the virtual network, the Container Apps environment with
@@ -419,15 +412,10 @@ cosign verify "ghcr.io/dta-au/elspeth@${CANDIDATE_IMAGE_DIGEST}" \
   --certificate-identity-regexp '^https://github.com/dta-au/elspeth/\.github/workflows/build-push\.yaml@refs/.+$' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   >"$EVIDENCE_DIR/cosign-verify.json"
-az_capture acr login --name "${ACR_LOGIN_SERVER%%.*}"
-docker buildx imagetools create \
-  --tag "${ACR_LOGIN_SERVER}/elspeth:sha-${CANDIDATE_SHA}" \
-  "ghcr.io/dta-au/elspeth@${CANDIDATE_IMAGE_DIGEST}"
-ACR_DIGEST=$(az_capture acr manifest show-metadata \
-  "${ACR_LOGIN_SERVER}/elspeth:sha-${CANDIDATE_SHA}" --query digest --output tsv)
-test "$ACR_DIGEST" = "$CANDIDATE_IMAGE_DIGEST"
-export CANDIDATE_IMAGE="${ACR_LOGIN_SERVER}/elspeth@${ACR_DIGEST}"
 ```
+
+Run `image`. The driver copies by digest with Docker Buildx and checks the
+registry manifest against `CANDIDATE_IMAGE_DIGEST`.
 
 Require identical source and destination digests. The copy does not publish
 a signature in ACR. If the workflow also signed the ACR reference, verify
@@ -435,7 +423,7 @@ that signature separately.
 
 ## 3. Run the Jobs in order
 
-The doctor Jobs run the candidate digest with the same NFS mount as the app.
+Run `bootstrap`, then `jobs`. The doctor Jobs run the candidate digest with the same NFS mount as the app.
 Only `doctor-schema-init` attaches the schema-owner identity; runtime and Blob
 checks attach the runtime identity. The root `provision-storage` Job has no
 identity and uses its separately pinned public image. Start each Job, poll
@@ -443,46 +431,13 @@ its execution to a terminal state, and require
 `Succeeded`; retrieve the doctor's `--json` report from Log Analytics by
 execution name.
 
-```bash
-for label in a b; do
-  if [[ "$label" == a ]]; then role_parameters=$WORKLOAD_A_PARAMETERS; else role_parameters=$WORKLOAD_B_PARAMETERS; fi
-  az_deploy_capture deployment group create --resource-group "$RESOURCE_GROUP" \
-    --name "elspeth-jobs-${label}" --mode Incremental \
-    --template-file deploy/azure-container-apps/workload.bicep \
-    --parameters "@$role_parameters" \
-    --parameters deployWebApp=false candidateSourceSha="$CANDIDATE_SHA" image="$CANDIDATE_IMAGE" \
-      runtimeRoleLabel="$label" >"$EVIDENCE_DIR/jobs-${label}.json"
-done
-
-run_job_to_completion() {
-  local job="$1" execution status
-  execution=$(az_capture containerapp job start --name "$job" --resource-group "$RESOURCE_GROUP" \
-    --query name --output tsv)
-  while :; do
-    status=$(az_capture containerapp job execution show --name "$job" --resource-group "$RESOURCE_GROUP" \
-      --job-execution-name "$execution" --query properties.status --output tsv)
-    case "$status" in
-      Succeeded) break ;;
-      Failed|Stopped|Degraded) printf '%s\n' "job_execution_${status,,}" >&2; return 1 ;;
-      *) sleep 10 ;;
-    esac
-  done
-  printf '%s\n' "$execution"
-}
-
-PROVISION_EXECUTION=$(run_job_to_completion provision-storage)
-SCHEMA_INIT_EXECUTION=$(run_job_to_completion doctor-schema-init)
-RUNTIME_A_EXECUTION=$(run_job_to_completion doctor-runtime-a)
-RUNTIME_B_EXECUTION=$(run_job_to_completion doctor-runtime-b)
-```
-
 - `provision-storage` runs a digest-pinned root image (the runtime image uses
   `USER elspeth`, UID 1654, and Container Apps offers no `runAsUser`; facts §2.8) and creates
   `/mnt/elspeth/data`, `/mnt/elspeth/data/blobs` and `/mnt/elspeth/payloads`
   owned `1654:1654`, mode `0700`.
 - `doctor-schema-init` runs `elspeth doctor deployment --init-schema --json`
-  with the schema-owner URLs and initializes both fresh schemas at session epoch 85
-  and Landscape epoch 57. Existing stores must be preserved and refused.
+  with the schema-owner URLs. For 0.8.22 it initializes both fresh schemas at
+  session epoch 89 and Landscape epoch 59. Existing stores must be preserved and refused.
   Keep the prior payload store with its database and use a new, empty payload
   directory for the candidate.
 - `doctor-runtime-a` / `doctor-runtime-b` run `elspeth doctor deployment --json`
@@ -495,30 +450,13 @@ RUNTIME_B_EXECUTION=$(run_job_to_completion doctor-runtime-b)
   cases inside the environment, the one auth mode whose truth depends on
   where the process runs.
 
-> **LIVE:** for 0.8.21 acceptance, run the Jobs with the candidate digest and
-> require both schema checks to pass after initial creation at session epoch 85
-> and Landscape epoch 57. Record the execution names. Any no-schema dry run
-> against a `release/0.8.0` image is predecessor-only wiring evidence; it
-> cannot establish the candidate's schema compatibility or acceptance.
+> **LIVE:** for 0.8.22 acceptance, run the Jobs with the candidate digest and
+> require both schema checks to pass after initial creation at session epoch 89
+> and Landscape epoch 59. Record the execution names.
 
 ## 4. Deploy the production shape and prove the rollout
 
-```bash
-az_deploy_capture deployment group create \
-  --name "elspeth-workload-${CANDIDATE_SHA:0:12}" \
-  --resource-group "$RESOURCE_GROUP" \
-  --template-file deploy/azure-container-apps/workload.bicep \
-  --parameters "@$WORKLOAD_PARAMETERS" \
-  --parameters image="$CANDIDATE_IMAGE" revisionSuffix="r${CANDIDATE_SHA:0:12}" \
-    candidateSourceSha="$CANDIDATE_SHA" deployWebApp=true \
-    composerTransportIdleCeilingSeconds="$ELSPETH_WEB__COMPOSER_TRANSPORT_IDLE_CEILING_SECONDS" \
-  >"$EVIDENCE_DIR/workload-production.json"
-az_capture containerapp revision list --name elspeth-web --resource-group "$RESOURCE_GROUP" \
-  --query "[?properties.active].{name:name,traffic:properties.trafficWeight,state:properties.runningState}" \
-  >"$EVIDENCE_DIR/revisions-production.json"
-az_capture containerapp replica list --name elspeth-web --resource-group "$RESOURCE_GROUP" \
-  --revision "elspeth-web--r${CANDIDATE_SHA:0:12}" >"$EVIDENCE_DIR/replicas-production.json"
-```
+Run `testcontainer`, then `workload-production`. Check the following before `receipts`.
 
 Proof of rollout (replaces the ECS `jq` gate): exactly one active revision at
 100 % carrying the candidate digest; `replica list` shows `N` running
@@ -553,6 +491,9 @@ Fresh/new-store Scenario A only. The controller validates the record with
 `compatibility-record-gate` command (the ECS runbook keeps its `jq` fence; a
 parity test feeds one corpus through both).
 
+For 0.8.22 set `candidate_package_version` to `0.8.22` and use
+`"candidate": {"session_epoch": 89, "landscape_epoch": 59, "run_web_plugin_policy_present": true}`.
+
 ```json
 {
   "schema": "elspeth.azure-container-apps-compatibility-receipt.v2",
@@ -563,14 +504,14 @@ parity test feeds one corpus through both).
   "candidate_image_digest": "sha256:64-lowercase-hex",
   "candidate_revision_sha256": "64-lowercase-hex",
   "candidate_doctor_job_sha256": "64-lowercase-hex",
-  "candidate_package_version": "0.8.21",
+  "candidate_package_version": "0.8.22",
   "previous_source_sha": "",
   "previous_image_digest": "",
   "previous_revision_sha256": "",
   "rollback_doctor_job_sha256": "",
   "previous_package_version": "",
   "schema_facts": {
-    "candidate": {"session_epoch": 85, "landscape_epoch": 57, "run_web_plugin_policy_present": true},
+    "candidate": {"session_epoch": 89, "landscape_epoch": 59, "run_web_plugin_policy_present": true},
     "previous": null,
     "structural_changes": "initial_create",
     "semantics_only_changes": "none",
@@ -592,10 +533,8 @@ parity test feeds one corpus through both).
 }
 ```
 
-`new_store_compatible: true` attests initial creation, not forward migration.
-Legacy v1 compatibility receipts and Scenario B records/receipts are rejected;
-an approval does not override the policy. This is a prospective example and
-does not establish operator approval or live cloud acceptance.
+Only `new_store_compatible: true` applies to initial creation. The example
+provides neither operator approval nor live cloud evidence.
 
 The `schema_facts` object is the one shared derivation (`_expected_schema_facts`
 in the acceptance package); the literals above are byte-bound to it by the
@@ -609,7 +548,7 @@ rollback section says "repair forward", exactly as ECS does for Scenario A.
 
 ## Replica probes
 
-Reconfigure the app to two revisions `rA` and `rB`, `minReplicas = maxReplicas
+Run `workload-probes`. Confirm two revisions `rA` and `rB`, `minReplicas = maxReplicas
 = 1` each, `activeRevisionsMode: Multiple`, traffic 50/50, labels `a` and `b`,
 and `stickySessions.affinity: none` (session affinity is unavailable outside
 single revision mode). The two revisions differ only in which runtime-role
@@ -633,7 +572,7 @@ GRANT INSERT, UPDATE ON web_instances TO elspeth_runtime_a;
 GRANT UPDATE ON quota_policies TO elspeth_runtime_a;
 ```
 
-For 0.8.21, also apply the following grants in the **Landscape database**
+For 0.8.22, also apply the following grants in the **Landscape database**
 after schema initialization. On first startup the Web service registers
 the payload store and its separate `parent` and `shares` namespaces, then
 marks each namespace ready. Both replicas must use the same payload mount.
@@ -659,29 +598,11 @@ table exists to prevent. The AWS ECS Terraform path covers the same requirement
 through `ALTER DEFAULT PRIVILEGES` in
 `deploy/aws-ecs/terraform/modules/scenario/database_bootstrap.tf`.
 
+Check both label addresses from the deployed environment before creating
+fresh sessions with `prepare` and running `probes`.
+
 ```bash
-# One deployment per runtime role: the label selects the role's URL secrets
-# and the doctor Job name (doctor-runtime-a / doctor-runtime-b).
-for label in a b; do
-  if [[ "$label" == a ]]; then role_parameters=$WORKLOAD_A_PARAMETERS; else role_parameters=$WORKLOAD_B_PARAMETERS; fi
-  az_deploy_capture deployment group create \
-    --name "elspeth-workload-probes-${CANDIDATE_SHA:0:12}-${label}" \
-    --resource-group "$RESOURCE_GROUP" \
-    --template-file deploy/azure-container-apps/workload.bicep \
-    --parameters "@$role_parameters" \
-    --parameters image="$CANDIDATE_IMAGE" revisionSuffix="r${CANDIDATE_SHA:0:12}-${label}" \
-      candidateSourceSha="$CANDIDATE_SHA" deployWebApp=true \
-      runtimeRoleLabel="$label" \
-      composerTransportIdleCeilingSeconds="$ELSPETH_WEB__COMPOSER_TRANSPORT_IDLE_CEILING_SECONDS" \
-    >"$EVIDENCE_DIR/workload-probes-${label}.json"
-  az_capture containerapp revision label add --name elspeth-web --resource-group "$RESOURCE_GROUP" \
-    --label "$label" --revision "elspeth-web--r${CANDIDATE_SHA:0:12}-${label}"
-done
-# Traffic weights and labels are application-scope changes: no new revision.
-az_capture containerapp ingress traffic set --name elspeth-web --resource-group "$RESOURCE_GROUP" \
-  --label-weight a=50 b=50
-APP_DOMAIN=$(az_capture containerapp env show --name elspeth-env --resource-group "$RESOURCE_GROUP" \
-  --query properties.defaultDomain --output tsv)
+APP_DOMAIN=$(jq -er '.environmentDefaultDomain.value' "$EVIDENCE_DIR/inventory.json")
 export LABEL_A_URL="https://elspeth-web---a.${APP_DOMAIN}"
 export LABEL_B_URL="https://elspeth-web---b.${APP_DOMAIN}"
 curl_capture "$LABEL_A_URL/api/system/status" | jq -e '.instance_id' >/dev/null
@@ -696,19 +617,15 @@ tree proves, and overclaiming is a schema violation rather than a convention.
 | probe | action | passing evidence | `mechanism` |
 |---|---|---|---|
 | **P1** concurrent freeform turns from two replicas | At least 20 fresh sessions. Send paired `POST /api/sessions/{id}/messages` requests to distinct replicas within 5 ms, alternating shared and distinct `operation_id` values | Shared ID gives two 202s. Distinct IDs give one 202 and one 409 `composer_operation_active`. Each trial advances `session_operation_fences.operation_epoch` by one and records one `composer_async_operations` row (`completed` or `failed`) and one `message_ingress_receipts` row for the accepted operation. The claim owner must be one of the two replicas, with at least two owners across the trials | `session_operation_fence` |
-| **P2** run-start coordination | 20 trials; `POST /api/sessions/{id}/execute` from both labels concurrently | exactly one `runs` row and one Landscape run per trial; one 202 and one 409. This legacy receipt does not measure durable permit admission or handoff; its field set records run-start contention only | `session_operation_fence_execute` |
-| **P4** cross-replica progress | session and run created via `LABEL_A_URL`; status, outputs, messages and a blob written by `rA` read via `LABEL_B_URL` | **P4a (must pass):** all DB-backed state visible from `rB` within one poll interval; blob bytes identical through NFS; terminal status observed on `rB`. **P4b (recorded, cannot pass):** the legacy v2 receipt conservatively retains its owner-affine result and records production sticky sessions; it does not measure the new durable ticket/event replay mechanisms | `postgresql_and_nfs` (P4a); `owner_affine` (P4b) |
+| **P2** run-start coordination | 20 trials; `POST /api/sessions/{id}/execute` from both labels concurrently | exactly one `runs` row and one Landscape run per trial; one 202 and one 409 | `session_operation_fence_execute` |
+| **P4** cross-replica progress | session and run created via `LABEL_A_URL`; status, outputs, messages and a blob written by `rA` read via `LABEL_B_URL` | **P4a (must pass):** all DB-backed state visible from `rB` within one poll interval; blob bytes identical through NFS; terminal status observed on `rB`. **P4b (recorded, cannot pass):** records owner affinity and production sticky sessions | `postgresql_and_nfs` (P4a); `owner_affine` (P4b) |
 | **P3** lease takeover after a partitioned owner | long run started via `LABEL_A_URL` (owner `rA`); partition `rA` by role revocation (below); observe the survivor before and after the session-operation and membership lease deadlines; restore the role afterwards | before expiry `LABEL_B_URL` gets 409; after expiry the survivor's sweep cancels the run with the orphan reason and `rB` acquires the session; `rA`'s `web_instances` row is still `state='active'` with an expired lease; no duplicate sink effect; the fence's `owner_instance_id` becomes `rB`'s | `role_revocation_lease_expiry`; downgraded to `graceful_stop` if a `stopped` row landed |
 
-P3 retains the legacy receipt's cancellation-shaped oracle; it does not measure
-the new automatic dispatch or checkpoint-resume transitions. A run that takes
-one of those transitions must not be relabelled as satisfying that oracle.
-
-The legacy v2 P4b result remains `cannot_pass` and does not measure the new
-runtime capabilities. Receipt evolution is explicitly deferred; keep its
-existing mechanism and validators. Local PostgreSQL progress, Composer and
-shared-budget tests do not promote this receipt or qualify routing without
-affinity.
+The P2, P3 and P4b evidence does not measure durable permit admission or handoff.
+Only cancellation satisfies P3. The legacy v2 P4b result remains `cannot_pass`
+and does not measure the new runtime capabilities.
+Keep the existing receipt validators. Local PostgreSQL tests cannot qualify
+routing without affinity or turn a checkpoint resume into a P3 cancellation.
 
 ### Final Single-revision pass
 
@@ -760,58 +677,26 @@ The Flexible Server admin is not a superuser and cannot grant
 a session opened *as* the runtime role may always terminate that role's other
 backends, and `NOLOGIN` affects only new connections.
 
-The runtime session `S` must therefore be **one session held open across the
-admin step**, exactly as `RoleRevocationPartition.partition` implements it in
-`src/elspeth/web/_azure_container_apps_acceptance/controller.py`. Three
-separate `psql_capture -c` calls would be three separate logins, and the third
-one — the terminate — would be refused by the `NOLOGIN` it is supposed to
-follow. `S` reads its statements from a FIFO, so the shell can run the admin
-step between them while `S` stays connected; the terminate then runs inside
-`S`, where `pg_backend_pid()` is `S`'s own backend and needs no captured pid.
-`ELSPETH_PSQL_CALL_CEILING_SECONDS` (60) bounds the whole kept-open session,
-the admin step included.
+The `probes` stage keeps a runtime connection open while the administrator
+sets `NOLOGIN`. That session closes the role's other connections. Check that
+the driver restores `LOGIN` afterwards. If interrupted, restore both roles
+before continuing. Run this from the same private operator shell.
 
 ```bash
-partition_runtime_a() {
-  local sql_fifo runtime_session
-  sql_fifo=$(mktemp -u -p /tmp elspeth-partition.XXXXXX) || return 1
-  mkfifo -m 600 "$sql_fifo" || return 1
-  trap 'rm -f -- "$sql_fifo"' RETURN
-  (
-    export PGDATABASE=elspeth_sessions PGUSER=elspeth_runtime_a PGSSLMODE=verify-full PGSSLROOTCERT=system
-    PGPASSWORD=$(az_capture keyvault secret show --vault-name "$KEY_VAULT_NAME" \
-      --name elspeth-runtime-a-password --query value --output tsv)
-    export PGPASSWORD
-    psql_capture -f "$sql_fifo"
-  ) &
-  runtime_session=$!
-  exec {partition_sql}>"$sql_fifo"
-  printf '%s\n' 'SELECT pg_backend_pid();' >&"$partition_sql"
-  (
-    export PGDATABASE=elspeth_sessions PGUSER="$PG_ADMIN_USER" PGSSLMODE=verify-full PGSSLROOTCERT=system
-    PGPASSWORD=$(az_capture keyvault secret show --vault-name "$KEY_VAULT_NAME" \
-      --name elspeth-admin-password --query value --output tsv)
-    export PGPASSWORD
-    psql_capture -c 'ALTER ROLE elspeth_runtime_a NOLOGIN;'
-  )
-  printf '%s\n' 'SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
-    WHERE usename = current_user AND pid <> pg_backend_pid();' >&"$partition_sql"
-  exec {partition_sql}>&-
-  wait "$runtime_session"
-}
-
-restore_runtime_a() {
-  (
-    export PGDATABASE=elspeth_sessions PGUSER="$PG_ADMIN_USER" PGSSLMODE=verify-full PGSSLROOTCERT=system
-    PGPASSWORD=$(az_capture keyvault secret show --vault-name "$KEY_VAULT_NAME" \
-      --name elspeth-admin-password --query value --output tsv)
-    export PGPASSWORD
-    psql_capture -c 'ALTER ROLE elspeth_runtime_a LOGIN;'
-  )
-}
+(
+  set +x
+  set -Eeuo pipefail
+  umask 077
+  for name in ELSPETH_ACCEPTANCE_PG_ADMIN_URL ELSPETH_ACCEPTANCE_PG_RUNTIME_A_URL ELSPETH_ACCEPTANCE_PG_RUNTIME_B_URL; do
+    value=$(jq -er --arg name "$name" '.[$name] | select(type == "string" and length > 0)' \
+      "$EVIDENCE_DIR/parameters/acceptance-env.json")
+    export "$name=$value"
+  done
+  bash deploy/azure-container-apps/scripts/acceptance.sh restore
+)
 ```
 
-From that moment `rA`'s pools (`pool_pre_ping`; 5 + 5 per engine, and the
+During the partition, `rA`'s pools (`pool_pre_ping`; 5 + 5 per engine, and the
 2-connection pool that heartbeat, renew and release use) detect the dead
 sockets, try to reconnect and are refused: heartbeat, renew, release,
 cancel and the `stopped` write all fail; `rB` is untouched. The secondary
@@ -841,12 +726,8 @@ as do the other replicas, Jobs and the operator's `psql` (facts §4.5). `verify-
 passes the series through the shared validator against the SKU's
 `max_connections`.
 
-```bash
-az_capture monitor metrics list --resource "$POSTGRES_RESOURCE_ID" \
-  --metric active_connections --interval PT1M --aggregation Maximum \
-  --start-time "$PROBE_WINDOW_START" --end-time "$PROBE_WINDOW_END" \
-  >"$EVIDENCE_DIR/active-connections.json"
-```
+The `evidence` stage includes `connection-budget`. Check the measured maximum
+against the approved budget and safety margin.
 
 ---
 
@@ -865,34 +746,14 @@ records which database ran (`database`, `database_identity_sha256`): every
 suite obtains its PostgreSQL through one seam
 (`tests/helpers/postgres_target.py`) that honours `ELSPETH_TEST_POSTGRES_URL`,
 and the receipt derives the two fields from the same variable, so it can say
-`provisioned` only when the suites ran there. Export it as the Flexible
-Server admin URL — the suites create and drop throwaway databases and roles
-and terminate other roles' backends, so a right the admin lacks (facts §4.1)
-fails the suite that needs it and is recorded as such — with
-`sslmode=verify-full` and `sslrootcert` naming a readable PEM file holding
-the Azure Database for PostgreSQL roots (facts §4.4): the deployment-
-acceptance suites stat and hash that file, so the libpq `system` keyword the
-driver uses elsewhere is not accepted here. The step refuses to run without
-the variable so the acceptance record never describes a run on the host's
-Docker; unset, the seam provisions a container per suite (what CI does).
-
-```bash
-: "${PGHOST:?the Flexible Server FQDN}"
-: "${PG_ADMIN_USER:?the Flexible Server admin role}"
-: "${AZURE_PG_ROOTS_PEM:?path to a PEM file holding the Azure Database for PostgreSQL root CAs}"
-PGPASSWORD=$(az_capture keyvault secret show --vault-name "$KEY_VAULT_NAME" \
-  --name elspeth-admin-password --query value --output tsv)
-export ELSPETH_TEST_POSTGRES_URL="postgresql+psycopg://${PG_ADMIN_USER}:${PGPASSWORD}@${PGHOST}:5432/postgres?sslmode=verify-full&sslrootcert=${AZURE_PG_ROOTS_PEM}"
-unset PGPASSWORD
-exit_status=0
-rm -f testcontainer-junit.xml
-uv run --frozen pytest tests/ -m testcontainer -n 0 --junitxml=testcontainer-junit.xml || exit_status=$?
-uv run --frozen python -m elspeth.web._acceptance_common.testcontainer_run \
-  --provider azure --junit testcontainer-junit.xml --exit-code "$exit_status" \
-  --candidate-sha "$CANDIDATE_SHA" --scenario-id A >"$EVIDENCE_DIR/testcontainer-run.json"
-rm -f testcontainer-junit.xml
-unset ELSPETH_TEST_POSTGRES_URL
-```
+`provisioned` only when the suites ran there. The `testcontainer` stage loads
+the administrator URL from the bootstrap file. Set `PGSSLROOTCERT` to a
+readable PEM file before bootstrap. Verify the target is the disposable
+Flexible Server. Use `sslmode=verify-full` and the Azure PostgreSQL roots.
+The suites hash the PEM file, so `sslrootcert=system` is unsuitable here.
+These tests create and drop databases and roles and terminate connections.
+Record any failure of the administrator's permissions. Check
+`testcontainer-pytest.exit` and `testcontainer-run.json` before rollout.
 
 ---
 
@@ -904,18 +765,9 @@ are executed by the driver; the SHA-256 of each file is bound into the
 receipt, and the table and column names inside them are verified live and
 never pinned by a unit test.
 
-```bash
-kql_capture() {
-  local query_file="$1" out="$2"
-  az_capture monitor log-analytics query --workspace "$LOG_ANALYTICS_CUSTOMER_ID" \
-    --analytics-query "$(<"$query_file")" \
-    --timespan "${PROBE_WINDOW_START}/${PROBE_WINDOW_END}" >"$out"
-}
-kql_capture deploy/azure-container-apps/kql/doctor-report.kql "$EVIDENCE_DIR/doctor-report.json"
-kql_capture deploy/azure-container-apps/kql/run-sentinel-by-replica.kql "$EVIDENCE_DIR/run-sentinel.json"
-kql_capture deploy/azure-container-apps/kql/replica-lifecycle.kql "$EVIDENCE_DIR/replica-lifecycle.json"
-kql_capture deploy/azure-container-apps/kql/fence-conflict-409.kql "$EVIDENCE_DIR/fence-409.json"
-```
+Run `bash deploy/azure-container-apps/scripts/acceptance.sh evidence`.
+It fills in each query's placeholders from the inventory and probe window.
+Check the log and connection receipts.
 
 Ingestion lags by minutes (facts §5.1); the driver polls with a ten-minute
 ceiling and records `ingestion_time() - TimeGenerated`. Raw output is
@@ -941,18 +793,15 @@ files; do not restate the consumer list here.
 
 ## Disposable acceptance cleanup
 
+For a staged run, confirm the subscription and match the complete resource
+inventory, both vaults and the group tag to this run's `inventory.json` and
+`ACCEPTANCE_RUN_ID`. Stop on any error or uncertainty. Preserve required records
+outside the group and obtain approval. The following stage deletes
+`elspeth-acc-${ACCEPTANCE_RUN_ID}` without prompting, including the databases
+and files. Check that Resource Graph reports zero remaining resources.
+
 ```bash
-export ELSPETH_CLEANUP_MODE=1
-az_deploy_capture group delete --name "$RESOURCE_GROUP" --yes
-remaining=$(az_capture graph query \
-  -q "Resources | where resourceGroup =~ '${RESOURCE_GROUP}' | count" \
-  --query 'data[0].Count' --output tsv)
-test "$remaining" = 0
-SCHEMA_OWNER_KEY_VAULT_NAME=$(jq -er '.schemaOwnerKeyVaultName.value' "$EVIDENCE_DIR/inventory.json")
-for vault_name in "$KEY_VAULT_NAME" "$SCHEMA_OWNER_KEY_VAULT_NAME"; do
-  az_capture keyvault purge --name "$vault_name" --location "$AZURE_LOCATION" \
-    || printf '%s\n' "key_vault_tombstoned:$vault_name" >>"$EVIDENCE_DIR/cleanup-notes.txt"
-done
+bash deploy/azure-container-apps/scripts/acceptance.sh cleanup
 ```
 
 The resource group is a true ownership boundary; Azure Resource Graph is the
@@ -962,7 +811,7 @@ vault fates separately in the cleanup receipt: `runtime_key_vault_purged` /
 `runtime_key_vault_tombstoned` / `runtime_scheduled_purge_date` and
 `schema_owner_key_vault_purged` / `schema_owner_key_vault_tombstoned` /
 `schema_owner_scheduled_purge_date`. The ECS gate ledger and HMAC
-approvals are not reproduced for this disposable group (plan D1).
+approvals are not reproduced for this disposable group.
 
 ---
 
@@ -979,10 +828,10 @@ run). The driver captures the `bundle-validate` verdict in private
 `$EVIDENCE_DIR/bundle.json` and exits nonzero when validation fails. It does
 not create a public receipt. Review the protected receipts and publish a
 sanitized account of measured facts at
-`docs/operator/evidence/azure-container-apps/0.8.21.json` only after the live
+`docs/operator/evidence/azure-container-apps/0.8.22.json` only after the live
 procedure completes and the bundle passes. Never create a receipt from desktop
 analysis or treat skipped or failed probes as passes. If a run fails, retain
 its diagnostics, fix the defect and rerun before claiming live acceptance.
-Task `elspeth-5ec3befc1a` already closed through desktop acceptance. Any later
+The desktop acceptance review closed on 2026-09-10 without a live receipt. Any later
 documentation claim about live results must cite the validated receipt and its
 measured scope.

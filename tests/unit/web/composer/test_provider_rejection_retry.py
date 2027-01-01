@@ -114,13 +114,13 @@ async def test_a_retry_that_is_rejected_too_is_the_size_refusal_after_exactly_tw
     assert len(provider.requests) == 2  # never a third
     error = exc_info.value
     assert error.reason == "context_budget_exceeded"
-    assert error.evidence["ceiling"] == "provider"
+    assert error.evidence.ceiling == "provider"
     first, second = error.llm_calls
     assert first.status is second.status is ComposerLLMCallStatus.BAD_REQUEST_ERROR
     assert _budget(second).retry_after_provider_rejection is True
     assert _budget(second).shed_history_indices == (0, 1, 2, 3)
     # The refusal is sized on the request that was sent last: the retry's.
-    assert error.evidence["request_bytes"] == _budget(second).request_wire_bytes
+    assert error.evidence.request_bytes == _budget(second).request_wire_bytes
 
 
 @pytest.mark.asyncio
@@ -147,7 +147,7 @@ async def test_the_retry_is_made_once_even_if_the_rebuilt_request_still_carried_
 
     assert len(provider.requests) == 2
     assert [_history_in(request) for request in provider.requests] == [list(_HISTORY_TEXTS), list(_HISTORY_TEXTS)]
-    assert exc_info.value.evidence["ceiling"] == "provider"
+    assert exc_info.value.evidence.ceiling == "provider"
 
 
 @pytest.mark.asyncio
@@ -159,7 +159,7 @@ async def test_a_rejection_with_no_history_is_the_existing_refusal_after_one_cal
         await _compose(service, session_id, provider)
 
     assert len(provider.requests) == 1
-    assert exc_info.value.evidence["ceiling"] == "provider"
+    assert exc_info.value.evidence.ceiling == "provider"
     (call,) = exc_info.value.llm_calls
     assert _budget(call).retry_after_provider_rejection is None
 
@@ -244,7 +244,7 @@ async def test_last_chance_second_size_rejection_reports_provider_ceiling() -> N
 
     assert len(provider.requests) == 3
     assert exc_info.value.reason == "context_budget_exceeded"
-    assert exc_info.value.evidence["ceiling"] == "provider"
+    assert exc_info.value.evidence.ceiling == "provider"
 
 
 @pytest.mark.asyncio

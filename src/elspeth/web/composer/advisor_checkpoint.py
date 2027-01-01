@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal, TypedDict
 
 from openai import OpenAIError
 from pydantic import ValidationError as PydanticValidationError
@@ -117,6 +117,7 @@ from elspeth.web.composer.provider_errors import (
     ProviderRequestFailure,
     ProviderTransportEncodingFailure,
     classify_provider_failure,
+    public_provider_error_class,
     request_size_rejection,
 )
 from elspeth.web.composer.provider_gateway import (
@@ -134,6 +135,7 @@ from elspeth.web.composer.provider_quota import (
     quota_provider_calls,
     required_provider_audit_scope,
 )
+from elspeth.web.composer.provider_request_kwargs import ProviderRequestKwargs, ProviderRequestOptions
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tool_admission import AdmissionCapture, admit_intercepted
 from elspeth.web.composer.tools import ADVISOR_TRIGGER_DETERMINISTIC_EARLY, ADVISOR_TRIGGER_DETERMINISTIC_END
@@ -175,6 +177,16 @@ class _AdvisorCheckpointComposeDeadlineExpired(Exception):
     it to the existing ``ComposerConvergenceError(timeout)`` only after they
     have the authoritative state, turn counters, and persisted-audit status.
     """
+
+
+class AdvisorCallMetadata(TypedDict):
+    """The accounting of one advisor call."""
+
+    model: str
+    prompt_tokens: int | None
+    completion_tokens: int | None
+    cached_prompt_tokens: int | None
+    latency_ms: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -517,7 +529,7 @@ class AdvisorCheckpointOwner:
                         exc, failure.request_rejection, recorder=recorder, attempt_call_offset=attempt_call_offset
                     ),
                 )
-            return _AdvisorProviderFailure(error_class=type(exc).__name__)
+            return _AdvisorProviderFailure(error_class=public_provider_error_class(exc))
         except Exception as exc:
             return _AdvisorFirstPartyFailure(original_exc=exc)
         if is_abandonment:
@@ -556,7 +568,7 @@ class AdvisorCheckpointOwner:
         continuation_budget: PlannerContinuationBudget | None = None,
         leave_out_all_earlier: bool = False,
         on_earlier_turn_sent: Callable[[bool], None] | None = None,
-    ) -> tuple[str, dict[str, Any]]:
+    ) -> tuple[str, AdvisorCallMetadata]:
         """Phone the configured advisor (frontier) model for a hint.
 
         Builds a structured prompt from the composer LLM's stuck-message
@@ -669,7 +681,7 @@ class AdvisorCheckpointOwner:
         error_message: str | None = None
         transport_failure: ProviderTransportEncodingFailure | None = None
         rejection_reason_source: ReasonSource | None = None
-        kwargs: dict[str, Any] = build_advisor_request_options(
+        options: ProviderRequestOptions = build_advisor_request_options(
             model=advisor_model,
             temperature=self._settings.composer_temperature,
             seed=self._settings.composer_seed,
@@ -683,9 +695,8 @@ class AdvisorCheckpointOwner:
         )
         projection = lower_for_provider(request_messages)
         messages = projection.messages
-        kwargs["messages"] = messages
-        captured_request = capture_provider_context(messages=messages, tools=None)
-        if abandonment_review and captured_request.disposition != "retained":
+        captured_request = capture_provider_context(messages=messages, tools=None, evidence=projection.evidence)
+        if abandonment_review and captured_request.disposition == "unavailable":
             raise AdvisorAbandonmentContextUnavailable("Abandonment evidence exceeds an existing safe-input boundary")
         private_request: PrivateProviderContext | None = captured_request
         try:
@@ -696,6 +707,7 @@ class AdvisorCheckpointOwner:
                 if "content" not in request_message or type(content := request_message["content"]) is not str:
                     raise AuditIntegrityError("Advisor user message lacks its complete text")
                 prepared_content.append(PreparedAdvisorContent(index, content))
+            kwargs: ProviderRequestKwargs = {**options, "messages": projection.evidence.for_transport(messages)}
             response = await asyncio.wait_for(
                 provider_gateway._litellm_acompletion(
                     provider_custody=provider_custody,
@@ -755,7 +767,7 @@ class AdvisorCheckpointOwner:
             guidance = raw_content
             status = ComposerLLMCallStatus.SUCCESS
             usage = token_usage_from_response(response)
-            metadata = {
+            metadata: AdvisorCallMetadata = {
                 "model": safe_response_model(response) or advisor_model,
                 "prompt_tokens": usage.prompt_tokens,
                 "completion_tokens": usage.completion_tokens,
@@ -946,7 +958,7 @@ class AdvisorCheckpointOwner:
         continuation_budget: PlannerContinuationBudget | None = None,
         leave_out_all_earlier: bool = False,
         on_earlier_turn_sent: Callable[[bool], None] | None = None,
-    ) -> tuple[str, dict[str, Any]]:
+    ) -> tuple[str, AdvisorCallMetadata]:
         return await self._call_advisor_with_audit_body(
             arguments,
             recorder=recorder,
@@ -970,7 +982,7 @@ class AdvisorCheckpointOwner:
         continuation_budget: PlannerContinuationBudget | None = None,
         leave_out_all_earlier: bool = False,
         on_earlier_turn_sent: Callable[[bool], None] | None = None,
-    ) -> tuple[str, dict[str, Any]]:
+    ) -> tuple[str, AdvisorCallMetadata]:
         if provider_owner is None:
             return await self._call_advisor_with_audit_legacy(
                 arguments,

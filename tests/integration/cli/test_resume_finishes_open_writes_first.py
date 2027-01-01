@@ -180,7 +180,7 @@ def _names(path: Path) -> list[str]:
 def _stop_and_die(
     root: Path, settings: Path, *, stop_after: int, seam: SinkEffectExecutionSeam, nth: int, lease_left: float = -1.0
 ) -> tuple[str, str]:
-    """Return the run and the one effect left open; the leader seat is lapsed, the effect's lease has ``lease_left`` seconds."""
+    """Return the run and the interrupted effect. A cut after finalization leaves no open lease."""
     child = root / "child.py"
     child.write_text(_CHILD)
     env = dict(os.environ)
@@ -202,7 +202,14 @@ def _stop_and_die(
             open_effects = conn.execute(
                 select(sink_effects_table.c.effect_id, sink_effects_table.c.lease_owner).where(sink_effects_table.c.state != "finalized")
             ).all()
-        [(effect_id, lease_owner)] = open_effects
+            if seam is SinkEffectExecutionSeam.AFTER_FINALIZE_BEFORE_RESPONSE:
+                assert open_effects == []
+                effect_id = conn.execute(
+                    select(sink_effects_table.c.effect_id).order_by(sink_effects_table.c.finalized_at.desc()).limit(1)
+                ).scalar_one()
+                lease_owner = None
+            else:
+                [(effect_id, lease_owner)] = open_effects
         expire_leader_seat(db, run_id)
         if lease_owner is not None:
             expire_sink_effect_lease(db.engine, effect_id, seconds_ago=-lease_left)

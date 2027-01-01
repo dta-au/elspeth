@@ -101,13 +101,17 @@ class _BlobMetadataEvaluation:
     aggregate_binding_count: int = 0
 
 
-def _discover_blob_content_refs(config: dict[str, Any]) -> list[BlobInlineRef]:
+def _discover_blob_content_refs(config: Mapping[str, object], *, pending_prompt_review: bool = False) -> list[BlobInlineRef]:
     """Return inline-content refs from a YAML-shaped config dict.
 
     The returned field paths use the canonical audit form:
     ``source.options.<field>`` for legacy singular-source dicts,
     ``source:<name>.options.<field>`` for plural sources,
     ``node:<name>.options.<field>``, or ``output:<sink>.options.<field>``.
+
+    Only pending review of an existing draft can use the well-formed
+    references alongside a malformed one. The card writer separately
+    verifies every binding on the step being reviewed.
     """
     refs: list[BlobInlineRef] = []
     malformed: list[tuple[str, str]] = []
@@ -116,8 +120,7 @@ def _discover_blob_content_refs(config: dict[str, Any]) -> list[BlobInlineRef]:
     _walk_sources(config, refs, malformed)
     _walk_nodes(config, refs, malformed)
     _walk_outputs(config, refs, malformed)
-
-    if malformed:
+    if malformed and not pending_prompt_review:
         raise BlobContentResolutionError(malformed=malformed)
     return refs
 
@@ -558,7 +561,7 @@ def _inline_list_index(segment: str, length: int) -> int:
 
 
 def _walk_source(
-    config: dict[str, Any],
+    config: Mapping[str, object],
     refs: list[BlobInlineRef],
     malformed: list[tuple[str, str]],
 ) -> None:
@@ -577,7 +580,7 @@ def _walk_source(
 
 
 def _walk_sources(
-    config: dict[str, Any],
+    config: Mapping[str, object],
     refs: list[BlobInlineRef],
     malformed: list[tuple[str, str]],
 ) -> None:
@@ -599,7 +602,7 @@ def _walk_sources(
 
 
 def _walk_nodes(
-    config: dict[str, Any],
+    config: Mapping[str, object],
     refs: list[BlobInlineRef],
     malformed: list[tuple[str, str]],
 ) -> None:
@@ -623,7 +626,7 @@ def _walk_nodes(
 
 
 def _walk_outputs(
-    config: dict[str, Any],
+    config: Mapping[str, object],
     refs: list[BlobInlineRef],
     malformed: list[tuple[str, str]],
 ) -> None:

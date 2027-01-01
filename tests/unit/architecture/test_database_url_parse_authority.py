@@ -27,7 +27,7 @@ _REVIEWED_CALLS = {
     "contracts/credential_material.py": ("_parse_url",),
     "contracts/plugin_policy_audit.py": ("__post_init__",),
     "contracts/results.py": ("_require_no_artifact_uri_credentials",),
-    "contracts/sink_effects.py": ("_reject_credential_bearing_reference",),
+    "contracts/sink_effects.py": ("_reject_credential_bearing_reference", "UncertainWrite.describe"),
     "contracts/url.py": ("SanitizedWebhookUrl.__post_init__", "SanitizedWebhookUrl.from_raw_url"),
     "core/browser/boundary.py": ("_request_record",),
     "core/config.py": ("validate_vault_url_format",),
@@ -265,14 +265,15 @@ def _violations(tree: ast.Module, *, owner: bool = False, path: Path | None = No
                 scope = parents[scope]
             site = scope.name if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)) else "<module>"
             container = parents.get(scope)
-            if path == Path("contracts/url.py") and isinstance(container, ast.ClassDef):
+            if path in (Path("contracts/url.py"), Path("contracts/sink_effects.py")) and isinstance(container, ast.ClassDef):
                 site = f"{container.name}.{site}"
             file_uri = {
                 ("cli.py", "_validate_existing_sqlite_db_url"): "urlsplit(db_path)",
+                ("contracts/sink_effects.py", "UncertainWrite.describe"): "urlsplit(target)",
                 ("web/execution/discard_summary.py", "_sqlite_database_file_missing"): "urlparse(database)",
             }.get((str(path), site))
             if file_uri is not None and ast.dump(node) != ast.dump(ast.parse(file_uri, mode="eval").body):
-                errors.append(f"{node.lineno}: expected the parsed SQLite file URI in {site}")
+                errors.append(f"{node.lineno}: expected {file_uri} in {site}")
             if reviewed[site]:
                 reviewed[site] -= 1
             else:
@@ -333,7 +334,15 @@ def test_reviewed_parser_call_multiplicity() -> None:
 def test_reviewed_sqlite_argument_mutant() -> None:
     site = "_validate_existing_sqlite_db_url"
     tree = ast.parse(f"def {site}(raw): return urlsplit(raw)")
-    assert _violations(tree, path=Path("cli.py")) == [f"1: expected the parsed SQLite file URI in {site}"]
+    assert _violations(tree, path=Path("cli.py")) == [f"1: expected urlsplit(db_path) in {site}"]
+
+
+def test_reviewed_sink_target_argument_mutant() -> None:
+    path = Path("contracts/sink_effects.py")
+    source = (_SRC / path).read_text(encoding="utf-8")
+    mutated = source.replace("urlsplit(target)", "urlsplit(raw)")
+    [error] = _violations(ast.parse(mutated), path=path)
+    assert error.endswith("expected urlsplit(target) in UncertainWrite.describe")
 
 
 @pytest.mark.parametrize(

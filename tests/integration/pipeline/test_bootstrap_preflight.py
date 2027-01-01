@@ -19,6 +19,7 @@ from unittest.mock import patch
 
 import pytest
 
+from elspeth.cli import LoadedCLISettings
 from elspeth.contracts import SourceProtocol
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import CommencementGateFailedError
@@ -175,7 +176,7 @@ class TestBootstrapDependencyDispatch:
         """When depends_on is empty, dependency resolver is never called."""
 
         with (
-            patch("elspeth.cli._load_settings_with_secrets", return_value=(mock_config, [])),
+            patch("elspeth.cli._load_settings_with_secrets", return_value=LoadedCLISettings(mock_config)),
             patch("elspeth.plugins.infrastructure.runtime_factory.instantiate_plugins_from_config") as mock_plugins,
             patch("elspeth.cli.ExecutionGraph") as mock_graph_cls,
             patch("elspeth.cli._orchestrator_context") as mock_orch_ctx,
@@ -205,7 +206,7 @@ class TestBootstrapProgrammaticExecution:
         """close() failure after successful execution is not a false success."""
 
         with (
-            patch("elspeth.cli._load_settings_with_secrets", return_value=(mock_config, [])),
+            patch("elspeth.cli._load_settings_with_secrets", return_value=LoadedCLISettings(mock_config)),
             patch(
                 "elspeth.plugins.infrastructure.runtime_factory.instantiate_plugins_from_config",
                 return_value=_make_plugin_bundle(),
@@ -228,7 +229,7 @@ class TestBootstrapProgrammaticExecution:
         """close() failure during exception cleanup preserves the pipeline error."""
 
         with (
-            patch("elspeth.cli._load_settings_with_secrets", return_value=(mock_config, [])),
+            patch("elspeth.cli._load_settings_with_secrets", return_value=LoadedCLISettings(mock_config)),
             patch(
                 "elspeth.plugins.infrastructure.runtime_factory.instantiate_plugins_from_config",
                 return_value=_make_plugin_bundle(),
@@ -250,7 +251,7 @@ class TestBootstrapProgrammaticExecution:
         """bootstrap_and_run is programmatic and must not attach CLI formatters."""
 
         with (
-            patch("elspeth.cli._load_settings_with_secrets", return_value=(mock_config, [])),
+            patch("elspeth.cli._load_settings_with_secrets", return_value=LoadedCLISettings(mock_config)),
             patch(
                 "elspeth.plugins.infrastructure.runtime_factory.instantiate_plugins_from_config",
                 return_value=_make_plugin_bundle(),
@@ -275,7 +276,7 @@ class TestBootstrapProgrammaticExecution:
         mock_config.queues = {"inbound": object()}
 
         with (
-            patch("elspeth.cli._load_settings_with_secrets", return_value=(mock_config, [])),
+            patch("elspeth.cli._load_settings_with_secrets", return_value=LoadedCLISettings(mock_config)),
             patch(
                 "elspeth.plugins.infrastructure.runtime_factory.instantiate_plugins_from_config",
                 return_value=_make_plugin_bundle(),
@@ -379,7 +380,7 @@ class TestBootstrapDependencyResultsFlow:
             return []
 
         with (
-            patch("elspeth.cli._load_settings_with_secrets", return_value=(mock_config, [])),
+            patch("elspeth.cli._load_settings_with_secrets", return_value=LoadedCLISettings(mock_config)),
             patch(
                 "elspeth.plugins.infrastructure.runtime_factory.instantiate_plugins_from_config",
                 return_value=_make_plugin_bundle(),
@@ -411,7 +412,7 @@ class TestBootstrapCommencementGateDispatch:
         """When commencement_gates is empty, gate evaluator is never called."""
 
         with (
-            patch("elspeth.cli._load_settings_with_secrets", return_value=(mock_config, [])),
+            patch("elspeth.cli._load_settings_with_secrets", return_value=LoadedCLISettings(mock_config)),
             patch("elspeth.plugins.infrastructure.runtime_factory.instantiate_plugins_from_config") as mock_plugins,
             patch("elspeth.cli.ExecutionGraph") as mock_graph_cls,
             patch("elspeth.cli._orchestrator_context") as mock_orch_ctx,
@@ -435,7 +436,7 @@ class TestBootstrapCommencementGateDispatch:
         mock_config.commencement_gates = [CommencementGateConfig(name="test_gate", condition="True")]  # Non-empty triggers gate eval
 
         with (
-            patch("elspeth.cli._load_settings_with_secrets", return_value=(mock_config, [])),
+            patch("elspeth.cli._load_settings_with_secrets", return_value=LoadedCLISettings(mock_config)),
             patch("elspeth.plugins.infrastructure.runtime_factory.instantiate_plugins_from_config") as mock_plugins,
             patch("elspeth.cli.ExecutionGraph") as mock_graph_cls,
             patch("elspeth.cli._ensure_output_directories", return_value=[]),

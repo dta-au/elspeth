@@ -17,11 +17,12 @@ import logging
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from itertools import count
 from pathlib import Path
-from typing import Any, TypedDict
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, TypedDict
 
 from jsonschema import Draft202012Validator
 from mcp.server import Server
@@ -35,6 +36,7 @@ from elspeth.composer_mcp.session import (
     InvalidSessionIdError,
     SessionCheckout,
     SessionCheckoutMismatchError,
+    SessionListingRow,
     SessionManager,
     SessionNotFoundError,
     _validate_session_id,
@@ -51,7 +53,9 @@ from elspeth.contracts.composer_audit import (
     ToolArgumentErrorCategory,
 )
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
+from elspeth.contracts.composer_provider_request import ToolDefinition
 from elspeth.contracts.composer_result_origin import ToolResultVariant
+from elspeth.contracts.composer_state import CompositionStatePayload
 from elspeth.contracts.errors import AuditIntegrityError, carries_audit_integrity_failure, is_confined_to_session_state
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.secrets import DeferredSecretValueValidation
@@ -65,11 +69,12 @@ from elspeth.web.composer.discovery_response import PLUGIN_DISCOVERY_RESPONSE_CO
 from elspeth.web.composer.intercepted_tools import require_owned_tools
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.redaction import redact_source_storage_path, safe_arg_error_class
 from elspeth.web.composer.state import CompositionState, EdgeContractDict, PipelineMetadata, ValidationEntryDict
 from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.tool_error_payloads import (
-    arg_error_arguments_projection,
+    arg_error_arguments,
     arg_error_payload,
     argument_refusal_body,
 )
@@ -97,8 +102,13 @@ from elspeth.web.execution.runtime_preflight import (
 )
 from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.execution.validation import validate_pipeline
+from elspeth.web.interpretation_state import open_decisions, with_card_advisories
 from elspeth.web.paths import require_mcp_root_context
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+
+if TYPE_CHECKING:
+    from elspeth.contracts.plugin_semantics import SemanticEdgeContract
+    from elspeth.web.composer.state import EdgeContract, ValidationSummary
 
 __all__ = ["create_server", "main"]
 
@@ -135,6 +145,96 @@ class _ValidationPayload(TypedDict):
     semantic_contracts: list[_SemanticEdgeContractPayload]
 
 
+class _SessionPayload(TypedDict):
+    session_id: str
+
+
+class _NewSessionPayload(TypedDict):
+    session_id: str
+    name: str
+
+
+class _SessionListPayload(TypedDict):
+    sessions: list[SessionListingRow]
+
+
+class NewSessionResponse(TypedDict):
+    success: bool
+    data: _NewSessionPayload
+    state: CompositionStatePayload
+
+
+class SaveSessionResponse(TypedDict):
+    success: bool
+    data: _SessionPayload
+    state: CompositionStatePayload
+
+
+class SessionCheckoutMismatchResponse(TypedDict):
+    """The refusal to save a session that is not the one in use. It carries no state."""
+
+    success: bool
+    error: str
+    code: str
+    requested_session_id: str
+    active_session_id: str | None
+
+
+class LoadSessionResponse(TypedDict):
+    success: Literal[True]
+    data: _SessionPayload
+    state: CompositionStatePayload
+
+
+class SessionNotFoundResponse(TypedDict):
+    success: Literal[False]
+    error: str
+
+
+class DeleteSessionResponse(TypedDict):
+    success: Literal[True]
+    data: _SessionPayload
+
+
+class ListSessionsResponse(TypedDict):
+    success: bool
+    data: _SessionListPayload
+
+
+class GenerateYamlResponse(TypedDict):
+    """The YAML text as ``data``, or ``error`` with the validation block when validation is the reason."""
+
+    success: bool
+    data: NotRequired[str]
+    open_decisions: NotRequired[list[str]]
+    error: NotRequired[str]
+    validation: NotRequired[_ValidationPayload]
+    state: CompositionStatePayload
+
+
+type SessionToolResponse = (
+    NewSessionResponse
+    | SaveSessionResponse
+    | LoadSessionResponse
+    | SessionNotFoundResponse
+    | DeleteSessionResponse
+    | ListSessionsResponse
+    | GenerateYamlResponse
+)
+
+# Every answer a session tool gives once its arguments are admitted.
+SESSION_TOOL_RESPONSES: Final[Mapping[str, tuple[type, ...]]] = MappingProxyType(
+    {
+        "new_session": (NewSessionResponse,),
+        "save_session": (SaveSessionResponse, SessionCheckoutMismatchResponse),
+        "load_session": (LoadSessionResponse, SessionNotFoundResponse),
+        "list_sessions": (ListSessionsResponse,),
+        "delete_session": (DeleteSessionResponse, SessionNotFoundResponse),
+        "generate_yaml": (GenerateYamlResponse,),
+    }
+)
+
+
 # Composer tools exposed via MCP (excludes blob and secret tools).
 _COMPOSER_TOOL_NAMES: frozenset[str] = frozenset(_DISCOVERY_TOOLS) | frozenset(_MUTATION_TOOLS)
 
@@ -153,7 +253,7 @@ def _session_tool_validators() -> dict[str, Draft202012Validator]:
 _SESSION_TOOL_VALIDATOR_BY_NAME: dict[str, Draft202012Validator] = _session_tool_validators()
 
 
-def _build_tool_defs() -> list[dict[str, Any]]:
+def _build_tool_defs() -> list[ToolDefinition]:
     """Build the combined list of tool definitions for MCP registration.
 
     Filters the web composer tool definitions to only include discovery
@@ -161,11 +261,10 @@ def _build_tool_defs() -> list[dict[str, Any]]:
     the session management tools.
 
     Returns:
-        List of tool definition dicts with ``name``, ``description``,
-        and ``parameters`` keys.
+        The tool definitions in registration order.
     """
     composer_defs = [d for d in get_tool_definitions() if d["name"] in _COMPOSER_TOOL_NAMES]
-    tool_defs = composer_defs + [dict(definition) for definition in _SESSION_TOOL_DEFS]
+    tool_defs = [*composer_defs, *(definition.copy() for definition in _SESSION_TOOL_DEFS)]
     require_owned_tools("mcp", (definition["name"] for definition in tool_defs))
     return tool_defs
 
@@ -273,7 +372,7 @@ def _dispatch_tool(
         require_arguments_conform_to_schema(tool_name, _SESSION_TOOL_VALIDATOR_BY_NAME[tool_name], arguments)
         if session_manager is None or session_checkout_ref is None:
             raise RuntimeError("session dispatch requires server-owned persistence authority")
-        return _dispatch_session_tool(tool_name, arguments, state, session_manager, session_checkout_ref)
+        return dict(_dispatch_session_tool(tool_name, arguments, state, session_manager, session_checkout_ref))
 
     if tool_name in _COMPOSER_TOOL_NAMES:
         argument_error = _validate_tool_arguments(tool_name, arguments, state, raise_on_error=True)
@@ -282,7 +381,7 @@ def _dispatch_tool(
         policy_catalog = PolicyCatalogView.for_trained_operator(catalog, plugin_snapshot)
         result = execute_tool(
             tool_name,
-            arguments,
+            ReceivedToolArguments(arguments),
             state,
             policy_catalog,
             plugin_snapshot=plugin_snapshot,
@@ -301,6 +400,10 @@ def _dispatch_tool(
                 tool_name, state, session_scope="composer-mcp", plugin_snapshot=plugin_snapshot, baseline=baseline
             ),
         )
+        if tool_name == "preview_pipeline" and result.success:
+            validation = with_card_advisories(state, result.validation)
+            if validation is not result.validation:
+                result = replace(result, validation=validation)
         if result_sink is not None:
             result_sink.append(ToolResultVariant.COMPLETED)
         # Inventory contracts omit catalog hints. Detail contracts retain
@@ -322,7 +425,7 @@ def _dispatch_tool(
     }
 
 
-def _edge_contract_to_payload(contract: Any) -> EdgeContractDict:
+def _edge_contract_to_payload(contract: EdgeContract) -> EdgeContractDict:
     """Serialize an edge contract without leaking a dict[str, Any] return."""
     payload = contract.to_dict()
     return {
@@ -336,7 +439,7 @@ def _edge_contract_to_payload(contract: Any) -> EdgeContractDict:
 
 
 def _semantic_edge_contract_to_payload(
-    contract: Any,
+    contract: SemanticEdgeContract,
 ) -> _SemanticEdgeContractPayload:
     """Serialize a SemanticEdgeContract for MCP. Field names + enum values only.
 
@@ -357,7 +460,7 @@ def _semantic_edge_contract_to_payload(
     }
 
 
-def _validation_to_dict(validation: Any) -> _ValidationPayload:
+def _validation_to_dict(validation: ValidationSummary) -> _ValidationPayload:
     """Serialize validation for MCP session-tool error payloads."""
     return {
         "is_valid": validation.is_valid,
@@ -389,7 +492,7 @@ def _dispatch_session_tool(
     state: CompositionState,
     manager: SessionManager,
     active_checkout_ref: list[SessionCheckout | None],
-) -> dict[str, Any]:
+) -> SessionToolResponse:
     """Handle session management tools."""
     if tool_name == "new_session":
         name = _validate_mutation_arguments(NewSessionArguments, arguments, "new_session arguments").name
@@ -400,11 +503,12 @@ def _dispatch_session_tool(
             state=new_state,
             token=saved.token,
         )
-        return {
+        created: NewSessionResponse = {
             "success": True,
             "data": {"session_id": session_id, "name": name},
             "state": new_state.to_dict(),
         }
+        return created
 
     if tool_name == "save_session":
         session_id = _checked_session_id(_validate_mutation_arguments(SessionSelectorArguments, arguments, "save_session arguments"))
@@ -424,71 +528,81 @@ def _dispatch_session_tool(
             state=state,
             token=saved.token,
         )
-        return {
+        saved_response: SaveSessionResponse = {
             "success": True,
             "data": {"session_id": session_id},
             "state": state.to_dict(),
         }
+        return saved_response
 
     if tool_name == "load_session":
         session_id = _checked_session_id(_validate_mutation_arguments(SessionSelectorArguments, arguments, "load_session arguments"))
         try:
             checkout = manager.checkout(session_id)
         except SessionNotFoundError:
-            return {
+            not_loaded: SessionNotFoundResponse = {
                 "success": False,
                 "error": f"Session not found: {session_id}",
             }
+            return not_loaded
         active_checkout_ref[0] = checkout
-        return {
+        loaded: LoadSessionResponse = {
             "success": True,
             "data": {"session_id": session_id},
             "state": checkout.state.to_dict(),
         }
+        return loaded
 
     if tool_name == "list_sessions":
         sessions = manager.list_sessions()
-        return {
+        listed: ListSessionsResponse = {
             "success": True,
             "data": {"sessions": sessions},
         }
+        return listed
 
     if tool_name == "delete_session":
         session_id = _checked_session_id(_validate_mutation_arguments(SessionSelectorArguments, arguments, "delete_session arguments"))
         try:
             manager.delete(session_id)
         except SessionNotFoundError:
-            return {
+            not_deleted: SessionNotFoundResponse = {
                 "success": False,
                 "error": f"Session not found: {session_id}",
             }
-        return {
+            return not_deleted
+        deleted: DeleteSessionResponse = {
             "success": True,
             "data": {"session_id": session_id},
         }
+        return deleted
 
     if tool_name == "generate_yaml":
         control_error = _state_file_sink_collision_control_error(state)
         if control_error is not None:
-            return {
+            refused: GenerateYamlResponse = {
                 "success": False,
                 "error": control_error,
                 "state": generate_public_composition_dict(state),
             }
+            return refused
         validation = state.validate()
         if not validation.is_valid:
-            return {
+            invalid: GenerateYamlResponse = {
                 "success": False,
                 "error": "Current composition state is invalid. Fix validation errors before calling generate_yaml.",
                 "validation": _validation_to_dict(validation),
                 "state": generate_public_composition_dict(state),
             }
+            return invalid
         yaml_str = generate_public_yaml(state)
-        return {
+        generated: GenerateYamlResponse = {
             "success": True,
             "data": yaml_str,
+            "open_decisions": open_decisions(state),
             "state": generate_public_composition_dict(state),
         }
+        return generated
 
     # Should not be reachable — _SESSION_TOOL_NAMES is derived from
     # _SESSION_TOOL_DEFS which is the only caller path.
@@ -681,7 +795,7 @@ def create_server(
             canonicalization_failed: TypeError | ValueError | None = None
         except (ValueError, TypeError) as canon_exc:
             # Store only the argument-error class and top-level field count.
-            projection = arg_error_arguments_projection(error_class=type(canon_exc).__name__, field_count=len(arguments))
+            projection = arg_error_arguments(error_class=type(canon_exc).__name__, field_count=len(arguments)).to_wire()
             recorded_arguments = CanonicalArguments(canonical_json(projection), stable_hash(projection))
             canonicalization_failed = canon_exc
 
@@ -698,7 +812,7 @@ def create_server(
         def _store_value_free_arguments(error_class: str) -> None:
             # Replaces the ordered form too: neither may keep a refused value.
             nonlocal recorded_arguments
-            projection = arg_error_arguments_projection(error_class=error_class, field_count=len(arguments))
+            projection = arg_error_arguments(error_class=error_class, field_count=len(arguments)).to_wire()
             recorded_arguments = CanonicalArguments(canonical_json(projection), stable_hash(projection))
 
         def _argument_error_result(exc: ToolArgumentError | TypeError | ValueError) -> CallToolResult:
@@ -835,13 +949,14 @@ def create_server(
             except SessionCheckoutMismatchError as exc:
                 # Expected refusal: dispatch completed without changing state.
                 # Persist the same safe diagnostic the MCP client receives.
-                result_dict = {
+                mismatch: SessionCheckoutMismatchResponse = {
                     "success": False,
                     "error": str(exc),
                     "code": "session_checkout_mismatch",
                     "requested_session_id": exc.requested_session_id,
                     "active_session_id": exc.active_session_id,
                 }
+                result_dict = dict(mismatch)
 
             # Completed path: handle state update, redaction, and MCP-visible
             # response serialization. Wrap in its own try/except per

@@ -1,4 +1,4 @@
-"""An Azure safety input error routes one row while the real engine completes the run.
+"""Azure safety long-text parts and service errors through the real engine.
 
 The production-path shape follows
 ``test_transform_failure_counts.test_one_failed_row_among_rows_that_completed_the_transform_counts_once``:
@@ -66,7 +66,7 @@ def _safe_answer(plugin_type: AzureSafetyTransformType) -> httpx.Response:
 
 
 @pytest.mark.parametrize("plugin_type", [AzureContentSafety, AzurePromptShield])
-def test_overlong_middle_row_uses_error_route_and_run_finishes(
+def test_long_middle_row_is_checked_in_parts_and_run_finishes(
     tmp_path: Path,
     plugin_type: AzureSafetyTransformType,
 ) -> None:
@@ -111,14 +111,17 @@ def test_overlong_middle_row_uses_error_route_and_run_finishes(
     finally:
         database.close()
 
-    assert result.status is RunStatus.COMPLETED_WITH_FAILURES
-    assert output.results == [rows[0], rows[2]]
-    assert quarantine.results == [rows[1]]
-    assert len(submitted) == 2
+    assert result.status is RunStatus.COMPLETED
+    assert output.results == rows
+    assert quarantine.results == []
+    assert len(submitted) == 4
     if plugin_type is AzureContentSafety:
-        assert sorted(body["text"] for body in submitted) == ["first", "third"]
+        texts = [str(body["text"]) for body in submitted]
     else:
-        assert sorted(body["userPrompt"] for body in submitted) == ["first", "third"]
+        texts = [str(body["userPrompt"]) for body in submitted]
+    long_parts = [text for text in texts if set(text) == {"x"}]
+    assert sorted(text for text in texts if text not in long_parts) == ["first", "third"]
+    assert [len(text) for text in long_parts] == [10_000, 1_001]
 
 
 @pytest.mark.parametrize("plugin_type", [AzureContentSafety, AzurePromptShield])

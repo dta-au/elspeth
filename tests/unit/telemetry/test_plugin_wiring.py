@@ -28,6 +28,7 @@ from elspeth.contracts import Call, CallStatus, CallType
 from elspeth.contracts.audit_protocols import PluginAuditWriter
 from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.events import ExternalCallCompleted
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.scheduler import TokenWorkItem
@@ -36,6 +37,7 @@ from elspeth.core.canonical import stable_hash
 from elspeth.core.rate_limit.registry import NoOpLimiter
 from elspeth.plugins.transforms.llm.provider import LLMAuditParent
 from elspeth.testing import make_pipeline_row
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.factories import make_context, make_streaming_response, make_token_info, mock_http_stream
 from tests.fixtures.mock_audit import mock_audit_authority, mock_item_audit_authority
 from tests.helpers.tree_gate import iter_gate_sources
@@ -53,6 +55,8 @@ class _ExecutionRepositoryDouble:
     def allocate_operation_call_index(self, operation_id: str, *, coordination_token: CoordinationToken) -> int:
         return next(self._operation_call_counter)
 
+    begin_call = begin_recording
+
     def record_call(
         self,
         state_id: str,
@@ -64,6 +68,7 @@ class _ExecutionRepositoryDouble:
         error: Any | None = None,
         latency_ms: float | None = None,
         *,
+        effect_class: object = None,
         limiter_wait_ms: float | None = None,
         member_token: WorkerMembershipToken,
         work_item: TokenWorkItem,
@@ -106,6 +111,7 @@ class _ExecutionRepositoryDouble:
         error: Any | None = None,
         latency_ms: float | None = None,
         *,
+        effect_class: object = None,
         limiter_wait_ms: float | None = None,
         coordination_token: CoordinationToken,
         call_index: int | None = None,
@@ -145,6 +151,8 @@ class _ExecutionRepositoryDouble:
 
     def _recorded_call(self, call_kwargs: dict[str, Any]) -> Call:
         return Call(
+            effect_class=CallEffect.PAID,
+            settled_at=call_kwargs["created_at"] if call_kwargs["created_at"] is not None else datetime.now(UTC),
             call_id=call_kwargs["call_id"] if call_kwargs["call_id"] is not None else f"call_{len(self.recorded_calls)}",
             call_index=call_kwargs["call_index"],
             call_type=call_kwargs["call_type"],

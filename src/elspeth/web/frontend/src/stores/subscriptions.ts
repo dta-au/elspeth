@@ -477,14 +477,18 @@ export function initStoreSubscriptions(): void {
     if (hasCard(state) || !hasCard(previous)) publishValidation();
   });
 
-  unsubscribeAutoValidate = useSessionStore.subscribe((state) => {
+  unsubscribeAutoValidate = useSessionStore.subscribe((state, previous) => {
     const sessionId = state.activeSessionId;
     const version = state.compositionState?.version ?? null;
     if (!sessionId || version === null) return;
     if (!hasCompositionContent(state.compositionState)) return;
-    if (lastValidatedVersionBySession.get(sessionId) === version) return;
     const exec = useExecutionStore.getState();
+    if (exec.validationResult !== null && lastValidatedVersionBySession.get(sessionId) === version) return;
     if (exec.isExecuting || (exec.progress !== null && isLiveRunStatus(exec.progress.status))) return;
+    // Unrelated writes must not repeat an active or failed check. A reload can retry.
+    if (inflightValidateTarget?.sessionId === sessionId && inflightValidateTarget.version === version) return;
+    if (previous.activeSessionId === sessionId && previous.compositionState === state.compositionState &&
+        previousValidatedSnapshot?.state === state.compositionState) return;
 
     // Content-equal carry-forward: a verdict that LANDED for this exact
     // content is carried to the new version instead of re-POSTing /validate.
@@ -500,6 +504,7 @@ export function initStoreSubscriptions(): void {
     // This subscriber owns that map, so the advance lives here and nowhere
     // else.
     const carriedVerdict =
+      exec.validationResult !== null &&
       previousValidatedSnapshot !== null &&
       lastValidatedVersionBySession.get(sessionId) ===
         previousValidatedSnapshot.version &&
@@ -554,6 +559,7 @@ async function fireValidateLoop(): Promise<void> {
       }
       if (
         !target.force &&
+        execState.validationResult !== null &&
         lastValidatedVersionBySession.get(target.sessionId) === target.version
       ) {
         pendingValidateTarget = null;
@@ -693,6 +699,7 @@ export function requestValidateAfterImport(sessionId: string): void {
   const version = sessionState.compositionState?.version ?? null;
   if (version === null) return;
   if (!forcedValidateAllowed()) return;
+  if (useExecutionStore.getState().validationError !== null) return;
   if (mintedVersionAlreadyValidated(sessionId, version)) return;
   enqueueForcedValidate(sessionId, version);
 }

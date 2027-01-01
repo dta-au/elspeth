@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from typing import Final, TypedDict, cast
 
 from pydantic import JsonValue
 
 from elspeth.contracts.errors import FrameworkBugError
-from elspeth.contracts.plugin_assistance import ComposerHint, admit_composer_hint
+from elspeth.contracts.open_mappings import JsonSchemaNode
+from elspeth.contracts.plugin_assistance import ComposerHint, ComposerHintWire, admit_composer_hint
 from elspeth.contracts.plugin_capabilities import CapabilityDeclaration, ControlRole, PluginCapability, WebConfigAuthority
 from elspeth.web.catalog.schemas import AggregationOutputMode, PluginKind, PluginSchemaInfo, PluginSecretRequirement
 from elspeth.web.composer._schema_response_grammar import (
@@ -19,6 +21,7 @@ from elspeth.web.composer._schema_response_grammar import (
     readmit_json_schema,
     readmit_knob_schema,
 )
+from elspeth.web.composer.inventory_response_contracts import PolicyCapabilityWire
 from elspeth.web.composer.response_contracts import AdmittedResponse, ResponseContract
 
 PLUGIN_SCHEMA_PROMISED_FIELDS: Final = (
@@ -50,6 +53,20 @@ class SchemaSecretRequirement:
 class SchemaSecretRequirementWire(TypedDict):
     field: str
     candidates: list[str]
+
+
+class PluginSchemaWire(TypedDict):
+    name: str
+    plugin_type: PluginKind
+    description: str
+    json_schema: JsonSchemaNode
+    knob_schema: Mapping[str, JsonValue]
+    usage_when_not_to_use: str | None
+    composer_hints: list[ComposerHintWire]
+    secret_requirements: list[SchemaSecretRequirementWire]
+    web_config_authority: str
+    policy_capabilities: list[PolicyCapabilityWire]
+    aggregation_output_modes: list[AggregationOutputMode]
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,7 +264,7 @@ def read_plugin_schema_wire(value: JsonValue) -> PluginSchemaSnapshot:
     )
 
 
-def _encode(value: PluginSchemaSnapshot) -> dict[str, JsonValue]:
+def _encode(value: PluginSchemaSnapshot) -> PluginSchemaWire:
     return {
         "name": value.name,
         "plugin_type": value.plugin_type,
@@ -255,8 +272,8 @@ def _encode(value: PluginSchemaSnapshot) -> dict[str, JsonValue]:
         "json_schema": value.json_schema.to_wire(),
         "knob_schema": value.knob_schema.to_wire(),
         "usage_when_not_to_use": value.usage_when_not_to_use,
-        "composer_hints": [cast(JsonValue, hint.to_wire()) for hint in value.composer_hints],
-        "secret_requirements": [cast(JsonValue, item.to_wire()) for item in value.secret_requirements],
+        "composer_hints": [hint.to_wire() for hint in value.composer_hints],
+        "secret_requirements": [item.to_wire() for item in value.secret_requirements],
         "web_config_authority": value.web_config_authority.value,
         "policy_capabilities": [
             {
@@ -275,7 +292,7 @@ class AdmittedPluginSchemaResponse(AdmittedResponse):
     snapshot: PluginSchemaSnapshot
     contract: PluginSchemaResponseContract
 
-    def to_wire(self) -> JsonValue:
+    def to_wire(self) -> PluginSchemaWire:
         """Encode the admitted value; cache retrieval must call readmit first."""
         return _encode(self.snapshot)
 

@@ -18,11 +18,13 @@ from types import SimpleNamespace
 import pytest
 
 from elspeth.contracts.prompt_guard import PromptGuardContentPart
+from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.web.composer.advisor_abandonment import AdvisorAbandonmentReview
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
 from elspeth.web.composer.advisor_context import (
     AdvisorContextRequest,
     AdvisorSummaryParts,
+    _render_schema_for_advisor,
     advisor_user_content_parts,
     build_advisor_user_message,
 )
@@ -196,3 +198,36 @@ def test_end_producer_retains_publication_review() -> None:
     review = AdvisorPublicationReview("binding", "repair", payload, payload)
     request = owner._build_checkpoint_arguments(phase="end", state=state, publication_review=review)
     assert request.publication_review is review
+
+
+@pytest.mark.parametrize(
+    ("raw", "text"),
+    [
+        (
+            {"mode": "fixed", "fields": ["a: str", "b: int?"], "guaranteed_fields": ["a"], "required_fields": ["a"], "audit_fields": ["b"]},
+            '{"mode":"fixed","fields":[{"name":"a","type":"str","required":true,"nullable":false},'
+            '{"name":"b","type":"int","required":false,"nullable":true}],'
+            '"guaranteed_fields":["a"],"required_fields":["a"],"audit_fields":["b"]}',
+        ),
+        (
+            {"mode": "flexible", "fields": [{"name": "a", "type": "float", "required": True, "nullable": True}]},
+            '{"mode":"flexible","fields":[{"name":"a","type":"float","required":true,"nullable":true}]}',
+        ),
+        ({"mode": "observed", "guaranteed_fields": []}, '{"mode":"observed","fields":null,"guaranteed_fields":[]}'),
+        (
+            {"mode": "observed", "required_fields": ["a"], "audit_fields": ["b"]},
+            '{"mode":"observed","fields":null,"required_fields":["a"],"audit_fields":["b"]}',
+        ),
+    ],
+)
+def test_schema_text_for_the_advisor_does_not_follow_the_audit_form(monkeypatch, raw, text) -> None:
+    """A key added to the audit form must not reach the advisor by itself."""
+    for owner in (SchemaConfig, FieldDefinition):
+        audit_form = owner.to_dict
+        monkeypatch.setattr(owner, "to_dict", lambda self, audit_form=audit_form: {**audit_form(self), "added_for_audit": 1})
+    assert _render_schema_for_advisor(raw) == text
+
+
+@pytest.mark.parametrize("raw", [{"mode": "fixed"}, "mode: observed"], ids=["malformed", "not-a-mapping"])
+def test_schema_the_parser_refuses_gives_the_advisor_a_fixed_marker(raw) -> None:
+    assert _render_schema_for_advisor(raw) == "<invalid schema>"

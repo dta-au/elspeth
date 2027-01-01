@@ -22,6 +22,7 @@ from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.audit import BufferingRecorder, finish_plugin_crash, finish_success
 from elspeth.web.composer.authority_hashing import composer_authority_canonical_json, composer_authority_hash
+from elspeth.web.composer.call_arguments import CustodySafeArguments
 from elspeth.web.composer.pipeline_commit import (
     PipelineCommitConfig,
     PipelineCommitError,
@@ -40,7 +41,6 @@ from elspeth.web.composer.pipeline_proposal import (
 from elspeth.web.composer.redaction import redact_tool_call_arguments, semantic_redacted_pipeline_arguments_hash
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
-from elspeth.web.composer.stored_tool_invocation import EarlierReleaseStoredToolInvocationError
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.engine import create_session_engine
@@ -70,6 +70,7 @@ from tests.helpers.proposal_admission import admitted, stand_in_admission
 from tests.helpers.session_fences import acquire_operation_context, fenced_operation_context
 from tests.helpers.stage_entry import require_stage_entry
 from tests.helpers.tool_calls import begin_dispatch
+from tests.helpers.web_sources import csv_source, graph_source, upload_source
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 
@@ -170,15 +171,7 @@ def _plan(base: AbsentBase | PresentBase | None = None, *, pipeline: dict[str, o
 
 def _runnable_pipeline(tmp_path, session_id: UUID) -> dict[str, object]:
     return {
-        "source": {
-            "plugin": "csv",
-            "on_success": "rows",
-            "options": {
-                "path": str(tmp_path / "blobs" / str(session_id) / "input.csv"),
-                "schema": {"mode": "observed"},
-            },
-            "on_validation_failure": "discard",
-        },
+        "source": graph_source(),
         "nodes": [],
         "edges": [],
         "outputs": [
@@ -457,7 +450,14 @@ async def test_atomic_pipeline_settlement_inserts_state_terminal_event_and_row_t
     assert settled.state.composer_meta == final_meta
     events = await service.list_proposal_events(session_id)
     assert [event.event_type for event in events] == ["proposal.created", "proposal.accepted"]
-    terminal = events[-1].payload
+    from elspeth.web.sessions.pipeline_settlement_payloads import PipelineAcceptedEvidence
+
+    assert isinstance(events[-1].payload, PipelineAcceptedEvidence)
+    with service._engine.connect() as conn:
+        terminal = conn.execute(
+            select(proposal_events_table.c.payload).where(proposal_events_table.c.id == str(events[-1].id))
+        ).scalar_one()
+    assert terminal == events[-1].payload.model_dump(mode="json", by_alias=True)
     assert set(terminal) == {
         "schema",
         "tool_call_id",
@@ -480,7 +480,7 @@ async def test_atomic_pipeline_settlement_inserts_state_terminal_event_and_row_t
     assert terminal["dispatch"] == binding.to_dict()
     assert terminal["creation_composer_operation"] is None
     assert terminal["settlement_composer_operation"] is None
-    assert terminal["review_cohort"] == ()
+    assert terminal["review_cohort"] == []
     assert terminal["final_state_id"] == str(settled.state.id)
     assert terminal["final_state_content_hash"] == terminal["committed_state_content_hash"]
     assert terminal["transition_assistant"] is None
@@ -1165,7 +1165,7 @@ def test_pipeline_dispatch_binding_refuses_pre_upgrade_stored_text() -> None:
         },
     }
 
-    with pytest.raises(EarlierReleaseStoredToolInvocationError):
+    with pytest.raises(AuditIntegrityError, match="missing display_result_variant"):
         PipelineDispatchAuditBinding.from_persisted_envelope(envelope)
 
 
@@ -1802,7 +1802,7 @@ async def test_prepare_pipeline_commit_runs_blocking_policy_validation_off_event
     def blocking_validate(state: CompositionState):
         validation_thread_ids.append(threading.get_ident())
         started.set()
-        release.wait(timeout=0.4)
+        assert release.wait(timeout=30)
         return original_validate(state)
 
     monkeypatch.setattr(policy, "validate_composition_state", blocking_validate)
@@ -1824,23 +1824,20 @@ async def test_prepare_pipeline_commit_runs_blocking_policy_validation_off_event
                     user_message_content=None,
                     max_blob_storage_per_session_bytes=1_000_000,
                     runtime_preflight=None,
-                    timeout_seconds=2.0,
+                    timeout_seconds=30.0,
                 ),
                 recorder=BufferingRecorder(),
                 actor="user:alice",
             )
         )
-        for _ in range(50):
-            if started.is_set():
-                break
-            await asyncio.sleep(0.01)
-        assert started.is_set()
-        assert not task.done()
-        assert validation_thread_ids == [validation_thread_ids[0]]
-        assert validation_thread_ids[0] != event_loop_thread_id
-        release.set()
-
-        await task
+        try:
+            assert await asyncio.to_thread(started.wait, 60)
+            assert not task.done()
+            assert validation_thread_ids == [validation_thread_ids[0]]
+            assert validation_thread_ids[0] != event_loop_thread_id
+        finally:
+            release.set()
+            await task
 
 
 @pytest.mark.asyncio
@@ -2225,22 +2222,13 @@ async def test_pipeline_commit_preserves_accepted_proposal_transform_nodes(
     tmp_path,
 ) -> None:
     """The accepted proposal graph reaches the executor with every transform intact."""
-    from elspeth.web.blobs.service import BlobServiceImpl
-
     session_id = uuid4()
     _insert_session(service, session_id)
-    with fenced_operation_context(service._engine, session_id, operation_kind=SessionOperationKind.CREATE) as create_context:
-        blob = await BlobServiceImpl(service._engine, tmp_path).create_blob(
-            session_id,
-            "project_urls.csv",
-            b"url\nhttps://example.gov.au/project-1.html\n",
-            "text/csv",
-            session_operation_context=create_context,
-            origin=UserRequest(),
-        )
+    blob = await upload_source(
+        service._engine, tmp_path, session_id, b"url\nhttps://example.gov.au/project-1.html\n", filename="project_urls.csv"
+    )
     source_options = {
         "schema": {"fields": ["url: str"], "mode": "flexible"},
-        "path": blob.storage_path,
         "delimiter": ",",
         "encoding": "utf-8",
     }
@@ -2251,14 +2239,7 @@ async def test_pipeline_commit_preserves_accepted_proposal_transform_nodes(
         "mode": "write",
     }
     planner_pipeline = {
-        "sources": {
-            "source": {
-                "plugin": "csv",
-                "options": dict(source_options),
-                "on_success": "raw_rows",
-                "on_validation_failure": "discard",
-            }
-        },
+        "source": {**csv_source(blob.id, "raw_rows"), "options": source_options},
         "nodes": [
             {
                 "id": "scrape",
@@ -2378,6 +2359,7 @@ async def test_pipeline_commit_preserves_accepted_proposal_transform_nodes(
         "shape": ("summarised", "output"),
     }
     assert set(committed.sources) == {"source"}
+    assert committed.sources["source"].options["blob_ref"] == str(blob.id)
     assert [output.name for output in committed.outputs] == ["output"]
     assert prepared.candidate_content_hash == prepared.executor_content_hash
 
@@ -2603,7 +2585,9 @@ async def _create_sparse_presence_dispatch(service: SessionServiceImpl, *, expli
         composer_provider="provider",
     )
     invocation = finish_success(
-        begin_dispatch(plan.tool_call_id, "set_pipeline", pipeline, version_before=1, actor="user:alice"),
+        begin_dispatch(
+            plan.tool_call_id, "set_pipeline", CustodySafeArguments.of_rewritten(pipeline), version_before=1, actor="user:alice"
+        ),
         result_payload=_pipeline_dispatch_result(pipeline_content_hash=_state_content_hash(_state_data())),
         version_after=1,
     )

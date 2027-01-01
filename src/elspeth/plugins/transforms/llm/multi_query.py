@@ -13,7 +13,16 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    ValidationInfo,
+    ValidatorFunctionWrapHandler,
+    field_validator,
+    model_validator,
+)
 
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
@@ -32,7 +41,11 @@ from elspeth.plugins.infrastructure.templates import (
     TemplateSourceTooLarge,
     TemplateTooDeeplyNested,
 )
+from elspeth.plugins.llm.config_validation import GATEWAY_MAX_TOKENS_LIMIT, MaxTokens
 from elspeth.plugins.transforms.llm.templates import PromptTemplate
+
+# An open term as the Composer reads it: spaces around the word are allowed.
+OPEN_TERM_RE = re.compile(r"\{\{\s*interpretation\s*:")
 
 
 class OutputFieldType(StrEnum):
@@ -265,7 +278,7 @@ class QueryDefinition(BaseModel):
         """
         if v is None:
             return v
-        if "{{interpretation:" in v:
+        if OPEN_TERM_RE.search(v):
             raise ValueError(
                 "queries.*.template cannot carry {{interpretation:...}} tokens: "
                 "interpretation review resolution rewrites only the node-level "
@@ -285,18 +298,24 @@ class QueryDefinition(BaseModel):
             raise ValueError(f"Invalid Jinja2 template in queries entry: {exc}") from exc
         return v
 
-    max_tokens: int | None = Field(
+    max_tokens: MaxTokens | None = Field(
         default=None,
-        description="Per-query max_tokens override (None = use the config-level max_tokens).",
+        description=(
+            "Per-query max_tokens override (None = use the config-level max_tokens). "
+            f"Gateway queries allow at most {GATEWAY_MAX_TOKENS_LIMIT} tokens."
+        ),
     )
 
-    @field_validator("max_tokens", mode="before")
+    @field_validator("max_tokens", mode="wrap")
     @classmethod
-    def reject_boolean_max_tokens(cls, value: object) -> object:
-        """Preserve boolean rejection at the authoring boundary, before coercion."""
-        if isinstance(value, bool):
-            raise ValueError("max_tokens must be an integer, not a boolean")
-        return value
+    def _name_query_on_error(cls, value: object, handler: ValidatorFunctionWrapHandler, info: ValidationInfo) -> object:
+        """List locations only identify the index. Include the authored name too."""
+        try:
+            return handler(value)
+        except ValidationError as exc:
+            if (name := info.data.get("name")) is None:
+                raise
+            raise ValueError(f"Query {name!r} max_tokens: {exc.errors(include_input=False)[0]['msg']}") from exc
 
 
 @dataclass(frozen=True, slots=True)

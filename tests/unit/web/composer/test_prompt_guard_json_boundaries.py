@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable, Iterator
 from copy import deepcopy
 
 import litellm
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.composer_messages import AssistantMessage, ToolCallRecord, UserMessage, lower_for_provider
@@ -32,6 +35,52 @@ from tests.unit.web.composer.test_prompt_guard_reply_context import _gateway
 authority = _authority
 
 _USER = "Review this retained graph configuration."
+
+
+@settings(max_examples=40)
+@given(st.lists(st.text(max_size=80), min_size=1, max_size=8))
+def test_argument_parts_preserve_arbitrary_spacing_nested_values_escapes_and_unicode(values: list[str]) -> None:
+    prefix = '{\n  "rows"  :  [ '
+    separator = " ,\n\t"
+    encoded = [json.dumps(value, ensure_ascii=False) for value in values]
+    repeated = encoded * (20_000 // max(1, sum(map(len, encoded))) + 2)
+    serialized = prefix + separator.join(repeated) + ' ],  "tail" : null\n}'
+    allowed_cuts = {
+        len(prefix) + sum(len(value) for value in repeated[:end]) + len(separator) * (end - 1) for end in range(1, len(repeated) + 1)
+    }
+    allowed_cuts.update({serialized.index(' ],  "tail"') + 2, len(serialized) - 2, len(serialized)})
+
+    parts = json_argument_content_parts(serialized)
+
+    assert "".join(part.text for part in parts) == serialized
+    assert set(_cumulative_lengths(part.text for part in parts)) <= allowed_cuts
+
+
+def _cumulative_lengths(values: Iterable[str]) -> Iterator[int]:
+    total = 0
+    for value in values:
+        total += len(value)
+        yield total
+
+
+@pytest.mark.parametrize("border", [9_999, 10_000, 10_001])
+def test_argument_parts_cut_at_the_last_real_value_border_within_the_window(border: int) -> None:
+    repeated = "0," * 4_998
+    serialized = "[" + repeated + " " * (border - len(repeated) - 2) + "0,1]"
+    assert serialized.index(",1]") == border
+
+    parts = json_argument_content_parts(serialized)
+
+    assert "".join(part.text for part in parts) == serialized
+    assert all(len(part.text) <= 10_000 for part in parts)
+
+
+def test_one_string_value_over_the_window_remains_one_oversized_value_unit() -> None:
+    serialized = '{ "value" : "' + "界" * 10_001 + '" }'
+    parts = json_argument_content_parts(serialized)
+
+    assert "".join(part.text for part in parts) == serialized
+    assert max(len(part.text) for part in parts) > 10_000
 
 
 def _options(shape, following):

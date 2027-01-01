@@ -11,7 +11,6 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.composer.pipeline_proposal import (
     composition_content_hash,
     owned_composition_state_authority,
-    owned_composition_state_execution_arguments,
     owned_composition_state_execution_arguments_from_restored,
     owned_composition_state_review_arguments,
     restore_owned_composition_state_authority,
@@ -111,7 +110,6 @@ def test_current_output_routes_and_sink_rename_round_trip_without_graph_admissio
     ]
     for projected in (
         owned_composition_state_execution_arguments_from_restored(restored),
-        owned_composition_state_execution_arguments(authority, version=1),
         owned_composition_state_review_arguments(authority),
     ):
         assert json.dumps(projected["outputs"], separators=(",", ":")) == json.dumps(expected, separators=(",", ":"))

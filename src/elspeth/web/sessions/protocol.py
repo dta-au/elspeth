@@ -13,11 +13,11 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import InitVar, dataclass
+from dataclasses import InitVar, dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, final, get_args, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, Protocol, TypedDict, final, get_args, runtime_checkable
 from uuid import UUID
 
 from sqlalchemy import Connection
@@ -51,12 +51,20 @@ from elspeth.contracts.composer_interpretation import (
     InterpretationSurfaceOrigin,
     validate_surface_provenance,
 )
-from elspeth.contracts.composer_llm_audit import ComposerLLMCall
-from elspeth.contracts.composer_state import CompositionSourcesColumn
+from elspeth.contracts.composer_llm_audit import ComposerLLMCall, LLMCallAuditEnvelope
+from elspeth.contracts.composer_state import (
+    CompositionEdgePayload,
+    CompositionNodePayload,
+    CompositionOutputPayload,
+    CompositionSourcePayload,
+    StoredCompositionMetadataPayload,
+)
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import freeze_fields, require_int
 from elspeth.contracts.hashing import canonical_json, is_lower_sha256_hex
 from elspeth.contracts.literal_values import literal_values
+from elspeth.contracts.tool_calls import StoredChatCalls
+from elspeth.web.composer_metadata import ComposerMetadata
 from elspeth.web.coordination.approval_authority import ApprovalGateInputs
 from elspeth.web.coordination.contracts import (
     ArchiveDeleteReconciliation,
@@ -80,16 +88,22 @@ from elspeth.web.sessions.shared_imports import ImportRecord
 from elspeth.web.sessions.state_envelope import require_empty_source_column
 
 if TYPE_CHECKING:
-    from elspeth.web.composer.advisor_audit import AdvisorGraphReviewFact
+    from elspeth.web.composer._compose_loop_carriers import StoredAssistantToolCall
+    from elspeth.web.composer.advisor_audit import AdvisorAuditEnvelope, AdvisorGraphReviewFact
     from elspeth.web.composer.audit_storage import ComposerOperationFailureFacts
+    from elspeth.web.composer.control_messages import ComposerControlEnvelope
     from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
     from elspeth.web.composer.graph_recovery import GraphRecoveryContext, GraphRecoveryIntent
     from elspeth.web.composer.pipeline_commit import PipelineDispatchAuditBinding
     from elspeth.web.composer.pipeline_planner import PipelinePlanResult
     from elspeth.web.composer.pipeline_proposal import PipelineProposal
+    from elspeth.web.composer.reply_stage_refusal import ReplyStageRefusalEnvelope
     from elspeth.web.composer.state import CompositionState
+    from elspeth.web.composer.withheld_replies import WithheldReplyEnvelope
     from elspeth.web.coordination.quota_authority import ProviderAttempt, TokenUsageEntry, TokenUsageSource
     from elspeth.web.execution.envelope import RunExecutionInput
+    from elspeth.web.execution.schemas import RunEvent
+    from elspeth.web.interpretation_state import StoredDecisionReviewRef
     from elspeth.web.required_work import RequiredWorkCoordinator, RequiredWorkTicket
     from elspeth.web.sessions._persist_payload import AuditMessageDraft
     from elspeth.web.sessions.composer_operations import (
@@ -108,9 +122,33 @@ if TYPE_CHECKING:
     from elspeth.web.sessions.pipeline_finish_once import ComposerPipelineFinishOnce
     from elspeth.web.sessions.pipeline_rejection import PipelineRejectionExpected
     from elspeth.web.sessions.pipeline_rejection_finish_once import PipelineCreationFinishOnce, PipelineRejectionFinishOnce
+    from elspeth.web.sessions.proposal_payloads import ProposalDisplay, StoredProposalEvent
     from elspeth.web.sessions.schemas import MessageWithStateResponse
 
 ChatMessageRole = Literal["user", "assistant", "system", "tool", "audit"]
+
+
+class PlannerFailureDisposition(TypedDict):
+    """The audit row that records how a planner failure was reported."""
+
+    _kind: Literal["planner_failure_disposition"]
+    surface: Literal["freeform"]
+    failure_code: str
+    planner_code: str
+    rejection_codes: NotRequired[list[str]]
+
+
+class RunDiagnosticsCall(LLMCallAuditEnvelope):
+    """A model-call envelope that also names the run its diagnostics explain."""
+
+    run_id: str
+
+
+# What a writer may hand to ``add_message`` as ``tool_calls``. Each record has
+# its own ``_kind``.
+type DirectChatEnvelope = (
+    AdvisorAuditEnvelope | ComposerControlEnvelope | WithheldReplyEnvelope | ReplyStageRefusalEnvelope | PlannerFailureDisposition
+)
 
 
 @dataclass(slots=True)
@@ -223,23 +261,13 @@ ChatMessageWriterPrincipal = Literal[
 # Closed enum mirroring the ``ck_composition_states_provenance`` CHECK
 # constraint in ``web/sessions/models.py``. Same paired-contract posture as
 # ``ChatMessageWriterPrincipal``: extending one without the other lets the
-# Python writer pass while the DB rejects the row (or vice versa). Order
-# mirrors the CHECK declaration (models.py L257) for visual diff clarity.
-# Adding a value is a governance action — see the dormant-value friction
-# block at the ``composition_states_table`` definition for the activation
-# contract (spec amendment + integration test + GitHub issue).
+# Python writer pass while the DB rejects the row (or vice versa).
+# See the extension requirements at composition_states_table.
 CompositionStateProvenance = Literal[
     "tool_call",
     "convergence_persist",
     "plugin_crash_persist",
     "preflight_persist",
-    # DORMANT (no live writer). Formerly written by the first-run tutorial's
-    # pre-execution template normalizer, removed for tutorial-vs-regular
-    # backend parity (the composer already emits ``row.field`` templates).
-    # Retained in the closed list + CHECK constraint so historical audit rows
-    # written under the old behavior remain representable; re-activating it is
-    # a governance action (see the NO SILENT EXTENSION block in ``models.py``).
-    "tutorial_normalization",
     "post_compose",
     "session_seed",
     "session_fork",
@@ -528,7 +556,7 @@ class SessionForkChildMessageCreation:
     role: ChatMessageRole
     content: str
     raw_content: str | None
-    tool_calls: Sequence[Mapping[str, Any]] | None
+    tool_calls: StoredChatCalls | None
     tool_call_id: str | None
     parent_assistant_id: UUID | None
     writer_principal: ChatMessageWriterPrincipal
@@ -672,6 +700,76 @@ if _legal_transitions_terminal != SESSION_TERMINAL_RUN_STATUS_VALUES:
     )
 
 
+class _ProgressPayload(TypedDict):
+    source_rows_processed: int
+    tokens_succeeded: int
+    tokens_failed: int
+    tokens_quarantined: int
+    tokens_routed_success: int
+    tokens_routed_failure: int
+
+
+class _CancelledPayload(_ProgressPayload):
+    status: Literal["cancelled"]
+
+
+class _FailedPayload(TypedDict):
+    status: Literal["failed"]
+    detail: str
+    node_id: str | None
+
+
+class _ErrorPayload(TypedDict):
+    message: str
+    node_id: str | None
+    row_id: str | None
+
+
+class _SourceCounts(TypedDict):
+    rows_processed: int
+    rows_rejected: int
+    rows_read: int
+
+
+class _TokenCounts(TypedDict):
+    emitted: int
+    terminal: int
+    succeeded: int
+    failed: int
+    structural: int
+    pending: int
+    abandoned: int
+
+
+class _RoutingCounts(TypedDict):
+    routed_success: int
+    routed_failure: int
+    quarantined: int
+    discarded: int
+
+
+class _IntegrityCounts(TypedDict):
+    closure: Literal["closed", "open", "abandoned", "unknown"]
+    missing_terminal_outcomes: int
+    duplicate_terminal_outcomes: int
+
+
+class _StoredAccounting(TypedDict):
+    source: _SourceCounts
+    sources: Mapping[str, _SourceCounts]
+    tokens: _TokenCounts
+    routing: _RoutingCounts
+    collector_groups_failed: int
+    sources_cut_short: Sequence[str]
+    integrity: _IntegrityCounts
+
+
+class _CompletedPayload(TypedDict):
+    status: OperatorCompletionSessionRunStatus
+    accounting: _StoredAccounting
+    landscape_run_id: str
+
+
 @dataclass(frozen=True, slots=True)
 class RunEventRecord:
     """Represents a row from the run_events table."""
@@ -681,7 +779,8 @@ class RunEventRecord:
     sequence: int
     timestamp: datetime
     event_type: SessionRunEventType
-    data: Mapping[str, Any]
+    data: _ProgressPayload | _CancelledPayload | _CompletedPayload | _FailedPayload | _ErrorPayload
+    _event: RunEvent = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.id) is not UUID:
@@ -695,11 +794,37 @@ class RunEventRecord:
         event_type: object = self.event_type
         if type(event_type) is not str or event_type not in SESSION_RUN_EVENT_TYPE_VALUES:
             raise AuditIntegrityError("RunEventRecord.event_type is invalid")
-        data: object = self.data
-        if not isinstance(data, Mapping):
-            raise AuditIntegrityError("RunEventRecord.data must be a mapping")
+        from elspeth.web.execution.schemas import CompletedData, RunEvent
+
+        if type(self.data) is not dict:
+            raise AuditIntegrityError("Tier 1: run_events.data is not a JSON object")
         object.__setattr__(self, "timestamp", self.timestamp.astimezone(UTC))
+        try:
+            event = RunEvent.model_validate(
+                {
+                    "run_id": str(self.run_id),
+                    "timestamp": self.timestamp,
+                    "event_sequence": self.sequence,
+                    "event_type": self.event_type,
+                    "data": self.data,
+                }
+            )
+        except (TypeError, ValueError) as exc:
+            raise AuditIntegrityError("Tier 1: run_events.data disagrees with its event type") from exc
+        # The live models permit defaults at construction. The writer dumps
+        # every field, including status and the optional accounting counters.
+        if event.data.model_fields_set != type(event.data).model_fields.keys():
+            raise AuditIntegrityError("Tier 1: run_events.data is incomplete")
+        if isinstance(event.data, CompletedData):
+            accounting = event.data.accounting
+            if accounting.model_fields_set != type(accounting).model_fields.keys():
+                raise AuditIntegrityError("Tier 1: run_events.data accounting is incomplete")
+        object.__setattr__(self, "_event", event)
         freeze_fields(self, "data")
+
+    def replay(self) -> RunEvent:
+        """Give the stream its own copy of the admitted event."""
+        return self._event.model_copy(deep=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -803,7 +928,7 @@ class CompositionProposalRecord:
     rationale: str
     affects: Sequence[str]
     arguments_json: Mapping[str, Any]
-    arguments_redacted_json: Mapping[str, Any]
+    arguments_redacted_json: ProposalDisplay
     base_state_id: UUID | None
     committed_state_id: UUID | None
     audit_event_id: UUID | None
@@ -828,6 +953,14 @@ class CompositionProposalRecord:
         freeze_fields(self, "affects", "arguments_json", "arguments_redacted_json")
 
 
+class ProposalListing[T](list[T]):
+    """Rows available to the caller and the ids omitted from a display read."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.omitted_ids: list[str] = []
+
+
 @dataclass(frozen=True, slots=True)
 class ProposalEventRecord:
     """Represents an immutable composer proposal lifecycle event."""
@@ -840,7 +973,7 @@ class ProposalEventRecord:
     # (composer-web:user:{user_id}, user:{user_id}); system actors use
     # system:{component}.
     actor: str
-    payload: Mapping[str, Any]
+    payload: StoredProposalEvent
     created_at: datetime
 
     def __post_init__(self) -> None:
@@ -964,11 +1097,12 @@ class ChatMessageRecord:
     writer_principal: ChatMessageWriterPrincipal
     sequence_no: int | None = None
     raw_content: str | None = None
-    tool_calls: Sequence[Mapping[str, Any]] | None = None
+    tool_calls: StoredChatCalls | None = None
     composition_state_id: UUID | None = None
     tool_call_id: str | None = None
     parent_assistant_id: UUID | None = None
     operation_id: UUID | None = None
+    assistant_calls_unavailable: bool = False
 
     def __post_init__(self) -> None:
         if self.role not in CHAT_MESSAGE_ROLE_VALUES:
@@ -1106,17 +1240,17 @@ class CompositionStateData:
     """
 
     source: InitVar[Mapping[str, Any] | None] = None
-    sources: CompositionSourcesColumn | None = None
-    nodes: Sequence[Mapping[str, Any]] | None = None
-    edges: Sequence[Mapping[str, Any]] | None = None
-    outputs: Sequence[Mapping[str, Any]] | None = None
-    metadata_: Mapping[str, Any] | None = None
+    sources: Mapping[str, CompositionSourcePayload] | None = None
+    nodes: Sequence[CompositionNodePayload] | None = None
+    edges: Sequence[CompositionEdgePayload] | None = None
+    outputs: Sequence[CompositionOutputPayload] | None = None
+    metadata_: StoredCompositionMetadataPayload | None = None
     is_valid: bool = False
     validation_errors: Sequence[CompositionValidationError] | None = None
     # Operational/audit meta describing how this state was reached. Distinct
     # from ``metadata_`` which carries user-facing PipelineMetadata. ``None``
     # is honest for revert/fork paths and for non-compose write paths.
-    composer_meta: Mapping[str, Any] | None = None
+    composer_meta: ComposerMetadata | None = None
 
     def __post_init__(self, source: Mapping[str, Any] | None) -> None:
         serialize_composition_validation_errors(self.validation_errors)
@@ -1207,10 +1341,10 @@ class CompositionStateRecord:
     id: UUID
     session_id: UUID
     version: int
-    nodes: Sequence[Mapping[str, Any]] | None
-    edges: Sequence[Mapping[str, Any]] | None
-    outputs: Sequence[Mapping[str, Any]] | None
-    metadata_: Mapping[str, Any] | None
+    nodes: Sequence[CompositionNodePayload] | None
+    edges: Sequence[CompositionEdgePayload] | None
+    outputs: Sequence[CompositionOutputPayload] | None
+    metadata_: StoredCompositionMetadataPayload | None
     is_valid: bool
     validation_errors: Sequence[CompositionValidationError] | None
     created_at: datetime
@@ -1218,13 +1352,27 @@ class CompositionStateRecord:
     # Operational/audit meta describing how this state was reached. Distinct
     # from ``metadata_`` which carries user-facing PipelineMetadata. ``None``
     # is honest for revert/fork paths and for non-compose write paths.
-    composer_meta: Mapping[str, Any] | None = None
-    sources: CompositionSourcesColumn | None = None
+    composer_meta: ComposerMetadata | None = None
+    sources: Mapping[str, CompositionSourcePayload] | None = None
     # Validate the reserved SQL column before any envelope decoding.
     source: InitVar[object] = None
     # Effective reads retain the actual immutable row separately. Historical
     # version-list reads leave this unset and return the original snapshot.
     review_projection: CompositionStateReviewProjection | None = None
+    is_unfinished: bool = False
+    # Transient outcome of the import transaction, never a stored property.
+    import_warning: str | None = None
+    # A derived value of this immutable row only. replace() drops it even
+    # when the caller changes a graph column without changing the row id.
+    _decision_refs: tuple[StoredDecisionReviewRef, ...] = field(init=False, default=(), repr=False, compare=False)
+    _restored: CompositionState | None = field(init=False, default=None, repr=False, compare=False)
+
+    def admitted(self) -> CompositionStateRecord:
+        """Finish SQL hydration before exposing any graph field to a reader."""
+        from elspeth.web.sessions.converters import state_from_committed_record
+
+        state_from_committed_record(self)
+        return self
 
     def __post_init__(self, source: object) -> None:
         require_empty_source_column(source)
@@ -1257,7 +1405,7 @@ class UnavailableCompositionStateVersion:
     session_id: UUID
     version: int
     created_at: datetime
-    error_type: Literal["composition_state_unavailable", "session_conversation_earlier_release"]
+    error_type: Literal["composition_state_unavailable"]
 
 
 @final
@@ -2677,7 +2825,7 @@ class SessionForkCreationTransaction(Protocol):
 
     def read_parent_state(self, state_id: UUID) -> Any | None: ...
 
-    def read_parent_ready_blobs(self) -> tuple[Any, ...]: ...
+    def read_parent_ready_blobs(self) -> tuple[BlobForkPlanEntry, ...]: ...
 
     def read_parent_blob_custody(self) -> tuple[Any, ...]: ...
 
@@ -2688,14 +2836,9 @@ class SessionForkCreationTransaction(Protocol):
         proposal_id: UUID,
     ) -> tuple[Any, ...]: ...
 
-    def read_parent_proposal_rebase_events(
-        self,
-        proposal_id: UUID,
-    ) -> tuple[Any, ...]: ...
-
     def count_parent_proposal_terminal_events(self, proposal_id: UUID) -> int: ...
 
-    def read_child_snapshot(self) -> tuple[Any | None, tuple[Any, ...], Any | None]: ...
+    def read_child_snapshot(self) -> tuple[Any | None, tuple[ChatMessageRecord, ...], Any | None]: ...
 
 
 @runtime_checkable
@@ -2892,8 +3035,8 @@ class SessionServiceProtocol(Protocol):
         fence: OperationReceiptFence,
         *,
         state_id: UUID | Literal["empty"],
-        expected_current_state_id: UUID,
-        expected_current_state_version: int,
+        expected_current_state_id: UUID | None,
+        expected_current_state_version: int | None,
         actor: str,
         response_hash_factory: Callable[[CompositionStateRecord], str],
         session_operation_context: SessionOperationContext,
@@ -3032,7 +3175,7 @@ class SessionServiceProtocol(Protocol):
         state: CompositionStateData,
         candidate_content_hash: str,
         executor_content_hash: str,
-        final_composer_metadata: Mapping[str, Any] | None,
+        final_composer_metadata: ComposerMetadata | None,
         dispatch: PipelineDispatchAuditBinding,
         actor: str,
         transition_assistant: TransitionAssistantDraft | None = None,
@@ -3052,7 +3195,7 @@ class SessionServiceProtocol(Protocol):
         state: CompositionStateData,
         candidate_content_hash: str,
         executor_content_hash: str,
-        final_composer_metadata: Mapping[str, Any] | None,
+        final_composer_metadata: ComposerMetadata | None,
         dispatch: PipelineDispatchAuditBinding,
         actor: str,
         session_operation_context: SessionOperationContext,
@@ -3099,7 +3242,8 @@ class SessionServiceProtocol(Protocol):
         session_id: UUID,
         *,
         status: ProposalLifecycleStatus | None = None,
-    ) -> list[CompositionProposalRecord]: ...
+        for_display: bool = False,
+    ) -> ProposalListing[CompositionProposalRecord]: ...
 
     async def reject_composition_proposal(
         self,
@@ -3136,7 +3280,9 @@ class SessionServiceProtocol(Protocol):
     async def list_proposal_events(
         self,
         session_id: UUID,
-    ) -> list[ProposalEventRecord]: ...
+        *,
+        for_display: bool = False,
+    ) -> ProposalListing[ProposalEventRecord]: ...
 
     async def create_pending_interpretation_event(
         self,
@@ -3213,6 +3359,8 @@ class SessionServiceProtocol(Protocol):
         """
         ...
 
+    async def fork_term_answers(self, child: SessionRecord) -> dict[tuple[str, str, str], str]: ...
+
     async def list_interpretation_events(
         self,
         session_id: UUID,
@@ -3222,6 +3370,8 @@ class SessionServiceProtocol(Protocol):
         sources: Sequence[InterpretationSource] | None = None,
         kind: InterpretationKind | None = None,
         or_created_since: datetime | None = None,
+        or_resolved_event_ids: Sequence[str] = (),
+        published_only: bool = False,
     ) -> list[InterpretationEventRecord]:
         """Read-back of interpretation events for the session.
 
@@ -3238,6 +3388,12 @@ class SessionServiceProtocol(Protocol):
 
         ``or_created_since``: with ``composition_state_id``, rows of the
         session's other states are returned too when they are not older.
+
+        ``or_resolved_event_ids``: include approvals carried by this state
+        even when the card was raised on another state of the same session.
+
+        ``published_only`` hides pending cards on a turn's working revisions
+        from the page. The turn itself still reads its own surfacing evidence.
         """
         ...
 
@@ -3336,7 +3492,7 @@ class SessionServiceProtocol(Protocol):
         content: str,
         *,
         writer_principal: ChatMessageWriterPrincipal,
-        tool_calls: Sequence[Mapping[str, Any]] | None = None,
+        tool_calls: Sequence[DirectChatEnvelope] | None = None,
         composition_state_id: UUID | None = None,
         raw_content: str | None = None,
         tool_call_id: str | None = None,
@@ -3427,7 +3583,7 @@ class SessionServiceProtocol(Protocol):
         authority: RunDiagnosticsAuditAuthority,
         content: str,
         *,
-        tool_calls: Sequence[Mapping[str, Any]] | None = None,
+        tool_calls: Sequence[RunDiagnosticsCall] | None = None,
     ) -> ChatMessageRecord:
         """Append one ``role=audit`` row under run-diagnostics authority.
 
@@ -3474,6 +3630,8 @@ class SessionServiceProtocol(Protocol):
         offset: int = 0,
         *,
         include_private_evidence: bool = True,
+        for_listing: bool = False,
+        through: UUID | None = None,
         required_work: RequiredWorkTicket | None = None,
     ) -> list[ChatMessageRecord]: ...
 
@@ -3486,7 +3644,6 @@ class SessionServiceProtocol(Protocol):
         operation_id: UUID,
         requested_state_id: UUID | None,
         writer_principal: ChatMessageWriterPrincipal,
-        tool_calls: Sequence[Mapping[str, Any]] | None = None,
         composition_state_id: UUID | None = None,
         raw_content: str | None = None,
         tool_call_id: str | None = None,
@@ -3658,10 +3815,10 @@ class SessionServiceProtocol(Protocol):
         session_id: UUID,
         limit: int = 50,
         offset: int = 0,
-    ) -> list[CompositionStateRecord]: ...
+    ) -> list[CompositionStateRecord | UnavailableCompositionStateVersion]: ...
 
     async def get_state_history_page(
-        self, session_id: UUID, *, limit: int, offset: int
+        self, session_id: UUID, *, limit: int, offset: int, newest: bool = False
     ) -> list[CompositionStateRecord | UnavailableCompositionStateVersion]: ...
 
     async def get_state_version_numbers(
@@ -3956,7 +4113,7 @@ class SessionServiceProtocol(Protocol):
         session_id: str,
         assistant_content: str,
         raw_content: str | None = None,
-        redacted_assistant_tool_calls: tuple[Mapping[str, Any], ...],
+        redacted_assistant_tool_calls: tuple[StoredAssistantToolCall, ...],
         redacted_tool_rows: tuple[Any, ...],
         private_tool_evidence: tuple[ComposerDiagnosticEvidence, ...],
         private_tool_failures: tuple[ComposerDiagnosticEvidence, ...] = (),

@@ -30,7 +30,6 @@ changed after approval.
 from __future__ import annotations
 
 import asyncio
-import json
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -60,7 +59,9 @@ from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.prompt_review import reviewed_anchor_kwargs
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.web_sources import upload_source
 from tests.unit.web.composer import test_blob_inline_tools as blob_tools
+from tests.unit.web.composer.tool_dictionary.drafts import shield_review
 
 blob_env = blob_tools.blob_env
 
@@ -225,7 +226,7 @@ async def _bound_file_prompt(service: SessionServiceImpl, env: dict[str, Any], t
     """Bind a session file as ``classify``'s prompt with the real tool; return the tool's state and the blob id."""
     # The node is authored the way the composer authors one, with upsert_node:
     # that stages its llm_model_choice review. wire_blob_inline_ref alone
-    # stages only the prompt review, and the hand-built fixture node carries
+    # stages the prompt and risk reviews, and the hand-built fixture node carries
     # no rows, so without this step the model card is never opened and every
     # run is refused for it.
     placed = _placed_state(env, tmp_path)
@@ -455,21 +456,18 @@ def _wire_real_collaborators(harness: Any, approved: Any) -> ExecutionServiceImp
     return cast(ExecutionServiceImpl, service)
 
 
-def _place_under_service_data_dir(harness: Any, approved: Any) -> tuple[Path, Path]:
+def _place_under_service_data_dir(harness: Any, approved: Any) -> Path:
     """Move the approved revision's source and sink under the execution service's session directories."""
     data_dir = Path(harness.service._settings.data_dir)
-    source_path = data_dir / "blobs" / approved.session_id / "input.csv"
+    source = asyncio.run(upload_source(approved.blob_service._engine, data_dir, approved.session_id, b"text\nhello\n"))
     output_path = data_dir / "outputs" / approved.session_id / "output.jsonl"
-    source_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    source_path.write_text("text\nhello\n")
     data = state_from_record(approved.record).to_dict()
-    for source in data["sources"].values():
-        source["options"]["path"] = str(source_path)
+    data["sources"]["source"]["options"].update(path=source.storage_path, blob_ref=str(source.id))
     for output in data["outputs"]:
         output["options"].update(path=str(output_path), mode="write", collision_policy="fail_if_exists")
     approved.record = landed._save_state(approved, data)
-    return source_path, output_path
+    return data_dir
 
 
 def _route_validate(service: ExecutionServiceImpl, approved: Any, state_id: UUID) -> dict[str, Any]:
@@ -500,25 +498,21 @@ def _file_gate(service: ExecutionServiceImpl, approved: Any, state_id: UUID) -> 
         )
 
 
-def _resend_landed(approved: Any, writer: str, pre_move_export: dict[str, Any], paths: tuple[Path, Path], tmp_path: Path) -> Any:
-    """Re-send node ``first`` (or the pipeline) unchanged and save it; return the saved revision."""
-    source_path, output_path = paths
-    moved = json.loads(
-        json.dumps(pre_move_export)
-        .replace(str(tmp_path / "input.csv"), str(source_path))
-        .replace(str(tmp_path / "output.jsonl"), str(output_path))
-    )
-    for output in moved["outputs"]:
-        output["options"].update(mode="write", collision_policy="fail_if_exists")
-    arguments = next(node for node in moved["nodes"] if node["id"] == "first") if writer == "upsert_node" else moved
+def _resend_landed(approved: Any, writer: str, data_dir: Path) -> Any:
+    """Re-send the approved file unchanged and answer the newly staged risk card."""
     state = state_from_record(approved.record)
+    exported, error = _serialize_set_pipeline_arguments(state)
+    assert error is None and exported is not None
+    pipeline = deep_thaw(exported)
+    assert pipeline["source"]["blob_id"] == state.sources["source"].options["blob_ref"]
+    arguments = next(node for node in pipeline["nodes"] if node["id"] == "first") if writer == "upsert_node" else pipeline
     with fenced_operation_context(approved.blob_service._engine, approved.session_id) as operation:
         result = blob_tools.execute_tool(
             writer,
             arguments,
             state,
             blob_tools._catalog(),
-            data_dir=str(Path(source_path).parents[2]),
+            data_dir=str(data_dir),
             session_engine=approved.blob_service._engine,
             session_id=approved.session_id,
             effect_origin=effect_binder(approved.blob_service._engine, operation, writer, None),
@@ -526,14 +520,35 @@ def _resend_landed(approved: Any, writer: str, pre_move_export: dict[str, Any], 
             session_operation_authority=approved.service.session_operation_authority,
         )
     assert result.success, result.to_dict()
-    return landed._save_state(approved, result.updated_state.to_dict())
-
-
-def _pre_move_export(approved: Any) -> dict[str, Any]:
-    """The server's set_pipeline export of the approved revision, taken while its source is a plain path."""
-    exported, error = _serialize_set_pipeline_arguments(state_from_record(approved.record))
-    assert error is None and exported is not None
-    return dict(deep_thaw(exported))
+    resent = landed._save_state(approved, result.updated_state.to_dict())
+    assert resent.id != approved.record.id
+    risk = shield_review("first", available=False)
+    assert _first(resent)["interpretation_requirements"] == [*_first(approved.record)["interpretation_requirements"], risk]
+    session_id = UUID(approved.session_id)
+    with fenced_operation_context(approved.blob_service._engine, approved.session_id) as operation:
+        opened = asyncio.run(
+            approved.service.create_pending_interpretation_event(
+                session_id=session_id,
+                composition_state_id=resent.id,
+                affected_node_id="first",
+                tool_call_id="resend-review",
+                user_term=risk["user_term"],
+                kind=InterpretationKind.PIPELINE_DECISION,
+                llm_draft=risk["draft"],
+                model_identifier="test-model",
+                model_version="1",
+                provider="test-provider",
+                composer_skill_hash="a" * 64,
+                session_operation_context=operation,
+            )
+        )
+    landed._approve_card(approved.service, approved.blob_service, approved.session_id, opened.event.id, prompt_card=False)
+    current = asyncio.run(approved.service.get_current_state(session_id))
+    assert current is not None
+    *prior, decision = _first(current)["interpretation_requirements"]
+    assert prior == _first(approved.record)["interpretation_requirements"]
+    assert (decision["kind"], decision["user_term"], decision["status"]) == ("pipeline_decision", risk["user_term"], "resolved")
+    return current
 
 
 def _first(state_record: Any) -> dict[str, Any]:
@@ -545,12 +560,10 @@ def test_landed_harness_real_preflight_admits_before_and_after_an_unchanged_rese
     tmp_path: Path, execution_fixture: ExecutionTestCustody, writer: str
 ) -> None:
     approved = landed._approved_session(tmp_path, "card")
-    # The authoring export refuses a path-only source under blobs/, so it is taken before the move.
-    pre_move_export = _pre_move_export(approved)
     harness = landed._harness(tmp_path, execution_fixture)
     try:
         service = _wire_real_collaborators(harness, approved)
-        paths = _place_under_service_data_dir(harness, approved)
+        data_dir = _place_under_service_data_dir(harness, approved)
         before_record = approved.record
         stored_before = _first(before_record)
 
@@ -563,11 +576,10 @@ def test_landed_harness_real_preflight_admits_before_and_after_an_unchanged_rese
         assert validate_before["is_valid"] and validate_before["execution_ready"], validate_before
         assert compiled_before["binding"] is not None
 
-        resent_record = _resend_landed(approved, writer, pre_move_export, paths, tmp_path)
+        resent_record = _resend_landed(approved, writer, data_dir)
         assert resent_record.id != before_record.id
         stored_after = _first(resent_record)
         assert stored_after["prompt_template"] == stored_before["prompt_template"]
-        assert stored_after["interpretation_requirements"] == stored_before["interpretation_requirements"]
 
         validate_after = _route_validate(service, approved, resent_record.id)
         (snapshot_after,) = _file_gate(service, approved, resent_record.id)
@@ -592,13 +604,12 @@ def test_landed_harness_changed_file_bytes_are_refused_by_the_file_gate(
 ) -> None:
     """Control (b): approved, then the stored bytes change. Each gate refuses; the materializer alone would not."""
     approved = landed._approved_session(tmp_path, "card")
-    pre_move_export = _pre_move_export(approved)
     harness = landed._harness(tmp_path, execution_fixture)
     try:
         service = _wire_real_collaborators(harness, approved)
-        paths = _place_under_service_data_dir(harness, approved)
+        data_dir = _place_under_service_data_dir(harness, approved)
         if resent_first:
-            approved.record = _resend_landed(approved, "upsert_node", pre_move_export, paths, tmp_path)
+            approved.record = _resend_landed(approved, "upsert_node", data_dir)
         record = approved.record
         assert _route_validate(service, approved, record.id)["execution_ready"]
 

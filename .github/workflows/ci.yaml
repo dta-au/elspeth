@@ -2,7 +2,7 @@
 #
 # Push and PR feedback loop:
 #   - Linting (ruff, mypy) - ~30 seconds
-#   - Testing (eight duration-balanced pytest shards per Python version)
+#   - Testing (sixteen duration-balanced pytest shards per Python version)
 #   - Bug-hiding pattern detection
 #   - Contract enforcement (Settings→Runtime alignment, type boundaries)
 #
@@ -77,7 +77,6 @@ jobs:
     outputs:
       run_full: ${{ steps.select.outputs.run_full }}
       run_lean_install: ${{ steps.select.outputs.run_lean_install }}
-      integration_skip_allowed: ${{ steps.select.outputs.integration_skip_allowed }}
     steps:
       - name: Select CI jobs
         id: select
@@ -91,20 +90,12 @@ jobs:
           RUN_LEAN_INSTALL: >-
             ${{ github.event_name == 'push' ||
                 (github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/') && github.base_ref == 'main') }}
-          INTEGRATION_SKIP_ALLOWED: >-
-            ${{ github.event_name == 'pull_request' &&
-                ((github.base_ref != 'main' && github.base_ref != 'master') ||
-                 ((github.base_ref == 'main' || github.base_ref == 'master') &&
-                  github.event.pull_request.user.login == 'dependabot[bot]' &&
-                  startsWith(github.head_ref, 'dependabot/') && github.actor == 'dependabot[bot]' &&
-                  (github.event.action == 'opened' || github.event.action == 'synchronize'))) }}
         run: |
           if [[ "$RUN_FULL" != 'true' ]]; then
             RUN_LEAN_INSTALL=false
           fi
           printf 'run_full=%s\n' "$RUN_FULL" >> "$GITHUB_OUTPUT"
           printf 'run_lean_install=%s\n' "$RUN_LEAN_INSTALL" >> "$GITHUB_OUTPUT"
-          printf 'integration_skip_allowed=%s\n' "$INTEGRATION_SKIP_ALLOWED" >> "$GITHUB_OUTPUT"
 
   # ===========================================================================
   # Stage 1: Static analysis (shared Python environment)
@@ -179,17 +170,6 @@ jobs:
 
       - name: Check composer skill tool inventory
         run: uv run python scripts/cicd/generate_skill_inventory.py --check
-
-      - name: Check composer tool dictionary
-        shell: bash
-        env:
-          DICTIONARY_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == push && "$DICTIONARY_BASE" == 0000000000000000000000000000000000000000 ]]; then
-            DICTIONARY_BASE=refs/remotes/origin/main
-          fi
-          uv run python -m scripts.cicd.check_composer_tool_dictionary --dictionary-base "$DICTIONARY_BASE"
 
       - name: Enforce contract alignment
         shell: bash
@@ -568,7 +548,7 @@ jobs:
           retention-days: 30
 
   # ===========================================================================
-  # Stage 3: Test (eight duration-balanced shards per interpreter)
+  # Stage 3: Test (sixteen duration-balanced shards per interpreter)
   # ===========================================================================
   test:
     name: Test (Python ${{ matrix.python-version }}, shard ${{ matrix.shard }})
@@ -588,10 +568,9 @@ jobs:
     # Run tests even if static analysis fails, so both results are visible.
     strategy:
       fail-fast: false
-      # At most 12 hour-plus jobs at once. Timing and Integration follow Test.
-      # Allow three proofs, three PostgreSQL shards, Playwright and either
-      # static analysis or the gateway alongside these four.
-      max-parallel: 4
+      # GitHub runs at most 20 jobs of the organisation at once. Two rounds of
+      # eight leave room for the other jobs of this run and for other projects.
+      max-parallel: 8
       matrix:
         python-version: ["3.14"]
         # Sixteen parts, so that two workers stay well inside the runner's
@@ -770,11 +749,8 @@ jobs:
 
   timing-sensitive:
     name: Timing-sensitive tests (Python ${{ matrix.python-version }})
-    needs: [release-gate, test]
-    # !cancelled(), not always(): this must run after failed ordinary shards,
-    # but with always() it also started after a cancelled run and then ignored
-    # every cancel request for up to its job timeout.
-    if: ${{ !cancelled() && (needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) }}
+    needs: [release-gate]
+    if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     container:
@@ -785,7 +761,6 @@ jobs:
       COVERAGE_FILE: coverage-data
     strategy:
       fail-fast: false
-      max-parallel: 1
       matrix:
         python-version: ["3.14"]
         include:
@@ -892,8 +867,9 @@ jobs:
     container:
       image: python:3.14-bookworm@sha256:3fe825da0a80fa8e2cd79baadeb76b03c0ddf3d6cdbc8346778a0208b9d6038c
     needs: [release-gate, test, landscape-proof, timing-sensitive]
-    # !cancelled(), not always(): see the timing-sensitive job. This still runs
-    # after failed shards, and no longer starts after a cancelled run.
+    # !cancelled(), not always(): this must run after failed shards, but with
+    # always() it also started after a cancelled run and then ignored every
+    # cancel request for up to its job timeout.
     if: ${{ !cancelled() && (needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) }}
     steps:
       - name: Require every test shard and exhaustive proof to pass
@@ -978,107 +954,23 @@ jobs:
   # ===========================================================================
   # Stage 5: Integration Tests for protected-branch qualification
   # ===========================================================================
-  integration-shard:
-    name: Integration (shard ${{ matrix.part }})
-    timeout-minutes: 350
-    runs-on: ubuntu-24.04
-    container:
-      image: python:3.14-bookworm@sha256:3fe825da0a80fa8e2cd79baadeb76b03c0ddf3d6cdbc8346778a0208b9d6038c
-      # Same open-file limit as the Test job.
-      options: --ulimit nofile=65536:524288
-    needs: [release-gate, test]
-    if: >-
-      needs.release-gate.outputs.run_full == 'true' &&
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
-      ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/RC'))) ||
-       (github.event_name == 'pull_request' && needs.release-gate.outputs.integration_skip_allowed != 'true'))
-    strategy:
-      fail-fast: false
-      max-parallel: 3
-      matrix:
-        part: [0, 1, 2]
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-
-      - name: Let Git use the checkout in the container
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
-        with:
-          version: ${{ env.UV_VERSION }}
-          checksum: ${{ env.UV_SHA256 }}
-          enable-cache: false
-
-      - name: Install system dependencies
-        run: |
-          apt-get update -q
-          apt-get install -y -q libsqlcipher-dev
-
-      - name: Install pinned Caddy for TLS acceptance
-        # Keep the integration lane on the same transport as the Python shards.
-        run: |
-          CADDY_VERSION=2.11.6
-          CADDY_SHA256=22c84f8d2d4e4e0e2d422f8049fdd0fc1ed8d5665d0fe166f506c7fd863b4555
-          caddy_tmp="$(mktemp -d)"
-          trap 'rm -rf "$caddy_tmp"' EXIT
-          curl -fsSLo "$caddy_tmp/caddy.tar.gz" \
-            "https://github.com/caddyserver/caddy/releases/download/v${CADDY_VERSION}/caddy_${CADDY_VERSION}_linux_amd64.tar.gz"
-          printf '%s  %s/caddy.tar.gz\n' "$CADDY_SHA256" "$caddy_tmp" | sha256sum -c -
-          tar -xzf "$caddy_tmp/caddy.tar.gz" -C "$caddy_tmp" caddy
-          install -m 0755 "$caddy_tmp/caddy" /usr/local/bin/caddy
-          /usr/local/bin/caddy version
-
-      - name: Set up Node.js for Python TLS browser acceptance
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
-        with:
-          node-version-file: .node-version
-
-      - name: Install locked TLS browser prerequisites
-        run: |
-          npm install --global "$(node -p 'require("./package.json").packageManager')"
-          test "$(node --version)" = "v$(cat .node-version)"
-          test "$(npm --version)" = "$(node -p 'require("./package.json").packageManager.split("@")[1]')"
-          npm --prefix src/elspeth/web/frontend ci
-          npm --prefix src/elspeth/web/frontend run test:e2e:install
-          caddy_binary="$(command -v caddy)"
-          test -x "$caddy_binary"
-          "$caddy_binary" version
-
-      - name: Install dependencies
-        run: uv sync --frozen --all-extras
-
-      - name: Prepare the folder for test files
-        run: python3 scripts/ci_prepare_test_files.py "$RUNNER_TEMP/test-files"
-
-      - name: Run integration tests
-        run: |
-          # Use the default markers and exclude the engine sweeps run by the Test shards.
-          # Run without provider credentials.
-          # Every nonzero pytest exit fails the job, including exit 5 (empty selection).
-          # --basetemp: see the Test job.
-          uv run python -m pytest tests/integration/ -n 2 -v \
-            -p scripts.ci_test_shards --ci-exclude-engine-long-run \
-            --ci-shard-count=3 --ci-shard-index=${{ matrix.part }} \
-            --basetemp="$RUNNER_TEMP/test-files/run"
-
-  # This required name must stay literal even when Integration is skipped.
+  # The required check covers tests/integration/ through the ordinary shards
+  # and the complete collection verified by Combined coverage.
   integration:
     name: Integration Tests
-    needs: [release-gate, integration-shard]
+    needs: [release-gate, test, coverage]
     if: >-
       always() && needs.release-gate.outputs.run_full == 'true' &&
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
-      needs.release-gate.outputs.integration_skip_allowed != 'true'
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions: {}
     steps:
-      - name: Require every Integration shard to pass
-        run: test "${{ needs.integration-shard.result }}" = "success"
+      - name: Require successful tests and combined coverage
+        run: |
+          test "${{ needs.release-gate.result }}" = "success" &&
+          test "${{ needs.test.result }}" = "success" &&
+          test "${{ needs.coverage.result }}" = "success"
 
   # ===========================================================================
   # Stage 5b: Testcontainer proofs (real PostgreSQL contention via Docker)
@@ -1094,7 +986,6 @@ jobs:
     timeout-minutes: 350
     strategy:
       fail-fast: false
-      max-parallel: 3
       matrix:
         shard: [0, 1, 2, 3]
     env:
@@ -1768,7 +1659,6 @@ jobs:
       - e2e-frontend
       - frontend-unit
       - gateway
-      - integration-shard
       - integration
       - lean-install
     if: >-
@@ -1790,7 +1680,6 @@ jobs:
         env:
           RUN_FULL: ${{ needs.release-gate.outputs.run_full }}
           RUN_LEAN_INSTALL: ${{ needs.release-gate.outputs.run_lean_install }}
-          INTEGRATION_SKIP_ALLOWED: ${{ needs.release-gate.outputs.integration_skip_allowed }}
         run: |
           if [[ "${{ needs.release-gate.result }}" != "success" ]]; then
             echo "Release CI gate failed"
@@ -1857,14 +1746,8 @@ jobs:
             echo "Isolated lean profile install did not pass (result: $lean_result)"
             exit 1
           fi
-          integration_result="${{ needs.integration.result }}"
-          shard_result="${{ needs.integration-shard.result }}"
-          if [[ "$shard_result" != "$integration_result" ]]; then
-            echo "Integration shards reported $shard_result and Integration Tests reported $integration_result"
-            exit 1
-          fi
-          if [[ "$integration_result" != "success" && ( "$INTEGRATION_SKIP_ALLOWED" != "true" || "$integration_result" != "skipped" ) ]]; then
-            echo "Integration Tests job did not pass (result: $integration_result)"
+          if [[ "${{ needs.integration.result }}" != "success" ]]; then
+            echo "Integration Tests job failed or did not complete"
             exit 1
           fi
           echo "All CI checks passed!"

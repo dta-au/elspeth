@@ -46,6 +46,8 @@ Phase 6 follows the precedent with one deliberate sharpening: where `interpretat
 
 **Consequences:**
 
+> 2027-01-01 — The replacement instructions below are historical. Keep the original stores unchanged with their application and use [new, empty stores](../../runbooks/staging-session-db-recreation.md#current-procedure).
+
 * This is a schema-change cohort. Sessions DBs at an earlier
   `SESSION_SCHEMA_EPOCH` must be recreated on deployment. The validator
   (`src/elspeth/web/sessions/schema.py:_assert_schema_sentinels`) enforces this by
@@ -84,6 +86,8 @@ For `export_yaml`, there is no blob; the audit row is the entire side effect. Th
 The precedent for `hmac.compare_digest` at boundary verifiers is `core/payload_store.py:111,163` and `web/blobs/service.py:759`, both of which compare a caller-supplied content_hash against a stored hash. `ShareTokenSigner.verify` follows that pattern.
 
 ### D4. Store the save-for-review snapshot in a dedicated payload namespace
+
+> 2027-01-01 — Payload cleanup is unavailable. [Plan for file growth](../../runbooks/database-maintenance.md#payload-retention).
 
 **Decision:** The frozen snapshot is a content-addressable blob in a `FilesystemPayloadStore` rooted at `<web payload store base>/shares`. The `payload_digest` (sha256 hex of the JSON bytes, which keep the declared order of the pipeline) is the blob's address; it also rides in the signed token envelope so tamper detection covers both the token AND the blob. This uses the already mounted payload volume without a new setting. Run purge deletes only hash-addressed objects under the store it is pointed at; pointed at the parent store (the supported configuration), identical run bytes cannot delete a new share. Pointing purge's `--payload-dir` at `shares/` itself would defeat this, and the database-maintenance runbook says not to.
 
@@ -190,9 +194,12 @@ The capability resolves its snapshot from the share namespace with the D4 legacy
 
 ### Initial Phase 6A deployment requirements
 
+**2027-01-01.** For new deployments follow the [signing key setup](../../guides/sharing-pipelines.md#required-elspeth_web__shareable_link_signing_key) and keep all existing stores unchanged.
+
 Two deploy-time gates from the historical Phase 6A operator notes:
 
 1. **Delete the staging sessions DB** before deploying — `SESSION_SCHEMA_EPOCH` bumps from 3 to 4 and the validator refuses to start against the old DB. Any composer sessions saved since the Phase 18 deploy are lost; this is acknowledged cost.
+   **Superseded (2027-01-01).** Preserve the existing stores. Use a [fresh Sessions database](../../reference/configuration.md#landscape-schema-epoch-59).
 2. **Add `web.shareable_link_signing_key`** to staging config (generate with `openssl rand -base64 32`). The field is `Field(...)` (required, no default) — the service refuses to start without it.
 
 The signing key is per-deployment, MUST be ≥32 bytes (HMAC-SHA256's digest size; the natural entropy floor for a tag produced by this hash — *not* the 64-byte block size), and MUST NOT appear in version control. Rotating it invalidates every outstanding shareable link.

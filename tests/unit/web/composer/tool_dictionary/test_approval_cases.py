@@ -15,15 +15,23 @@ import pytest
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.core.canonical import canonical_json
-from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.sessions.routes.composer import proposals
 from tests.helpers.app_session_engines import APP_SESSION_ENGINES
 from tests.unit.web._sync_asgi_client import SyncASGITestClient
 from tests.unit.web.composer.tool_dictionary.approval_cases import ApprovalRun, assert_approval_meaning, run_approval_case
+from tests.unit.web.composer.tool_dictionary.observations import Missing
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
+from tests.unit.web.composer.tool_dictionary.surfaces import RegistrarSnapshot
+from tests.unit.web.composer.tool_dictionary.web_cases import WebStep
 from tests.unit.web.sessions.routes.composer.test_proposal_accept_terminal_refusal import _proposal
 from tests.unit.web.sessions.test_routes import _make_app
+
+
+def _proposals(step: WebStep) -> list[tuple[str, int, int]]:
+    assert type(step.resources.changed) is tuple
+    return [row for row in step.resources.changed if row[0] == "composition_proposals"]
 
 
 @pytest.fixture(scope="module")
@@ -40,8 +48,7 @@ async def test_ordinary_approval_stages_only_corrected_metadata(
     run = await run_approval_case(live, tmp_path, dialect, "accept", refusal=refusal)
     assert_approval_meaning(run)
     assert run.refusal == refusal
-    assert run.refused.resources.pending_proposals == (0, 0)
-    assert run.corrected.resources.pending_proposals == (0, 1)
+    assert _proposals(run.refused) == [] and _proposals(run.corrected) == [("composition_proposals", 0, 1)]
     assert run.settled.status == "committed"
     assert run.capture()
 
@@ -63,7 +70,7 @@ def test_seeded_invalid_metadata_terminalizes_once(tmp_path: Path, monkeypatch: 
         dispatches = []
         execute = proposals.execute_tool
 
-        def observe(name: str, received: dict[str, Any], *args: Any, **kwargs: Any) -> ToolResult:
+        def observe(name: str, received: ReceivedToolArguments, *args: Any, **kwargs: Any) -> ToolResult:
             dispatches.append((name, received))
             return execute(name, received, *args, **kwargs)
 
@@ -98,7 +105,7 @@ def test_seeded_invalid_metadata_terminalizes_once(tmp_path: Path, monkeypatch: 
         ]
 
         def assert_rejected() -> None:
-            assert dispatches == [("set_metadata", arguments)]
+            assert dispatches == [("set_metadata", ReceivedToolArguments(arguments))]
             stored = asyncio.run(sessions.get_authoritative_composition_proposal(session_id=sid, proposal_id=row.id))
             assert stored.row.status == "rejected" and stored.row.committed_state_id is None
             assert stored.row.arguments_json == row.arguments_json
@@ -211,7 +218,9 @@ async def test_g11_approval_rebaseline_cannot_redefine_staging(
         changed = replace(run.preview.updated_state, outputs=())
         altered = replace(run, preview=replace(run.preview, updated_state=changed))
     elif mutation == "pending":
-        resources = replace(run.corrected.resources, pending_proposals=(0, 0))
+        assert not isinstance(run.corrected.resources.changed, Missing)
+        kept = tuple(row for row in run.corrected.resources.changed if row[0] != "composition_proposals")
+        resources = replace(run.corrected.resources, changed=kept)
         altered = replace(run, corrected=replace(run.corrected, resources=resources))
     elif mutation == "creator":
         altered = replace(run, waiting=replace(run.waiting, actor="someone-else"))

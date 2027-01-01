@@ -14,6 +14,7 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads
 from elspeth.contracts.trust_boundary import trust_boundary
+from elspeth.web.composer_metadata import ComposerMetadata
 from elspeth.web.sessions.models import blobs_table, chat_messages_table
 from elspeth.web.sessions.protocol import CompositionValidationError, serialize_composition_validation_errors
 
@@ -248,7 +249,7 @@ FORK_REWRITTEN_COMPOSER_META_KEYS: frozenset[str] = frozenset({"implicit_decisio
 
 def _refuse_unrewritable_fork_custody(
     *,
-    composer_meta: Mapping[str, Any] | None,
+    composer_meta: ComposerMetadata | None,
     validation_errors: Sequence[CompositionValidationError] | None,
     metadata: Mapping[str, Any] | None,
     forbidden: frozenset[str],

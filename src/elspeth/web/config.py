@@ -380,7 +380,7 @@ class WebSettings(BaseModel):
     composer_max_discovery_turns: int = Field(..., ge=1)
     composer_max_tool_calls_per_turn: int = Field(default=16, ge=1)
     # Context budget: the operator's gateway prompt-token limit has no safe
-    # default, so it is required. The budgeter sheds history above
+    # default, so it is required. The budgeter sheds prose and hatch events above
     # ``shed_above`` of this cap down to ``shed_to`` of it. Only earlier
     # turns are shed. A request still estimated over this cap with no history
     # left is sent, Advisor checkpoints included: the estimate is not the
@@ -617,7 +617,7 @@ class WebSettings(BaseModel):
     # External-call rate limits for web-executed runs: the same block a CLI
     # pipeline sets as ``rate_limit:`` in settings.yaml. A composition cannot
     # carry run-execution settings, so without this every web run was pinned to
-    # the engine default (60 calls/minute per service) with no operator
+    # the engine default (200 calls/minute per service) with no operator
     # override. Operator-owned, never author-settable. Limiters are keyed by
     # provider type (``openrouter``, ``azure_openai``, ``bedrock``,
     # ``gateway``), so one ``services`` entry covers every LLM profile that

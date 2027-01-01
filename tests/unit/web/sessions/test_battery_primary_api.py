@@ -22,6 +22,7 @@ from elspeth.web.sessions.routes.messages import register_message_routes
 from tests.fixtures import persist_compose_service
 from tests.fixtures.listed_tool_invocation import listed_tool_row
 from tests.unit.evals.composer_battery import threadgen as tg
+from tests.unit.web.composer.test_visible_tool_event_persistence import _completed_display
 
 _make_session = persist_compose_service._make_session
 service = persist_compose_service.service
@@ -42,16 +43,19 @@ def test_real_primary_writer_stamps_only_applied_call(service):
         redacted_tool_rows=(
             RedactedToolRow(
                 tool_call_id="applied",
-                content=json.dumps({"success": True}),
-                composition_state_payload=StatePayload(data=CompositionStateData(), derived_from_state_id=None),
+                content=json.dumps(_completed_display()),
+                composition_state_payload=StatePayload(
+                    data=CompositionStateData(sources={}, nodes=[], edges=[], outputs=[], metadata_={"name": "Source", "description": ""}),
+                    derived_from_state_id=None,
+                ),
             ),
             RedactedToolRow(
                 tool_call_id="pending",
-                content=json.dumps({"success": True, "data": {"status": "APPROVAL_REQUIRED"}}),
+                content=json.dumps({**_completed_display(), "data": {"status": "APPROVAL_REQUIRED"}}),
                 composition_state_payload=None,
             ),
             RedactedToolRow(
-                tool_call_id="unknown", content=json.dumps({"success": True, "data": "<redacted>"}), composition_state_payload=None
+                tool_call_id="unknown", content=json.dumps({**_completed_display(), "data": "<redacted>"}), composition_state_payload=None
             ),
         ),
         parent_composition_state_id=None,
@@ -66,7 +70,8 @@ def test_real_primary_writer_stamps_only_applied_call(service):
     tool = [r for r in rows if r["role"] == "tool"]
     assert len(state_ids) == 1
     assert [r["composition_state_id"] for r in tool] == [state_ids[0], None, None]
-    assert [r["tool_calls"] for r in tool] == [None, None, None]
+    assert [len(r["tool_calls"]) for r in tool] == [1, 1, 1]
+    assert [r["tool_calls"][0]["tool_call_id"] for r in tool] == ["applied", "pending", "unknown"]
     records = asyncio.run(service.get_messages(UUID(session_id)))
     from elspeth.contracts.errors import AuditIntegrityError
     from elspeth.web.sessions.routes._helpers import _composer_conversation_or_tool_messages
@@ -89,9 +94,10 @@ def test_real_primary_writer_stamps_only_applied_call(service):
             exclude_none=route.response_model_exclude_none,
         )
     )
-    assert [r["tool_calls"] for r in wire if r["role"] == "tool"] == [None, None, None]
+    listed = [r["tool_calls"] for r in wire if r["role"] == "tool"]
+    assert [len(calls) for calls in listed] == [1, 1, 1]
+    assert [calls[0]["tool_call_id"] for calls in listed] == ["applied", "pending", "unknown"]
     assert {str(record.id) for record in private_records}.isdisjoint(row["id"] for row in wire)
-    print("ACTUAL_ROUTE_EXPLICIT_NULL", True)
     cap = tg.capture(wire, state=None)
     print("ACTUAL_PRIMARY", tool_outcomes(cap))
     path = score_path(cap)

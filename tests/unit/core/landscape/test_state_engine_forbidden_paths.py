@@ -839,7 +839,7 @@ def test_f10_fenced_verb_inventory_has_retained_stale_refusal_coverage() -> None
         "record_preflight_results",
         "record_readiness_check",
         "record_run_source",
-        "record_secret_resolutions",
+        "link_secret_occurrence",
         "record_source_field_resolution",
         "recover_expired_leases",
         "requeue_undecided_failed_work",
@@ -1159,7 +1159,7 @@ def test_f10_fenced_verb_inventory_has_retained_stale_refusal_coverage() -> None
             "tests/unit/core/landscape/test_leader_fence_stale_token.py",
             "test_run_lifecycle_verb_refused",
         ),
-        "record_secret_resolutions": (
+        "link_secret_occurrence": (
             "tests/unit/core/landscape/test_leader_fence_stale_token.py",
             "test_run_lifecycle_verb_refused",
         ),

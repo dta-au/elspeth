@@ -75,6 +75,7 @@ async def test_deletion_retry_crosses_authoring_surfaces(
         "interop.csv",
         b"retained deletion bytes",
         "text/csv",
+        created_by="assistant",
         session_operation_context=compose_context,
         origin=UserRequest(),
     )

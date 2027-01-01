@@ -2,7 +2,7 @@
 
 Index of the documentation shipped in this repository.
 
-**Framework status:** `0.8.21`
+**Framework status:** `0.8.22`
 **Archive note:** current release, architecture, contract, guide, reference, and
 runbook docs remain visible here. Implemented plans, superseded specs, generated
 review sidecars, and other internal work product are removed from active public
@@ -16,6 +16,10 @@ history.
 
 | You are... | Read this first |
 | ---------- | --------------- |
+| Assessing security or privacy | [Security assurance pack](security-assurance/README.md) (awaiting human review) |
+| Reviewing Composer changes | [MCP lifecycle](guides/composer-mcp-lifecycle.md), [Sharing pipelines](guides/sharing-pipelines.md) and [Redaction policy changes](guides/redaction-policy-changes.md) |
+| Sequencing model calls | [Ordered LLM queries](guides/ordered-llm-queries.md) |
+| Checking source rules | [ELSPETH lints](elspeth-lints/rationale.md) |
 | New to ELSPETH | [Your First Pipeline](guides/your-first-pipeline.md) then [User Manual](guides/user-manual.md) |
 | Writing pipelines as version-controlled text | [Authoring pipelines in YAML](guides/yaml-authoring.md) |
 | Deploying a new AWS stack | [AWS ECS Cold Install](runbooks/aws-ecs-cold-install.md), then the [Terraform package reference](../deploy/aws-ecs/terraform/README.md) |
@@ -96,6 +100,7 @@ Lookup material for configuration, tools, and plugin-specific behavior.
 
 - Remote desktop API for 0.8.20, including authenticated workflows, telemetry and diagnostics. [Markdown](reference/remote-desktop-api/0.8.20/remote-desktop-api.md) · [PDF](reference/remote-desktop-api/0.8.20/remote-desktop-api.pdf) · [Plain text](reference/remote-desktop-api/0.8.20/remote-desktop-api.txt)
 - Recover a run after an interrupted execute request. [Remote desktop API changes for 0.8.21](reference/remote-desktop-api/0.8.21.md)
+- Update state, review and run decoders. [Remote desktop API changes for 0.8.22](reference/remote-desktop-api/0.8.22.md)
 - [Configuration Reference](reference/configuration.md)
 - [Environment Variables](reference/environment-variables.md)
 - [Composer Tools](reference/composer-tools.md)

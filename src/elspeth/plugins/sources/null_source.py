@@ -48,7 +48,7 @@ class NullSource(BaseSource):
 
     name = "null"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:75b441d9065e9935"
+    source_file_hash: str | None = "sha256:2378d371aeb4974d"
     config_model = None  # NullSource requires no config (resume-only)
     determinism = Determinism.DETERMINISTIC
     output_schema: type[PluginSchema] = NullSourceSchema
@@ -59,9 +59,7 @@ class NullSource(BaseSource):
         "Use only while reconstructing a graph for resume: this placeholder emits zero rows, while the original run's audit "
         "trail supplies the schema and stored payloads supply row data."
     )
-    usage_when_not_to_use: str | None = (
-        "Do not use for new ingestion or placeholder data. Web Composer hides this internal resume-only source."
-    )
+    usage_when_not_to_use: str | None = "This source emits no rows. Use it only for resume."
     example_use: str | None = """sources:
   resume_placeholder:
     plugin: "null"

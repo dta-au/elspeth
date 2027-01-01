@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, final
 from uuid import UUID
 
 from pydantic import JsonValue
-from sqlalchemy import Connection, desc, insert, select, update
+from sqlalchemy import Connection, insert, select, update
 
 from elspeth.contracts.composer_admission import AdmissionRecord, AdmittedOperation
 from elspeth.contracts.errors import AuditIntegrityError
@@ -30,6 +30,7 @@ from elspeth.web.coordination.contracts import (
 )
 from elspeth.web.coordination.database_clock import database_now
 from elspeth.web.sessions.converters import state_from_committed_record
+from elspeth.web.sessions.current_state import current_state_id as selected_state_id
 from elspeth.web.sessions.models import (
     blobs_table,
     composition_proposals_table,
@@ -40,12 +41,14 @@ from elspeth.web.sessions.models import (
 from elspeth.web.sessions.proposal_authority import (
     _classify_authoritative_composition_proposal,
     _pipeline_public_metadata,
+    _PipelineCreatedEventPayload,
     _proposal_event_record_from_row,
     _proposal_record_from_row,
     _tool_proposal_created_payload,
 )
 from elspeth.web.sessions.proposal_blob_effects import blob_row_snapshot_payload, proposal_blob_arguments_hash
 from elspeth.web.sessions.proposal_blob_refs import validate_proposal_blob_references
+from elspeth.web.sessions.proposal_decoder import checked_proposal_display
 from elspeth.web.sessions.protocol import (
     AuthoritativePipelineProposal,
     CompositionProposalRecord,
@@ -211,7 +214,9 @@ class _SessionComposerMutations:
             )
         )
         row = connection.execute(select(composition_proposals_table).where(composition_proposals_table.c.id == proposal_id)).one()
-        return _proposal_record_from_row(row)
+        record = _proposal_record_from_row(row)
+        checked_proposal_display(record)
+        return record
 
     def create_pipeline_composition_proposal(
         self,
@@ -225,7 +230,7 @@ class _SessionComposerMutations:
         arguments_redacted_json: Mapping[str, Any],
         actor: str,
         normalized_provenance: Mapping[str, str | None],
-        payload: Mapping[str, Any],
+        payload: _PipelineCreatedEventPayload,
         user_message_id: UUID | None,
     ) -> CompositionProposalRecord:
         service, connection, session_id, _now = self.__state._require_exact()
@@ -235,7 +240,7 @@ class _SessionComposerMutations:
         current_row = connection.execute(
             select(composition_states_table)
             .where(composition_states_table.c.session_id == session_id)
-            .order_by(desc(composition_states_table.c.version))
+            .where(composition_states_table.c.id == selected_state_id(session_id, self.__state._require_active()[3]))
             .limit(1)
         ).one_or_none()
         if type(proposal.base) is AbsentBase:
@@ -408,7 +413,7 @@ class _SessionComposerMutations:
             raise ProposalEffectRequiresAcceptanceError(f"Proposal {proposal_id} has an applied blob effect and must complete acceptance")
         if ordinary_proposal_rejected_payload(refusal) not in ordinary_rejection_payloads_for_tool(proposal_row.tool_name):
             raise AuditIntegrityError(f"Proposal {proposal_id} cannot record refusal {refusal} for tool {proposal_row.tool_name!r}")
-        payload: dict[str, JsonValue | AdmissionRecord] = dict(ordinary_proposal_rejected_payload(refusal))
+        payload: dict[str, str | AdmissionRecord] = dict(ordinary_proposal_rejected_payload(refusal))
         if admission is not None:
             payload["admission"] = admission.to_record()
             ordinary_rejection_outcome(payload, tool_name=proposal_row.tool_name, session_id=session_id)
@@ -479,6 +484,7 @@ class _SessionComposerMutations:
         )
         if authority.admission is None:
             raise ValueError("Canonical pipeline proposals require the pipeline settlement authority")
+        checked_proposal_display(authority.row)
         if authority.row.status != "pending":
             raise ProposalStateConflictError(f"Proposal {proposal_id} must be pending to commit; got {authority.row.status!r}")
         blob_effect_receipt = self._validated_blob_effect_receipt(proposal_row)
@@ -498,7 +504,7 @@ class _SessionComposerMutations:
         current_row = connection.execute(
             select(composition_states_table)
             .where(composition_states_table.c.session_id == session_id)
-            .order_by(desc(composition_states_table.c.version))
+            .where(composition_states_table.c.id == selected_state_id(session_id, self.__state._require_active()[3]))
             .limit(1)
         ).one_or_none()
         actual_current_state_id = UUID(current_row.id) if current_row is not None else None

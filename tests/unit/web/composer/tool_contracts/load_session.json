@@ -1,0 +1,409 @@
+{
+ "teaching": [
+  [
+   "Load a previously saved composition session.",
+   "check_directory",
+   "Handwritten graph and diff baseline"
+  ],
+  [
+   "Session ID to load.",
+   "check_directory",
+   "Selected file"
+  ]
+ ],
+ "mcp": {
+  "variants": [
+   {
+    "steps": [
+     {
+      "tool": "load_session",
+      "case": "winner",
+      "arguments": {
+       "session_id": "aaaaaaaaaaaa"
+      },
+      "status": "success",
+      "versions": [
+       5,
+       5
+      ],
+      "answer": {
+       "success": true,
+       "data": {
+        "session_id": "aaaaaaaaaaaa"
+       },
+       "state": {
+        "version": 5,
+        "metadata": {
+         "name": "Theirs",
+         "description": ""
+        },
+        "sources": {},
+        "nodes": [],
+        "edges": [],
+        "outputs": []
+       }
+      },
+      "receipt": {
+       "owner": "aaaaaaaaaaaa",
+       "args": {
+        "session_id": "aaaaaaaaaaaa"
+       },
+       "variant": "completed"
+      }
+     },
+     {
+      "tool": "load_session",
+      "case": "extra",
+      "arguments": {
+       "session_id": "012345abcdef",
+       "extra": true
+      },
+      "status": "arg_error",
+      "versions": [
+       6,
+       null
+      ],
+      "answer": {
+       "success": false,
+       "error_code": "schema_validation",
+       "error": "Tool 'load_session' arguments do not match the declared schema.",
+       "validation_errors": [
+        {
+         "loc": [],
+         "msg": "Unexpected value",
+         "type": "unexpected"
+        }
+       ]
+      },
+      "receipt": {
+       "owner": "012345abcdef",
+       "args": {
+        "_redaction_status": "invalid_tool_arguments",
+        "error_class": "ToolArgumentError",
+        "field_count": 2
+       },
+       "variant": "argument_error"
+      }
+     },
+     {
+      "tool": "load_session",
+      "case": "type",
+      "arguments": {
+       "session_id": 123
+      },
+      "status": "arg_error",
+      "versions": [
+       6,
+       null
+      ],
+      "answer": {
+       "success": false,
+       "error_code": "schema_validation",
+       "error": "Tool 'load_session' arguments do not match the declared schema.",
+       "validation_errors": [
+        {
+         "loc": [
+          "session_id"
+         ],
+         "msg": "Value has invalid type",
+         "type": "invalid_type"
+        }
+       ]
+      },
+      "receipt": {
+       "owner": "sessionless",
+       "args": {
+        "_redaction_status": "invalid_tool_arguments",
+        "error_class": "ToolArgumentError",
+        "field_count": 1
+       },
+       "variant": "argument_error"
+      }
+     },
+     {
+      "tool": "load_session",
+      "case": "absent",
+      "arguments": {},
+      "status": "arg_error",
+      "versions": [
+       6,
+       null
+      ],
+      "answer": {
+       "success": false,
+       "error_code": "schema_validation",
+       "error": "Tool 'load_session' arguments do not match the declared schema.",
+       "validation_errors": [
+        {
+         "loc": [
+          "session_id"
+         ],
+         "msg": "Required value is missing",
+         "type": "missing"
+        }
+       ]
+      },
+      "receipt": {
+       "owner": "sessionless",
+       "args": {
+        "_redaction_status": "invalid_tool_arguments",
+        "error_class": "ToolArgumentError",
+        "field_count": 0
+       },
+       "variant": "argument_error"
+      }
+     },
+     {
+      "tool": "load_session",
+      "case": "foreign",
+      "arguments": {
+       "session_id": "notes"
+      },
+      "status": "arg_error",
+      "versions": [
+       6,
+       null
+      ],
+      "answer": {
+       "success": false,
+       "error_code": "semantic_rule",
+       "error": "Tool 'load_session' failed: 'session_id' must be a 12-character lowercase hex string, got invalid_session_id"
+      },
+      "receipt": {
+       "owner": "sessionless",
+       "args": {
+        "_redaction_status": "invalid_tool_arguments",
+        "error_class": "ToolArgumentError",
+        "field_count": 1
+       },
+       "variant": "argument_error"
+      }
+     },
+     {
+      "tool": "load_session",
+      "case": "malformed",
+      "arguments": {
+       "session_id": "012345ABCDEF"
+      },
+      "status": "arg_error",
+      "versions": [
+       6,
+       null
+      ],
+      "answer": {
+       "success": false,
+       "error_code": "semantic_rule",
+       "error": "Tool 'load_session' failed: 'session_id' must be a 12-character lowercase hex string, got invalid_session_id"
+      },
+      "receipt": {
+       "owner": "sessionless",
+       "args": {
+        "_redaction_status": "invalid_tool_arguments",
+        "error_class": "ToolArgumentError",
+        "field_count": 1
+       },
+       "variant": "argument_error"
+      }
+     },
+     {
+      "tool": "load_session",
+      "case": "CorruptSessionFileError",
+      "arguments": {
+       "session_id": "dddddddddddd"
+      },
+      "status": "plugin_crash",
+      "versions": [
+       6,
+       null
+      ],
+      "answer": "Corrupt session file for dddddddddddd: invalid JSON: Expecting property name enclosed in double quotes",
+      "receipt": {
+       "owner": "dddddddddddd",
+       "args": {
+        "session_id": "dddddddddddd"
+       },
+       "variant": "substitution"
+      }
+     },
+     {
+      "tool": "load_session",
+      "case": "missing",
+      "arguments": {
+       "session_id": "000000000000"
+      },
+      "status": "failed",
+      "versions": [
+       6,
+       6
+      ],
+      "answer": {
+       "success": false,
+       "error": "Session not found: 000000000000"
+      },
+      "receipt": {
+       "owner": "000000000000",
+       "args": {
+        "session_id": "000000000000"
+       },
+       "variant": "completed"
+      }
+     },
+     {
+      "tool": "load_session",
+      "case": "manual",
+      "arguments": {
+       "session_id": "012345abcdef"
+      },
+      "status": "success",
+      "versions": [
+       6,
+       7
+      ],
+      "answer": {
+       "$block": "d6d6dcb6fc445bc4"
+      },
+      "receipt": {
+       "owner": "012345abcdef",
+       "args": {
+        "session_id": "012345abcdef"
+       },
+       "variant": "completed"
+      }
+     },
+     {
+      "tool": "load_session",
+      "case": "reload",
+      "arguments": {
+       "session_id": "012345abcdef"
+      },
+      "status": "success",
+      "versions": [
+       8,
+       7
+      ],
+      "answer": {
+       "$block": "d6d6dcb6fc445bc4"
+      },
+      "receipt": {
+       "owner": "012345abcdef",
+       "args": {
+        "session_id": "012345abcdef"
+       },
+       "variant": "completed"
+      }
+     },
+     {
+      "tool": "load_session",
+      "case": "reattach",
+      "arguments": {
+       "session_id": "012345abcdef"
+      },
+      "status": "success",
+      "versions": [
+       2,
+       7
+      ],
+      "answer": {
+       "$block": "d6d6dcb6fc445bc4"
+      },
+      "receipt": {
+       "owner": "012345abcdef",
+       "args": {
+        "session_id": "012345abcdef"
+       },
+       "variant": "completed"
+      }
+     }
+    ]
+   }
+  ],
+  "blocks": {
+   "d6d6dcb6fc445bc4": {
+    "success": true,
+    "data": {
+     "session_id": "012345abcdef"
+    },
+    "state": {
+     "version": 7,
+     "metadata": {
+      "name": "Mail",
+      "description": ""
+     },
+     "sources": {
+      "inbox": {
+       "plugin": "text",
+       "on_success": "mapper_in",
+       "options": {
+        "path": "in.txt",
+        "column": "text",
+        "schema": {
+         "mode": "observed"
+        }
+       },
+       "on_validation_failure": "discard"
+      }
+     },
+     "nodes": [
+      {
+       "id": "map_body",
+       "node_type": "transform",
+       "plugin": "field_mapper",
+       "input": "mapper_in",
+       "on_success": "main",
+       "on_error": "discard",
+       "options": {
+        "schema": {
+         "mode": "observed",
+         "guaranteed_fields": [
+          "text"
+         ],
+         "required_fields": [
+          "text"
+         ]
+        },
+        "mapping": {
+         "text": "body"
+        }
+       }
+      }
+     ],
+     "edges": [],
+     "outputs": [
+      {
+       "name": "main",
+       "plugin": "csv",
+       "options": {
+        "path": "out.csv",
+        "schema": {
+         "mode": "observed",
+         "required_fields": [
+          "body"
+         ]
+        },
+        "mode": "write",
+        "collision_policy": "auto_increment"
+       },
+       "on_write_failure": "discard"
+      },
+      {
+       "name": "spare",
+       "plugin": "csv",
+       "options": {
+        "path": "spare.csv",
+        "schema": {
+         "mode": "observed",
+         "required_fields": [
+          "body"
+         ]
+        },
+        "mode": "write",
+        "collision_policy": "auto_increment"
+       },
+       "on_write_failure": "discard"
+      }
+     ]
+    }
+   }
+  }
+ }
+}

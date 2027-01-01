@@ -75,6 +75,7 @@ from elspeth.web.blobs.protocol import (
     names_same_blob,
 )
 from elspeth.web.composer.yaml_generator import LoweredPipelineDocument
+from elspeth.web.composer_metadata import read_composer_metadata
 from elspeth.web.coordination.contracts import SessionOperationFenceLost
 from elspeth.web.coordination.database_clock import database_now
 from elspeth.web.coordination.lifecycle import SessionStoreWaitEnded
@@ -311,8 +312,8 @@ def _active_run_pipeline_dict(active_run: Any) -> LoweredPipelineDocument:
             validation_errors=decode_stored_composition_validation_errors(active_run.validation_errors),
             created_at=active_run.created_at,
             derived_from_state_id=_uuid_from_db(active_run.derived_from_state_id) if active_run.derived_from_state_id is not None else None,
-            composer_meta=unwrap_state_column(active_run.composer_meta),
-        )
+            composer_meta=read_composer_metadata(active_run.composer_meta),
+        ).admitted()
     )
 
 
@@ -347,13 +348,8 @@ def _read_size_probe(path: Path, expected_size: int) -> bytes:
         return source.read(expected_size + 1)
 
 
-def sanitize_filename(filename: str) -> str:
-    """Extract a safe basename from a potentially malicious filename.
-
-    Strips all directory components (path traversal protection) and
-    rejects empty results, dot-only names and a NUL, which no file system
-    takes in a name.
-    """
+def _storage_basename(filename: str) -> str:
+    """Strip directories, reject empty, dot and NUL names, and bound the path component."""
     sanitized = Path(filename).name
     if not sanitized or sanitized in (".", "..") or "\0" in sanitized:
         raise ValueError(f"Invalid filename: {filename!r}")
@@ -364,6 +360,14 @@ def sanitize_filename(filename: str) -> str:
         suffix = Path(sanitized).suffix
         suffix = suffix.encode("utf-8")[:200].decode(errors="ignore") if len(suffix.encode("utf-8")) >= 200 else suffix
         sanitized = stem.encode("utf-8")[: 200 - len(suffix.encode("utf-8"))].decode(errors="ignore") + suffix
+    return sanitized
+
+
+def sanitize_filename(filename: str) -> str:
+    """Require a nonblank upload name after storage truncation."""
+    sanitized = _storage_basename(filename)
+    if not sanitized.strip():
+        raise ValueError("Invalid filename. The file name cannot be blank.")
     return sanitized
 
 
@@ -2112,7 +2116,7 @@ def reconcile_inline_custody_publications(engine: Engine, data_dir: Path) -> Map
                                 raise AuditIntegrityError(f"Inline custody artifact for {blob_id} has a non-string storage path")
                             storage = Path(row.storage_path)
                             try:
-                                sanitized_filename = sanitize_filename(row.filename)
+                                sanitized_filename = _storage_basename(row.filename)
                             except ValueError as exc:
                                 raise AuditIntegrityError(f"Inline custody artifact for {blob_id} has an invalid filename") from exc
                             expected_storage = inline_custody_storage_path(

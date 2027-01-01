@@ -8,11 +8,11 @@ from contextlib import contextmanager
 from ipaddress import ip_address
 from itertools import batched
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 from urllib.parse import urlsplit
 
 from elspeth.contracts.audit import call_has_limiter_outcome, decode_call_error, validate_call_admission_outcome
-from elspeth.contracts.call_data import HTTPCallError
+from elspeth.contracts.call_data import HTTPCallError, LLMErrorCategory
 from elspeth.contracts.call_mode import (
     ArchivedCallRequestEvidence,
     ReplayCallEvidence,
@@ -345,6 +345,8 @@ class AuditedCallModeSession:
                     self._mode is RunMode.VERIFY and operation.operation_type == "source_load"
                 ):
                     continue
+            if call.status is CallStatus.SENT:
+                raise AuditIntegrityError(f"Source call {call.call_id} is unsettled")
             required.append(call)
         # Each call has at most two archives.
         for page in batched(required, SOURCE_PAGE // 2, strict=False):
@@ -404,17 +406,7 @@ class AuditedCallModeSession:
                         and (
                             "category" not in parsed_error
                             or type(parsed_error["category"]) is not str
-                            or parsed_error["category"]
-                            not in {
-                                "rate_limit",
-                                "content_policy",
-                                "context_length",
-                                "server",
-                                "network",
-                                "client",
-                                "unknown",
-                                "response_processing",
-                            }
+                            or parsed_error["category"] not in get_args(LLMErrorCategory)
                         )
                     ):
                         raise AuditIntegrityError(f"Source LLM error call {call.call_id} lacks owned error category")
@@ -977,6 +969,8 @@ class AuditedCallModeSession:
     ) -> VerificationDecision:
         if self._mode is not RunMode.VERIFY:
             raise AuditIntegrityError("Verification requested outside verify mode")
+        if live_status is not CallStatus.SUCCESS and live_status is not CallStatus.ERROR:
+            raise AuditIntegrityError("Verification requires a settled live call")
         key = (call_type, current_state_id, current_operation_id, current_call_index)
         admitted_source_call_id = self._verify_admissions.pop(key) if key in self._verify_admissions else None
         if admitted_source_call_id is None:
@@ -1071,24 +1065,23 @@ class AuditedCallModeSession:
             differences=differences,
         )
 
-    def assert_complete(self) -> None:
+    def assert_complete(self, *, sink_difference: str | None = None) -> None:
         """Require all audited calls and admissions to settle with successful verification decisions."""
         missing = self._required - self._consumed
         pending_preflights = len(self._mi_preflights) + len(self._operation_mi_preflights)
         if missing or self._verify_admissions or pending_preflights:
-            raise AuditIntegrityError(
+            incomplete = (
                 f"{self._mode.value} call verification incomplete: {len(missing)} unconsumed source calls, "
                 f"{len(self._failed_decisions)} failed decisions, {len(self._verify_admissions)} unsettled admissions, "
                 f"{pending_preflights} unsettled managed-identity preflights"
             )
-        if self._row_mismatches:
-            raise VerificationMismatchError(
-                f"Verify row outcomes differ from the source run: {len(self._row_mismatches)} rows, "
-                f"and {len(self._failed_decisions)} call results. "
-                "Compare the node states of these rows in the two runs."
-            )
+            if sink_difference is None:
+                raise AuditIntegrityError(incomplete)
+            # A sink mismatch already determined exit 2 before session completion.
+            sink_difference = f"{incomplete}. {sink_difference}"
+        differences = []
         if self._failed_decisions:
-            raise VerificationMismatchError(
+            differences.append(
                 f"Verify call results differ from source run: {len(self._failed_decisions)} mismatches. "
                 "Fixed response comparison policy: ignore only LLM raw_response.id and raw_response.created; "
                 "HTTP/HTTP_REDIRECT Date headers (case-insensitive); "
@@ -1099,3 +1092,24 @@ class AuditedCallModeSession:
                 "and system_fingerprint; a mismatch can reflect metadata drift as well as content changes. "
                 "Both complete raw responses remain in the audit trail."
             )
+        if self._row_mismatches:
+            differences.append(
+                f"Verify row outcomes differ from the source run: {len(self._row_mismatches)} rows, "
+                f"and {len(self._failed_decisions)} call results. "
+                "Compare the node states of these rows in the two runs."
+            )
+        if sink_difference is not None:
+            differences.append(sink_difference + ".")
+        if self._mode is RunMode.VERIFY:
+            try:
+                self._factory.query.verify_deterministic_results(source_run_id=self._source_run_id, current_run_id=self._current_run_id)
+            except VerificationMismatchError as exc:
+                if not differences:
+                    raise
+                raise VerificationMismatchError(" ".join([*differences, str(exc)])) from exc
+            except AuditIntegrityError as exc:
+                if not differences:
+                    raise
+                raise AuditIntegrityError(" ".join([*differences, str(exc)])) from exc
+        if differences:
+            raise VerificationMismatchError(" ".join(differences))

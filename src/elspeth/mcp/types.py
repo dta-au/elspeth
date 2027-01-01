@@ -34,7 +34,7 @@ OperationTypeValue = OperationType
 OperationStatusValue = Literal["open", "completed", "failed", "pending"]
 OPERATION_STATUS_VALUES: tuple[OperationStatusValue, ...] = ("open", "completed", "failed", "pending")
 CallTypeValue = Literal["llm", "http", "http_redirect", "sql", "vector", "filesystem"]
-CallStatusValue = Literal["success", "error"]
+CallStatusValue = Literal["sent", "success", "error"]
 NodeStateStatusValue = Literal["open", "pending", "completed", "failed"]
 NodeTypeValue = Literal["source", "transform", "gate", "aggregation", "coalesce", "row_union", "collector", "queue", "sink"]
 RoutingModeValue = Literal["move", "copy", "divert"]
@@ -139,9 +139,8 @@ class GroupLossEntry(TypedDict):
 class TokenChildRecord(TypedDict):
     """Forward lineage record: what child tokens were created from a parent.
 
-    Used by ``get_token_children`` to trace what a COALESCED parent merged into.
-    The child_token_id is the merged token; ordinal is this parent's position
-    in the merge (0-indexed).
+    Used by ``get_token_children`` to trace a split or identify the result
+    that a COALESCED parent merged into.
     """
 
     child_token_id: str
@@ -151,7 +150,7 @@ class TokenChildRecord(TypedDict):
     """The parent token being queried."""
 
     ordinal: int
-    """This parent's position in the child's parent list (0-indexed)."""
+    """Zero-based child position for a split or parent position for a merge."""
 
 
 class OperationRecord(TypedDict):
@@ -194,6 +193,7 @@ class SinkEffectHistoryReport(TypedDict):
 
     effect: SinkEffectExportRecord
     members: list[SinkEffectMemberExportRecord]
+    uncertain_member_ordinals: list[int]
     attempts: list[SinkEffectAttemptExportRecord]
     member_progress: dict[str, int]
     response_lost_attempts: int
@@ -208,6 +208,8 @@ class OperationCallRecord(TypedDict):
     call_index: int
     call_type: CallTypeValue
     status: CallStatusValue
+    effect_class: str
+    settled_at: str | None
     latency_ms: float | None
     limiter_wait_ms: float | None
     request_hash: str
@@ -242,35 +244,12 @@ class NodeStateRecord(TypedDict, total=False):
     success_reason: dict[str, Any] | None
 
 
-class CollisionValueFingerprint(TypedDict):
-    """Historical summary of a branch value involved in a coalesce collision."""
-
-    value_hash: str
-    value_type: str
-
-
 class CollisionFieldRecord(TypedDict):
-    """Details of a single field collision during coalesce.
-
-    When the coalesce node status is FAILED (e.g., union_collision_policy='fail'),
-    ``winner_branch`` and ``winner_value_fingerprint`` are None because no winner
-    was selected.
-    """
+    """Branches in merge order and the winner, if the merge succeeded."""
 
     field: str
-    """Field name where collision occurred."""
-
     contributing_branches: list[str]
-    """Branches that supplied the field, in configured merge order."""
-
     winner_branch: str | None
-    """Branch whose value was kept (last_wins or first_wins), or None if merge failed."""
-
-    winner_value_fingerprint: CollisionValueFingerprint | None
-    """Historical fingerprint of the winning value; None for current records or failed merges."""
-
-    competing_value_fingerprints: list[tuple[str, CollisionValueFingerprint]]
-    """Historical fingerprints in merge order; empty for current branch-only records."""
 
 
 class CollisionRecord(TypedDict):
@@ -441,7 +420,7 @@ class PerformanceReport(TypedDict):
 class ValidationErrorGroup(TypedDict):
     """Validation error group by source plugin."""
 
-    source_plugin: str
+    source_plugin: str | None
     schema_mode: ValidationErrorSchemaMode
     count: int
 
@@ -458,11 +437,20 @@ class TransformErrorGroup(TypedDict):
     count: int
 
 
+class ValidationNodeGroup(ValidationErrorGroup):
+    node_id: str | None
+
+
+class TransformNodeGroup(TransformErrorGroup):
+    node_id: str
+
+
 class ValidationErrorSummary(TypedDict):
     """Validation errors sub-dict in ``ErrorAnalysisReport``."""
 
     total: int
     by_source: list[ValidationErrorGroup]
+    by_node: list[ValidationNodeGroup]
     sample_data: list[dict[str, Any] | None]
 
 
@@ -470,14 +458,13 @@ class TransformErrorSummary(TypedDict):
     """Transform errors sub-dict in ``ErrorAnalysisReport``.
 
     ``total`` and ``by_transform`` count terminally failed tokens, each at the
-    node whose transform error decided it. ``sample_details`` is ATTEMPT
-    evidence: up to five raw ``transform_errors`` rows. These may include an
-    attempt whose resumed retry succeeded, or an earlier attempt of a token
-    that failed again, so they are never a failure count.
+    node whose transform error decided it. ``sample_details`` shows up to
+    five of those deciding errors.
     """
 
     total: int
     by_transform: list[TransformErrorGroup]
+    by_node: list[TransformNodeGroup]
     sample_details: list[dict[str, Any] | None]
 
 
@@ -523,6 +510,7 @@ class LLMSummary(TypedDict):
     """Timing aggregates are null when their measurement is absent."""
 
     total_calls: int
+    sent: int
     total_latency_ms: float | None
     avg_latency_ms: float | None
     total_limiter_wait_ms: float | None
@@ -606,6 +594,9 @@ class ValidationErrorDetail(TypedDict):
     """A single validation error in ``get_errors``."""
 
     error_id: str
+    error: str
+    row_id: str | None
+    destination: str
     node_id: str | None
     row_hash: str
     row_data: dict[str, Any] | None
@@ -617,6 +608,8 @@ class TransformErrorDetail(TypedDict):
     """A single transform error in ``get_errors``."""
 
     error_id: str
+    row_id: str
+    destination: str
     token_id: str
     transform_id: str
     row_data: dict[str, Any] | None
@@ -632,6 +625,9 @@ class ErrorsReport(TypedDict, total=False):
     """
 
     run_id: Required[str]
+    sample_limit: Required[int]
+    validation_error_count: int
+    transform_error_count: int
     validation_errors: list[ValidationErrorDetail]
     transform_errors: list[TransformErrorDetail]
 
@@ -665,6 +661,8 @@ class DiagnosticReport(TypedDict):
 
     status: DiagnosticStatusValue
     problems: list[DiagnosticProblem]
+    run_count: int
+    recent_run_sample_limit: int
     recent_runs: list[RecentRunSummary]
     recommendations: list[str]
     next_steps: list[str]
@@ -701,11 +699,8 @@ class FailureValidationError(TypedDict):
 class FailurePatterns(TypedDict):
     """Patterns identified in failure analysis.
 
-    ``failure_count``, ``transform_error_count`` and
-    ``validation_error_count`` are the lengths of the ``limit``-bounded record
-    listings beside them. Each counts sampled records, not failed tokens.
-    ``transform_errors`` in particular lists ATTEMPT evidence, which can
-    include an attempt whose resumed retry succeeded.
+    Counts cover the run, including recovered transform attempts in the
+    transform error count. Plugins and retries describe the sampled states.
     """
 
     plugins_failing: list[str]
@@ -720,6 +715,7 @@ class FailureContextReport(TypedDict):
 
     run_id: str
     run_status: RunStatusValue
+    sample_limit: int
     failed_node_states: list[FailedNodeState]
     transform_errors: list[FailureTransformError]
     validation_errors: list[FailureValidationError]

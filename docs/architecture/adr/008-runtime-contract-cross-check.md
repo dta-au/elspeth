@@ -101,6 +101,8 @@ Without the registration: a transform with `on_error="quarantine_sink"` would ca
 
 ### Audit-recording path
 
+> 2027-01-01 — For all SQLite queries below use `node_states.error_json`. Read details with `json_extract(error_json, '$.context.<key>')` and filter on `json_extract(error_json, '$.type') = 'PassThroughContractViolation'`.
+
 `NodeStateGuard.__exit__` (L2 engine) now populates the new `ExecutionError.context` field (L0 contract) from `PluginContractViolation.to_audit_dict()` when the raised exception is a `PluginContractViolation` or subclass. The `isinstance` check is a Tier-2/Tier-1 boundary discriminator — not defensive programming — and it benefits every `PluginContractViolation` subclass that defines `to_audit_dict()`, not just the pass-through case. The full 9-key structured payload (transform, transform_node_id, run_id, row_id, token_id, static_contract, runtime_observed, divergence_set, exception_type) reaches the Landscape and is queryable via `json_extract(error_data, '$.context.<key>')`.
 
 **Amendment 2026-04-20** (commit `0764ab9fe`, landed during ADR-010 H2
@@ -152,6 +154,7 @@ Future ADRs may extend the pattern. This ADR establishes the architectural templ
 
 - Audit trail recovers structured violation evidence. `ExecutionError.context` carries the full `to_audit_dict()` payload into `error_data`, queryable via `json_extract` for triage.
 - Production mis-annotations crash loudly instead of corrupting Tier 1 data. The failure mode shifts from silent evidence tampering to a conspicuous pipeline crash at the first violated row.
+  *Note (2027-01-01). “Evidence tampering” here means an inaccurate audit record. It implies no intent.*
 - Telemetry counter `pass_through_cross_check_violations_total{transform=...}` provides operational visibility for SRE. Cardinality bounded by the annotated-transform set (short, known at startup). Counter fires before the raise so the metric survives downstream serialization failure.
 - Pattern is reusable for future declaration-VAL gates. When the next declaration (e.g., `creates_tokens`) needs runtime VAL, the template is already proven.
 

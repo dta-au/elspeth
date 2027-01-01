@@ -16,8 +16,7 @@ dispatch-outside-execute_tool carve-outs.
 The categorisation taxonomy (Discovery / State / preview / Build / edit /
 Diagnostics / Blobs / Secrets) is hand-curated and does not perfectly mirror
 ``ToolKind`` — three discovery tools live under "State / preview", one under
-"Diagnostics", and one blob-mutation tool lives under "Build / edit". Those
-historical placements are encoded as named overrides in
+"Diagnostics". Those placements are encoded as named overrides in
 ``_CATEGORY_OVERRIDES``; every other tool falls into its ``ToolKind``
 default category. Adding a new tool that fits an existing category requires
 zero edit to this script — the generator emits the bullet under the kind's
@@ -168,22 +167,19 @@ _CATEGORY_BY_KIND: Final[dict[ToolKind, str]] = {
 # needs an inline hint adds one entry here; a new tool that does not (the
 # common case) emits as a bare backticked name.
 _TOOL_ANNOTATIONS: Final[dict[str, str]] = {
-    "get_pipeline_state": " (for full state, omit the component argument or use full, all, pipeline, or the empty string)",
+    "get_pipeline_state": " (for full state omit component or pass null if required, as node IDs, output names and source names override full, all, pipeline and the empty string)",
 }
 
 
 # Named overrides — tools whose hand-curated skill placement does not match
 # their ``ToolKind`` default. The three "stateful discovery" tools live
 # under "State / preview"; the validator-explanation discovery tool lives
-# under "Diagnostics"; one blob-mutation tool lives under "Build / edit"
-# because it advances ``CompositionState`` rather than just touching blob
-# storage.
+# under "Diagnostics".
 _CATEGORY_OVERRIDES: Final[dict[str, str]] = {
     "get_pipeline_state": _STATE_PREVIEW_CATEGORY,
     "preview_pipeline": _STATE_PREVIEW_CATEGORY,
     "diff_pipeline": _STATE_PREVIEW_CATEGORY,
     "explain_validation_error": _DIAGNOSTICS_CATEGORY,
-    "set_source_from_blob": _BUILD_EDIT_CATEGORY,
     # Carve-outs (dispatch outside execute_tool, hand-defined in _dispatch.py).
     "request_advisor_hint": _DIAGNOSTICS_CATEGORY,
     "request_interpretation_review": _DIAGNOSTICS_CATEGORY,

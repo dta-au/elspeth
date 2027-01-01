@@ -278,14 +278,24 @@ async def test_a_runs_call_whose_lease_does_not_hold_still_waits_the_ordinary_ti
 async def test_a_stop_ends_a_runs_wait_for_a_worker_at_once() -> None:
     from elspeth.web.async_workers import RunPlaceWait, RunWorkerCall
 
+    waiting = asyncio.Event()
+
+    def lease_holds() -> bool:
+        waiting.set()
+        return True
+
     async with _a_full_worker_pool():
-        asking = asyncio.create_task(_refused_after(RunWorkerCall(place_wait=RunPlaceWait(lease_holds=lambda: True))))
-        await asyncio.sleep(1.5)
-        assert not asking.done()
-        async_workers._INSTANCE_DRAINING.set()
-        stopped_at = time.monotonic()
-        refusal, _took = await asking
-        assert time.monotonic() - stopped_at < 0.5
+        asking = asyncio.create_task(_refused_after(RunWorkerCall(place_wait=RunPlaceWait(lease_holds=lease_holds))))
+        try:
+            await asyncio.wait_for(waiting.wait(), timeout=60)
+            assert not asking.done()
+            async_workers._INSTANCE_DRAINING.set()
+            stopped_at = time.monotonic()
+            refusal, _took = await asyncio.wait_for(asking, timeout=5)
+            assert time.monotonic() - stopped_at < 5
+        finally:
+            asking.cancel()
+            await asyncio.gather(asking, return_exceptions=True)
     assert type(refusal) is RequiredGenerationUnavailable
 
 

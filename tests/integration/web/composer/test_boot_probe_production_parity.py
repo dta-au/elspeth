@@ -53,6 +53,7 @@ from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
 from tests.helpers.advisor_review import parse_advisor_publication_review
+from tests.helpers.web_sources import graph_source
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 _MODEL = "openrouter/deepseek/deepseek-v4.1-flash"
@@ -119,12 +120,7 @@ def _settings(tmp_path: Path, **overrides: Any) -> WebSettings:
 
 def _pipeline(data_dir: Path, session_id: str) -> dict[str, Any]:
     return {
-        "source": {
-            "plugin": "csv",
-            "on_success": "rows",
-            "options": {"path": str(data_dir / "blobs" / session_id / "input.csv"), "schema": {"mode": "observed"}},
-            "on_validation_failure": "discard",
-        },
+        "source": graph_source(),
         "nodes": [],
         "edges": [],
         "outputs": [

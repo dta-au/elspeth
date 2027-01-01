@@ -15,6 +15,7 @@ from elspeth.web.coordination.run_cancellation_authority import RepositoryRunCan
 from elspeth.web.coordination.run_recovery_authority import RepositoryGlobalRunRecoveryAuthority
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.execution.envelope import RunExecutionInput
+from elspeth.web.execution.schemas import CancelledData
 from elspeth.web.secrets.wiring_policy import EMPTY_SECRET_WIRING_POLICY, SecretWiringPolicy, SecretWiringRule
 from elspeth.web.sessions.models import (
     composition_states_table,
@@ -427,7 +428,17 @@ def test_terminal_event_reconciliation_is_idempotent(engine):
 
     def append(tx):
         return tx.runs.append_terminal_run_event_once(
-            run_id=run.id, timestamp=datetime.now(UTC), event_type="cancelled", data={"reason": "requested"}
+            run_id=run.id,
+            timestamp=datetime.now(UTC),
+            event_type="cancelled",
+            data=CancelledData(
+                source_rows_processed=0,
+                tokens_succeeded=0,
+                tokens_failed=0,
+                tokens_quarantined=0,
+                tokens_routed_success=0,
+                tokens_routed_failure=0,
+            ).model_dump(mode="json"),
         )
 
     first = authority.mutate(context, append)

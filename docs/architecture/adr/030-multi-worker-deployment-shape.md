@@ -50,6 +50,7 @@ delete-the-old-DB (epoch bump, no Alembic); audit integrity is non-negotiable
 LLM-call-dominated (seconds per row), so DB write throughput is rarely the
 bottleneck; ELSPETH runs as CLI batch runs and behind a single-worker web
 service.
+**Superseded (2027-01-01).** Keep the database, payload store and matching application unchanged. Start with a [new, empty database](../../reference/configuration.md#landscape-settings-audit-trail).
 
 Three deployment shapes were considered. The shape decision drives every
 protocol choice downstream (topology, fencing-token storage, clock posture,
@@ -111,6 +112,21 @@ individually under a grace period and a no-unexpired-leases precondition.
 `elspeth join <run_id>` mints followers via one atomic `BEGIN IMMEDIATE`
 admission (status RUNNING + live seat + matching `runs.config_hash`),
 preceded by a filesystem-writability preflight. No supervisor daemon.
+
+> **31 December 2026**
+>
+> **Not yet met in 0.8.22.** A second worker can change which rows go into a
+> group, their order, or which branches reach a merge first. `elspeth join`
+> refuses runs with a count trigger (including a condition that reads
+> `batch_count`), an aggregation or collector fed by a split, one aggregation
+> feeding another, or a merge that can finish without all branches.
+> It also refuses runs where a split, a fork or a step after a split,
+> fork or group sends ordinary rows to a local CSV output with an
+> observed or flexible schema, even in append mode.
+> To use several workers, declare all the output fields in a fixed schema.
+> See [which runs can take another
+> worker](../../guides/user-manual.md#adding-a-worker). Let the running worker finish
+> alone. If it has stopped, use `elspeth resume <run_id> --settings <settings_file>` to check how to continue.
 
 Identity is `worker:{run_id}:{uuid4().hex}`, registered in `run_workers` and
 used as the scheduler `lease_owner` — extending, never reshaping, ADR-026's

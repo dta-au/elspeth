@@ -11,6 +11,7 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import date
+from functools import partial
 from math import isfinite
 from typing import Any, Literal, cast
 
@@ -23,6 +24,7 @@ from elspeth.contracts.enums import OutputMode
 from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.config import MAX_IN_MEMORY_PIPELINE_YAML_DEPTH
+from elspeth.core.pipeline_yaml import pipeline_text
 from elspeth.web.composer.state import (
     CompositionState,
     NodeSpec,
@@ -36,10 +38,12 @@ from elspeth.web.composer.tools import _options_with_default_llm_reviews
 # Share explicit failure-choice validation with Composer authoring tools;
 # importing YAML must not manufacture a policy the author did not choose.
 from elspeth.web.composer.tools._common import (
+    MAX_IMPORT_ERROR_CHARS,
     FailureRouteChoiceError,
     ResolvedFailureRoute,
     SuppliedFailureRoute,
     resolve_failure_route_choice,
+    scrape_header_refusal,
 )
 from elspeth.web.composer.tools.blobs import _structured_prompt_template_refusal
 
@@ -241,8 +245,16 @@ class RuntimeYamlImportError(ValueError):
 
     def __init__(self, message: str, *, error_code: str | None = None) -> None:
         # The start says where and the end says why; names and keys between them have no length limit.
-        super().__init__(message if len(message) <= 2_000 else f"{message[:1_000]} ... {message[-900:]}")
+        super().__init__(message if len(message) <= MAX_IMPORT_ERROR_CHARS else f"{message[:1_000]} ... {message[-900:]}")
         self.error_code = error_code
+
+
+class FailureRouteImportError(RuntimeYamlImportError):
+    """A field-only correction safe to show at the library boundary."""
+
+
+class ScrapeHeaderImportError(RuntimeYamlImportError):
+    """Header correction advice that can also be shown to a library reader."""
 
 
 class _DuplicateYamlKeyError(yaml.YAMLError):
@@ -284,6 +296,7 @@ class _UniqueKeySafeLoader(yaml.SafeLoader):
         return super().construct_yaml_timestamp(node)
 
 
+_UniqueKeySafeLoader.add_constructor("tag:yaml.org,2002:str", partial(pipeline_text, errors="surrogatepass"))
 _UniqueKeySafeLoader.add_constructor("tag:yaml.org,2002:timestamp", _UniqueKeySafeLoader.construct_yaml_timestamp)
 
 
@@ -430,9 +443,7 @@ def _reject_values_without_canonical_form(state: CompositionState) -> None:
     runs on the finished state, so it covers every stored value; the search
     asks the same authority about each value alone.
 
-    It looks at the pipeline as the session store reads it back. YAML reads a
-    character that is written as two escapes, as JSON writes an emoji, as two
-    halves, and the store's JSON joins them again.
+    It looks at the pipeline as the session store reads it back.
     """
     document = json.loads(json.dumps(state.to_dict()))
     try:
@@ -564,7 +575,7 @@ def _require_str(entry: Mapping[str, Any], key: str, path: str) -> str:
     source="web-authored pipeline YAML ordinary failure-choice entry (untrusted import payload)",
     source_param="entry",
     suppresses=("R1", "R5"),
-    invariant="raises RuntimeYamlImportError on missing/null/non-string/blank failure choices and returns a trimmed explicit route without echoing values",
+    invariant="raises RuntimeYamlImportError on missing/null/non-string/blank or padded failure choices and returns an explicit route unchanged without echoing values",
     test_ref="tests/unit/web/composer/test_explicit_failure_choices.py::test_ordinary_yaml_failure_choice_is_nonblank_private_safe",
     test_fingerprint="20e3814a5e27953ca786324614f3b1e80d2aed326e8e79a3dd1e726b2b0d6d42",
 )
@@ -585,6 +596,8 @@ def _require_ordinary_failure_choice(
     try:
         return resolve_failure_route_choice(SuppliedFailureRoute(value), field=field).value
     except FailureRouteChoiceError as exc:
+        if value.strip():
+            raise FailureRouteImportError(f"{location}.{exc}") from exc
         raise RuntimeYamlImportError(message) from exc
 
 
@@ -778,7 +791,7 @@ def _source_from_runtime_entry(source_name: str, entry: Any) -> SourceSpec:
         try:
             routes.append(resolve_failure_route_choice(SuppliedFailureRoute(value), field="on_validation_failure"))
         except FailureRouteChoiceError as exc:
-            raise RuntimeYamlImportError(f"sources.item: {exc}") from exc
+            raise FailureRouteImportError(f"sources.item: {exc}") from exc
     if not routes:
         raise RuntimeYamlImportError("sources.item.on_validation_failure requires an explicit non-empty string")
     if len(routes) == 2 and routes[0] != routes[1]:
@@ -1147,8 +1160,6 @@ def composition_state_from_runtime_yaml(pipeline_yaml: str, *, version: int = 1)
         raise RuntimeYamlImportError(f"pipeline YAML exceeds the {MAX_RUNTIME_YAML_IMPORT_CHARS} character import limit")
     try:
         _reject_yaml_aliases(pipeline_yaml)
-        # Explicit Loader= is intentional: _UniqueKeySafeLoader subclasses
-        # SafeLoader and only tightens mapping construction.
         parsed = yaml.load(pipeline_yaml, Loader=_UniqueKeySafeLoader)
     except _DuplicateYamlKeyError as exc:
         raise RuntimeYamlImportError(str(exc)) from exc
@@ -1201,6 +1212,9 @@ def composition_state_from_runtime_yaml(pipeline_yaml: str, *, version: int = 1)
         *_queues_from_runtime_mapping(doc.get("queues")),
     ]
     for node in nodes:
+        header_error = scrape_header_refusal(node.id, node.plugin, node.options)
+        if header_error is not None:
+            raise ScrapeHeaderImportError(header_error, error_code="plugin_options_invalid")
         if node.plugin == "llm" and "prompt_template" in node.options:
             structured_error = _structured_prompt_template_refusal(
                 node.id, node.options, {"prompt_template": node.options["prompt_template"]}

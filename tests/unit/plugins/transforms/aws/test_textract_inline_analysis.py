@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.factories import make_context
 from tests.fixtures.mock_audit import mock_item_audit_authority
 
@@ -864,6 +865,8 @@ class _ProbeRecorder:
     def allocate_call_index(self, state_id: str, *, member_token: WorkerMembershipToken, work_item: TokenWorkItem) -> int:
         del state_id
         return 0
+
+    begin_call = begin_recording
 
     def record_call(self, **kwargs: object) -> SimpleNamespace:
         del kwargs

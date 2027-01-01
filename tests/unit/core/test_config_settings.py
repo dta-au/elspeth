@@ -215,6 +215,26 @@ class TestTransformSettings:
 class TestSinkSettings:
     """SinkSettings matches architecture specification."""
 
+    @pytest.mark.parametrize("plugin", ["csv", "aws_s3", "azure_blob"])
+    @pytest.mark.parametrize(
+        "schema",
+        [
+            {"mode": "fixed", "fields": ["id: str", "name: str?"]},
+            {"mode": "flexible", "fields": ["id: str", "name: str?"]},
+            {"mode": "observed", "required_fields": ["name"]},
+        ],
+    )
+    def test_csv_headers_cover_declared_and_required_fields(self, plugin: str, schema: dict[str, object]) -> None:
+        from elspeth.core.config import SinkSettings
+
+        options = {"schema": schema, "headers": {"id": "ID"}}
+        with pytest.raises(ValidationError, match="Map every declared CSV field in headers or use headers: normalized"):
+            SinkSettings(plugin=plugin, on_write_failure="discard", options=options)
+        for headers in ("normalized", {"id": "ID", "name": "Name"}):
+            SinkSettings(plugin=plugin, on_write_failure="discard", options={**options, "headers": headers})
+        if plugin != "csv":
+            SinkSettings(plugin=plugin, on_write_failure="discard", options={**options, "format": "jsonl"})
+
     def test_sink_settings_structure(self) -> None:
         """SinkSettings has plugin and options."""
         from elspeth.core.config import SinkSettings
@@ -646,7 +666,7 @@ class TestRateLimitSettings:
         settings = RateLimitSettings()
 
         assert settings.enabled is True
-        assert settings.default_requests_per_minute == 60
+        assert settings.default_requests_per_minute == 200
         assert settings.persistence_path is None
 
     def test_rate_limit_per_service(self) -> None:

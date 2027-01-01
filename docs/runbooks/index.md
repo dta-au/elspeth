@@ -8,6 +8,11 @@ Operational procedures for ELSPETH pipeline management.
 
 | Runbook | When to Use |
 |---------|-------------|
+| [Store compatibility](staging-session-db-recreation.md#current-procedure) | Prepare empty stores and preserve existing data |
+| [Identity cutover](identity-workflow-cutover.md) | Admit people in a new installation |
+| [Azure Composer troubleshooting](azure-llm-composer-troubleshooting.md) | Diagnose model service issues |
+| [Key Vault secrets](configure-keyvault-secrets.md) | Supply deployment secrets |
+| [CSV row retention](csv-required-row-retention.md) | Investigate required fields |
 | [Resume Failed Run](resume-failed-run.md) | Pipeline crashed or was interrupted |
 | [Investigate Routing](investigate-routing.md) | Need to explain why a row was routed |
 | [Scheduler Lease Recovery](scheduler-lease-recovery.md) | Token work items stuck `leased`, SCREAM invariant fired, `attempt` churn from lease expiries, or (N>1) dead-leader takeover, a wedged lock-holder, or follower recovery |
@@ -23,25 +28,32 @@ Operational procedures for ELSPETH pipeline management.
 | [Caddy Development Install Refresh](caddy-development-refresh.md) | Rebuild the frontend and restart the repository-specific source-checkout service behind Caddy |
 | [AWS ECS Cold Install](aws-ecs-cold-install.md) | Create a complete disposable stack with the tracked Scenario A Terraform package, including Aurora, monitoring, and Bedrock |
 | [AWS ECS Existing-Service Redeploy](aws-ecs-existing-service-redeploy.md) | Build, scan, and deploy an immutable image to an existing ECS/Fargate service |
-| [AWS ECS Full Disposable Acceptance](aws-ecs-deployment.md) | Provision, exercise, and destroy the release-specific two-scenario acceptance environment |
+| [AWS ECS Full Disposable Acceptance](aws-ecs-deployment.md) | Stop before provisioning. Read the stop notice first. Full Scenario A acceptance is on hold in 0.8.22. |
 | [AWS ECS Bedrock Opus and Sonnet](aws-ecs-bedrock-opus-sonnet.md) | Configure and validate operator-approved Bedrock Opus and Sonnet profiles on ECS |
 | [Azure Container Apps Cold Install](azure-container-apps-cold-install.md) | Install a new environment using the Bicep bundle, external PostgreSQL and NFS Azure Files |
-| [Azure Container Apps Existing-Service Redeploy](azure-container-apps-existing-service-redeploy.md) | Roll a digest-pinned image onto an existing ACA service |
-| [Azure Container Apps Full Disposable Acceptance](azure-container-apps-deployment.md) | Run the 0.8.21 replica test, fix failures and retain measured evidence |
+| [Azure Container Apps Existing-Service Redeploy](azure-container-apps-existing-service-redeploy.md) | On hold in 0.8.22. Read the notice first. Existing installations keep their application and stores |
+| [Azure Container Apps Full Disposable Acceptance](azure-container-apps-deployment.md) | Live acceptance is on hold in 0.8.22. Read the notice first |
 | [Audit Tier-1 Violation](audit-tier1-violation.md) | Compose-loop audit counters or audit-grade transcript logging fail |
 
 ---
 
+## For maintainers
+
+- [Branch protection](ci-branch-protection.md)
+- [Staging browser checks](staging-playwright.md)
+
 ## Common Tasks
 
 ### Check Pipeline Status
+
+[Confirm the audit database](database-maintenance.md#assess-current-state) before using the example path `runs/audit.db`. The CLI default is `data/audit.db`.
 
 ```bash
 # Validate configuration
 elspeth validate --settings pipeline.yaml
 
 # List recent runs
-sqlite3 runs/audit.db "SELECT run_id, status, started_at FROM runs ORDER BY started_at DESC LIMIT 10;"
+sqlite3 -readonly runs/audit.db "SELECT run_id, status, started_at FROM runs ORDER BY started_at DESC LIMIT 10;"
 ```
 
 ### Quick Health Check

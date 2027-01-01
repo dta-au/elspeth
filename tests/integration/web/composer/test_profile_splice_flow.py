@@ -14,12 +14,12 @@ import yaml
 
 from elspeth.config_loading import load_settings_from_config_dict
 from elspeth.contracts.composer_interpretation import InterpretationKind
-from elspeth.contracts.freeze import deep_thaw
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.audit import finish_success
+from elspeth.web.composer.call_arguments import RedactedToolArguments
 from elspeth.web.composer.proposals import build_tool_proposal_summary
-from elspeth.web.composer.redaction import redact_tool_call_arguments
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.yaml_generator import generate_public_yaml
@@ -38,6 +38,7 @@ from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginI
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
 from tests.helpers.composer_graphs import state_of
 from tests.helpers.tool_calls import begin_dispatch, execute_tool
+from tests.helpers.web_sources import upload_source
 from tests.integration.web.composer.test_freeform_proposal_prevalidation import (
     _fake_llm_response,
     _harness,
@@ -307,12 +308,14 @@ def test_profile_splice_flow_is_valid_review_aware_and_private_binding_safe(
     assert preview.success, preview.data
     assert preview.validation.is_valid, preview.validation.errors
 
-    redacted = redact_tool_call_arguments(
+    redacted = RedactedToolArguments.of_call(
         "splice_transform",
         arguments,
         telemetry=NoopRedactionTelemetry(),
     )
-    proposal = build_tool_proposal_summary(tool_name="splice_transform", arguments=arguments, redacted_arguments=redacted)
+    proposal = build_tool_proposal_summary(
+        tool_name="splice_transform", arguments=ReceivedToolArguments(arguments), redacted_arguments=redacted
+    )
     audit = finish_success(
         begin_dispatch("call-splice", "splice_transform", arguments, version_before=state.version, actor="composer"),
         result_payload=result.to_dict(),
@@ -323,7 +326,7 @@ def test_profile_splice_flow_is_valid_review_aware_and_private_binding_safe(
     surfaces = {
         "dispatcher": json.dumps(result.to_dict(), sort_keys=True),
         "tool_message": json.dumps(result.to_dict(), sort_keys=True),
-        "proposal": json.dumps(deep_thaw(proposal.arguments_redacted_json), sort_keys=True),
+        "proposal": json.dumps(proposal.redacted_arguments.to_wire(), sort_keys=True),
         "audit": json.dumps(audit.to_dict(), sort_keys=True),
         "yaml": generate_public_yaml(result.updated_state),
         "logs": caplog.text,
@@ -427,15 +430,14 @@ def test_approval_accepts_logical_splice_without_creating_visual_edges(tmp_path:
     app, sessions = _make_app(tmp_path)
     client = SyncASGITestClient(app)
     session_id = UUID(client.post("/api/sessions", json={"title": "Logical splice"}).json()["id"])
-    source_path = tmp_path / "blobs" / str(session_id) / "rows.csv"
-    source_path.parent.mkdir(parents=True, exist_ok=True)
-    source_path.write_text("value\n1\n", encoding="utf-8")
+    upload = asyncio.run(upload_source(app.state.session_engine, tmp_path, session_id, filename="rows.csv"))
     arguments = {
         "source": {
             "plugin": "csv",
             "on_success": "rows",
             "on_validation_failure": "discard",
-            "options": {"path": str(source_path), "schema": {"mode": "observed"}},
+            "blob_id": str(upload.id),
+            "options": {"schema": {"mode": "observed"}},
         },
         "nodes": [
             {

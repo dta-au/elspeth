@@ -9,6 +9,7 @@ from elspeth.contracts.composer_planner_audit import ComposerPlannerAttemptOutco
 from elspeth.web.composer import pipeline_planner as planner
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.discovery_response import admit_discovery_result
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.unit.web.composer.test_admitted_arguments import _bind
 from tests.unit.web.composer.test_authoring_document_unavailable_caveat import _named_upload_state
@@ -23,7 +24,9 @@ _DOCUMENT = "set_pipeline_arguments"
 def test_only_whole_graph_supplies_state_and_components(document: bool) -> None:
     state = _state(nodes=(_node(node_id="classify", plugin="passthrough"),))
     arguments: dict[str, object] = {"component": _DOCUMENT} if document else {}
-    call = planner._ParsedToolCall(call_id="read", name=_READ, raw_arguments=json.dumps(arguments), arguments=arguments)
+    call = planner._ParsedToolCall(
+        call_id="read", name=_READ, raw_arguments=json.dumps(arguments), arguments=ReceivedToolArguments(arguments)
+    )
     result = call_declared_tool(_READ, arguments, state, _trained_context())
     assert result.success
     admitted = admit_discovery_result(_READ, result)
@@ -64,7 +67,7 @@ def test_only_whole_graph_supplies_state_and_components(document: bool) -> None:
 def test_requested_and_delivered_credit_follow_exact_component_before_alias(selector: str, product: str, key: str) -> None:
     state = _state(nodes=(_node(node_id="full", plugin="passthrough", output_name="all"),))
     arguments: dict[str, object] = {"component": selector}
-    call = planner._ParsedToolCall("inspect", _READ, json.dumps(arguments), arguments)
+    call = planner._ParsedToolCall("inspect", _READ, json.dumps(arguments), ReceivedToolArguments(arguments))
     result = call_declared_tool(_READ, arguments, state, _trained_context())
     assert result.success
     admitted = admit_discovery_result(_READ, result)

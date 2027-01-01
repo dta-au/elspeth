@@ -16,6 +16,7 @@ from elspeth.contracts.composer_state import EdgeType, NodeType
 from elspeth.contracts.enums import OutputMode
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.literal_values import literal_values
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.core.config import RuntimeNodeName
 from elspeth.core.templates import MAX_JINJA_TEMPLATE_BYTES, template_size_refusal
 from elspeth.web.composer._producer_resolver import source_producer_id
@@ -26,22 +27,26 @@ from elspeth.web.composer.inventory_response_contracts import (
 )
 from elspeth.web.composer.plugin_policy_disclosure import ProhibitedPluginDisclosure
 from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.redaction import (
     ChangeSubstringArgumentsModel,
     InspectPromptTargetsArgumentsModel,
     PatchNodeOptionsArgumentsModel,
     SpliceTransformArgumentsModel,
+    SubstringEditModel,
     _JsonInteger,
     _NodeTriggerModel,
     _OmittableString,
     _PipelineName,
     _StrictTimeoutSeconds,
 )
+from elspeth.web.composer.source_demand import SOURCE_DEMAND_LIMIT_MESSAGE
 from elspeth.web.composer.state import (
     CoalesceBranches,
     CompositionState,
     EdgeSpec,
     NodeSpec,
+    PipelineMetadataPatch,
     SourceSpec,
     ValidationEntry,
     _batch_aware_placement_error,
@@ -50,8 +55,10 @@ from elspeth.web.composer.state import (
     _validate_gate_route_parity,
     composer_component_kind,
     edge_lowering_error,
+    on_error_guidance,
     queue_node_contract_error,
 )
+from elspeth.web.composer.state_comparison import same_value
 from elspeth.web.composer.tools._common import (
     _LLM_OPTIONS_OWNERSHIP_SCHEMA_NOTE,
     _STEP_DESCRIPTION_DESCRIPTION,
@@ -87,13 +94,13 @@ from elspeth.web.composer.tools._common import (
     _saved_graph_rejection_result,
     _validate_aggregation_trigger,
     _validate_transform_provider_config_path,
-    _validate_transform_provider_config_policy,
     resolve_failure_route_choice,
     review_reconciliation_failure_message,
+    scrape_header_refusal,
     supplied_failure_route,
 )
 from elspeth.web.composer.tools._naming_disclosure import _disclose_node_name_constraints
-from elspeth.web.composer.tools.binding import ReceivedToolArguments, bind_arguments
+from elspeth.web.composer.tools.binding import bind_arguments
 from elspeth.web.composer.tools.blobs import (
     _file_inject_node_option_error,
     _llm_authored_inline_prompt_surface_error,
@@ -133,6 +140,7 @@ from elspeth.web.interpretation_state import (
     AUTHORING_METADATA_OPTION_KEYS,
     INTERPRETATION_REQUIREMENTS_KEY,
     PROMPT_TEMPLATE_PARTS_KEY,
+    InterpretationReviewCapacityError,
     InterpretationReviewSite,
     approved_prompt_artifact_hash_from_options,
     composition_review_contract_error,
@@ -287,7 +295,7 @@ _LIST_TRANSFORMS_DECLARATION = ToolDeclaration(
         "The result's `prohibited` array names any transform categorically banned from "
         "the web authoring surface by security policy, with its closed `reason` and "
         "`explanation` — cite it when a user asks why a specific plugin is unavailable. "
-        "The request's `authoring_aids.discovery_digest` is the plugin index: call this listing "
+        "If the request carries `authoring_aids.discovery_digest`, that is the plugin index: call this listing "
         "only for a fact it lacks."
     ),
     json_schema={"type": "object", "properties": {}, "required": [], "additionalProperties": False},
@@ -315,13 +323,13 @@ _LIST_SINKS_DECLARATION = ToolDeclaration(
     binding=bind_arguments(EmptyToolArgumentsModel, _handle_list_sinks, label="list_sinks arguments"),
     kind=ToolKind.DISCOVERY,
     description=(
-        "List available sink plugins. Each entry carries its full `config_fields` "
+        "List available sink plugins. Each entry summarizes its options in `config_fields` "
         "(name, type, required, description, default per option), usage guidance, "
         "and `secret_requirements`. "
         "The result's `prohibited` array names any sink categorically banned from "
         "the web authoring surface by security policy, with its closed reason and "
         "explanation — cite it when a user asks why a specific plugin is unavailable. "
-        "The request's `authoring_aids.discovery_digest` is the plugin index: call this listing "
+        "If the request carries `authoring_aids.discovery_digest`, that is the plugin index: call this listing "
         "only for a fact it lacks. Call get_plugin_schema for a chosen plugin's option contract and hints."
     ),
     json_schema={"type": "object", "properties": {}, "required": [], "additionalProperties": False},
@@ -353,9 +361,9 @@ _UPSERT_NODE_DECLARATION_JSON_SCHEMA: dict[str, Any] = {
         "input": {
             "type": "string",
             "description": (
-                "Connection-name string this node CONSUMES: must equal an upstream's on_success "
-                "(or routes value or fork_to connection), NOT the upstream node's id — connections match "
-                "by string, not by graph topology. For queue use its shared connection name; for coalesce "
+                "Match the upstream connection by name (on_success, routes or fork_to), regardless of graph topology. "
+                "An aggregation, queue or coalesce can publish under its own id. "
+                "For queue use its shared connection name; for coalesce "
                 "and row_union use the first branch connection as the required placeholder, while branches "
                 "provide the actual consuming bindings."
             ),
@@ -372,9 +380,9 @@ _UPSERT_NODE_DECLARATION_JSON_SCHEMA: dict[str, Any] = {
         "on_success": {
             "type": ["string", "null"],
             "description": (
-                "Output connection, consumed by a downstream input/sink_name (matched by string). "
+                "Match a downstream input, branches value or sink_name by connection name. "
                 "Required for transform/collector/row_union. Aggregation may omit it to publish under its own node id. "
-                "Gates use routes/fork_to; queues omit it. A row_union MUST publish to a processing connection, never "
+                "Gates use routes and, for forks, fork_to; queues omit it. A row_union MUST publish to a processing connection, never "
                 "directly to a sink. A coalesce normally publishes under its own node id; its "
                 "optional on_success may name only a sink."
             ),
@@ -383,11 +391,10 @@ _UPSERT_NODE_DECLARATION_JSON_SCHEMA: dict[str, Any] = {
             "type": ["string", "null"],
             "minLength": 1,
             "description": (
-                "Node-level error policy (transform/aggregation/gate): 'discard' or an eligible named sink. "
-                "Transforms, aggregations and gates require an explicit choice. Omit it only to keep the same node kind's "
-                "existing choice. Set it on the gate, never as an edge, for evaluation failures, unknown routes or results "
-                "other than booleans or text. A failed aggregation batch applies this policy to every buffered row. "
-                "Discard records quarantine outcomes."
+                "Transforms, aggregations and gates require an explicit choice. Omit only to keep a same-kind choice. "
+                "Use 'discard' or an eligible sink. A transform or gate in a group can name the step that closes it to count the row as lost. "
+                "Gate on_error is node-level, never an edge. It covers evaluation errors, unknown routes and non-boolean, non-text results. "
+                "A failed batch applies it to every row. Discard records gate failures and quarantines transform or aggregation errors."
             ),
         },
         "options": {
@@ -404,19 +411,19 @@ _UPSERT_NODE_DECLARATION_JSON_SCHEMA: dict[str, Any] = {
                 + _LLM_OPTIONS_OWNERSHIP_SCHEMA_NOTE
             ),
         },
-        "condition": {"type": ["string", "null"], "description": "Boolean expression (gate only). Evaluated per row."},
+        "condition": {"type": ["string", "null"], "description": "Gate expression per row. Return a boolean or a text route label."},
         "routes": {
             "type": ["object", "null"],
             "additionalProperties": {"type": "string"},
             "description": (
-                "Gate route mapping {true: ..., false: ...}; each value is a sink, a connection, or "
-                "'discard' for an audited gate_discarded terminal drop. Mutually exclusive with fork_to."
+                "Map both 'true' and 'false' for booleans, or the returned text labels, to a sink, a connection, "
+                "'discard' for an audited gate_discarded drop, or 'fork' with fork_to."
             ),
         },
         "fork_to": {
             "type": ["array", "null"],
             "items": {"type": "string"},
-            "description": "Fork destinations — row is copied to all listed paths (gate only, mutually exclusive with routes).",
+            "description": "List branches exactly when a gate route targets 'fork'. That route copies the row to every branch.",
         },
         "branches": {
             "type": ["array", "object", "null"],
@@ -536,20 +543,20 @@ _UPSERT_NODE_DECLARATION = ToolDeclaration(
     binding=bind_arguments(_UpsertNodeArgumentsModel, _handle_upsert_node, label="upsert_node arguments"),
     kind=ToolKind.MUTATION,
     description=(
-        "Add or update a pipeline node. "
+        "Add or update a pipeline node. Prompt templates must fit 65536 bytes and all prompt files must fit 262144 bytes each. Use explicit source schemas for wide field requirements. "
         "upsert_node replaces the node: when updating an existing configured transform/aggregation/collector, "
-        "explicitly supply plugin and complete author-owned options; read "
-        "get_pipeline_state(component='set_pipeline_arguments') for that authoring payload. "
+        "explicitly supply plugin and complete author-owned options. Try "
+        "get_pipeline_state(component='set_pipeline_arguments'). For named or multiple blob sources, read the node by id. "
         "To change only what an existing transform reads or where its rows go, send routing_only=true with id, "
         "node_type, input and only the routes that change: its plugin, options and description stay as stored, and "
-        "the call does not re-check them; the `validation` in the result covers the whole graph. Instead of the echo, "
-        "the result carries `routing_update` (`id`, `input`, `on_success`, `on_error`), `options_preserved` true, "
+        "the call does not re-check them. Applied edits return whole-graph `validation` and, instead of the echo, "
+        "`routing_update` (`id`, `input`, `on_success`, `on_error`), `options_preserved` true, "
         "`reopened_reviews` (`component_id`, `kind`, `user_term`; at most 32) and `reopened_review_count` (all of "
         "them). A review of what feeds the step (prompt shield) "
         "re-opens when the rewire changes that fact; each one must be approved again before a run. "
         "Fields are node_type-dependent: "
         "transform/aggregation use plugin+options; "
-        "gate uses condition+routes (or fork_to) and required node-level on_error; "
+        "gate requires condition, routes and node-level on_error. Pair a 'fork' destination with fork_to. "
         "coalesce uses branches+policy+merge; "
         "row_union is a plugin-free require_all N-to-N barrier: provide at least "
         "two ordered branches, set input to the first branch connection, set "
@@ -564,10 +571,10 @@ _UPSERT_NODE_DECLARATION = ToolDeclaration(
         "set scope_name, scope_opener (the multi-row transform that opens the "
         "group), and scope_policy ('require_all' or 'best_effort', no default). "
         "Omit fields that don't apply to your node_type. "
-        "For an llm node that has a structured prompt, options with prompt_template text and prompt_template_parts: null "
-        "replace the whole prompt; `superseded_review_ids` names the old prompt's vague-term reviews that were removed. "
-        "To keep that prompt, send the node whole and unedited as get_pipeline_state(component='set_pipeline_arguments') "
-        "returns it; changed prompt_template text without prompt_template_parts is refused (prompt_template_parts_required)."
+        "On structured prompts, changed prompt_template with prompt_template_parts: null "
+        "replaces the whole prompt. Identical rendered text keeps its parts. Applied results list removed vague-term reviews in `superseded_review_ids`. "
+        "Resend unchanged nodes from get_pipeline_state(component='set_pipeline_arguments') "
+        "if available. Blob bindings need a sole 'source' for this read. Changed prompt_template needs prompt_template_parts (prompt_template_parts_required)."
     ),
     json_schema=_UPSERT_NODE_DECLARATION_JSON_SCHEMA,
     augments_on_failure=True,
@@ -588,27 +595,26 @@ _UPSERT_EDGE_DECLARATION = ToolDeclaration(
     binding=bind_arguments(_UpsertEdgeArgumentsModel, _handle_upsert_edge, label="upsert_edge arguments"),
     kind=ToolKind.MUTATION,
     description=(
-        "Add or update a connection between nodes. When the edge targets a sink, "
-        "this also updates the source/node routing field used by runtime. "
+        "Add or update an edge. Create the producer first. Only sources and nodes produce rows. "
+        "A declared sink target updates an existing producer's runtime route. "
+        "Retargeting can clear the former sink route. "
         "edge_type='on_error' sink wiring is supported for transform/aggregation nodes only; "
         "a gate's expression-error policy is node-level and must be set with upsert_node.on_error. "
-        "Gate success routing uses route_true, route_false, or fork."
+        "Use route_true or route_false for booleans, fork for fan-out. Set text routes on the gate."
     ),
     json_schema={
         "type": "object",
         "properties": {
             "id": {"type": "string", "description": "Unique edge identifier."},
-            "from_node": {"type": "string", "description": "Source node ID or 'source'."},
+            "from_node": {"type": "string", "description": "Producer node ID or source name (default 'source')."},
             "to_node": {"type": "string", "description": "Destination node ID or sink name."},
             "edge_type": {
                 "type": "string",
                 "enum": list(literal_values(EdgeType)),
                 "description": (
                     "Connection kind. Use on_success for a direct success relationship; on_error only from a transform or "
-                    "aggregation to a sink; route_true or route_false for gate routes; fork for a gate fan-out relationship. "
-                    "Gate expression errors use the gate node's on_error field instead. Edges targeting sinks also update "
-                    "the producer's corresponding runtime routing field; other edges are display relationships and do not "
-                    "replace node connection fields."
+                    "aggregation to a sink; route_true or route_false for boolean routes; fork for gate fan-out. "
+                    "Set gate error policy on the node. Processing edges are for display. Set connection fields separately."
                 ),
             },
             "label": {"type": ["string", "null"], "description": "Display label."},
@@ -666,7 +672,7 @@ _REMOVE_EDGE_DECLARATION = ToolDeclaration(
     response_contract=REMOVE_EDGE_RESPONSE,
     binding=bind_arguments(_RemoveByIdArgumentsModel, _handle_remove_edge, label="remove_edge arguments"),
     kind=ToolKind.MUTATION,
-    description="Remove an edge by ID.",
+    description="Remove an edge by ID. Removing a source edge leaves its required on_success route in place.",
     json_schema={
         "type": "object",
         "properties": {
@@ -716,7 +722,7 @@ _SET_METADATA_DECLARATION = ToolDeclaration(
     description=(
         "Update pipeline metadata (name and description only). Omit description to leave it unchanged. "
         "Pass an empty string to clear it. Name can only be replaced with a nonblank string. "
-        "Result `changed_fields` lists the fields whose values changed. When it is empty nothing changed, and `message` says so."
+        "When the change is applied, `changed_fields` lists the fields whose values changed. When nothing changed it is empty, and `message` says so."
     ),
     json_schema={
         "type": "object",
@@ -776,7 +782,7 @@ def _execute_upsert_queue_node(
         branches=branches,
         policy=validated.policy,
         merge=validated.merge,
-        trigger=validated.trigger.model_dump(exclude_unset=True) if validated.trigger is not None else None,
+        trigger=validated.trigger.authored_fields() if validated.trigger is not None else None,
         output_mode=validated.output_mode,
         expected_output_count=validated.expected_output_count,
         timeout_seconds=validated.timeout_seconds,
@@ -914,6 +920,9 @@ def _execute_upsert_node(
             return _saved_graph_rejection_result(
                 state, f"Node '{node_id}': {conflict}", error_code="vague_term_unwired", rejected_component=node_ref
             )
+    header_error = scrape_header_refusal(node_id, plugin, node_options)
+    if header_error is not None:
+        return _saved_graph_rejection_result(state, header_error, error_code="plugin_options_invalid", rejected_component=node_ref)
     review_options = _options_with_default_llm_reviews(
         node_id=node_id,
         plugin=plugin,
@@ -977,7 +986,7 @@ def _execute_upsert_node(
             node_type,
             plugin,
             validated.output_mode,
-            validated.trigger.model_dump(exclude_unset=True) if validated.trigger is not None else None,
+            validated.trigger.authored_fields() if validated.trigger is not None else None,
         )
         if batch_placement_error is not None:
             return _saved_graph_rejection_result(
@@ -1001,9 +1010,7 @@ def _execute_upsert_node(
             options=review_options,
         )
         if prompt_surface_error is not None:
-            return _saved_graph_rejection_result(
-                state, prompt_surface_error, error_code="llm_authored_inline_blob_content", rejected_component=node_ref
-            )
+            return prompt_surface_error.on_saved_graph(state, node_ref)
         # file_inject content is a user-uploaded file on every authoring path.
         file_inject_error = _file_inject_node_option_error(
             context,
@@ -1026,19 +1033,6 @@ def _execute_upsert_node(
                 rejected_component=node_ref,
                 plugin_identity=("transform", plugin),
             )
-
-        # Operator-profiled nodes carry their private provider config (retry
-        # budget / provider binding) in the profile, injected only at lowering;
-        # ``_prevalidate_transform_for_context`` above already validated the
-        # LOWERED executable. Running the raw provider-config policy on the
-        # authored options would false-positive on the absent private retry
-        # budget (see the fuller rationale at set_pipeline in sessions.py).
-        if "profile" not in review_options:
-            provider_policy_error = _validate_transform_provider_config_policy(review_options, plugin=plugin)
-            if provider_policy_error is not None:
-                return _saved_graph_rejection_result(
-                    state, f"Node '{node_id}': {provider_policy_error}", error_code="llm_retry_budget_policy", rejected_component=node_ref
-                )
 
         provider_path_error = _validate_transform_provider_config_path(
             review_options,
@@ -1071,9 +1065,7 @@ def _execute_upsert_node(
                 state, f"Node '{node_id}': {parity_error}", error_code="gate_route_labels_mismatch", rejected_component=node_ref
             )
     if node_type == "aggregation":
-        trigger_error = _validate_aggregation_trigger(
-            validated.trigger.model_dump(exclude_unset=True) if validated.trigger is not None else None
-        )
+        trigger_error = _validate_aggregation_trigger(validated.trigger.authored_fields() if validated.trigger is not None else None)
         if trigger_error is not None:
             return _saved_graph_rejection_result(
                 state, f"Node '{node_id}': {trigger_error}", error_code="aggregation_trigger_invalid", rejected_component=node_ref
@@ -1101,7 +1093,7 @@ def _execute_upsert_node(
         branches=branches,
         policy=validated.policy,
         merge=validated.merge,
-        trigger=validated.trigger.model_dump(exclude_unset=True) if validated.trigger is not None else None,
+        trigger=validated.trigger.authored_fields() if validated.trigger is not None else None,
         output_mode=validated.output_mode,
         expected_output_count=validated.expected_output_count,
         timeout_seconds=validated.timeout_seconds,
@@ -1260,8 +1252,8 @@ def _execute_routing_only_upsert(
     server supplies no route; each one after the call is the model's value or
     the stored one. The graph tail is the one ``upsert_node`` runs
     (:func:`_commit_node_candidate`), so review reconciliation re-opens a review
-    whose fact the rewire changed, and the receipt names each review the run
-    gate now waits on that it did not wait on before. Plugin admission is not
+    whose fact the rewire changed. The receipt counts all reviews newly
+    blocking the run and lists up to 32. Plugin admission is not
     re-run: it is a function of the plugin, options, node type, output mode and
     trigger, none of which this call can change; the whole-graph validation in
     the result still reports a rewire the step cannot accept.
@@ -1308,7 +1300,8 @@ def _execute_routing_only_upsert(
     if type(failure_route) is ExplicitNullFailureRoute:
         return _saved_graph_rejection_result(
             state,
-            f"on_error: null is not a route. Give 'discard' or a sink name, or leave on_error out to keep '{existing.on_error}'.",
+            f"on_error: null is not a route. Omit it to keep '{existing.on_error}'. "
+            + on_error_guidance(validated.input, state.sources, state.nodes, brief=True),
             error_code="routing_only_edit_invalid",
             rejected_component=node_ref,
         )
@@ -1335,8 +1328,14 @@ def _execute_routing_only_upsert(
         raise AssertionError(
             f"routing_only write on node '{node_id}' changed an authored setting — the commit tail must only reconcile server-owned keys."
         )
-    previously_pending = frozenset(pending_execution_interpretation_sites(state))
-    reopened = tuple(site for site in pending_execution_interpretation_sites(new_state) if site not in previously_pending)
+    # The routing echo needs the review sites before the dispatcher's graph check.
+    try:
+        previously_pending = frozenset(pending_execution_interpretation_sites(state))
+        reopened = tuple(site for site in pending_execution_interpretation_sites(new_state) if site not in previously_pending)
+    except InterpretationReviewCapacityError:
+        return _saved_graph_rejection_result(
+            state, SOURCE_DEMAND_LIMIT_MESSAGE, error_code="source_data_contract_analysis_limit_exceeded", rejected_component=node_ref
+        )
     return _mutation_result(
         new_state,
         _node_affected_ids(new_state, node_id),
@@ -1374,16 +1373,14 @@ def _normalized_splice_node_projection(node: NodeSpec) -> dict[str, Any]:
         "id": node.id,
         "plugin": node.plugin,
         "on_error": node.on_error,
-        "options": serialize_authoring_review_options(node.options),
+        "options": deep_thaw(serialize_authoring_review_options(node.options)),
     }
 
 
 def _sink_route_still_expressed(state: CompositionState, edge: EdgeSpec) -> bool:
     """Return whether another edge in ``state`` expresses the same sink route.
 
-    Legacy persisted states can carry semantic duplicates from before the
-    slot-uniqueness admission rule; clearing a scalar mirror while a surviving
-    duplicate still draws the route would desynchronise graph and runtime.
+    Edges drawn before their output exists can share a slot once it is added.
     """
     return any(
         candidate.id != edge.id
@@ -1397,9 +1394,8 @@ def _sink_route_still_expressed(state: CompositionState, edge: EdgeSpec) -> bool
 def _apply_sink_edge_route(state: CompositionState, edge: EdgeSpec) -> CompositionState:
     """Write the scalar route a sink-targeting edge expresses.
 
-    Exact dual of :func:`_clear_removed_sink_edge_route`. Callers must have
-    admitted the edge through :func:`edge_lowering_error` first — this maps an
-    already-legal edge onto its scalar slot; it decides nothing. Edges whose
+    Callers must have admitted the edge through :func:`edge_lowering_error`
+    first. This maps a legal edge onto its scalar slot. Edges whose
     target is not a declared output are advisory and left unmirrored.
     """
     output_names = {output.name for output in state.outputs}
@@ -1491,11 +1487,7 @@ def _clear_removed_sink_edge_route(state: CompositionState, edge: EdgeSpec) -> C
         return state
 
     if edge.from_node in state.sources:
-        if edge.edge_type != "on_success":
-            return state
-        source = state.sources[edge.from_node]
-        if source.on_success == edge.to_node:
-            return state.with_named_source(edge.from_node, replace(source, on_success="discard"))
+        # A source must publish somewhere. Removing a drawing supplies no replacement route.
         return state
 
     node = next((candidate for candidate in state.nodes if candidate.id == edge.from_node), None)
@@ -1558,9 +1550,9 @@ def _splice_topology_error(
             return "splice_transform does not support gates, forks, queues, coalesces, or branched paths."
         if type(node) is NodeSpec and node.on_error not in (None, "discard"):
             return (
-                "splice_transform does not support predecessors or successors with routed error branches. "
-                "Instead, add the new step with upsert_node, then re-point the successor's input with "
-                "upsert_node with routing_only=true."
+                "With routed error branches, add the new step with upsert_node. "
+                "Rewire the next input via upsert_node with routing_only=true. "
+                "Split any drawn edge with two upsert_edge calls, reusing its ID."
             )
 
     if inserted is None:
@@ -1708,7 +1700,7 @@ def _execute_splice_transform(
             return prepared_replay
         replay_node = cast(NodeSpec, prepared_replay)
         try:
-            identical = _normalized_splice_node_projection(replay_node) == _normalized_splice_node_projection(existing)
+            identical = same_value(_normalized_splice_node_projection(replay_node), _normalized_splice_node_projection(existing))
         except (KeyError, TypeError, ValueError):
             return _saved_graph_rejection_result(
                 state,
@@ -1734,11 +1726,21 @@ def _execute_splice_transform(
                 error_code="interpretation_requirements_invalid",
                 rejected_component=None,
             )
+        # The same insertion may carry an edit to the Spec text alone.
+        updated = state
+        if "description" in node_args.model_fields_set and replay_node.description != existing.description:
+            if "on_error" not in node_args.model_fields_set:
+                message = f"To change the description, repeat the splice with on_error set to {json.dumps(existing.on_error)}."
+                return _saved_graph_rejection_result(state, message, error_code="splice_replay_conflict", rejected_component=node_ref)
+            updated = state.with_node(replace(existing, description=replay_node.description))
+        if refusal := _splice_refusal(state, updated, context, validated):
+            return refusal
+        already_applied = updated is state
         return _mutation_result(
-            state,
+            updated,
             (predecessor_id, node_args.id, successor_id),
             data={
-                "already_applied": True,
+                "already_applied": already_applied,
                 "predecessor_id": predecessor_id,
                 "successor_id": successor_id,
                 "inserted_node_id": node_args.id,
@@ -1853,6 +1855,26 @@ def _execute_splice_transform(
             error_code="interpretation_requirements_invalid",
             rejected_component=None,
         )
+    if refusal := _splice_refusal(state, reconciled, context, validated):
+        return refusal
+    new_state = replace(reconciled, version=state.version + 1)
+    return _mutation_result(
+        new_state,
+        (predecessor_id, prepared_node.id, successor.id),
+        data={
+            "already_applied": False,
+            "predecessor_id": predecessor_id,
+            "successor_id": successor.id,
+            "inserted_node_id": prepared_node.id,
+            "derived_connection": connection_name,
+            **edge_data,
+        },
+    )
+
+
+def _splice_refusal(
+    state: CompositionState, reconciled: CompositionState, context: ToolContext, validated: SpliceTransformArgumentsModel
+) -> ToolResult | None:
     review_contract_error = composition_review_contract_error(reconciled)
     if review_contract_error is not None:
         return _saved_graph_rejection_result(
@@ -1867,22 +1889,10 @@ def _execute_splice_transform(
             state,
             candidate_errors=profile_validation.validation.errors,
             prior_errors=context.catalog.validate_composition_state(state).validation.errors,
-            predecessor_id=predecessor_id,
-            inserted_node_id=prepared_node.id,
+            predecessor_id=validated.predecessor_id,
+            inserted_node_id=validated.node.id,
         )
-    new_state = replace(reconciled, version=state.version + 1)
-    return _mutation_result(
-        new_state,
-        (predecessor_id, prepared_node.id, successor.id),
-        data={
-            "already_applied": False,
-            "predecessor_id": predecessor_id,
-            "successor_id": successor.id,
-            "inserted_node_id": prepared_node.id,
-            "derived_connection": connection_name,
-            **edge_data,
-        },
-    )
+    return None
 
 
 _SPLICE_VALIDATION_FAILED_MESSAGE: Final[str] = "Spliced pipeline failed context-aware validation."
@@ -1917,12 +1927,17 @@ def _rejection_subject_ref(component: str) -> str | None:
     return None
 
 
+type _SpliceErrorIdentity = (
+    tuple[Literal["contract"], str, str, str, tuple[str, ...], tuple[str, ...]] | tuple[Literal["entry"], str, str | None, str]
+)
+
+
 def _splice_error_identity(
     entry: ValidationEntry,
     *,
     predecessor_producer_id: str,
     inserted_node_id: str | None,
-) -> tuple[object, ...]:
+) -> _SpliceErrorIdentity:
     """The identity a splice compares an error by, before and after the insertion.
 
     A splice turns the edge ``predecessor -> successor`` into
@@ -1947,6 +1962,7 @@ def _splice_error_identity(
     contract = entry.contract
     if (
         contract is not None
+        and entry.error_code is not None
         and entry.error_code in _SPLICE_COMPLETE_CONTRACT_DETAIL_CODES
         and (contract.missing_fields or contract.extra_fields)
     ):
@@ -2016,6 +2032,10 @@ def _splice_validation_rejection(
     )
 
 
+def _source_route_hint(source_name: str, output_name: str) -> ComposerHint:
+    return ComposerHint(f"Source {source_name!r} still sends rows to {output_name!r}. Only its on_success setting changes that.")
+
+
 def _execute_upsert_edge(
     validated: _UpsertEdgeArgumentsModel,
     state: CompositionState,
@@ -2043,6 +2063,19 @@ def _execute_upsert_edge(
     # (component kind, edge type, target kind) combination has any runtime
     # meaning — the same predicate Stage 1 applies to bulk entry paths.
     from_kind = composer_component_kind(from_node, state.sources, state.nodes, state.outputs)
+    if from_kind in (None, "output") or (from_kind == "source" and from_node not in state.sources):
+        producers = sorted([*state.sources, *(node.id for node in state.nodes)])
+        message = (
+            f"{from_node!r} is an output and cannot produce rows. Choose a source or node from these producers: {producers!r}."
+            if from_kind == "output"
+            else f"Unknown producer {from_node!r}. Existing producers: {producers!r}. Create the source or node before adding this edge."
+        )
+        return _saved_graph_rejection_result(
+            state,
+            message,
+            error_code="edge_unknown_node",
+            rejected_component=None,
+        )
     to_kind = composer_component_kind(to_node, state.sources, state.nodes, state.outputs)
     lowering_error = edge_lowering_error(edge, from_kind=from_kind, to_kind=to_kind)
     if lowering_error is not None:
@@ -2071,8 +2104,8 @@ def _execute_upsert_edge(
 
     # Atomic commit: the visual edge and its scalar mirror derive from one
     # model. Replacing an edge id first releases the route the old edge
-    # expressed (unless a legacy duplicate still draws it), then writes the
-    # route the new edge expresses — no ordering leaves a stale mirror.
+    # expressed (unless another edge still draws it), then writes the
+    # route the new edge expresses. A source retains its required route until explicitly redirected.
     old_edge = next((candidate for candidate in state.edges if candidate.id == edge.id), None)
     new_state = state.with_edge(edge)
     if (
@@ -2095,7 +2128,13 @@ def _execute_upsert_edge(
     reconciled = _reconcile_graph_mutation_reviews(state, new_state, turn_start=context.turn_start_state)
     if type(reconciled) is ToolResult:
         return reconciled
-    return _mutation_result(cast(CompositionState, reconciled), (from_node, to_node))
+    result = _mutation_result(cast(CompositionState, reconciled), (from_node, to_node), edge_origins=(from_node,))
+    if old_edge and from_node == old_edge.from_node and from_node in state.sources and to_kind not in (None, "output"):
+        route = new_state.sources[from_node].on_success
+        if old_edge.to_node == route and any(output.name == route for output in state.outputs):
+            hint = _source_route_hint(from_node, route)
+            return replace(result, post_call_hints=(*result.post_call_hints, hint), approval_notes=(hint.text,))
+    return result
 
 
 def _reconcile_graph_mutation_reviews(
@@ -2175,7 +2214,7 @@ def _execute_remove_edge(
     reconciled = _reconcile_graph_mutation_reviews(state, new_state, turn_start=context.turn_start_state)
     if type(reconciled) is ToolResult:
         return reconciled
-    return _mutation_result(cast(CompositionState, reconciled), affected)
+    return _mutation_result(cast(CompositionState, reconciled), affected, edge_origins=(edge.from_node,))
 
 
 def _execute_set_metadata(
@@ -2192,16 +2231,24 @@ def _execute_set_metadata(
     instead of reading as a fresh change.
     """
     del context  # unused; signature uniformity with the other handlers.
-    patch = validated.patch.model_dump(exclude_unset=True)
-    current = {"name": state.metadata.name, "description": state.metadata.description}
-    changed_fields = [field for field in ("name", "description") if field in patch and patch[field] != current[field]]
+    # The model refuses a supplied null, so None means that the field was omitted.
+    patch: PipelineMetadataPatch = {}
+    changed_fields: list[str] = []
+    if validated.patch.name is not None:
+        patch["name"] = validated.patch.name
+        if validated.patch.name != state.metadata.name:
+            changed_fields.append("name")
+    if validated.patch.description is not None:
+        patch["description"] = validated.patch.description
+        if validated.patch.description != state.metadata.description:
+            changed_fields.append("description")
     new_state = state.with_metadata(patch)
     if not changed_fields:
         return _mutation_result(new_state, (), data={"changed_fields": [], "message": METADATA_UNCHANGED_MESSAGE})
     return _mutation_result(new_state, (), data={"changed_fields": changed_fields})
 
 
-def _node_routing_option_patch_error(patch: Mapping[str, Any], *, node_type: NodeType) -> str | None:
+def _node_routing_option_patch_error(patch: Mapping[str, Any], *, node: NodeSpec, state: CompositionState) -> str | None:
     """Return guidance when plugin-option patches contain node routing fields."""
     if not (_NODE_ROUTING_OPTION_PATCH_KEYS & patch.keys()):
         return None
@@ -2212,14 +2259,13 @@ def _node_routing_option_patch_error(patch: Mapping[str, Any], *, node_type: Nod
         # keeps its options; every other kind re-sends the whole node.
         node_route = (
             "upsert_node with routing_only=true (the transform's options stay as stored)"
-            if node_type == "transform"
+            if node.node_type == "transform"
             else f"upsert_node with {key} as a sibling of options"
         )
         if key == "on_error":
-            if node_type == "gate":
-                return (
-                    "on_error is a node-level gate error policy, not a plugin option. "
-                    "Use upsert_node with on_error as a sibling of options; set it to 'discard' or a declared sink name."
+            if node.node_type == "gate":
+                return "In upsert_node, set the gate's on_error beside options. " + on_error_guidance(
+                    node.input, state.sources, state.nodes
                 )
             return (
                 "on_error is a node-level routing field, not a plugin option. "
@@ -2238,7 +2284,7 @@ def _node_routing_option_patch_error(patch: Mapping[str, Any], *, node_type: Nod
             return (
                 f"{key} is a gate-level routing field, not a plugin option. "
                 "Use upsert_edge with edge_type='route_true', edge_type='route_false', or edge_type='fork' "
-                f"for sink routing, or use upsert_node with {key} as a sibling of options."
+                f"for boolean or fork sink edges. Set {key} on the gate with upsert_node. Pair a 'fork' destination with fork_to."
             )
     return None
 
@@ -2316,7 +2362,7 @@ def _apply_guarded_node_option_patch(
         return _saved_graph_rejection_result(
             state, f"Node '{node_id}' not found.", error_code="node_not_found", rejected_component=node_ref
         )
-    routing_patch_error = _node_routing_option_patch_error(patch, node_type=current.node_type)
+    routing_patch_error = _node_routing_option_patch_error(patch, node=current, state=state)
     if routing_patch_error is not None:
         return _saved_graph_rejection_result(
             state, routing_patch_error, error_code="node_routing_patch_invalid", rejected_component=node_ref
@@ -2395,6 +2441,9 @@ def _apply_guarded_node_option_patch(
                 state, f"Node '{node_id}': {conflict}", error_code="vague_term_unwired", rejected_component=node_ref
             )
     new_options: Mapping[str, Any] = _apply_merge_patch(base_options, dict(patch))
+    header_error = scrape_header_refusal(node_id, current.plugin, new_options)
+    if header_error is not None:
+        return _saved_graph_rejection_result(state, header_error, error_code="plugin_options_invalid", rejected_component=node_ref)
     new_options = _options_with_default_llm_reviews(
         node_id=node_id,
         plugin=current.plugin,
@@ -2456,9 +2505,7 @@ def _apply_guarded_node_option_patch(
             options=new_options,
         )
         if prompt_surface_error is not None:
-            return _saved_graph_rejection_result(
-                state, prompt_surface_error, error_code="llm_authored_inline_blob_content", rejected_component=node_ref
-            )
+            return prompt_surface_error.on_saved_graph(state, node_ref)
         # file_inject content is a user-uploaded file on every authoring path.
         file_inject_error = _file_inject_node_option_error(
             context,
@@ -2516,18 +2563,6 @@ def _apply_guarded_node_option_patch(
                 plugin_identity=("transform", current.plugin),
             )
 
-        # Operator-profiled nodes carry their private provider config (retry
-        # budget / provider binding) in the profile, injected only at lowering;
-        # the prevalidation above already validated the LOWERED executable. The
-        # raw provider-config policy would false-positive on the absent private
-        # retry budget (see set_pipeline in sessions.py for the full rationale).
-        if "profile" not in reconciled_options:
-            provider_policy_error = _validate_transform_provider_config_policy(reconciled_options, plugin=current.plugin)
-            if provider_policy_error is not None:
-                return _saved_graph_rejection_result(
-                    state, f"Node '{node_id}': {provider_policy_error}", error_code="llm_retry_budget_policy", rejected_component=node_ref
-                )
-
         # S2: confine nested provider_config persist_directory (RAG retrieval).
         # A merge-patch can introduce an escaping path just as upsert_node can.
         provider_path_error = _validate_transform_provider_config_path(
@@ -2580,7 +2615,7 @@ def _utf8_bytes(value: str) -> bytes | None:
         return None
 
 
-def _apply_exact_substring_edits(text: str, edits: Sequence[Any]) -> tuple[str, int] | tuple[None, tuple[str, str]]:
+def _apply_exact_substring_edits(text: str, edits: Sequence[SubstringEditModel]) -> tuple[str, int] | tuple[None, tuple[str, str]]:
     """Build the complete result in memory; overlapping starts count for uniqueness."""
     fragments = 0
     total_replacements = 0
@@ -2677,8 +2712,8 @@ def _execute_change_substring(validated: ChangeSubstringArgumentsModel, state: C
             surface="composer_tool_arguments",
             credential_state=state,
         )
-    except CredentialMaterialRefused:
-        return _substring_refusal(state, "Edited prompt contains disallowed credential material.", "credential_material_rejected")
+    except CredentialMaterialRefused as exc:
+        return _substring_refusal(state, exc.detail, "credential_material_rejected")
     result = _apply_guarded_node_option_patch(target.node_id, patch, state, context)
     if not result.success:
         code = result.validation.errors[0].error_code if result.validation.errors else "node_options_invalid"
@@ -2775,7 +2810,7 @@ _INSPECT_PROMPT_TARGETS_DECLARATION = ToolDeclaration(
     ),
     kind=ToolKind.DISCOVERY,
     response_contract=PROMPT_TARGETS_RESPONSE_CONTRACT,
-    description="Inspect an LLM node's inline prompt text targets. Result `state_id` is the inspected composition revision; `targets` lists text targets. In each entry, `target` identifies the prompt option or text part, `length_chars` counts characters, `size_bytes` counts UTF-8 bytes, and `sha256` hashes those bytes. No prompt text or interpretation slot values are returned.",
+    description="Inspect an LLM node's inline prompt text targets. Result `state_id` is the inspected composition revision; `targets` lists text targets. In each entry, `target` identifies the prompt option or text part, `length_chars` counts characters, `size_bytes` counts UTF-8 bytes, and `sha256` hashes those bytes. Target entries contain no prompt text or interpretation slot values.",
     json_schema={
         "type": "object",
         "properties": {"node_id": {"type": "string", "description": "ID of the LLM node whose prompt text targets should be inspected."}},
@@ -2795,7 +2830,7 @@ _CHANGE_SUBSTRING_DECLARATION = ToolDeclaration(
         effects=_substring_target_effects,
     ),
     kind=ToolKind.MUTATION,
-    description="Change exact text in one LLM prompt target. Inspect the target hash and state ID first. Each old substring must match once, counting overlapping starts; replace_all replaces left to right without rematching inserted text. Prompt review reopens after a change; a term whose row is still resolved kept its definition. Result `target` identifies the edited text, `changed` reports whether it differs, `replacement_count` counts replacements, `length_chars` and `size_bytes` measure the result, and `sha256` hashes it. Inspect in a later tool batch to obtain the committed revision ID.",
+    description="Edit one LLM prompt. Inspect its hash and state ID first. Match old once (count overlapping starts) or use replace_all for one or more non-overlapping matches, left to right without rematching inserted text. Edits reopen prompt review on a fresh card. Resolved terms keep their definitions. Applied `target` names the text, `changed` reports whether it differs, `replacement_count` counts replacements, `length_chars` and `size_bytes` measure the result, and `sha256` hashes it. Once applied, inspect in a later batch for the revision ID.",
     json_schema={
         "type": "object",
         "properties": {
@@ -2891,15 +2926,16 @@ _PATCH_NODE_OPTIONS_DECLARATION = ToolDeclaration(
     binding=bind_arguments(PatchNodeOptionsArgumentsModel, _handle_patch_node_options, label="patch_node_options arguments"),
     kind=ToolKind.MUTATION,
     description="Apply a shallow merge-patch to a node's options. Use this for option-only edits. "
-    "Keys in the patch overwrite existing keys. "
-    "Keys set to null are deleted. Top-level keys the patch does not name are unchanged; a nested value such as queries "
+    "Prompt templates must fit 65536 bytes and all prompt files must fit 262144 bytes each. For wide field requirements, declare explicit source schemas. "
+    "Overwrite named keys. Null normally deletes a key, but resending unchanged prompt text keeps its parts. "
+    "Omitted options normally stay. Prompt edits can reset reviews. A nested value like queries "
     "is replaced whole, so send every query (a queries value that omits an existing query is refused; queries: null removes every query). "
     "To change the wording of an existing structured LLM prompt, edit prompt_template_parts and preserve "
     "interpretation_ref entries; prompt_template is compiled from those parts. "
-    "To REPLACE the whole prompt with new text, send prompt_template (the new text) with prompt_template_parts: null "
-    "and no interpretation_requirements key: the parts and every vague-term review of the old prompt are removed, "
-    "`superseded_review_ids` names the removed reviews, and the new text gets its own review card. "
-    "Changed prompt context requires fresh review. "
+    "To REPLACE the whole prompt, send new prompt_template text with prompt_template_parts: null "
+    "and no interpretation_requirements key. Identical text keeps its parts. Changed text removes parts and all old vague-term reviews. "
+    "After application, `superseded_review_ids` lists removed reviews. "
+    "Changed prompt context reopens prompt review on a fresh card. "
     "Do not use this for node routing fields such as on_success/on_error/input/routes; "
     "use upsert_edge or upsert_node (routing_only=true for a transform) for routing edits. "
     "Gate on_error is node-level and must use upsert_node.",
@@ -2921,7 +2957,7 @@ _PATCH_NODE_OPTIONS_DECLARATION = ToolDeclaration(
                     "If prompt_template_parts exists, edit that structure, preserving interpretation_ref entries, to change the prompt's wording; "
                     "a changed prompt_template sent without prompt_template_parts is refused. "
                     "To REPLACE the whole prompt with new text, send prompt_template with prompt_template_parts: null; "
-                    "that removes the old prompt's term reviews. "
+                    "only changed text removes term reviews. "
                     "A patched schema declares arriving types for consumed fields and output types for created fields. "
                     "To convert an arriving value, change the source contract (patch_source_options) or insert a type_coerce upstream; a declaration does not convert."
                     + _LLM_OPTIONS_OWNERSHIP_SCHEMA_NOTE
@@ -2984,6 +3020,9 @@ def _prepare_transform_candidate(
         component_id=node_id,
         existing_options=existing_options,
     )
+    header_error = scrape_header_refusal(node_id, plugin, options)
+    if header_error is not None:
+        return _saved_graph_rejection_result(state, header_error, error_code="plugin_options_invalid", rejected_component=node_ref)
     review_options = _options_with_default_llm_reviews(
         node_id=node_id,
         plugin=plugin,
@@ -3041,9 +3080,7 @@ def _prepare_transform_candidate(
         options=review_options,
     )
     if prompt_surface_error is not None:
-        return _saved_graph_rejection_result(
-            state, prompt_surface_error, error_code="llm_authored_inline_blob_content", rejected_component=node_ref
-        )
+        return prompt_surface_error.on_saved_graph(state, node_ref)
     # file_inject content is a user-uploaded file on every authoring path.
     file_inject_error = _file_inject_node_option_error(
         context,
@@ -3066,17 +3103,6 @@ def _prepare_transform_candidate(
             rejected_component=node_ref,
             plugin_identity=("transform", plugin),
         )
-    # Operator-profiled nodes carry their private provider config (retry budget /
-    # provider binding) in the profile, injected only at lowering; the
-    # prevalidation above already validated the LOWERED executable. The raw
-    # provider-config policy would false-positive on the absent private retry
-    # budget (see set_pipeline in sessions.py for the full rationale).
-    if "profile" not in review_options:
-        provider_policy_error = _validate_transform_provider_config_policy(review_options, plugin=plugin)
-        if provider_policy_error is not None:
-            return _saved_graph_rejection_result(
-                state, f"Node '{node_id}': {provider_policy_error}", error_code="llm_retry_budget_policy", rejected_component=node_ref
-            )
     provider_path_error = _validate_transform_provider_config_path(
         review_options,
         context.data_dir,
@@ -3158,14 +3184,14 @@ _SPLICE_TRANSFORM_DECLARATION = ToolDeclaration(
     kind=ToolKind.MUTATION,
     description=(
         "Insert one transform between a predecessor and successor on an existing direct linear on_success path. "
+        "Prompt templates must fit 65536 bytes and all prompt files must fit 262144 bytes each. Use explicit source schemas for wide field requirements. "
         "Requires one direct logical on_success connection, no routed error branches on either endpoint, "
         "and no other consumers or visual branches on that path. When visual edges exist, exactly one must "
         "directly connect the endpoints; an entirely edge-free graph stays edge-free. "
-        "The whole resulting pipeline must validate, or the splice is refused and nothing changes; that includes "
-        "errors that were there before the splice, unless the insertion repairs them. "
+        "A new insertion must fix any earlier errors and leave the whole pipeline valid, or nothing changes. "
+        "A repeat must also leave the whole pipeline valid. A changed description updates only that text. "
         "Use this for insert/between/before/after edits; the server derives input, on_success, connection, and edge IDs. "
-        "Returns `inserted_node_id`, `predecessor_id`, `successor_id`, `derived_connection` (the on_success carried "
-        "over), plus `replaced_edge_id` and `new_edge_id` only when visual edges were split; "
+        "Returns `inserted_node_id`, `predecessor_id`, `successor_id`, `derived_connection` (the inserted node's on_success), plus `replaced_edge_id` and `new_edge_id` only when visual edges were split; "
         "repeating an identical splice returns `already_applied`: true with the node ids but no edge ids, instead of failing."
     ),
     json_schema={
@@ -3183,7 +3209,7 @@ _SPLICE_TRANSFORM_DECLARATION = ToolDeclaration(
                 "type": "object",
                 "description": (
                     "The single transform to insert: provide id, plugin, options, and an explicit non-empty on_error choice for a NEW insertion. "
-                    "An exact already-applied replay may omit on_error to preserve its existing choice. Description is optional. "
+                    "Only an identical repeat may omit on_error. Description is optional. "
                     "Do not supply node_type, input, or on_success: the tool authors the transform kind and derives routing "
                     "from the insertion point."
                 ),
@@ -3196,7 +3222,7 @@ _SPLICE_TRANSFORM_DECLARATION = ToolDeclaration(
                     },
                     "on_error": {
                         "type": ["string", "null"],
-                        "description": "Explicit non-empty failure choice required for a NEW insertion. Omit only on a verified identical replay to preserve its choice. Null/empty is invalid; no default.",
+                        "description": "Explicit non-empty failure choice required for a NEW insertion. To change the description, repeat the splice with the existing on_error value. Null/empty is invalid; no default.",
                     },
                     "description": {
                         "type": ["string", "null"],

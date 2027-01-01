@@ -1,8 +1,4 @@
-"""Regression tests for the 2026-11-13 AWS transforms review, Textract findings.
-
-Each section names the review finding it pins
-(``docs/architecture/reviews/2026-11-13-aws-transforms-review.md``).
-"""
+"""Regression tests for the Textract transforms."""
 
 from __future__ import annotations
 
@@ -17,6 +13,7 @@ from typing import Any, cast
 import pytest
 from sqlalchemy import select
 from tests.fixtures.base_classes import as_sink, as_source, as_transform
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.factories import make_context
 from tests.fixtures.landscape import make_landscape_db
 from tests.fixtures.mock_audit import mock_item_audit_authority
@@ -178,7 +175,7 @@ def _expect_retryable(outcome: object) -> PluginRetryableError:
     return outcome
 
 
-# --- Finding 1 (P1): retryable Textract failures must reach the engine retry ---
+# --- retryable Textract failures must reach the engine retry ---
 #
 # The engine retries only a RAISED PluginRetryableError (engine/processor.py,
 # ``is_retryable``); ``TransformResult.error(retryable=True)`` is never read.
@@ -484,7 +481,7 @@ def test_f1_engine_retries_a_throttled_submit_and_reattaches_to_the_same_job(tmp
     assert [call.status for call in first_attempt_calls] == ["success", "error"]  # HeadBucket, throttled submit
 
 
-# --- Findings 2 and 3 (P2): verify / replay determinism -------------------------
+# --- verify / replay determinism -------------------------
 
 
 class _Recorder:
@@ -493,6 +490,8 @@ class _Recorder:
 
     def allocate_call_index(self, _state_id: str, **_kwargs: object) -> int:
         return len(self.calls)
+
+    begin_call = begin_recording
 
     def record_call(self, **kwargs: Any) -> SimpleNamespace:
         self.calls.append(kwargs)
@@ -1060,7 +1059,7 @@ def test_f3_head_bucket_client_reads_the_leader_role_from_the_archive() -> None:
     assert [query["current_call_index"] for query in session.queries] == [0, 0]
 
 
-# --- finding 6: attempt counts for every transport-class BotoCoreError ----------
+# --- attempt counts for every transport-class BotoCoreError ----------
 
 
 def _fail_every_send(sdk_client: object, error: Exception) -> list[int]:
@@ -1136,7 +1135,7 @@ def test_f6_head_bucket_ssl_error_records_every_observed_attempt_and_is_retryabl
     assert recorder.calls[0]["response_data"].to_dict()["attempts"] == 3
 
 
-# --- finding 7: inline configuration ceilings -----------------------------------
+# --- inline configuration ceilings -----------------------------------
 
 
 def _inline_review_config(**overrides: object) -> dict[str, object]:
@@ -1193,7 +1192,7 @@ def test_f7_inline_defaults_sit_at_the_ceilings() -> None:
     assert vars(transform)["_effective_batch_wait_timeout_seconds"] == vars(module)["MAX_INLINE_BATCH_WAIT_TIMEOUT_SECONDS"]
 
 
-# --- finding 9: _project_pages is linear in the block count ---------------------
+# --- _project_pages is linear in the block count ---------------------
 
 
 def _review_geometry() -> dict[str, Any]:
@@ -1257,7 +1256,7 @@ def test_f9_project_pages_keeps_lines_of_unknown_pages_out_and_duplicates_in() -
     assert pages[1]["text"] == "p2 l0\np2 l1"
 
 
-# --- finding 10: per-row bucket mode bounds the key in UTF-8 bytes ---------------
+# --- per-row bucket mode bounds the key in UTF-8 bytes ---------------
 
 
 def _per_row_location(key: str) -> object:

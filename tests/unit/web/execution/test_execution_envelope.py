@@ -6,8 +6,10 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
+from structlog.testing import capture_logs
 
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence
@@ -15,8 +17,10 @@ from elspeth.contracts.secrets import (
     AdmittedSecretSite,
     AdmittedSecretSites,
     DocumentPathSegment,
+    FingerprintKeyMissingError,
     ResolvedSecret,
     ScopedSecretResolverContract,
+    SecretDecryptionError,
     SecretInventoryItem,
     SecretScope,
     SecretSiteOrigin,
@@ -32,16 +36,33 @@ from elspeth.web.execution.envelope import (
     RetainedBlobInput,
     RunExecutionInput,
     build_run_execution_input,
-    capture_execution_envelope,
     discover_execution_blob_inputs,
     read_cancelled_execution_envelope,
-    restore_execution_envelope,
     validate_run_execution_input,
+)
+from elspeth.web.execution.envelope import (
+    capture_execution_envelope as _capture_execution_envelope,
+)
+from elspeth.web.execution.envelope import (
+    restore_execution_envelope as _restore_execution_envelope,
 )
 from elspeth.web.execution.protocol import FrozenRunSettings
 from elspeth.web.execution.retained_inputs import retain_execution_inputs, retain_source_file
 from elspeth.web.plugin_policy.models import PluginAvailability, PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.secrets.wiring_policy import EMPTY_SECRET_WIRING_POLICY
+from tests.helpers.secret_audit import recorded_secret_accesses
+
+
+def capture_execution_envelope(*args: Any, **kwargs: Any) -> ExecutionEnvelope:
+    with recorded_secret_accesses("web_launch") as recorder:
+        kwargs["secret_recorder"] = recorder
+        return _capture_execution_envelope(*args, **kwargs)
+
+
+def restore_execution_envelope(*args: Any, **kwargs: Any) -> Any:
+    with recorded_secret_accesses("web_launch") as recorder:
+        kwargs["secret_recorder"] = recorder
+        return _restore_execution_envelope(*args, **kwargs)
 
 
 class SecretStore(ScopedSecretResolverContract):
@@ -50,6 +71,9 @@ class SecretStore(ScopedSecretResolverContract):
 
     def list_refs(self, user_id: str) -> list[SecretInventoryItem]:
         return [SecretInventoryItem("ACCESS", "server", self.secret is not None)]
+
+    def declares_ref(self, user_id: str, name: str, scope: SecretScope | None) -> bool:
+        return name == "ACCESS" and (scope is None or scope == "server")
 
     def has_ref(self, user_id: str, name: str) -> bool:
         return self.resolve(user_id, name) is not None
@@ -214,9 +238,14 @@ def test_round_trip_pins_secret_material_in_memory_only() -> None:
     assert restored.settings == admitted
     store.secret = ResolvedSecret("ACCESS", "rotated-value", "server", "e" * 64)
     assert restored.settings.admitted_secret_sites is not None
-    config, secrets = resolve_secret_refs(
-        deep_thaw(restored.settings.executable_config), restored.secret_resolver, "user", sites=restored.settings.admitted_secret_sites
-    )
+    with recorded_secret_accesses() as recorder:
+        config, secrets = resolve_secret_refs(
+            deep_thaw(restored.settings.executable_config),
+            restored.secret_resolver,
+            "user",
+            sites=restored.settings.admitted_secret_sites,
+            recorder=recorder,
+        )
     assert config["source"]["api_key"] == "private-runtime-material"
     assert secrets[0].fingerprint == "a" * 64
     assert restored.secret_resolver.resolve("other-user", "ACCESS") is None
@@ -265,6 +294,81 @@ def test_restore_refuses_changed_admission(change: str, reason: EnvelopeRecovery
             secret_wiring_hash="f" * 64 if change == "wiring" else EMPTY_SECRET_WIRING_POLICY.canonical_hash,
         )
     assert caught.value.reason is reason
+
+
+@pytest.mark.parametrize(
+    ("failure", "operator_event"),
+    (
+        (FingerprintKeyMissingError(), "secret_fingerprint_key_missing"),
+        (SecretDecryptionError(), "secret_decryption_failed"),
+    ),
+)
+def test_restore_classifies_owned_secret_read_failures(failure: Exception, operator_event: str) -> None:
+    store = SecretStore()
+    admitted = FrozenRunSettings(
+        snapshot(),
+        {"api_key": {"secret_ref": "ACCESS"}},
+        {},
+        marker_sites(("api_key",), "ACCESS", origin="operator_profile"),
+    )
+    envelope = capture_execution_envelope(
+        admitted,
+        user_id="user",
+        auth_provider_type="oidc",
+        resolver=store,
+        implementation_fingerprint="d" * 64,
+        deployment_generation="image-1",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
+    )
+
+    class UnreadableStore(SecretStore):
+        def resolve_scoped(self, user_id: str, name: str, scope: SecretScope) -> ResolvedSecret | None:
+            raise failure
+
+    with recorded_secret_accesses("web_worker") as recorder, capture_logs() as logs:
+        with pytest.raises(ExecutionEnvelopeRefused) as caught:
+            _restore_execution_envelope(
+                envelope.to_json(),
+                current_snapshot=snapshot(),
+                user_id="user",
+                auth_provider_type="oidc",
+                resolver=UnreadableStore(),
+                implementation_fingerprint="d" * 64,
+                deployment_generation="image-1",
+                secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
+                secret_recorder=recorder,
+            )
+        assert caught.value.reason is EnvelopeRecoveryReason.SECRET_VERSION_UNAVAILABLE
+        assert recorder.repository is not None
+        [row] = recorder.repository.get_for_occurrence(recorder.activity.occurrence_id)
+        assert (row.outcome, row.failure_class) == ("failure", "invalid_response")
+    assert [(entry["event"], entry["occurrence_kind"], entry["principal_id"]) for entry in logs] == [(operator_event, "web_worker", "user")]
+
+
+def test_capture_does_not_record_an_undeclared_reference_name() -> None:
+    undeclared = "ordinary copied value 4711"
+    frozen = FrozenRunSettings(
+        snapshot(),
+        {"api_key": {"secret_ref": undeclared}},
+        {},
+        marker_sites(("api_key",), undeclared, origin="operator_profile"),
+    )
+    with recorded_secret_accesses("web_launch") as recorder:
+        with pytest.raises(ExecutionEnvelopeRefused) as caught:
+            _capture_execution_envelope(
+                frozen,
+                user_id="user",
+                auth_provider_type="oidc",
+                resolver=SecretStore(),
+                implementation_fingerprint="d" * 64,
+                deployment_generation="image-1",
+                secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
+                secret_recorder=recorder,
+            )
+        assert caught.value.reason is EnvelopeRecoveryReason.SECRET_VERSION_UNAVAILABLE
+        assert undeclared not in str(caught.value)
+        assert recorder.repository is not None
+        assert recorder.repository.get_for_occurrence(recorder.activity.occurrence_id) == []
 
 
 _SHIELD, _LLM = PluginId("transform", "shield"), PluginId("transform", "llm")
@@ -508,9 +612,14 @@ def test_capture_and_restore_each_ask_once_per_admitted_reference() -> None:
     )
     assert store.lookups == ["ACCESS"]
     assert restored.settings.admitted_secret_sites is not None
-    resolved, _ = resolve_secret_refs(
-        deep_thaw(restored.settings.executable_config), restored.secret_resolver, "user", sites=restored.settings.admitted_secret_sites
-    )
+    with recorded_secret_accesses() as recorder:
+        resolved, _ = resolve_secret_refs(
+            deep_thaw(restored.settings.executable_config),
+            restored.secret_resolver,
+            "user",
+            sites=restored.settings.admitted_secret_sites,
+            recorder=recorder,
+        )
     assert resolved == {"api_key": "private-runtime-material", "note": {"secret_ref": "ACCESS"}, "items": [{"secret_ref": "ACCESS"}]}
 
 

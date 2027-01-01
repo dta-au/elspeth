@@ -12,7 +12,7 @@ from pathlib import Path
 from types import FunctionType, ModuleType
 
 import pytest
-from scripts.cicd.composer_wire_census import CensusError, _model_for_handler, census_model_wire, census_taught_wire
+from scripts.cicd.composer_wire_census import CensusError, _model_for_handler, _reads_for_handler, census_model_wire, census_taught_wire
 
 
 @pytest.fixture
@@ -908,3 +908,38 @@ def test_read_named_custody_copy_reads_only_the_source_it_rewrites() -> None:
     assert keys == {"source", "inline_blob", "blob_id"}
     assert non_literal_subscripts == []
     assert attribute_calls == set()
+
+
+_RECEIVED_HANDLER = """from elspeth.web.composer.received_arguments import ReceivedToolArguments
+class Model(BaseModel):
+    knob: str
+def arbitrary_name(arguments: {annotation}):
+    model = Model.model_validate({value})
+    return model.knob
+"""
+
+
+def test_a_plain_copy_of_received_arguments_is_the_complete_input(module_factory: Callable[[str, str], ModuleType]) -> None:
+    module = module_factory("census_received", _RECEIVED_HANDLER.format(annotation="ReceivedToolArguments", value="arguments.to_wire()"))
+    assert _model_for_handler(handler(module))[0] is vars(module)["Model"]
+    reads, presence, unresolved = _reads_for_handler(handler(module))
+    assert ({site.field for site in reads}, presence, unresolved) == ({"knob"}, (), ())
+
+
+@pytest.mark.parametrize(
+    ("annotation", "value"),
+    [
+        ("dict", "arguments.to_wire()"),
+        ("ReceivedToolArguments", "arguments.value"),
+        ("ReceivedToolArguments", "arguments.to_wire"),
+        ("ReceivedToolArguments", "{'knob': arguments.to_wire()['knob']}"),
+    ],
+)
+def test_only_the_complete_plain_copy_of_received_arguments_counts(
+    module_factory: Callable[[str, str], ModuleType], annotation: str, value: str
+) -> None:
+    module = module_factory("census_received_other", _RECEIVED_HANDLER.format(annotation=annotation, value=value))
+    with pytest.raises(CensusError):
+        _model_for_handler(handler(module))
+    reads, _, unresolved = _reads_for_handler(handler(module))
+    assert unresolved or {site.site.split(":")[0] for site in reads if site.field == "knob"} == {"census_received_other.arbitrary_name"}

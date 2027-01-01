@@ -20,6 +20,7 @@ from hypothesis import strategies as st
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import declared_json
 from elspeth.core.config import load_bounded_pipeline_yaml
+from elspeth.core.security.secret_audit import SecretAccessRecorder
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.yaml_generator import generate_yaml
 from elspeth.web.execution._rendered_pipeline_yaml import RenderedPipelineYaml
@@ -117,14 +118,30 @@ def _in_order(document: object) -> str:
 def _after_a_takeover(document: dict[str, Any]) -> tuple[Any, Any]:
     """Store ``document`` as a started run does, and read both configurations as the next server does."""
     frozen = FrozenRunSettings(_SNAPSHOT, document, document, None)
-    identity = {"implementation_fingerprint": "d" * 64, "deployment_generation": "image-1"}
-    principal: dict[str, Any] = {"user_id": "user", "auth_provider_type": "local", "resolver": None}
-    policy = {"secret_wiring_hash": EMPTY_SECRET_WIRING_POLICY.canonical_hash}
-    envelope = capture_execution_envelope(frozen, **principal, **identity, **policy)
+    envelope = capture_execution_envelope(
+        frozen,
+        user_id="user",
+        auth_provider_type="local",
+        resolver=None,
+        implementation_fingerprint="d" * 64,
+        deployment_generation="image-1",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
+        secret_recorder=SecretAccessRecorder.without_landscape("web_launch"),
+    )
     admitted = json.loads(envelope.to_json())
     # The column holds the parsed document, and the reader writes its text again: the digest must still hold.
     assert declared_json(admitted) == envelope.to_json()
-    restored = restore_execution_envelope(declared_json(admitted), current_snapshot=_SNAPSHOT, **principal, **identity, **policy).settings
+    restored = restore_execution_envelope(
+        declared_json(admitted),
+        current_snapshot=_SNAPSHOT,
+        user_id="user",
+        auth_provider_type="local",
+        resolver=None,
+        implementation_fingerprint="d" * 64,
+        deployment_generation="image-1",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
+        secret_recorder=SecretAccessRecorder.without_landscape("web_worker"),
+    ).settings
     return deep_thaw(restored.executable_config), deep_thaw(restored.audit_safe_config)
 
 
@@ -170,6 +187,7 @@ def test_a_stored_document_read_in_another_order_is_refused() -> None:
         implementation_fingerprint="d" * 64,
         deployment_generation="image-1",
         secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
+        secret_recorder=SecretAccessRecorder.without_landscape("web_launch"),
     )
     admitted = build_run_execution_input(envelope, frozen, "d" * 64, "image-1", ())
     validate_run_execution_input(admitted)

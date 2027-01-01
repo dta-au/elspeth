@@ -455,6 +455,8 @@ async def test_run_settlement_lost_receipt_replays_exact_real_landscape_call(tmp
         with landscape.write_connection() as connection:
             connection.execute(
                 calls_table.insert().values(
+                    effect_class="paid",
+                    settled_at=recorded_at,
                     call_id=call_id,
                     state_id=state_record.state_id,
                     call_index=0,

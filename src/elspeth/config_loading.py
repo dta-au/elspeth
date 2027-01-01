@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
@@ -35,6 +35,7 @@ from elspeth.core.config import (
     load_bounded_pipeline_yaml,
 )
 from elspeth.core.dynaconf_normalization import USER_DATA_KEYS, refuse_names_dynaconf_joins
+from elspeth.core.pipeline_yaml import pipeline_loader
 
 _EXACT_ENV_SECRET = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}\Z")
 
@@ -48,6 +49,26 @@ if TYPE_CHECKING:
 class LoadedNonliveSettings:
     settings: ElspethSettings
     power_automate_nonlive: PowerAutomateNonliveConstruction
+
+
+def _positioned_plugin_names(entries: object) -> tuple[tuple[str | int, str], ...]:
+    """Project only readable plugin entries; ordinary settings loading owns refusals."""
+    positioned: list[tuple[str | int, str]] = []
+    if type(entries) is dict:
+        candidates: tuple[tuple[str | int, object], ...] = tuple(
+            (position, entry) for position, entry in entries.items() if type(position) is str
+        )
+    elif type(entries) is list:
+        candidates = tuple(enumerate(entries))
+    else:
+        return ()
+    for position, entry in candidates:
+        if type(entry) is not dict:
+            continue
+        plugin = entry["plugin"] if "plugin" in entry else None
+        if type(plugin) is str:
+            positioned.append((position, plugin))
+    return tuple(positioned)
 
 
 def _admit_power_automate_effective_settings(settings: ElspethSettings, archive: PowerAutomateArchive) -> None:
@@ -90,7 +111,9 @@ def _section_value(key: object, value: object) -> object:
     return value if str(key).lower() in ElspethSettings.model_fields else None
 
 
-def _refuse_two_variables_for_one_setting(dynaconf_settings: Settings) -> None:
+def _refuse_two_variables_for_one_setting(
+    dynaconf_settings: Settings,
+) -> None:
     """Refuse names in the ELSPETH_ variables that Dynaconf would join before the settings are compared.
 
     They stand in the names of two variables, or both in the value of one.
@@ -401,10 +424,7 @@ def _reject_sensitive_plugin_env_placeholders_before_expansion(raw_config: Mappi
 
 @trust_boundary(
     tier=3,
-    source=(
-        "operator pipeline YAML on disk at config_path — parsed for Dynaconf and checked with "
-        "yaml.safe_load so that only keys originating from the file are validated"
-    ),
+    source="operator pipeline YAML on disk at config_path — PyYAML checks file keys before Dynaconf applies variables",
     source_param="config_path",
     suppresses=("R5",),
     invariant=(
@@ -414,7 +434,9 @@ def _reject_sensitive_plugin_env_placeholders_before_expansion(raw_config: Mappi
     test_ref="tests/unit/core/test_config.py::TestLoadSettingsYamlDocumentShape::test_falsy_non_mapping_yaml_file_rejected",
     test_fingerprint="c30d16246c0b43218ae510eacd3a69f39a2d3417fd3f8ddbe41d4deb07c8dcf6",
 )
-def _merge_file_and_variables(config_path: Path) -> Settings:
+def _merge_file_and_variables(
+    config_path: Path,
+) -> Settings:
     """Read the settings file and lay the ``ELSPETH_*`` variables over it. Nothing is expanded yet."""
     from dynaconf.base import Settings
     from dynaconf.loaders import env_loader
@@ -438,7 +460,7 @@ def _merge_file_and_variables(config_path: Path) -> Settings:
         exc.filename = str(requested_path)
         raise
     contents.name = str(requested_path)  # Both YAML parsers use this in diagnostics.
-    _yaml_loaded = yaml.safe_load(contents)
+    _yaml_loaded = yaml.load(contents, Loader=pipeline_loader(yaml.SafeLoader))
     # ONLY an empty document (None) means "no keys". Every other falsy document
     # (false, 0, "", []) is a non-mapping that must be REJECTED below — the old
     # `or {}` coerced those into a valid-looking empty mapping (fail-open).
@@ -464,7 +486,7 @@ def _merge_file_and_variables(config_path: Path) -> Settings:
     if _yaml_only:
         contents.seek(0)
         try:
-            document = dynaconf_yaml.safe_load(contents)
+            document = dynaconf_yaml.load(contents, Loader=pipeline_loader(dynaconf_yaml.SafeLoader))
         except DuplicateKeyError as exc:
             # The text of the library shows the value.
             line = exc.problem_mark.line + 1
@@ -493,11 +515,133 @@ def load_store_settings(config_path: Path) -> tuple[LandscapeSettings, PayloadSt
     )
 
 
+def declared_cli_secret_env_paths(config_path: Path) -> frozenset[tuple[str | int, ...]]:
+    """Return exact config positions declared secret by owned settings/plugin types.
+
+    This uses declarations on system plugin classes and the owned LLM/store
+    settings. It never infers from a field name or from the shape of a value.
+    """
+    from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
+
+    paths: set[tuple[str | int, ...]] = {("landscape", "url")}
+    try:
+        raw_document = _merge_file_and_variables(config_path)
+    except Exception:
+        # Discovery is observational. The ordinary loader repeats the parse and
+        # owns the precise refusal for unreadable operator settings.
+        return frozenset(paths)
+    if type(raw_document) is not dict:
+        return frozenset(paths)
+    manager = get_shared_plugin_manager()
+    from elspeth.plugins.infrastructure.secret_declarations import declared_plugin_secret_config_paths
+
+    sections = (
+        ("sources", {plugin.name: plugin for plugin in manager.get_sources()}),
+        ("transforms", {plugin.name: plugin for plugin in manager.get_transforms()}),
+        ("aggregations", {plugin.name: plugin for plugin in manager.get_transforms()}),
+        ("collectors", {plugin.name: plugin for plugin in manager.get_transforms()}),
+        ("sinks", {plugin.name: plugin for plugin in manager.get_sinks()}),
+    )
+    for section, plugins in sections:
+        entries = raw_document[section] if section in raw_document else None
+        for entry_position, plugin_name in _positioned_plugin_names(entries):
+            if plugin_name not in plugins:
+                continue
+            plugin_class = plugins[plugin_name]
+            for secret_path in declared_plugin_secret_config_paths(plugin_class):
+                paths.add((section, entry_position, "options", *secret_path))
+    telemetry = raw_document["telemetry"] if "telemetry" in raw_document else None
+    if type(telemetry) is dict:
+        exporters = telemetry["exporters"] if "exporters" in telemetry else None
+        if type(exporters) is list:
+            from elspeth.telemetry.exporters import declared_exporter_secret_option_paths
+
+            for index, exporter in enumerate(exporters):
+                if type(exporter) is not dict:
+                    continue
+                name = exporter["name"] if "name" in exporter else None
+                options = exporter["options"] if "options" in exporter else None
+                if type(name) is not str or type(options) is not dict:
+                    continue
+                option_paths: set[tuple[str, ...]] = {(key,) for key in options if type(key) is str}
+                for key, value in options.items():
+                    if type(key) is str and type(value) is dict:
+                        option_paths.update((key, child) for child in value if type(child) is str)
+                for secret_path in declared_exporter_secret_option_paths(name, frozenset(option_paths)):
+                    paths.add(("telemetry", "exporters", index, "options", *secret_path))
+    return frozenset(paths)
+
+
+def declared_cli_secret_override_env_names(declared_paths: frozenset[tuple[str | int, ...]]) -> frozenset[str]:
+    """Return exact ELSPETH overrides whose value carries a declared field."""
+    from dynaconf.utils.parse_conf import Merge, boolean_fix, parse_conf_data
+
+    names: set[str] = set()
+    missing = object()
+    for variable in os.environ:
+        if not variable.startswith("ELSPETH_"):
+            continue
+        parts = [part.casefold() for part in variable.removeprefix("ELSPETH_").replace("__", ".").split(".")]
+        for declared_path in declared_paths:
+            if [str(part).casefold() for part in declared_path[: len(parts)]] != parts:
+                continue
+            try:
+                value = parse_conf_data(boolean_fix(os.environ[variable]), tomlfy=True)
+            except Exception:
+                # The ordinary settings loader owns invalid override values.
+                continue
+            value = value.value if isinstance(value, Merge) else value
+            for part in declared_path[len(parts) :]:
+                if isinstance(value, dict):
+                    value = {str(key).casefold(): child for key, child in value.items()}.get(str(part).casefold(), missing)
+                elif isinstance(value, list) and type(part) is int and part < len(value):
+                    value = value[part]
+                else:
+                    value = missing
+            if value is not missing:
+                names.add(variable)
+    return frozenset(names)
+
+
+def declared_cli_secret_env_names(config_path: Path) -> frozenset[str]:
+    """Return environment names referenced at exact owned secret positions."""
+    from elspeth.core.config import _ENV_VAR_PATTERN
+
+    paths = declared_cli_secret_env_paths(config_path)
+    names: set[str] = set(declared_cli_secret_override_env_names(paths))
+    try:
+        document: object = _merge_file_and_variables(config_path)
+    except Exception:
+        return frozenset(names)
+    for path in paths:
+        value = document
+        try:
+            for part in path:
+                if type(part) is int:
+                    if type(value) is not list:
+                        value = None
+                        break
+                    value = value[part]
+                    continue
+                if type(part) is str and isinstance(value, dict):
+                    value = value[part]
+                    continue
+                value = None
+                break
+        except (IndexError, KeyError):
+            continue
+        if type(value) is str:
+            names.update(match.group(1) for match in _ENV_VAR_PATTERN.finditer(value))
+    return frozenset(names)
+
+
 def load_settings(
     config_path: Path,
     *,
     source_settings: object | None = None,
     power_automate_archive: PowerAutomateArchive | None = None,
+    secret_env_paths: frozenset[tuple[str | int, ...]] = frozenset(),
+    secret_env_reader: Callable[[str], str | None] | None = None,
 ) -> ElspethSettings:
     """Load settings from YAML file with environment variable overrides.
 
@@ -535,7 +679,7 @@ def load_settings(
     raw_config = _lower_llm_profile_nodes(raw_config, materialize=True)
 
     # Expand ${VAR} and ${VAR:-default} patterns in config values
-    raw_config = _expand_env_vars(raw_config)
+    raw_config = _expand_env_vars(raw_config, secret_paths=secret_env_paths, secret_reader=secret_env_reader)
 
     # Expand template files in plugin options before validation
     # NOTE: Secrets are NOT fingerprinted here - they stay available for runtime.

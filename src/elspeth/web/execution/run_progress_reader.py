@@ -1,6 +1,5 @@
 """Authorized, bounded run-event reads without execution ownership."""
 
-from typing import cast
 from uuid import UUID
 
 from sqlalchemy import Engine, func, select
@@ -8,7 +7,7 @@ from sqlalchemy import Engine, func, select
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.execution.errors import InvalidRunEventCursorError, RunSessionIntegrityError
 from elspeth.web.sessions.models import identities_table, run_events_table, runs_table, sessions_table
-from elspeth.web.sessions.protocol import SESSION_RUN_EVENT_TYPE_VALUES, RunEventRecord, SessionRunEventType
+from elspeth.web.sessions.protocol import RunEventRecord
 from elspeth.web.sessions.time_normalization import restore_utc
 
 #: Each of them ends the stream of a run.
@@ -97,8 +96,6 @@ class RepositoryRunProgressReader:
                 expected += 1
                 if row.sequence != expected:
                     raise AuditIntegrityError("Tier 1: run_events.sequence is noncontiguous")
-                if row.event_type not in SESSION_RUN_EVENT_TYPE_VALUES or type(row.data) is not dict:
-                    raise AuditIntegrityError("Tier 1: persisted run event has an unknown type or no JSON object")
             if rows and rows[-1].event_type in _LAST_EVENTS:
                 stored = conn.execute(
                     select(func.count()).select_from(run_events_table).where(run_events_table.c.run_id == str(run_id))
@@ -112,7 +109,7 @@ class RepositoryRunProgressReader:
                         run_id=UUID(row.run_id),
                         sequence=row.sequence,
                         timestamp=restore_utc(row.timestamp),
-                        event_type=cast(SessionRunEventType, row.event_type),
+                        event_type=row.event_type,
                         data=row.data,
                     )
                     for row in rows

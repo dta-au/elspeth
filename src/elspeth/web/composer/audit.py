@@ -50,7 +50,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, TypeIs, assert_never
+from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, Protocol, TypedDict, TypeIs, assert_never
 from uuid import UUID
 
 import rfc8785
@@ -72,11 +72,15 @@ from elspeth.contracts.composer_llm_audit import (
     ComposerLLMCall,
     ComposerLLMCallRecorder,
     ComposerLLMCallStatus,
+    LLMCallAuditEnvelope,
+    LLMCallPublicRecord,
 )
-from elspeth.contracts.composer_planner_audit import ComposerPlannerAttempt, ComposerPlannerAttemptRecorder
+from elspeth.contracts.composer_planner_audit import ComposerPlannerAttempt, ComposerPlannerAttemptRecorder, PlannerAttemptAuditEnvelope
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.literal_values import literal_values
+from elspeth.contracts.open_mappings import UnparsedObject
 from elspeth.web.composer.authority_hashing import canonical_json_and_hash, project_composer_authority_payload
+from elspeth.web.composer.call_arguments import CustodySafeArguments, DispatchArguments, UndecodedCallText, sent_field_count
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
@@ -84,7 +88,9 @@ from elspeth.web.composer.withheld_replies import WithheldReply, WithheldReplyOr
 from elspeth.web.credential_guard import CredentialMaterialRefused
 
 if TYPE_CHECKING:
+    from elspeth.web.composer.discovery_response import AdmittedDiscoveryPayload
     from elspeth.web.composer.provider_quota import ProviderCallCustody
+    from elspeth.web.composer.tools._common import ToolResultPayload
 
 
 __all__ = [
@@ -168,10 +174,18 @@ def _normalize_audit_payload(value: Any) -> Any:
     return value
 
 
+class CanonicalizationSentinel(TypedDict):
+    """What an audit row holds in place of a payload that has no canonical form."""
+
+    _canonicalization_error: str
+    _canonicalization_detail: NotRequired[str]
+    _payload_keys: NotRequired[list[str]]
+
+
 def build_canonicalization_sentinel(
     exc: BaseException,
     payload: Any,
-) -> dict[str, object]:
+) -> CanonicalizationSentinel:
     """Build the sentinel that replaces a non-canonicalizable audit payload.
 
     The status-quo sentinel records only
@@ -212,7 +226,7 @@ def build_canonicalization_sentinel(
     messages from non-allowlisted classes, no recursion into nested
     structures.
     """
-    sentinel: dict[str, object] = {"_canonicalization_error": type(exc).__name__}
+    sentinel: CanonicalizationSentinel = {"_canonicalization_error": type(exc).__name__}
     if type(exc) is rfc8785.CanonicalizationError:
         # Exactly the base class: its messages are type/rule strings. The
         # domain subclasses carry the value (see above). The 512-char cap
@@ -525,52 +539,49 @@ class BufferingRecorder(
         return
 
 
-_LLM_CALL_PUBLIC_AUDIT_FIELDS: Final[tuple[str, ...]] = (
-    "call_id",
-    "model_requested",
-    "model_returned",
-    "status",
-    "finish_reason",
-    "prompt_tokens",
-    "completion_tokens",
-    "total_tokens",
-    "cached_prompt_tokens",
-    "cache_creation_input_tokens",
-    "cache_read_input_tokens",
-    "reasoning_tokens",
-    "reasoning_withholds",
-    "latency_ms",
-    "provider_request_id",
-    "messages_hash",
-    "tools_spec_hash",
-    "declared_tool_names",
-    "started_at",
-    "finished_at",
-    "error_class",
-    "error_message",
-    "temperature",
-    "seed",
-    "provider_cost",
-    "provider_cost_source",
-    "pricing_model",
-    "max_completion_tokens_requested",
-    "planner_policy_hash",
-    "planner_call_ordinal",
-    "provider_served",
-    "tool_contract_dialect",
-    "strict_tool_count",
-    "request_byte_split",
-    "context_budget",
-    "rejection_reason_source",
-)
+def _public_llm_call_audit_payload(call: ComposerLLMCall) -> LLMCallPublicRecord:
+    record = call.to_dict()
+    return {
+        "call_id": record["call_id"],
+        "model_requested": record["model_requested"],
+        "model_returned": record["model_returned"],
+        "status": record["status"],
+        "finish_reason": record["finish_reason"],
+        "prompt_tokens": record["prompt_tokens"],
+        "completion_tokens": record["completion_tokens"],
+        "total_tokens": record["total_tokens"],
+        "cached_prompt_tokens": record["cached_prompt_tokens"],
+        "cache_creation_input_tokens": record["cache_creation_input_tokens"],
+        "cache_read_input_tokens": record["cache_read_input_tokens"],
+        "reasoning_tokens": record["reasoning_tokens"],
+        "reasoning_withholds": record["reasoning_withholds"],
+        "latency_ms": record["latency_ms"],
+        "provider_request_id": record["provider_request_id"],
+        "messages_hash": record["messages_hash"],
+        "tools_spec_hash": record["tools_spec_hash"],
+        "declared_tool_names": record["declared_tool_names"],
+        "started_at": record["started_at"],
+        "finished_at": record["finished_at"],
+        "error_class": record["error_class"],
+        "error_message": record["error_message"],
+        "temperature": record["temperature"],
+        "seed": record["seed"],
+        "provider_cost": record["provider_cost"],
+        "provider_cost_source": record["provider_cost_source"],
+        "pricing_model": record["pricing_model"],
+        "max_completion_tokens_requested": record["max_completion_tokens_requested"],
+        "planner_policy_hash": record["planner_policy_hash"],
+        "planner_call_ordinal": record["planner_call_ordinal"],
+        "provider_served": record["provider_served"],
+        "tool_contract_dialect": record["tool_contract_dialect"],
+        "strict_tool_count": record["strict_tool_count"],
+        "request_byte_split": record["request_byte_split"],
+        "context_budget": record["context_budget"],
+        "rejection_reason_source": record["rejection_reason_source"],
+    }
 
 
-def _public_llm_call_audit_payload(call: ComposerLLMCall) -> dict[str, Any]:
-    raw = call.to_dict()
-    return {field: raw[field] for field in _LLM_CALL_PUBLIC_AUDIT_FIELDS}
-
-
-def llm_call_audit_envelope(call: ComposerLLMCall) -> dict[str, object]:
+def llm_call_audit_envelope(call: ComposerLLMCall) -> LLMCallAuditEnvelope:
     """Wrap a public-safe LLM call projection in the ``tool_calls`` envelope.
 
     Provider reasoning artifacts (``reasoning_content``, ``reasoning_details``,
@@ -582,7 +593,7 @@ def llm_call_audit_envelope(call: ComposerLLMCall) -> dict[str, object]:
     return {"_kind": "llm_call_audit", "call": _public_llm_call_audit_payload(call)}
 
 
-def planner_attempt_audit_envelope(attempt: ComposerPlannerAttempt) -> dict[str, object]:
+def planner_attempt_audit_envelope(attempt: ComposerPlannerAttempt) -> PlannerAttemptAuditEnvelope:
     """Wrap one value-free semantic planner attempt for durable storage."""
     return {"_kind": "planner_attempt_audit", "attempt": attempt.to_dict()}
 
@@ -667,6 +678,17 @@ def interleave_planner_audit_records(
 _ROUTINE_FINISH_REASONS: Final[frozenset[str]] = frozenset({"stop", "tool_calls"})
 
 
+class _LLMCallAuditSummary(TypedDict):
+    _kind: Literal["llm_call_audit"]
+    status: str
+    model_requested: str
+    model_returned: str | None
+    total_tokens: int | None
+    reasoning_tokens: int | None
+    provider_cost: float | None
+    finish_reason: NotRequired[str]
+
+
 def llm_call_audit_summary(call: ComposerLLMCall) -> str:
     """Build the human-facing ``content`` summary for an LLM-call audit row.
 
@@ -709,7 +731,7 @@ def llm_call_audit_summary(call: ComposerLLMCall) -> str:
     This is presentation only. An abnormal finish reason is now *visible*;
     it is never fatal, and no control flow keys off it.
     """
-    summary: dict[str, object] = {
+    summary: _LLMCallAuditSummary = {
         "_kind": "llm_call_audit",
         "status": call.status.value,
         "model_requested": call.model_requested,
@@ -750,7 +772,7 @@ class DispatchAudit:
     ``strict_sent`` and ``wire_conformant`` are the wire facts the caller
     knew before dispatch (see :class:`ComposerToolInvocation`); every
     finalizer copies them onto the invocation. ``None`` means unknown or not
-    applicable.
+    applicable. ``sent_field_count`` is copied by :func:`finish_arg_error` only.
     """
 
     tool_call_id: str
@@ -766,6 +788,7 @@ class DispatchAudit:
     strict_sent: bool | None = None
     wire_conformant: bool | None = None
     admission: AdmissionCapture | None = None
+    sent_field_count: int | None = None
 
     @property
     def operation(self) -> AdmittedOperation | None:
@@ -783,7 +806,7 @@ class DispatchAudit:
         return self.authority_arguments_hash or self.arguments_hash
 
 
-def canonical_arguments(tool_name: str, arguments: Mapping[str, Any]) -> CanonicalArguments:
+def canonical_arguments(tool_name: str, arguments: UnparsedObject) -> CanonicalArguments:
     """Canonicalize received arguments for the record of a Web or an MCP call."""
     received = canonical_json_and_hash(arguments)
     if tool_name != "set_pipeline":
@@ -794,7 +817,7 @@ def canonical_arguments(tool_name: str, arguments: Mapping[str, Any]) -> Canonic
 def begin_dispatch(
     tool_call_id: str,
     tool_name: str,
-    arguments: Mapping[str, Any] | str,
+    arguments: DispatchArguments,
     *,
     version_before: int,
     actor: str,
@@ -804,27 +827,20 @@ def begin_dispatch(
 ) -> DispatchAudit:
     """Open a per-call audit envelope.
 
-    ``arguments`` is either a parsed dict (typical path) or a raw string
-    (JSON-decode failure path before parse succeeded). For the raw-string
-    case the canonical form wraps the (truncated) string in a sentinel
-    object so the audit trail still records what the LLM tried even
-    when it wasn't valid JSON. Truncation guards against unbounded
-    audit-row sizes for pathological LLM output.
+    ``arguments`` are the custody-safe arguments of the call, or a record
+    that says why it has none. Text that was never decoded is recorded
+    bounded, so the trail still shows what the LLM tried; it defines no
+    authority binding.
 
     ``strict_sent`` / ``wire_conformant`` are the caller's wire facts for
     this call. Callers that sent no wire schema leave the ``None`` defaults;
     the compose loop passes them.
     """
-    if isinstance(arguments, str):
-        # 4 KiB is the same boundary as POSIX PIPE_BUF — a sane upper
-        # bound that captures normal tool-call shapes while preventing
-        # a malformed multi-megabyte LLM response from blowing up audit
-        # rows. The full string is recoverable from upstream LiteLLM
-        # tracing if needed; the audit row records intent, not bytes.
-        truncated = arguments[:4096]
-        recorded = CanonicalArguments(*canonical_json_and_hash({"_unparseable_arguments": truncated, "_truncated": len(arguments) > 4096}))
+    wire = arguments.to_wire()
+    if type(arguments) is UndecodedCallText:
+        recorded = CanonicalArguments(*canonical_json_and_hash(wire))
     else:
-        recorded = canonical_arguments(tool_name, arguments)
+        recorded = canonical_arguments(tool_name, wire)
     return DispatchAudit(
         tool_call_id=tool_call_id,
         tool_name=tool_name,
@@ -836,13 +852,14 @@ def begin_dispatch(
         admission=admission,
         strict_sent=strict_sent,
         wire_conformant=wire_conformant,
+        sent_field_count=sent_field_count(arguments),
     )
 
 
 def begin_dispatch_or_arg_error(
     tool_call_id: str,
     tool_name: str,
-    arguments: Mapping[str, Any] | str,
+    arguments: DispatchArguments,
     *,
     version_before: int,
     actor: str,
@@ -874,14 +891,10 @@ def begin_dispatch_or_arg_error(
             None,
         )
     except (ValueError, TypeError) as exc:
-        # Pass ``arguments`` only when it is a Mapping — the raw-string
-        # path goes through ``begin_dispatch`` directly and never lands
-        # here, but typing-narrow the call so ``_payload_keys`` is only
-        # emitted when meaningful (sentinel for ``arguments`` that's a
-        # str would emit a noisy index-key list).
+        # Undecoded text has no top-level keys of its own to name.
         sentinel = build_canonicalization_sentinel(
             exc,
-            arguments if isinstance(arguments, Mapping) else None,
+            None if type(arguments) is UndecodedCallText else arguments.to_wire(),
         )
         sentinel_canonical, sentinel_hash = canonical_json_and_hash(sentinel)
         return (
@@ -896,6 +909,7 @@ def begin_dispatch_or_arg_error(
                 actor=actor,
                 strict_sent=strict_sent,
                 wire_conformant=wire_conformant,
+                sent_field_count=sent_field_count(arguments),
             ),
             exc,
         )
@@ -903,7 +917,7 @@ def begin_dispatch_or_arg_error(
 
 def rebind_dispatch_arguments(
     audit: DispatchAudit,
-    arguments: Mapping[str, Any],
+    arguments: CustodySafeArguments,
 ) -> DispatchAudit:
     """Bind an open dispatch envelope to final custody-safe arguments.
 
@@ -911,7 +925,7 @@ def rebind_dispatch_arguments(
     before validation.  Only the authority-bearing argument canonicalization
     changes, before custody I/O or any durable proposal write occurs.
     """
-    return replace(audit, **canonical_arguments(audit.tool_name, arguments)._asdict())
+    return replace(audit, **canonical_arguments(audit.tool_name, arguments.to_wire())._asdict())
 
 
 def finish_success(
@@ -1102,6 +1116,7 @@ def finish_arg_error(
         strict_sent=audit.strict_sent,
         wire_conformant=audit.wire_conformant,
         error_category=error_category,
+        sent_field_count=audit.sent_field_count,
     )
 
 
@@ -1199,8 +1214,14 @@ def finish_plugin_crash(
 # ---------------------------------------------------------------------------
 
 
+class AuditedDispatchResult(Protocol):
+    """What a dispatched handler returns: a result that states its own audit payload."""
+
+    def to_dict(self) -> ToolResultPayload | AdmittedDiscoveryPayload: ...
+
+
 @dataclass(frozen=True, slots=True)
-class DispatchOutcome:
+class DispatchOutcome[ResultT: AuditedDispatchResult]:
     """Outcome of a completed dispatch, including a domain refusal.
 
     The helper :func:`dispatch_with_audit` returns this when
@@ -1212,12 +1233,11 @@ class DispatchOutcome:
     the caller catches those in narrowed except blocks (just like
     today, but the audit record is already written).
 
-    ``result`` is intentionally typed ``Any`` because the helper is
-    generic over tool-handler return types; the caller knows the
-    concrete shape (a ``ToolResult`` for ``execute_tool``).
+    ``result`` has the type ``do_dispatch`` returns (a ``ToolResult`` for
+    ``execute_tool``), so the caller reads it without a cast.
     """
 
-    result: Any
+    result: ResultT
     version_after: int
 
 
@@ -1226,14 +1246,14 @@ class DispatchOutcome:
 CREDENTIAL_REFUSAL_ERROR_MESSAGE: Final[str] = "credential_material_rejected"
 
 
-async def dispatch_with_audit(
+async def dispatch_with_audit[ResultT: AuditedDispatchResult](
     *,
     recorder: ComposerToolRecorder,
     audit: DispatchAudit,
-    do_dispatch: Callable[[], Awaitable[Any]],
-    version_after_provider: Callable[[Any], int],
+    do_dispatch: Callable[[], Awaitable[ResultT]],
+    version_after_provider: Callable[[ResultT], int],
     arg_error_payload_factory: Callable[[ToolArgumentError], Mapping[str, Any]],
-) -> DispatchOutcome:
+) -> DispatchOutcome[ResultT]:
     """Run a tool dispatch under the audit envelope.
 
     Structural guarantee: this helper performs **exactly one**
@@ -1344,7 +1364,7 @@ async def dispatch_with_audit(
     # If neither branch has a disposition on finally entry, recover the
     # propagating exception via ``sys.exc_info``.
     status: ComposerToolStatus | None = None
-    completed: DispatchOutcome | None = None
+    completed: DispatchOutcome[ResultT] | None = None
     arg_error_exc: ToolArgumentError | None = None
     arg_error_payload: Mapping[str, Any] | None = None
     credential_refusal: CredentialMaterialRefused | None = None
@@ -1454,7 +1474,7 @@ async def dispatch_with_audit(
             recorder.record(finish_plugin_crash(audit, exc=crash_exc))
 
 
-def _result_to_audit_payload(result: Any) -> Mapping[str, Any]:
+def _result_to_audit_payload(result: AuditedDispatchResult) -> Mapping[str, Any]:
     """Coerce a handler result into the canonicalizable audit payload.
 
     The compose-loop's tool handler returns a ``ToolResult`` dataclass

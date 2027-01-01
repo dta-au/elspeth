@@ -145,7 +145,10 @@ async def test_restart_settles_orphan_from_explicit_call_identity(
             assert len(calls) == 1
             assert calls[0].returned_model == "provider/actual"
             assert calls[0].response_ref is None
-            assert calls[0].created_at.year != clock_year
+            assert calls[0].created_at.year == clock_year
+            assert calls[0].settled_at is not None
+            assert calls[0].settled_at.year != clock_year
+            assert calls[0].settled_at == provider_clock.timestamp_for_outcome(calls[0].call_id).replace(tzinfo=None)
         with engine.connect() as connection:
             pending = connection.execute(select(quota_provider_attempts_table)).one()
             assert pending.settled_at is None
@@ -189,6 +192,7 @@ async def test_restart_settles_orphan_from_explicit_call_identity(
         assert settled.ledger_entry_id == ledger.entry_id
         assert ledger.model == "provider/actual"
         assert ledger.recorded_at == observation.token_usage_entries[0].recorded_at.replace(tzinfo=None)
+        assert ledger.recorded_at == calls[0].settled_at
         assert (ledger.prompt_tokens, ledger.completion_tokens) == ((10, 5) if known_usage else (None, None))
         # The run goes on after the takeover, also when the lost call had no figures.
         await run_sync_in_worker(sessions.begin_run_provider_attempt_sync, session_operation_context=recovered.context, run_id=run.id)

@@ -34,7 +34,7 @@ from uuid import UUID, uuid4
 
 import pytest
 import structlog
-from sqlalchemy import Connection, insert, select, update
+from sqlalchemy import Connection, insert, literal, select, update
 from sqlalchemy import event as engine_event
 from sqlalchemy.pool import StaticPool
 
@@ -53,6 +53,8 @@ from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.core.prompt_artifact import approved_prompt_artifact_hash
+from elspeth.web.audit_readiness.models import ReadinessRow
+from elspeth.web.audit_readiness.service import ReadinessService
 from elspeth.web.composer.interpretation_surfacing import _auto_surface_prompt_template_reviews_for_state
 from elspeth.web.composer.state import (
     CompositionRestoreError,
@@ -64,6 +66,7 @@ from elspeth.web.composer.state import (
     ValidationEntry,
     ValidationSummary,
 )
+from elspeth.web.composer.tools._common import _pending_interpretation_requirement
 from elspeth.web.coordination.contracts import SessionOperationFenceLost
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
@@ -78,7 +81,7 @@ from elspeth.web.sessions import pending_interpretation
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.inline_blob_preflight import SessionInlineBlobSnapshot
-from elspeth.web.sessions.interpretation_rows import interpretation_event_record_from_row
+from elspeth.web.sessions.interpretation_rows import PublishedInterpretations, interpretation_event_record_from_row
 from elspeth.web.sessions.models import (
     blobs_table,
     composition_states_table,
@@ -106,9 +109,11 @@ from elspeth.web.sessions.service import (
 )
 from elspeth.web.sessions.state_envelope import envelope_state_column
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
+from elspeth.web.shareable_reviews.service import _public_audit_readiness
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.prompt_review import reviewed_anchor_for, reviewed_anchor_kwargs
 from tests.helpers.stage_entry import require_stage_entry
+from tests.unit.web.audit_readiness.test_service import _OK, _ExecutionServiceDouble, _ScopedSecretResolverDouble
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 # --------------------------------------------------------------------------- #
@@ -290,15 +295,9 @@ def _structured_llm_node(
                         {"kind": "text", "text": " this is."},
                     ],
                     INTERPRETATION_REQUIREMENTS_KEY: [
-                        {
-                            "id": user_term,
-                            "user_term": user_term,
-                            "status": "pending",
-                            "draft": draft,
-                            "event_id": None,
-                            "accepted_value": None,
-                            "resolved_prompt_template_hash": None,
-                        }
+                        _pending_interpretation_requirement(
+                            requirement_id=user_term, kind=InterpretationKind.VAGUE_TERM, user_term=user_term, draft=draft
+                        )
                     ],
                 },
                 condition=None,
@@ -352,15 +351,9 @@ def _vague_term_and_prompt_template_node(
                         {"kind": "text", "text": " this is."},
                     ],
                     INTERPRETATION_REQUIREMENTS_KEY: [
-                        {
-                            "id": vague_term,
-                            "user_term": vague_term,
-                            "status": "pending",
-                            "draft": vague_draft,
-                            "event_id": None,
-                            "accepted_value": None,
-                            "resolved_prompt_template_hash": None,
-                        },
+                        _pending_interpretation_requirement(
+                            requirement_id=vague_term, kind=InterpretationKind.VAGUE_TERM, user_term=vague_term, draft=vague_draft
+                        ),
                         {
                             "id": "prompt_template_review",
                             "kind": InterpretationKind.LLM_PROMPT_TEMPLATE.value,
@@ -1844,6 +1837,53 @@ async def test_04_resolve_amended_uses_amended_value(service) -> None:
     assert "{{interpretation:cool}}" not in patched_template
 
 
+async def _review_row(service, sid: UUID, *, shared: bool = False) -> ReadinessRow:
+    panel = ReadinessService(
+        execution_service=_ExecutionServiceDouble(_OK), session_service=service, scoped_secret_resolver=_ScopedSecretResolverDouble(())
+    )
+    kind = SessionOperationKind.COMPOSE if shared else SessionOperationKind.BLOB_READ
+    async with _compose_operation(service, sid, kind) as context:
+        snapshot = await panel.compute_snapshot(session_id=sid, user_id="alice", session_operation_context=context, fresh=shared)
+    if shared:
+        snapshot = _public_audit_readiness(snapshot)
+    return next(row for row in snapshot.rows if row.id == "llm_interpretations")
+
+
+@pytest.mark.asyncio
+async def test_readiness_tracks_only_approvals_carried_by_the_current_composition(service) -> None:
+    sid, original, event = await _create_prompt_template_interpretation_event(service)
+    resolved, head = await service.resolve_interpretation_event(
+        session_id=sid,
+        event_id=event.id,
+        choice=InterpretationChoice.ACCEPTED_AS_DRAFTED,
+        amended_value=None,
+        actor="user:alice",
+        reviewed_anchor=await reviewed_anchor_for(service, sid, event.id),
+    )
+    assert resolved.composition_state_id == original.id != head.id
+    row = await _review_row(service, sid)
+    assert row.status == "ok" and row.summary == "1 interpretation resolved"
+    assert row.detail == "identify_colour — No runtime model pinned at review"
+    assert head.nodes
+    edited = await service.save_composition_state(
+        sid, CompositionStateData(nodes=[*head.nodes, _llm_node()], metadata_=head.metadata_, is_valid=True), provenance="tool_call"
+    )
+    assert await _review_row(service, sid, shared=True) == row
+    await _create_term_card(service, edited)
+    mixed = await _review_row(service, sid)
+    assert mixed.status == "warning" and mixed.summary == "1 pending interpretation review"
+    assert mixed.component_ids == ("identify_colour", "llm_transform_1")
+    assert mixed.detail == "- cool (node llm_transform_1)"
+    await service.save_composition_state(
+        sid, CompositionStateData(nodes=[_llm_node(node_id="other")], metadata_=head.metadata_, is_valid=True), provenance="tool_call"
+    )
+    assert (await _review_row(service, sid)).status == "not_applicable"
+    other, state, pending = await _create_prompt_template_interpretation_event(service)
+    assert await service.list_interpretation_events(other, composition_state_id=state.id, or_resolved_event_ids=(str(event.id),)) == [
+        pending
+    ]
+
+
 @pytest.mark.asyncio
 async def test_resolve_prompt_template_review_records_hash_without_rewriting_template(service) -> None:
     """Prompt-template review stamps the explicit requirement and hash only."""
@@ -2179,7 +2219,7 @@ async def test_resolve_invented_source_updates_authoring_metadata_without_mutati
 
 
 @pytest.mark.asyncio
-async def test_invented_source_splice_preserves_unchecked_stored_siblings(service: SessionServiceImpl) -> None:
+async def test_invented_source_splice_preserves_siblings_and_refuses_damage_before_resolution(service: SessionServiceImpl) -> None:
     session_id = uuid4()
     with service._engine.begin() as conn:
         _insert_session(conn, str(session_id))
@@ -2195,7 +2235,7 @@ async def test_invented_source_splice_preserves_unchecked_stored_siblings(servic
             sources={
                 "z_sibling": _llm_generated_source(content_hash=stable_hash({"other": "source"})),
                 "primary": _llm_generated_source(content_hash=content_hash),
-                "legacy": 17,
+                "other": _llm_generated_source(),
             },
             nodes=[],
             metadata_={"name": "Stored siblings", "description": ""},
@@ -2205,7 +2245,7 @@ async def test_invented_source_splice_preserves_unchecked_stored_siblings(servic
     (restored,) = await service.get_state_versions(session_id)
     assert restored == written
     assert restored.sources is not None
-    assert list(restored.sources) == ["z_sibling", "primary", "legacy"]
+    assert list(restored.sources) == ["z_sibling", "primary", "other"]
 
     event = (
         await service.create_pending_interpretation_event(
@@ -2233,8 +2273,7 @@ async def test_invented_source_splice_preserves_unchecked_stored_siblings(servic
     )
 
     assert list(patched_sources) == list(restored.sources)
-    assert patched_sources["legacy"] == 17
-    assert patched_sources["legacy"] is restored.sources["legacy"]
+    assert patched_sources["other"] is restored.sources["other"]
     assert patched_sources["z_sibling"] is restored.sources["z_sibling"]
     assert patched_sources["primary"] is not restored.sources["primary"]
     assert deep_thaw(restored.sources["primary"]) == _llm_generated_source(content_hash=content_hash)
@@ -2244,8 +2283,17 @@ async def test_invented_source_splice_preserves_unchecked_stored_siblings(servic
     assert nodes is restored.nodes
     assert prompt_hash is None
 
+    broken = {**restored.sources, "other": 17}
     with pytest.raises(CompositionRestoreError, match="source must be an object with text keys"):
-        state_from_record(replace(restored, sources=patched_sources))
+        state_from_record(replace(restored, sources=broken))
+    with service._engine.begin() as conn:
+        conn.execute(
+            update(composition_states_table)
+            .where(composition_states_table.c.id == str(restored.id))
+            .values(sources=envelope_state_column(broken))
+        )
+    expected_versions = await service.get_state_versions(session_id)
+    assert expected_versions[0].id == restored.id
     async with _compose_operation(service, session_id) as context:
         with pytest.raises(AuditIntegrityError) as refused:
             await service.resolve_interpretation_event(
@@ -2258,7 +2306,7 @@ async def test_invented_source_splice_preserves_unchecked_stored_siblings(servic
             )
     assert isinstance(refused.value.__cause__, CompositionRestoreError)
     assert "source must be an object with text keys" in str(refused.value.__cause__)
-    assert await service.get_state_versions(session_id) == [restored]
+    assert await service.get_state_versions(session_id) == expected_versions
     assert await service.list_interpretation_events(session_id) == [event]
 
 
@@ -2279,7 +2327,6 @@ async def test_invented_source_resolution_does_not_republish_malformed_nodes(ser
         if auto_resolve:
             conn.execute(update(sessions_table).where(sessions_table.c.id == str(session_id)).values(interpretation_review_disabled=True))
     expected_versions = await service.get_state_versions(session_id)
-    event = None
     async with _compose_operation(service, session_id) as context:
         kwargs = {
             "session_id": session_id,
@@ -2295,25 +2342,12 @@ async def test_invented_source_resolution_does_not_republish_malformed_nodes(ser
             "composer_skill_hash": "a" * 64,
             "session_operation_context": context,
         }
-        match = "Composition state nodes must be a list"
-        if auto_resolve:
-            with pytest.raises(ValueError, match=match):
-                await service.create_pending_interpretation_event(**kwargs)
-        else:
-            event = (await service.create_pending_interpretation_event(**kwargs)).event
-            with pytest.raises(AuditIntegrityError) as refused:
-                await service.resolve_interpretation_event(
-                    session_id=session_id,
-                    event_id=event.id,
-                    choice=InterpretationChoice.ACCEPTED_AS_DRAFTED,
-                    amended_value=None,
-                    actor="user:alice",
-                    session_operation_context=context,
-                )
-            assert isinstance(refused.value.__cause__, CompositionRestoreError)
-            assert match in str(refused.value.__cause__)
+        with pytest.raises(AuditIntegrityError) as refused:
+            await service.create_pending_interpretation_event(**kwargs)
+        assert isinstance(refused.value.__cause__, CompositionRestoreError)
+        assert "Composition state nodes must be a list" in str(refused.value.__cause__)
     assert await service.get_state_versions(session_id) == expected_versions
-    assert await service.list_interpretation_events(session_id) == ([] if event is None else [event])
+    assert await service.list_interpretation_events(session_id) == []
 
 
 @pytest.mark.asyncio
@@ -3324,6 +3358,39 @@ async def test_09_list_status_all_returns_all_rows(service) -> None:
     assert {e.id for e in rows} == {e1.id, e2.id}
 
 
+@pytest.mark.asyncio
+async def test_display_keeps_approvals_on_both_sides_of_damaged_evidence(service: SessionServiceImpl) -> None:
+    session_id = uuid4()
+    state = await _seed_state_with_llm_node(service, session_id=session_id)
+    rows = [
+        _interpretation_row(
+            session_id=str(session_id), composition_state_id=str(state.id), tool_call_id=f"call-{i}", approved_prompt_artifact_hash=None
+        )
+        for i in range(4)
+    ]
+    rows[1].resolved_at = literal("invalid")
+    rows[2].id = "invalid-uuid"
+    with service._engine.begin() as conn:
+        for row in rows:
+            conn.execute(insert(interpretation_events_table).values(**vars(row)))
+    with pytest.raises(ValueError):
+        await service.list_interpretation_events(session_id, status="all")
+    display = await service.list_interpretation_events(session_id, published_only=True)
+    assert isinstance(display, PublishedInterpretations)
+    assert set(display.omitted_ids) == {rows[1].id, rows[2].id}
+    assert {str(event.id) for event in display} == {rows[0].id, rows[3].id}
+
+
+@pytest.mark.asyncio
+async def test_display_requires_intact_pending_card(service: SessionServiceImpl) -> None:
+    session_id = uuid4()
+    card = await _create_term_card(service, await _seed_state_with_llm_node(service, session_id=session_id))
+    with service._engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE interpretation_events SET created_at='invalid' WHERE id=?", (str(card.id),))
+    with pytest.raises(AuditIntegrityError):
+        await service.list_interpretation_events(session_id, published_only=True)
+
+
 # --------------------------------------------------------------------------- #
 # record_session_interpretation_opt_out
 # --------------------------------------------------------------------------- #
@@ -4180,18 +4247,18 @@ def test_15_patch_helper_legacy_placeholder_resolves_with_autostaged_nonvague_re
     """
     node = _llm_node(prompt_template="Rate how {{interpretation:cool}} this is.")
     node["options"]["interpretation_requirements"] = [
-        {
-            "id": "prompt_template_review:llm_transform_1",
-            "kind": "llm_prompt_template",
-            "user_term": "llm_prompt_template:llm_transform_1",
-            "status": "pending",
-        },
-        {
-            "id": "model_choice_review:llm_transform_1",
-            "kind": "llm_model_choice",
-            "user_term": "llm_model_choice:llm_transform_1",
-            "status": "pending",
-        },
+        _pending_interpretation_requirement(
+            requirement_id="prompt_template_review:llm_transform_1",
+            kind=InterpretationKind("llm_prompt_template"),
+            user_term="llm_prompt_template:llm_transform_1",
+            draft="Review",
+        ),
+        _pending_interpretation_requirement(
+            requirement_id="model_choice_review:llm_transform_1",
+            kind=InterpretationKind("llm_model_choice"),
+            user_term="llm_model_choice:llm_transform_1",
+            draft="Review",
+        ),
     ]
     state = _state_with_node(node)
 
@@ -4215,16 +4282,9 @@ def test_16_patch_helper_structured_requirement_without_ref_part_raises() -> Non
     node = _llm_node(prompt_template="Rate this row.")
     node["options"]["prompt_template_parts"] = [{"kind": "text", "text": "Rate this row."}]
     node["options"]["interpretation_requirements"] = [
-        {
-            "id": "cool",
-            "kind": "vague_term",
-            "user_term": "cool",
-            "status": "pending",
-            "draft": "well-designed",
-            "event_id": None,
-            "accepted_value": None,
-            "resolved_prompt_template_hash": None,
-        }
+        _pending_interpretation_requirement(
+            requirement_id="cool", kind=InterpretationKind.VAGUE_TERM, user_term="cool", draft="well-designed"
+        )
     ]
     state = _state_with_node(node)
 
@@ -4278,16 +4338,9 @@ def test_patch_helper_sequential_vague_resolutions_keep_per_requirement_value_ha
         {"kind": "text", "text": " this is."},
     ]
     node["options"][INTERPRETATION_REQUIREMENTS_KEY].append(
-        {
-            "id": "fast",
-            "kind": "vague_term",
-            "user_term": "fast",
-            "status": "pending",
-            "draft": "A draft of fast",
-            "event_id": None,
-            "accepted_value": None,
-            "resolved_prompt_template_hash": None,
-        }
+        _pending_interpretation_requirement(
+            requirement_id="fast", kind=InterpretationKind.VAGUE_TERM, user_term="fast", draft="A draft of fast"
+        )
     )
 
     first_pass = _patch_llm_transform_prompt(
@@ -5075,6 +5128,7 @@ async def test_resolve_llm_model_choice_amended_patches_options_model(service) -
         event_id=event.id,
         choice=InterpretationChoice.AMENDED,
         amended_value=chosen,
+        runtime_model_identifier=drafted,
         actor="user:alice",
     )
 
@@ -5085,6 +5139,8 @@ async def test_resolve_llm_model_choice_amended_patches_options_model(service) -
     # Drift guard must follow the amended model, not the drafted one.
     node_spec = next(n for n in state_from_record(new_state).nodes if n.id == "rate_node")
     _validate_model_choice_review(node_spec, chosen)  # must not raise
+    row = await _review_row(service, session_id)
+    assert row.detail == f"rate_node — Runtime model at review {drafted} (no version pinned). Amended to {chosen}."
 
 
 @pytest.mark.asyncio

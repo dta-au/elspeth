@@ -21,18 +21,17 @@ from __future__ import annotations
 import csv
 import io
 import json
-from types import MappingProxyType
 from uuid import uuid4
 
 import pytest
 
+from elspeth.contracts.schema import FieldDefinition
 from elspeth.plugins.sources.field_normalization import FieldMappingCollisionError
 from elspeth.plugins.sources.json_source import JSONSourceConfig
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.source_inspection import (
     SourceInspectionFacts,
-    _declared_field_is_required,
-    _declared_field_name,
+    SourceInspectionWire,
     derive_extra_column_risk,
     derive_required_header_mismatch_risk,
     facts_from_dict,
@@ -41,71 +40,6 @@ from elspeth.web.composer.source_inspection import (
     inspect_csv_source_content,
     inspect_json_source_content,
 )
-
-
-class TestDeclaredFieldIsRequiredBoundary:
-    """Trust-boundary honesty tests for ``_declared_field_is_required``.
-
-    A declared field spec arrives inside external / LLM-authored composer
-    source options (Tier-3): it is either a ``str`` (``"name"`` / ``"name?"``)
-    or a ``Mapping`` carrying an optional ``required`` flag. A non-bool
-    ``required`` flag must be rejected with ``ValueError`` (offensive
-    validation at the boundary), never coerced. Binds the invariant claimed
-    by the ``@trust_boundary(source_param='field', suppresses=('R1','R5'))``
-    decorator.
-    """
-
-    def test_rejects_non_bool_required_flag(self) -> None:
-        with pytest.raises(ValueError, match="required flag must be bool when present"):
-            _declared_field_is_required({"name": "id", "required": "yes"})
-
-    def test_string_spec_optional_suffix(self) -> None:
-        # "name:type?" form — the optional marker follows the type after the colon.
-        assert _declared_field_is_required("email:str?") is False
-        assert _declared_field_is_required("name:str") is True
-        # No colon → treated as required (the suffix only applies to the typed form).
-        assert _declared_field_is_required("email?") is True
-
-    def test_mapping_spec_bool_required(self) -> None:
-        assert _declared_field_is_required({"name": "id", "required": False}) is False
-        assert _declared_field_is_required({"name": "id"}) is True
-
-
-class TestDeclaredFieldName:
-    """``_declared_field_name`` over the ``str | Mapping`` field-spec union.
-
-    The string arm and the two legitimate no-name Mapping cases (the
-    single-key YAML form ``{"col": "type"}`` carrying no ``name`` key, and an
-    empty/whitespace name) return ``None`` so the caller drops the entry. A
-    Mapping spec whose ``name`` is *present but not a str* is an upstream-
-    validation invariant break — every authoring path is parsed by
-    ``FieldDefinition.parse`` / ``_normalize_field_spec`` at the config-
-    loading boundary, which raise on a non-str name — so it is asserted
-    offensively here rather than silently skipped behind an isinstance guard.
-    """
-
-    def test_string_spec_returns_name(self) -> None:
-        assert _declared_field_name("id: int") == "id"
-        assert _declared_field_name("price: float?") == "price"
-
-    def test_named_mapping_spec_returns_name(self) -> None:
-        assert _declared_field_name({"name": "id", "type": "int", "required": True, "nullable": False}) == "id"
-        # The JSON-Schema authoring shape (field_type) is also a str-named Mapping.
-        assert _declared_field_name(MappingProxyType({"name": "price", "field_type": "float"})) == "price"
-
-    def test_single_key_yaml_form_has_no_name_key(self) -> None:
-        # ``{"id": "int"}`` (unquoted YAML form) carries no "name" key — honest
-        # absence, not a malformed name; the caller recovers the name elsewhere.
-        assert _declared_field_name({"id": "int"}) is None
-
-    def test_empty_name_returns_none(self) -> None:
-        assert _declared_field_name({"name": "   "}) is None
-        assert _declared_field_name("   : int") is None
-
-    def test_non_str_name_raises(self) -> None:
-        with pytest.raises(ValueError, match="declared field spec 'name' must be str when present"):
-            _declared_field_name({"name": 123})
-
 
 # --------------------------------------------------------------------------
 # Source-kind detection
@@ -128,6 +62,17 @@ class TestSourceKindDetection:
     def test_json_array_by_mime(self) -> None:
         f = inspect_blob_content(content=b'[{"a": 1}]', filename="x.json", mime_type="application/json")
         assert f.source_kind == "json"
+
+    def test_jsonl_text_mime_without_jsonl_extension(self) -> None:
+        content = b'{"id":1,"item":"a"}\n{"id":2,"item":"b"}\n'
+        facts = inspect_blob_content(content=content, filename="orders.txt", mime_type="text/jsonl")
+        assert facts.source_kind == "jsonl"
+        assert facts.sample_row_count == 2
+        assert facts.observed_headers == ("id", "item")
+
+        plain = inspect_blob_content(content=content, filename="orders.txt", mime_type="text/plain")
+        assert plain.source_kind == "text"
+        assert plain.observed_headers is None
 
     def test_jsonl_by_extension(self) -> None:
         f = inspect_blob_content(
@@ -200,12 +145,10 @@ class TestSourceKindDetection:
 
     @pytest.mark.parametrize("encoding", ["utf-8", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"])
     @pytest.mark.parametrize(
-        ("file_format", "content", "leading_records"),
-        [("jsonl", '{"id":1}\n{"id":2}\n', False), ("json", '[{"id":1},{"id":2}]', False), ("json", '[{"id":1},{"id":2}]', True)],
+        ("file_format", "content", "complete"),
+        [("jsonl", '{"id":1}\n{"id":2}\n', True), ("json", '[{"id":1},{"id":2}]', True), ("json", '[{"id":1},{"id":2}]', False)],
     )
-    def test_a_configured_source_reads_past_a_byte_order_mark(
-        self, file_format: str, content: str, encoding: str, leading_records: bool
-    ) -> None:
+    def test_a_configured_source_reads_past_a_byte_order_mark(self, file_format: str, content: str, encoding: str, complete: bool) -> None:
         options = {
             "path": "x.json",
             "format": file_format,
@@ -216,14 +159,13 @@ class TestSourceKindDetection:
         config = JSONSourceConfig.from_dict(options, plugin_name="json")
         marked = ("\ufeff" + content).encode(encoding)
         inspection = inspect_json_source_content(
-            content=marked,
+            content=marked if complete else ("\ufeff" + content[:-1]).encode(encoding),
             filename="x.json",
             mime_type="application/json",
             config=config,
             total_size_bytes=len(marked),
-            leading_records=leading_records,
         )
-        assert (inspection.row_fields, inspection.all_rows_inspected, inspection.facts.warnings) == ((("id",), ("id",)), True, ())
+        assert (inspection.row_fields, inspection.all_rows_inspected, inspection.facts.warnings) == ((("id",), ("id",)), complete, ())
 
     @pytest.mark.parametrize("destination", ["discard", "rejected"])
     def test_json_type_drift_does_not_publish_new_names(self, destination: str) -> None:
@@ -258,6 +200,32 @@ class TestSourceKindDetection:
         assert not any("configured_json_decode_failed" in warning for warning in inspection.facts.warnings)
         if filename.endswith(".jsonl"):
             assert inspection.row_fields == (("x",),)
+
+    @pytest.mark.parametrize(
+        ("filename", "warning"),
+        [("x.json", "configured_json_document_parse_failed"), ("x.jsonl", "configured_json_record_parse_failed")],
+    )
+    def test_a_repeated_key_is_no_sound_record(self, filename: str, warning: str) -> None:
+        config = JSONSourceConfig.from_dict({"path": filename, "schema": {"mode": "observed"}, "on_validation_failure": "discard"})
+        content = b'{"amount":100,"amount":5}'
+        if filename == "x.json":
+            content = b"[" + content + b"]"
+        inspection = inspect_json_source_content(
+            content=content, filename=filename, mime_type="application/json", config=config, total_size_bytes=len(content)
+        )
+        assert not any(inspection.row_fields)
+        assert any(warning in found for found in inspection.facts.warnings)
+
+    def test_cut_before_the_first_character_cannot_establish_the_array(self) -> None:
+        config = JSONSourceConfig.from_dict(
+            {"path": "x.json", "encoding": "utf-16-le", "schema": {"mode": "observed"}, "on_validation_failure": "discard"}
+        )
+        body = '[{"id":1}]'.encode("utf-16-le")
+        inspection = inspect_json_source_content(
+            content=body[:1], filename="x.json", mime_type="application/json", config=config, total_size_bytes=len(body)
+        )
+        assert not inspection.all_rows_inspected and not inspection.row_fields
+        assert inspection.facts.warnings == ("configured_json_document_parse_failed: bounded sample cannot establish the selected array",)
 
     def test_an_admitted_json_record_keeps_its_mapped_name(self) -> None:
         config = JSONSourceConfig.from_dict(
@@ -571,6 +539,14 @@ class TestCsvInspection:
 # --------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-32"])
+def test_missing_byte_order_mark_raises_during_configured_csv_inspection(encoding: str) -> None:
+    with pytest.raises(UnicodeError):
+        inspect_csv_source_content(
+            content=b"id,name\n1,Sam\n", filename="a.csv", mime_type="text/csv", delimiter=",", skip_rows=0, encoding=encoding
+        )
+
+
 class TestCsvSampleRecordBoundaries:
     def test_valid_multiline_csv_cut_at_byte_limit_is_not_jagged(self) -> None:
         body = b'first,second,third\nalpha,beta,gamma\ndelta,"' + b"ordinary multiline field\n" * 400 + b'",epsilon\nzeta,eta,theta\n'
@@ -701,6 +677,52 @@ class TestCsvSampleRecordBoundaries:
 
 
 class TestJsonInspection:
+    @pytest.mark.parametrize("prefix", [b"", b'{\n"rows":', b'{"rows":'])
+    def test_no_cut_of_a_sound_document_is_called_malformed(self, prefix: bytes) -> None:
+        records = (
+            r'[{"id":1},{"s":"text \" \\ \/ \b \f \n \r \t \u1234 \ud83d\ude00 😀",'
+            r'"v":[true,false,null,-12,0.12,-3.75e-19,1E+5,{"nested":[{},[]]}]}]'
+        ).encode()
+        document = prefix + records + (',"note":"café 😀"}'.encode() if prefix else b"")
+        parsed = json.loads(document)
+        assert len(parsed["rows"] if prefix else parsed) == 2
+        for cut in range(len(document)):
+            facts = inspect_blob_content(
+                content=document[:cut], total_size_bytes=len(document), filename="x.json", mime_type="application/json"
+            )
+            if not prefix or facts.source_kind != "unknown" or facts.sample_row_count:
+                assert "Only the beginning of the file was inspected." in facts.warnings
+            else:
+                assert any(w.startswith("json_or_jsonl_undecided") for w in facts.warnings)
+            assert not any("The JSON is malformed." in warning for warning in facts.warnings), (cut, document[:cut])
+            assert not any("malformed before" in warning for warning in facts.warnings)
+            assert facts.sample_row_count == int(cut >= len(prefix + b'[{"id":1}')) + int(cut >= len(prefix + records) - 1)
+
+    @pytest.mark.parametrize(
+        ("tail", "reason"),
+        [
+            (b"!abcd", "The sample may be cut off or malformed."),
+            ("!abc😀".encode(), "The sample may be cut off or malformed."),
+            (b"!abcde", "The JSON is malformed."),
+            (b"NaN", "The JSON is malformed."),
+            (b'{"x":NaN},{"y":"NaN', "The JSON is malformed."),
+            (b'{"x":1,"x":2},{"y":1', "The JSON is malformed."),
+        ],
+    )
+    def test_error_distance_from_cut_is_measured_in_characters(self, tail: bytes, reason: str) -> None:
+        sample = b'[{"id":1},' + tail
+        facts = inspect_blob_content(content=sample, total_size_bytes=len(sample) + 1, filename="x.json", mime_type="application/json")
+        assert facts.warnings[-1] == f"The text after record 1 could not be read. {reason}"
+
+    @pytest.mark.parametrize("start", [b"[!", b"[NaN", b'[{"a":NaN'])
+    def test_five_character_margin_before_the_first_record(self, start: bytes) -> None:
+        position = start.index(b"!" if b"!" in start else b"N")
+        for remaining in (5, 6):
+            sample = start.ljust(position + remaining)
+            facts = inspect_blob_content(content=sample, total_size_bytes=len(sample) + 1, filename="x.json", mime_type="application/json")
+            certain = remaining > 5 or b"N" in start  # sound JSON holds no NaN, wherever the sample ends
+            assert ("The JSON is malformed before the first record." in facts.warnings) is certain
+
     def test_json_array_of_objects(self) -> None:
         body = json.dumps([{"id": 1, "name": "Alice"}, {"id": 2, "name": "Bob"}]).encode()
         f = inspect_blob_content(content=body, filename="x.json", mime_type="application/json")
@@ -802,16 +824,18 @@ class TestJsonInspection:
         assert not any("truncated" in w for w in msgs), msgs
         assert any("malformed" in w for w in msgs), msgs
 
-    def test_truncated_sample_parse_failure_says_truncated(self) -> None:
-        """A blob exceeding the sample window with a parse failure inside
-        the truncated peek should surface the truncation context."""
-        # 9 KiB of unbalanced array — the 8 KiB peek will mid-document.
+    def test_truncated_sample_reports_its_limit_even_without_objects(self) -> None:
+        """The same unfinished array is only known to be malformed at EOF."""
         body = ("[" + ("1," * 5000) + '"end"').encode("utf-8")
         assert len(body) > 8 * 1024
         f = inspect_blob_content(content=body, filename="x.json", mime_type="application/json")
-        msgs = [w for w in f.warnings if "json parse error" in w]
-        assert msgs, f.warnings
-        assert any("truncated" in w for w in msgs), msgs
+        assert f.sample_row_count == 0
+        assert f.warnings == ("Only the beginning of the file was inspected.", "No sampled entries are objects.")
+        complete = inspect_blob_content(content=body[:8192], filename="x.json", mime_type="application/json")
+        assert complete.sample_row_count == 0
+        assert complete.warnings == (
+            "json parse error (full content sampled, document is malformed): Expecting ',' delimiter: line 1 column 8193 (char 8192)",
+        )
 
 
 # --------------------------------------------------------------------------
@@ -1040,6 +1064,10 @@ class TestFrozenInvariants:
 # --------------------------------------------------------------------------
 
 
+def _fields(*specs: str) -> tuple[FieldDefinition, ...]:
+    return tuple(FieldDefinition.parse(spec) for spec in specs)
+
+
 class TestDeriveExtraColumnRisk:
     def _facts_with_headers(self, headers: tuple[str, ...]) -> SourceInspectionFacts:
         body = (",".join(headers) + "\n" + ",".join("1" for _ in headers) + "\n").encode()
@@ -1051,34 +1079,12 @@ class TestDeriveExtraColumnRisk:
 
     def test_all_declared_no_risk(self) -> None:
         f = self._facts_with_headers(("id", "name", "price"))
-        declared = ("id: int", "name: str", "price: float")
-        assert derive_extra_column_risk(f, declared) == ()
-
-    def test_structured_declared_fields_no_risk(self) -> None:
-        f = self._facts_with_headers(("id", "name", "price"))
-        declared = (
-            MappingProxyType({"name": "id", "field_type": "str"}),
-            MappingProxyType({"name": "name", "field_type": "str"}),
-            MappingProxyType({"name": "price", "field_type": "float"}),
-        )
-        assert derive_extra_column_risk(f, declared) == ()
-
-    def test_round_trip_dict_form_no_false_extras(self) -> None:
-        # The to_dict() bridge in compute_proof_diagnostics feeds field specs
-        # in {"name","type","required","nullable"} form. Each carries a str
-        # name, so every declared column is matched and no observed header is a
-        # false "extra".
-        f = self._facts_with_headers(("id", "name", "price"))
-        declared = (
-            {"name": "id", "type": "int", "required": True, "nullable": False},
-            {"name": "name", "type": "str", "required": True, "nullable": False},
-            {"name": "price", "type": "float", "required": True, "nullable": False},
-        )
+        declared = _fields("id: int", "name: str", "price: float")
         assert derive_extra_column_risk(f, declared) == ()
 
     def test_missing_column_returned(self) -> None:
         f = self._facts_with_headers(("id", "name", "price", "extra"))
-        declared = ("id: int", "name: str", "price: float")
+        declared = _fields("id: int", "name: str", "price: float")
         assert derive_extra_column_risk(f, declared) == ("extra",)
 
     def test_normalized_headers_match_declared_names_exactly(self) -> None:
@@ -1087,13 +1093,13 @@ class TestDeriveExtraColumnRisk:
         # comes from resolution, not case-insensitive comparison — the
         # runtime never folds case (elspeth-3664e213c4).
         f = self._facts_with_headers(("ID", "Name"))
-        declared = ("id: int", "name: str")
+        declared = _fields("id: int", "name: str")
         assert derive_extra_column_risk(f, declared) == ()
 
     def test_no_observed_headers_no_risk(self) -> None:
         f = inspect_blob_content(content=b"plain text\n", filename="x.txt", mime_type="text/plain")
         # text source has no observed_headers
-        assert derive_extra_column_risk(f, ("text: str",)) == ()
+        assert derive_extra_column_risk(f, _fields("text: str")) == ()
 
 
 class TestDeriveRequiredHeaderMismatchRisk:
@@ -1105,22 +1111,22 @@ class TestDeriveRequiredHeaderMismatchRisk:
             delimiter=",",
             skip_rows=0,
         )
-        assert derive_required_header_mismatch_risk(f, ("url: str",)) == ("url",)
+        assert derive_required_header_mismatch_risk(f, _fields("url: str")) == ("url",)
 
     def test_header_overlap_suppresses_risk(self) -> None:
         f = inspect_blob_content(content=b"URL\nhttps://example.com/a\n", filename="x.csv", mime_type="text/csv")
-        assert derive_required_header_mismatch_risk(f, ("url: str",)) == ()
+        assert derive_required_header_mismatch_risk(f, _fields("url: str")) == ()
 
     def test_normalized_header_overlap_suppresses_risk(self) -> None:
         f = inspect_blob_content(content=b"Customer ID\n123\n", filename="x.csv", mime_type="text/csv")
-        assert derive_required_header_mismatch_risk(f, ("customer_id: str",)) == ()
+        assert derive_required_header_mismatch_risk(f, _fields("customer_id: str")) == ()
 
     def test_field_mapping_overlap_suppresses_risk(self) -> None:
         f = inspect_blob_content(content=b"External ID\n123\n", filename="x.csv", mime_type="text/csv")
         assert (
             derive_required_header_mismatch_risk(
                 f,
-                ("customer_id: str",),
+                _fields("customer_id: str"),
                 field_mapping={"external_id": "customer_id"},
             )
             == ()
@@ -1134,7 +1140,7 @@ class TestDeriveRequiredHeaderMismatchRisk:
             delimiter=",",
             skip_rows=0,
         )
-        assert derive_required_header_mismatch_risk(f, ("url: str?",)) == ()
+        assert derive_required_header_mismatch_risk(f, _fields("url: str?")) == ()
 
 
 # --------------------------------------------------------------------------
@@ -1143,6 +1149,48 @@ class TestDeriveRequiredHeaderMismatchRisk:
 
 
 class TestFactsToDict:
+    @pytest.mark.parametrize(
+        "facts,expected",
+        [
+            (
+                SourceInspectionFacts(
+                    "text", {"filename": "a.txt", "mime_type": "text/plain", "byte_size": "1"}, (0, 1), 0, None, None, (), ()
+                ),
+                '{"source_kind": "text", "redacted_identity": {"filename": "a.txt", "mime_type": "text/plain", "byte_size": "1"}, "byte_range_inspected": [0, 1], '
+                '"sample_row_count": 0, "observed_headers": null, "inferred_types": null, "url_candidates": [], '
+                '"warnings": [], "runtime_headers": null, "field_name_mapping": null}',
+            ),
+            (
+                SourceInspectionFacts(
+                    source_kind="csv",
+                    redacted_identity={"filename": "a.csv", "mime_type": "text/csv", "byte_size": "5"},
+                    byte_range_inspected=(0, 5),
+                    sample_row_count=1,
+                    observed_headers=("ID",),
+                    inferred_types={"ID": "int"},
+                    url_candidates=("https://example.org",),
+                    warnings=("truncated",),
+                    runtime_headers=("id",),
+                    field_name_mapping={"ID": "id"},
+                ),
+                '{"source_kind": "csv", "redacted_identity": {"filename": "a.csv", "mime_type": "text/csv", "byte_size": "5"}, "byte_range_inspected": [0, 5], '
+                '"sample_row_count": 1, "observed_headers": ["ID"], "inferred_types": {"ID": "int"}, '
+                '"url_candidates": ["https://example.org"], "warnings": ["truncated"], "runtime_headers": ["id"], '
+                '"field_name_mapping": {"ID": "id"}}',
+            ),
+        ],
+    )
+    def test_inspection_wire_order_and_fresh_containers(self, facts: SourceInspectionFacts, expected: str) -> None:
+        first, second = facts_to_dict(facts), facts_to_dict(facts)
+        assert first is not second
+        for wire in (first, second):
+            assert list(wire) == list(SourceInspectionWire.__annotations__)
+            assert json.dumps(wire) == expected
+            assert wire == json.loads(expected)
+        for left, right in zip(first.values(), second.values(), strict=True):
+            if isinstance(left, (list, dict)):
+                assert left is not right
+
     def test_csv_runtime_names_skip_leading_blank_records(self) -> None:
         facts = inspect_blob_content(content=b"\n\nCase Study_\nexample\n", filename="cases.csv", mime_type="text/csv")
         assert facts.runtime_headers == ("case_study",)
@@ -1477,7 +1525,7 @@ class TestRiskChecksCompareInRuntimeNameSpace:
 
     def test_required_mismatch_flags_mixed_case_declared_fields(self) -> None:
         facts = self._mixed_case_facts()
-        declared = ("TicketID: str", "CustomerName: str", "Priority: str", "Summary: str")
+        declared = _fields("TicketID: str", "CustomerName: str", "Priority: str", "Summary: str")
 
         assert derive_required_header_mismatch_risk(facts, declared) == (
             "TicketID",
@@ -1488,7 +1536,7 @@ class TestRiskChecksCompareInRuntimeNameSpace:
 
     def test_extra_column_flags_headers_unmatched_by_mixed_case_declared_fields(self) -> None:
         facts = self._mixed_case_facts()
-        declared = ("TicketID: str", "CustomerName: str", "Priority: str", "Summary: str")
+        declared = _fields("TicketID: str", "CustomerName: str", "Priority: str", "Summary: str")
 
         assert derive_extra_column_risk(facts, declared) == (
             "ticketid",
@@ -1508,19 +1556,19 @@ class TestRiskChecksCompareInRuntimeNameSpace:
         runtime accepts (json source resolves TicketID -> ticketid)."""
         facts = self._mixed_case_json_facts()
         assert facts.source_kind == "json"
-        declared = ("ticketid: str", "customername: str")
+        declared = _fields("ticketid: str", "customername: str")
 
         assert derive_extra_column_risk(facts, declared) == ()
 
     def test_json_extra_column_flags_undeclared_key_in_resolved_form(self) -> None:
         facts = self._mixed_case_json_facts()
-        declared = ("ticketid: str",)
+        declared = _fields("ticketid: str")
 
         assert derive_extra_column_risk(facts, declared) == ("customername",)
 
     def test_json_required_mismatch_resolves_keys_like_the_runtime(self) -> None:
         facts = self._mixed_case_json_facts()
-        declared = ("ticketid: str", "customername: str")
+        declared = _fields("ticketid: str", "customername: str")
 
         assert derive_required_header_mismatch_risk(facts, declared) == ()
 

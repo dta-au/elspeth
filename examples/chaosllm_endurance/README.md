@@ -65,7 +65,7 @@ or quarantine sink with the failure reasons retained in Landscape.
 ## Key Concepts
 
 - **Multi-query transform**: Each input row generates multiple LLM calls (2 case studies x 5 criteria = 10 calls per row)
-- **Pooled execution**: `pool_size: 30` for concurrent LLM calls within batches
+- **Pooled execution**: `pool_size: 30` lets all LLM calls of one row run at the same time
 - **Retry resilience**: The engine allows 5 attempts with exponential backoff (0.5s initial, 10s max, base 2.0). The pool retries individual queries with adaptive backoff
 - **Template-driven prompts**: Jinja2 templates with `row.input_1`, `row.input_2`, etc.
 - **Structured output mapping**: LLM JSON responses mapped to typed columns (`score` as integer, `rationale` as string)

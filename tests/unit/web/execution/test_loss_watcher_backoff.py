@@ -37,6 +37,7 @@ from elspeth.web.sessions.protocol import SessionServiceProtocol
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
+from tests.helpers.secret_audit import scoped_secret_service_without_secrets
 from tests.helpers.session_fences import adopt_execute_lease, close_adopted_lease
 from tests.unit.web.execution.test_service import _run_record_stub, _WebSettingsStub, _YamlGeneratorStub
 
@@ -77,6 +78,7 @@ def service(session_service: MagicMock, execution_fixture: ExecutionTestCustody)
             broadcaster=ProgressBroadcaster(mock_loop),
             settings=_WebSettingsStub(),
             session_service=session_service,
+            secret_service=scoped_secret_service_without_secrets(),
             yaml_generator=_YamlGeneratorStub(),
             telemetry=build_sessions_telemetry(),
             execution_lease_release_registry=execution_fixture.registry(execution_fixture.loop),

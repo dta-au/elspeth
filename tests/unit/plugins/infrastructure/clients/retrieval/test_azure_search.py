@@ -16,7 +16,7 @@ import respx
 
 from elspeth.contracts.call_mode import ArchivedCallRequestEvidence, CallModeSession, ReplayCallEvidence, ReplaySSRFRequest
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
-from elspeth.contracts.enums import CallStatus, CallType, RunMode
+from elspeth.contracts.enums import CallEffect, CallStatus, CallType, RunMode
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.malformed_response import MalformedResponseError, MalformedResponseReason, ResponseRefusedReason
 from elspeth.contracts.scheduler import TokenWorkItem
@@ -27,6 +27,7 @@ from elspeth.plugins.infrastructure.clients.retrieval.azure_search import (
 )
 from elspeth.plugins.infrastructure.clients.retrieval.base import RetrievalError
 from elspeth.plugins.infrastructure.clients.retrieval.types import RetrievalChunk
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.mock_audit import mock_audit_authority, mock_item_audit_authority
 
 
@@ -50,6 +51,8 @@ class _FakeExecutionRecorder:
         index = self.operation_call_indices.get(operation_id, 0)
         self.operation_call_indices[operation_id] = index + 1
         return index
+
+    begin_call = begin_recording
 
     def record_call(self, **kwargs: Any) -> _FakeCall:
         self.recorded_calls.append(kwargs)
@@ -773,6 +776,7 @@ class TestExecuteSearchHTTP:
             )
 
         client_cls.assert_called_once_with(
+            post_effect=CallEffect.READS,
             execution=execution,
             state_id="__init__",
             run_id="run-1",

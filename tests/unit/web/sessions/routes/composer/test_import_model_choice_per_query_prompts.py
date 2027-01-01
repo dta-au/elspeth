@@ -3,7 +3,7 @@
 On the Web such a step also needs a profile before it can run; the draft says
 that first. It needs no common ``prompt_template``. Its model choice is reviewed
 on a card like that of any other step. A card is offered exactly when the event
-writer can write it: when the step has all its prompts.
+writer can write it. Only prompt approval waits for all the text.
 """
 
 from __future__ import annotations
@@ -26,7 +26,12 @@ from elspeth.web.composer.interpretation_surfacing import (
 )
 from elspeth.web.composer.tools._common import _options_with_default_prompt_template_review
 from elspeth.web.composer.yaml_importer import composition_state_from_runtime_yaml
-from elspeth.web.interpretation_state import InterpretationReviewPending, interpretation_sites, materialize_state_for_execution
+from elspeth.web.interpretation_state import (
+    PROMPT_SHIELD_USER_TERM,
+    InterpretationReviewPending,
+    interpretation_sites,
+    materialize_state_for_execution,
+)
 from elspeth.web.sessions.converters import composition_save_columns, state_from_record
 from elspeth.web.sessions.pending_interpretation import StoredDraft, _find_llm_transform_node
 from elspeth.web.sessions.protocol import CompositionStateData, InterpretationPlaceholderConsumedError
@@ -41,6 +46,9 @@ OWN_PROMPTS = (
 ONE_WITHOUT = OWN_PROMPTS.replace(", template: \"TWO {{ row['review'] }}\"", "")
 MODEL = "anthropic/claude-sonnet-4.6"
 BOTH = {InterpretationKind.LLM_PROMPT_TEMPLATE, InterpretationKind.LLM_MODEL_CHOICE}
+MODEL_SITE = (NODE, f"llm_model_choice:{NODE}", InterpretationKind.LLM_MODEL_CHOICE)
+SHIELD_SITE = (NODE, PROMPT_SHIELD_USER_TERM, InterpretationKind.PIPELINE_DECISION)
+PROMPT_SITE = (NODE, f"llm_prompt_template:{NODE}", InterpretationKind.LLM_PROMPT_TEMPLATE)
 
 SHAPES = [
     pytest.param(OWN_PROMPTS, True, id="a-prompt-in-each-query"),
@@ -66,13 +74,32 @@ async def test_import_offers_both_cards_or_saves_a_draft_that_cannot_run(tmp_pat
     response = await _import(env, session_id, _own_model_yaml(node_options))
 
     assert response.status_code == 200, response.text
-    kinds = {event.kind for event in await env.pending(session_id)}
-    assert kinds & BOTH == (BOTH if complete else set())
+    pending = await env.pending(session_id)
+    expected = [PROMPT_SITE, MODEL_SITE, SHIELD_SITE] if complete else [MODEL_SITE, SHIELD_SITE]
+    assert sorted((event.affected_node_id, event.user_term, event.kind) for event in pending) == sorted(expected)
     if not complete:
         assert response.json()["is_valid"] is False
         record = await env.service.get_current_state(session_id)
         assert record is not None
         assert isinstance(materialize_state_for_execution(state_from_record(record)), InterpretationReviewPending)
+        [choice] = [event for event in pending if event.kind is InterpretationKind.LLM_MODEL_CHOICE]
+        resolved = env.client.post(
+            f"/api/sessions/{session_id}/interpretations/{choice.id}/resolve",
+            json={"choice": "accepted_as_drafted"},
+        )
+        assert resolved.status_code == 200, resolved.text
+        assert resolved.json()["event"]["accepted_value"] == MODEL
+        [shield] = await env.pending(session_id)
+        assert (shield.affected_node_id, shield.user_term, shield.kind) == SHIELD_SITE
+        decided = env.client.post(
+            f"/api/sessions/{session_id}/interpretations/{shield.id}/resolve",
+            json={"choice": "accepted_as_drafted"},
+        )
+        assert decided.status_code == 200, decided.text
+        assert await env.pending(session_id) == []
+        head = await env.service.get_current_state(session_id)
+        assert head is not None and not head.is_valid
+        assert state_from_record(head).nodes[0].options["model"] == MODEL
 
 
 @pytest.mark.asyncio
@@ -111,7 +138,9 @@ async def test_a_chat_turn_offers_the_model_card_in_the_same_cases(tmp_path: Pat
         )
 
     model_cards = [event for event in await env.pending(session_id) if event.kind is InterpretationKind.LLM_MODEL_CHOICE]
-    assert len(model_cards) == (1 if complete else 0)
+    assert len(model_cards) == 1
+    assert model_cards[0].llm_draft == MODEL
+    assert any(event.kind is InterpretationKind.LLM_PROMPT_TEMPLATE for event in await env.pending(session_id)) is complete
 
 
 NOT_TEXT = OWN_PROMPTS.replace("\"TWO {{ row['review'] }}\"", "42")
@@ -123,15 +152,17 @@ def test_the_check_and_the_writer_give_one_answer(node_options: str, complete: b
     sites = [site for site in interpretation_sites(state) if site.kind in BOTH]
     assert InterpretationKind.LLM_MODEL_CHOICE in {site.kind for site in sites}
 
-    offered = {_backend_surface_args_for_site(state, site) is not None for site in sites}
     stored = StoredDraft(_make_record(**composition_save_columns(state), version=state.version, is_valid=False))
-    try:
-        _find_llm_transform_node(stored, affected_node_id=NODE, context="test")
-        writable = True
-    except InterpretationPlaceholderConsumedError:
-        writable = False
-
-    assert (offered, writable) == ({complete}, complete)
+    for site in sites:
+        choice = site.kind is InterpretationKind.LLM_MODEL_CHOICE
+        expected = node_options != NOT_TEXT if choice else complete
+        offered = _backend_surface_args_for_site(state, site) is not None
+        try:
+            _find_llm_transform_node(stored, affected_node_id=NODE, context="test", model_choice=choice)
+            writable = True
+        except InterpretationPlaceholderConsumedError:
+            writable = False
+        assert (offered, writable) == (expected, expected)
 
 
 def test_review_guard_accepts_a_prompt_in_each_query_without_a_common_prompt() -> None:
@@ -176,13 +207,13 @@ async def test_a_draft_whose_only_prompt_was_a_file_neither_runs_nor_exports(tmp
 
     assert imported.status_code == 200, imported.text
     assert imported.json()["is_valid"] is False
-    assert await env.pending(session_id) == []
+    assert [(event.affected_node_id, event.user_term, event.kind) for event in await env.pending(session_id)] == [MODEL_SITE, SHIELD_SITE]
     record = await env.service.get_current_state(session_id)
     assert record is not None
     # The run asks this first; an open review stops it.
     gate = materialize_state_for_execution(state_from_record(record))
     assert isinstance(gate, InterpretationReviewPending)
-    assert {site.kind for site in gate.sites} == {InterpretationKind.LLM_MODEL_CHOICE}
+    assert [(site.component_id, site.user_term, site.kind) for site in gate.sites] == [MODEL_SITE, SHIELD_SITE]
     exported = env.client.get(f"/api/sessions/{session_id}/state/yaml")
     assert exported.status_code == 409, exported.text
     assert "yaml" not in exported.json()

@@ -1,6 +1,7 @@
 import type {
   CompositionState,
   CompositionStateVersion,
+  DeclaredOrder,
   ValidationError,
   ValidationReadiness,
   ValidationResult,
@@ -88,6 +89,7 @@ export function makeValidationResult(
 }
 
 export const compositionStateAuthorityFields = {
+  declared_order: { sources: [], branches: {} },
   session_id: "session-1",
   is_valid: true,
   validation_errors: null,
@@ -100,6 +102,7 @@ export const compositionStateAuthorityFields = {
 } satisfies Pick<
   CompositionState,
   | "session_id"
+  | "declared_order"
   | "is_valid"
   | "validation_errors"
   | "validation_warnings"
@@ -109,6 +112,21 @@ export const compositionStateAuthorityFields = {
   | "composer_meta"
   | "plugin_policy_findings"
 >;
+
+/** Simulate server projection for hand-written component fixtures only. */
+export function fixtureOrder(graph: Record<string, unknown>): DeclaredOrder {
+  const sources = graph.sources && typeof graph.sources === "object" ? Object.keys(graph.sources) : graph.source ? ["source"] : [];
+  const branches: Record<string, string[]> = {};
+  const nodes: unknown[] = Array.isArray(graph.nodes) ? graph.nodes : [graph];
+  for (const item of nodes) {
+    if (typeof item !== "object" || item === null) continue;
+    const node = item as Partial<CompositionState["nodes"][number]>;
+    if ((node.node_type === "coalesce" || node.node_type === "row_union") && node.id && node.branches) {
+      branches[node.id] = Array.isArray(node.branches) ? node.branches : Object.keys(node.branches);
+    }
+  }
+  return { sources, branches };
+}
 
 /**
  * Canonical test fixture for CompositionState.
@@ -130,6 +148,7 @@ export function makeComposition(
   return {
     id: "comp-1",
     ...compositionStateAuthorityFields,
+    declared_order: fixtureOrder({ sources: { source: {} }, ...overrides }),
     version,
     sources: { source: { plugin: "csv_file", options: { path: "x.csv" } } },
     nodes: [

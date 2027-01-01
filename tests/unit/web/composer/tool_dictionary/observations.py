@@ -3,30 +3,50 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 from hashlib import sha256
+from typing import Any
 
+import pytest
 from pydantic import BaseModel
 
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, SchemaViolation, ToolArgumentErrorCategory
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.web.catalog.schemas import PluginSummary
+from elspeth.web.composer.inventory_response_contracts import InventoryPluginWire, _plugin, _plugin_wire
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState, ValidationSummary
-from elspeth.web.composer.tool_dictionary.eligibility import (
+from elspeth.web.composer.tool_admission import AdmissionCapture
+from elspeth.web.composer.tools._common import ToolResult
+from tests.unit.web.composer.tool_dictionary.blocks import FORM, fold
+from tests.unit.web.composer.tool_dictionary.surfaces import (
     AdmissionMode,
     Carrier,
     EntryMember,
     EntryPath,
     Lifecycle,
+    ObservationRef,
     OfferProfile,
     SurfaceKey,
+    ToolId,
+    _refuse_json_constant,
+    _unique_json_object,
 )
-from elspeth.web.composer.tool_dictionary.owners import ToolId
-from elspeth.web.composer.tool_dictionary.records import ObservationRef
-from elspeth.web.composer.tool_dictionary.yaml_contracts import _refuse_json_constant, _unique_json_object, decode_witness_identities
-from elspeth.web.composer.tools._common import ToolResult
+
+
+def check_capture(capture: AdmissionCapture, admitted: str | None) -> None:
+    """A returned call either bound its arguments or explicitly refused them."""
+    assert capture.refused is (admitted is None), f"{capture.tool_name}: admission differs from the capture"
+
+
+def check_invocation(invocation: ComposerToolInvocation, admitted: str | None) -> None:
+    """Audit keeps the operation only for an admitted call, including on failure."""
+    place = f"{invocation.tool_name}/{invocation.tool_call_id}"
+    assert (invocation.admission is None) is (admitted is None), f"{place}: admission differs from the invocation"
 
 
 def _identifier(value: str) -> None:
@@ -34,8 +54,17 @@ def _identifier(value: str) -> None:
         raise ValueError("expected nonempty identity")
 
 
+def _wire_value(value: object) -> list[str] | InventoryPluginWire:
+    """Use the inventory writer for catalog rows and stable ordering for sets of names."""
+    if type(value) is PluginSummary:
+        return _plugin_wire(_plugin(value))
+    if type(value) is not frozenset or any(not isinstance(item, str) for item in value):
+        raise TypeError(f"not recordable: {type(value).__name__}")
+    return sorted(value)
+
+
 def _json(value: object) -> str:
-    return json.dumps(value, allow_nan=False, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return json.dumps(value, allow_nan=False, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=_wire_value)
 
 
 def _document(text: str) -> None:
@@ -85,6 +114,7 @@ class ReturnedObservation:
             ("plugin_schemas", result.plugin_schemas),
             ("validation_guidance", result.validation_guidance),
             ("applied_component", result.applied_component),
+            ("draft_changes", result.draft_changes),
             ("_validation_snapshot_hash", result._validation_snapshot_hash),
         ):
             if value is not None:
@@ -131,6 +161,27 @@ class CrashObservation:
         object.__setattr__(self, "python_type", f"{type(error).__module__}.{type(error).__qualname__}")
 
 
+class FrameBoundary(StrEnum):
+    WEB_REPLY = "web-reply"
+    PLANNER_REPLY = "planner-reply"
+    MCP_REQUEST = "mcp-request"
+
+
+@dataclass(frozen=True, slots=True)
+class RefusedFrameObservation:
+    """A call whose arguments are not an object, so that no tool arguments exist to admit or to refuse."""
+
+    boundary: FrameBoundary
+    code: str
+    answer: str
+
+    def __post_init__(self) -> None:
+        if type(self.boundary) is not FrameBoundary:
+            raise TypeError("unknown frame boundary")
+        _identifier(self.code)
+        _identifier(self.answer)
+
+
 @dataclass(frozen=True, slots=True)
 class WireBlock:
     role: str
@@ -172,23 +223,59 @@ class TerminalObservation:
             raise ValueError("a terminal cannot have a next request")
 
 
-@dataclass(frozen=True, slots=True)
-class ResourceObservation:
-    """Measured before/after counts, or None when the resource is inapplicable."""
+@contextmanager
+def made(kind: type) -> Iterator[list[object]]:
+    """Every object of this class that is made while the block runs. An empty list then says that none was made."""
+    found: list[object] = []
+    build = vars(kind)["__init__"]
 
-    pending_proposals: tuple[int, int] | None
-    blob_writes: tuple[int, int] | None
-    review_writes: tuple[int, int] | None
+    def observe(self: object, *args: Any, **kwargs: Any) -> None:
+        build(self, *args, **kwargs)
+        found.append(self)
 
-    def __post_init__(self) -> None:
-        for pair in (self.pending_proposals, self.blob_writes, self.review_writes):
-            if pair is not None and (type(pair) is not tuple or len(pair) != 2 or any(type(n) is not int or n < 0 for n in pair)):
-                raise ValueError("invalid resource counts")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(kind, "__init__", observe)
+        yield found
 
 
 class Missing(StrEnum):
+    """Why a recording has no value. A recorder that did not look never writes what it expects to be there."""
+
+    # Somebody looked, and there is none.
     ABSENT = "absent"
-    NOT_APPLICABLE = "not-applicable"
+    # Nobody looked. No claim may take this as shown.
+    NOT_MEASURED = "not-measured"
+
+
+@dataclass(frozen=True, slots=True)
+class ResourceObservation:
+    """What the session store holds around one call, and what the planner recorded of its attempt.
+
+    ``held`` names each table that had a row before the call. ``changed`` names each table whose content is another one
+    after it, with the number of its rows before and after. ``information`` is what the planner recorded for the attempt: the
+    information classes the call asked for, and those it was credited with as new. ``attempt`` is how that record says the
+    attempt ended: its outcome, then its codes.
+    """
+
+    held: tuple[str, ...] | Missing
+    changed: tuple[tuple[str, int, int], ...] | Missing
+    information: tuple[tuple[str, ...], tuple[str, ...]] | Missing
+    attempt: tuple[str, ...] | Missing
+
+    def __post_init__(self) -> None:
+        for counted in (self.held, self.changed, self.information, self.attempt):
+            if type(counted) is not tuple and type(counted) is not Missing:
+                raise TypeError("a resource is counted, or it says why it is not")
+        names = [] if type(self.held) is Missing else [*self.held]
+        for name, *rows in () if isinstance(self.changed, Missing) else self.changed:
+            names.append(name)
+            if len(rows) != 2 or any(type(count) is not int or count < 0 for count in rows):
+                raise ValueError("invalid resource counts")
+        for name in (*names, *(() if type(self.attempt) is Missing else self.attempt)):
+            _identifier(name)
+        requested, credited = ((), ()) if type(self.information) is Missing else self.information
+        for name in (*requested, *credited):
+            _identifier(name)
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -218,13 +305,13 @@ class Receipt:
 
 @dataclass(frozen=True, slots=True)
 class EvidenceObservation:
+    """The record that a call left: its arguments, and its result."""
+
     received: Receipt | Missing
-    admitted: Receipt | Missing
-    prepared: Receipt | Missing
     settled: Receipt | Missing
 
     def __post_init__(self) -> None:
-        for item in (self.received, self.admitted, self.prepared, self.settled):
+        for item in (self.received, self.settled):
             if type(item) not in (Receipt, Missing):
                 raise TypeError("unknown evidence availability")
         for item, key in ((self.received, "arguments"), (self.settled, "result")):
@@ -235,15 +322,16 @@ class EvidenceObservation:
 
     @property
     def receipts(self) -> tuple[Receipt, ...]:
-        return tuple(item for item in (self.received, self.admitted, self.prepared, self.settled) if type(item) is Receipt)
+        return tuple(item for item in (self.received, self.settled) if type(item) is Receipt)
 
 
 @dataclass(frozen=True, slots=True)
 class StepObservation:
     call_id: str
-    actual: ReturnedObservation | ToolArgumentErrorObservation | CrashObservation
+    actual: ReturnedObservation | ToolArgumentErrorObservation | CrashObservation | RefusedFrameObservation
     state: StateObservation
-    received_arguments_json: str
+    # None stands for a request that left its arguments out, which only an MCP client can do.
+    received_arguments_json: str | None
     admitted_arguments_json: str | None
     meaningful_fields: tuple[str, ...]
     wire: WireObservation | TerminalObservation | None
@@ -252,7 +340,7 @@ class StepObservation:
 
     def __post_init__(self) -> None:
         _identifier(self.call_id)
-        if type(self.actual) not in (ReturnedObservation, ToolArgumentErrorObservation, CrashObservation):
+        if type(self.actual) not in (ReturnedObservation, ToolArgumentErrorObservation, CrashObservation, RefusedFrameObservation):
             raise TypeError("unknown outcome")
         if (
             type(self.state) is not StateObservation
@@ -260,7 +348,8 @@ class StepObservation:
             or type(self.evidence) is not EvidenceObservation
         ):
             raise TypeError("incomplete observation")
-        _document(self.received_arguments_json)
+        if self.received_arguments_json is not None:
+            _document(self.received_arguments_json)
         if self.admitted_arguments_json is not None:
             _document(self.admitted_arguments_json)
         if type(self.meaningful_fields) is not tuple or len(set(self.meaningful_fields)) != len(self.meaningful_fields):
@@ -273,12 +362,19 @@ class StepObservation:
             raise ValueError("wire lacks the observed call")
         if any(item.call_id != self.call_id for item in self.evidence.receipts):
             raise ValueError("receipt names another call")
+        if type(self.actual) is RefusedFrameObservation:
+            answered = self.actual.boundary is FrameBoundary.WEB_REPLY
+            # The senior model's reply ends the planning. Then no next request exists that could tell it anything.
+            ended = self.actual.boundary is FrameBoundary.PLANNER_REPLY and type(self.wire) is TerminalObservation
+            told = self.wire is not None and not ended
+            if self.admitted_arguments_json is not None or told != answered or bool(self.evidence.receipts) != answered:
+                raise ValueError("a refused frame is never admitted, and only the Web answers and records it as a call")
 
 
 def capture_step(
     *,
     call_id: str,
-    actual: ToolResult | Exception,
+    actual: ToolResult | Exception | RefusedFrameObservation,
     before: CompositionState,
     after: CompositionState,
     received_arguments_json: str,
@@ -288,8 +384,10 @@ def capture_step(
     resources: ResourceObservation,
     evidence: EvidenceObservation,
 ) -> StepObservation:
-    outcome: ReturnedObservation | ToolArgumentErrorObservation | CrashObservation
-    if type(actual) is ToolResult:
+    outcome: ReturnedObservation | ToolArgumentErrorObservation | CrashObservation | RefusedFrameObservation
+    if type(actual) is RefusedFrameObservation:
+        outcome = actual
+    elif type(actual) is ToolResult:
         outcome = ReturnedObservation(actual)
     elif type(actual) is ToolArgumentError:
         outcome = ToolArgumentErrorObservation(actual)
@@ -346,6 +444,16 @@ class VariantObservation:
             raise ValueError("ordered steps required")
         for step in self.steps:
             wire = step.wire
+            if type(step.actual) is RefusedFrameObservation and type(wire) is not WireObservation:
+                # Only the senior model's unreadable reply ends the planning. The planner itself is asked again.
+                if (wire is not None) is not (surface.carrier is Carrier.SENIOR_HATCH) or (wire is not None and step is not self.steps[-1]):
+                    raise ValueError("an unreadable reply ends the planning at the senior stage, and nowhere else")
+                if (path, step.actual.boundary) not in (
+                    (EntryPath.PLANNER, FrameBoundary.PLANNER_REPLY),
+                    (EntryPath.MCP, FrameBoundary.MCP_REQUEST),
+                ):
+                    raise ValueError("refused frame belongs to another path")
+                continue
             if path is EntryPath.MCP:
                 if (
                     type(wire) is not WireObservation
@@ -369,11 +477,7 @@ class VariantObservation:
                         (wire.strict_stamp is not None)
                         != (
                             surface.member.dialect is ToolContractDialect.OPENAI_STRICT
-                            and not (
-                                path is EntryPath.PLANNER
-                                and surface.offer_profile is OfferProfile.NARROWED
-                                and wire.wire_conformant is None
-                            )
+                            and not (path is EntryPath.PLANNER and _outside_the_offer(step) and wire.wire_conformant is None)
                         )
                     )
                 ):
@@ -386,6 +490,11 @@ class VariantObservation:
                 raise ValueError("audited step requires a reloaded receipt")
 
 
+def _outside_the_offer(step: StepObservation) -> bool:
+    """The planner refuses such a call undecoded, so that its record says nothing of the form."""
+    return type(step.actual) is ToolArgumentErrorObservation and step.actual.code == "tool_not_offered"
+
+
 def _step_document(step: StepObservation) -> dict[str, object]:
     actual = step.actual
     if type(actual) is ReturnedObservation:
@@ -396,6 +505,8 @@ def _step_document(step: StepObservation) -> dict[str, object]:
         }
     elif type(actual) is ToolArgumentErrorObservation:
         outcome = {"kind": "raised", "python_type": f"{ToolArgumentError.__module__}.{ToolArgumentError.__qualname__}", **asdict(actual)}
+    elif type(actual) is RefusedFrameObservation:
+        outcome = {"kind": "refused-frame", **asdict(actual)}
     else:
         outcome = {"kind": "crash", **asdict(actual)}
     if step.wire is None:
@@ -419,8 +530,12 @@ def _step_document(step: StepObservation) -> dict[str, object]:
     }
 
 
+# Stands in the files that a test writes for itself. The same value is used for both runs.
+REVISION = "0" * 40
+
+
 def case_bytes(tool: ToolId, case_id: str, observed_on: str, variants: tuple[VariantObservation, ...]) -> bytes:
-    """Encode only nominal captures. Never write or refresh an approved file."""
+    """Encode only nominal captures. Compare captures from separate runs."""
     _identifier(case_id)
     _identifier(observed_on)
     if type(tool) is not ToolId or type(variants) is not tuple or not variants:
@@ -442,17 +557,28 @@ def case_bytes(tool: ToolId, case_id: str, observed_on: str, variants: tuple[Var
                 "steps": [_step_document(step) for step in variant.steps],
             }
         )
-    envelope = {"schema_version": 1, "tool": tool.value, "case_id": case_id, "observed_on": observed_on, "variants": rows}
+    if len({variant.ref.variant_id for variant in variants}) != len(variants):
+        raise ValueError("duplicate variant identity")
+    # Plain JSON from here on, as a reader of the file will find it.
+    folded, blocks = fold(json.loads(json.dumps(rows, allow_nan=False)))
+    envelope = {
+        "schema_version": FORM,
+        "tool": tool.value,
+        "case_id": case_id,
+        "observed_on": observed_on,
+        "variants": folded,
+        "blocks": blocks,
+    }
     raw = (json.dumps(envelope, allow_nan=False, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode()
-    decode_witness_identities(raw, tool, case_id)
+
     return raw
 
 
 def assert_observed(approved: bytes, tool: ToolId, case_id: str, observed_on: str, variants: tuple[VariantObservation, ...]) -> None:
-    """G10 compares exact bytes. An unexpected crash never becomes acceptable by regeneration."""
+    """Compare exact bytes. An unexpected crash never becomes acceptable by regeneration."""
     if type(approved) is not bytes:
         raise TypeError("expected approved case bytes")
-    decode_witness_identities(approved, tool, case_id)
+
     current = case_bytes(tool, case_id, observed_on, variants)
     for variant in variants:
         for step in variant.steps:

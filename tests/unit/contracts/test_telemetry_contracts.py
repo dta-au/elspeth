@@ -28,6 +28,7 @@ import json
 from collections.abc import Callable, Iterator
 from contextlib import closing
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 from unittest.mock import create_autospec
 
@@ -43,7 +44,7 @@ from elspeth.contracts import (
 from elspeth.contracts.audit_protocols import CallRecorder
 from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
-from elspeth.contracts.enums import RunStatus, TelemetryGranularity
+from elspeth.contracts.enums import CallEffect, RunStatus, TelemetryGranularity
 from elspeth.contracts.events import ExternalCallCompleted, RateLimitSummary, RunStarted
 from elspeth.contracts.token_usage import TokenUsage
 from elspeth.core.canonical import stable_hash
@@ -55,6 +56,7 @@ from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
 from elspeth.telemetry import TelemetryManager
 from tests.fixtures.base_classes import as_sink, as_source, as_transform
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.factories import accept_http_response, make_streaming_response, mock_http_stream
 from tests.fixtures.landscape import make_factory, make_landscape_db
 from tests.fixtures.mock_audit import mock_item_audit_authority
@@ -76,6 +78,7 @@ class _RecordedCall:
 
 def _assert_audited_event(execution: Any, event: ExternalCallCompleted) -> None:
     """Telemetry must describe the exact request and response that reached Landscape."""
+    execution.begin_call.assert_called_once()
     execution.record_call.assert_called_once()
     recorded = execution.record_call.call_args.kwargs
     assert event.call_type is recorded["call_type"]
@@ -97,6 +100,7 @@ def _make_execution_recorder(
     response_hash: str = "resp_hash_456",
 ) -> Any:
     execution = create_autospec(CallRecorder, instance=True)
+    execution.begin_call.side_effect = partial(begin_recording, execution)
     execution.allocate_call_index.return_value = 0
     execution.allocate_operation_call_index.return_value = 0
     execution.record_call.return_value = _RecordedCall(request_hash=request_hash, response_hash=response_hash)
@@ -148,6 +152,7 @@ def _http_client(
     execution: CallRecorder, telemetry_emit: Callable[[ExternalCallCompleted], None], *, run_id: str = "run-1", state_id: str = "state-1"
 ) -> AuditedHTTPClient:
     return AuditedHTTPClient(
+        post_effect=CallEffect.CHANGES,
         **mock_item_audit_authority(run_id),
         execution=execution,
         state_id=state_id,
@@ -666,7 +671,8 @@ class TestTelemetryEmissionOrderContract:
         # CONTRACT: Landscape must be recorded BEFORE telemetry is emitted
         assert call_order == ["landscape", "telemetry"]
 
-    def test_no_telemetry_when_landscape_recording_fails(self, openai_client: OpenAI) -> None:
+    @pytest.mark.parametrize("phase", ["admission", "settlement"])
+    def test_no_telemetry_when_landscape_recording_fails(self, openai_client: OpenAI, phase: str) -> None:
         """Telemetry is NOT emitted if Landscape recording fails.
 
         This is critical: If Landscape fails, the event wasn't properly
@@ -675,7 +681,10 @@ class TestTelemetryEmissionOrderContract:
         from elspeth.plugins.infrastructure.clients.llm import AuditedLLMClient
 
         execution = _make_execution_recorder()
-        execution.record_call.side_effect = Exception("Database error")
+        if phase == "admission":
+            execution.begin_call.side_effect = Exception("Database error")
+        else:
+            execution.record_call.side_effect = Exception("Database error")
 
         emitted_events: list[Any] = []
 
@@ -700,6 +709,11 @@ class TestTelemetryEmissionOrderContract:
 
         # CONTRACT: No telemetry should be emitted when Landscape fails
         assert len(emitted_events) == 0, "Telemetry was emitted before Landscape!"
+        execution.begin_call.assert_called_once()
+        if phase == "admission":
+            execution.record_call.assert_not_called()
+        else:
+            execution.record_call.assert_called_once()
 
 
 # =============================================================================

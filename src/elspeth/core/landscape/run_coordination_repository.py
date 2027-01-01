@@ -2464,7 +2464,7 @@ class RunCoordinationRepository:
                 )
                 .order_by(run_workers_table.c.registered_at, run_workers_table.c.worker_id)
             ).scalars()
-        return tuple(rows)
+            return tuple(rows)
 
     def _read_registered_workers(self, run_id: str) -> tuple[RegisteredWorker, ...]:
         """Forensic registry read for the BUSY-takeover diagnostic (§B.4).

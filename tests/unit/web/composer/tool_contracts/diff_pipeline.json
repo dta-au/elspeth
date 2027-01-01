@@ -1,0 +1,25 @@
+{
+  "teaching": [
+    ["Compare by identity.", "open", "recorded, not proved"],
+    ["Web uses the newest available validated baseline (`baseline_kind` `last_validated`), including a valid request start after edits, or falls back to `request_start`.", "open", "recorded, not proved"],
+    ["Planner uses `request_start`.", "compare", "Planner request-start baseline and working version"],
+    ["MCP compares from session creation or load without `baseline_kind`.", "open", "recorded, not proved"],
+    ["With no edits yet this turn, `last_validated` compares with the validated version before the current one.", "open", "recorded, not proved"],
+    ["With that history, a broken pipeline compares with its last validated version; a valid one with the previous validated version.", "open", "recorded, not proved"],
+    ["Name `from_version` and envelope `version`: `version` is the working pipeline's number at this call.", "check_read", "request-start baseline and working version"],
+    ["Give it as the compared version, not the user's final version.", "open", "recorded, not proved"],
+    ["For `last_validated`, `from_version` is a validated milestone selectable in the version menu, which marks milestones; older history may be missing from the menu.", "open", "recorded, not proved"],
+    ["If `total_changes` is 0, report no component or metadata differences from `from_version` (the validated baseline or request start as indicated). `order_changed` names reordered collections.", "check_read", "Zero, metadata, addition and source order totals"],
+    ["Each counts toward `total_changes`.", "check_read", "Zero, metadata, addition and source order totals"],
+    ["Reordering a merge's branches marks it `modified`. `data`: `from_version` (baseline), `sources_changed`, `metadata_changed`, `total_changes`, `warnings_introduced`, `warnings_resolved`, and per-collection `added` / `removed` / `modified` lists under `nodes`, `edges`, `outputs`, and — only when `sources_changed` — `sources`.", "open", "recorded, not proved"],
+    ["Without a baseline, `validation.errors` starts with `diff_baseline_unavailable` and the failure gives `error` and `error_code` in `data`.", "check_read", "First validation error and exact failure data without a baseline"],
+    ["This tool takes no semantic arguments.", "check_rules", "closed schema, decoder and retry"],
+    ["Call it with {\"_elspeth_no_arguments\": true} exactly.", "check_rules", "closed schema, decoder and retry"],
+    ["- **State / preview:** `get_pipeline_state` (for full state omit component or pass null if required, as node IDs, output names and source names override full, all, pipeline and the empty string), `preview_pipeline`, `diff_pipeline`", "open", "recorded, not proved"],
+    ["Web chat `diff_pipeline` uses the latest prior validated version or, after edits, the valid starting state (`baseline_kind` of `last_validated`).", "open", "recorded, not proved"],
+    ["This tool takes no arguments.", "check_read", "literal repair instruction"],
+    ["Call it with {}.", "check_read", "literal repair instruction"]
+  ],
+  "recorded, not proved": ["wording and standing diagnostics"],
+  "web": {"variants": [{"start": "ordinary", "steps": [{"tool": "diff_pipeline", "arguments": {"extra": true}, "answer": {"success": false, "error_code": "schema_validation", "error": "Tool 'diff_pipeline' arguments do not match the declared schema.", "validation_errors": [{"loc": [], "msg": "Unexpected value", "type": "unexpected"}], "repair_instruction": "This tool takes no arguments. Call it with {}."}}, {"tool": "diff_pipeline", "arguments": {}, "answer": {"success": true, "validation": "d89da4f0d84171212fbb191d35523dc7f60049a118f661a0e644dfa73ca33ccb", "affected_nodes": [], "version": 1, "data": {"from_version": 1, "sources_changed": false, "metadata_changed": false, "nodes": {"added": [], "removed": [], "modified": []}, "edges": {"added": [], "removed": [], "modified": []}, "outputs": {"added": [], "removed": [], "modified": []}, "baseline_kind": "request_start", "warnings_introduced": [], "warnings_resolved": [], "total_changes": 0}, "post_call_hints": ["1 proposed change(s) are pending approval and are not applied, so they do not appear in this diff. The user must accept them before they take effect."]}}]}], "blocks": {}}
+}

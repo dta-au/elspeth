@@ -29,6 +29,7 @@ from elspeth.web.composer.composition_completion import CompositionCompletion
 from elspeth.web.composer.pipeline_commit import PipelineCommitError
 from elspeth.web.composer.pipeline_planner import PipelinePlanResult
 from elspeth.web.composer.planning_application import PlanningApplication
+from elspeth.web.composer.reviewed_source_authority import resolve_owned_composition_source_authority
 from elspeth.web.composer.schema_disclosure import SchemaDisclosureTracker
 from elspeth.web.composer.state import MissingRequiredControl
 from elspeth.web.composer.tool_admission import AdmissionCapture
@@ -48,8 +49,9 @@ from elspeth.web.sessions.routes._helpers import _initial_composition_state
 from elspeth.web.sessions.routes.composer import pipeline_settlement
 from tests.fixtures import composer_operation_store
 from tests.fixtures.composer_fakes import install_restricted_plugin_policy, interpretation_surfacing_stub
+from tests.helpers.call_arguments import stand_in_reviewed
 from tests.helpers.proposal_admission import current_staged_admission
-from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.session_fences import acquire_compose_context, fenced_operation_context
 from tests.unit.web.sessions.test_pipeline_rejection_required import prepared_rejection
 
 operation_store = composer_operation_store.operation_store
@@ -71,11 +73,11 @@ async def test_real_canonical_terminal_refusal_http_rejects_once_without_state_p
     operation_store, tmp_path, monkeypatch, owned, recovered, argument_site
 ):
     from dataclasses import replace
+    from uuid import UUID, uuid4
 
     from sqlalchemy import func
 
     from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
-    from elspeth.contracts.freeze import deep_thaw
     from elspeth.core.canonical import stable_hash
     from elspeth.web.catalog.policy_view import PolicyCatalogView
     from elspeth.web.composer.audit import dispatch_with_audit
@@ -98,59 +100,65 @@ async def test_real_canonical_terminal_refusal_http_rejects_once_without_state_p
     from elspeth.web.sessions.models import chat_messages_table, composition_states_table
     from elspeth.web.sessions.protocol import CompositionStateData
     from elspeth.web.sessions.routes._helpers import _persist_tool_invocations
+    from elspeth.web.sessions.schemas import SendMessageRequest
     from tests.helpers.tool_calls import begin_dispatch, execute_tool
+    from tests.helpers.web_sources import csv_source, upload_source
     from tests.integration.web.composer.test_pipeline_proposal_lifecycle import _runnable_pipeline
     from tests.unit.web.coordination.test_composer_operation_authority import start
 
     engine, repository, _authority, service, sid = operation_store
-    record, running = start(operation_store)
-    context = running.session_operation_context
-    from uuid import UUID
-
-    user = await service.add_message_with_transcript(
-        sid,
-        "user",
-        "Keep the current pipeline",
-        operation_id=UUID(record.operation_id),
-        requested_state_id=None,
-        writer_principal="route_user_message",
-        session_operation_context=context,
-        running=running,
-    )
     catalog = create_catalog_service()
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
     policy = PolicyCatalogView.for_trained_operator(catalog, snapshot)
     public = _runnable_pipeline(tmp_path, sid)
+    public["source"] = csv_source((await upload_source(engine, tmp_path, sid)).id)
     empty = _initial_composition_state()
-    candidate = build_set_pipeline_candidate(
-        public,
-        empty,
-        ToolContext(
-            catalog=policy,
-            plugin_snapshot=snapshot,
-            data_dir=str(tmp_path),
-            session_id=str(sid),
-            session_engine=engine,
-            session_operation_context=context,
-            session_operation_authority=service.session_operation_authority,
-            user_id="alice",
-            require_data_dir_for_paths=True,
-        ),
-    )
-    assert candidate.acceptable
-    state = replace(candidate.result.updated_state, version=7)
-    payload = state.to_dict()
-    saved = await service.save_composition_state(
+    # Start the proposal turn against a published draft. A checkpoint
+    # created inside the running turn is private to that operation.
+    async with acquire_compose_context(service, sid) as seed:
+        candidate = build_set_pipeline_candidate(
+            public,
+            empty,
+            ToolContext(
+                catalog=policy,
+                plugin_snapshot=snapshot,
+                data_dir=str(tmp_path),
+                session_id=str(sid),
+                session_engine=engine,
+                session_operation_context=seed,
+                session_operation_authority=service.session_operation_authority,
+                user_id="alice",
+                require_data_dir_for_paths=True,
+            ),
+        )
+        assert candidate.acceptable
+        state = replace(candidate.result.updated_state, version=7)
+        payload = state.to_dict()
+        saved = await service.save_composition_state(
+            sid,
+            CompositionStateData(
+                sources=payload["sources"],
+                nodes=payload["nodes"],
+                edges=payload["edges"],
+                outputs=payload["outputs"],
+                metadata_=payload["metadata"],
+            ),
+            provenance="session_seed",
+            session_operation_context=seed,
+        )
+    assert (await service.get_current_state(sid)).id == saved.id
+    request = SendMessageRequest(operation_id=str(uuid4()), content="Keep the current pipeline", state_id=saved.id)
+    record, running = start(operation_store, request)
+    context = running.session_operation_context
+    user = await service.add_message_with_transcript(
         sid,
-        CompositionStateData(
-            sources=payload["sources"],
-            nodes=payload["nodes"],
-            edges=payload["edges"],
-            outputs=payload["outputs"],
-            metadata_=payload["metadata"],
-        ),
-        provenance="tool_call",
+        "user",
+        request.content,
+        operation_id=UUID(record.operation_id),
+        requested_state_id=saved.id,
+        writer_principal="route_user_message",
         session_operation_context=context,
+        running=running,
     )
     proposed = state
     if argument_site == "executor":
@@ -193,7 +201,7 @@ async def test_real_canonical_terminal_refusal_http_rejects_once_without_state_p
         async def dispatch():
             return execute_tool(
                 "set_pipeline",
-                deep_thaw(owned_composition_state_execution_arguments_from_restored(proposed)) if owned else public,
+                stand_in_reviewed(owned_composition_state_execution_arguments_from_restored(proposed) if owned else public),
                 base,
                 policy,
                 plugin_snapshot=snapshot,
@@ -203,8 +211,12 @@ async def test_real_canonical_terminal_refusal_http_rejects_once_without_state_p
                 session_operation_context=context,
                 session_operation_authority=service.session_operation_authority,
                 user_id="alice",
+                reviewed_source_authority=(
+                    resolve_owned_composition_source_authority(engine=engine, session_id=str(sid), user_id="alice", state=proposed)
+                    if owned
+                    else None
+                ),
                 admission=admission,
-                _interpretation_requirements_are_internal=True,
             )
 
         outcome = await dispatch_with_audit(

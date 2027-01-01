@@ -34,9 +34,8 @@ scenario_tf_dir                       = "/iac/scenario-b"
 scenario_tf_vars                      = "/iac/scenario-b.tfvars"
 scenario_tf_binding_file              = "/iac/scenario-b.tf-binding.json"
 transaction_search_baseline_sha256    = "REPLACE_WITH_TRANSACTION_SEARCH_BASELINE_SHA256"
-# Empty on the fresh apply: the subject cannot exist before this apply
-# creates the user pool. Create the acceptance user in the new pool, then
-# re-apply with its sub (see README "Scenario B").
+# The subject is empty until the pool and user exist. Binding the user's
+# sub would require a re-apply. Scenario B is unsupported in 0.8.22.
 cognito_subject_sub                   = ""
 
 database_name               = "elspeth"

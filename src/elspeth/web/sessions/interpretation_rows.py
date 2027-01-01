@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
@@ -19,8 +20,24 @@ if TYPE_CHECKING:
     from sqlalchemy import Row
 
 
-def interpretation_event_record_from_row(row: Row[Any]) -> InterpretationEventRecord:
+class PublishedInterpretations(list[InterpretationEventRecord]):
+    """Display only. Identify omissions so a refresh can retire a previously displayed value."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.omitted_ids: list[str] = []
+
+
+def interpretation_event_record_from_row(row: Row[Any], *, sqlite_text: bool = False) -> InterpretationEventRecord:
     """Decode the same evidence before presenting or retiring a pending review."""
+
+    def read_time(value: str | datetime) -> datetime:
+        if isinstance(value, datetime):
+            return restore_utc(value)
+        if not sqlite_text or not isinstance(value, str):
+            raise ValueError("Expected a stored timestamp")
+        return restore_utc(datetime.fromisoformat(value))
+
     try:
         return InterpretationEventRecord(
             id=UUID(row.id),
@@ -33,8 +50,8 @@ def interpretation_event_record_from_row(row: Row[Any]) -> InterpretationEventRe
             llm_draft=row.llm_draft,
             accepted_value=row.accepted_value,
             choice=InterpretationChoice(row.choice),
-            created_at=restore_utc(row.created_at),
-            resolved_at=restore_utc(row.resolved_at) if row.resolved_at is not None else None,
+            created_at=read_time(row.created_at),
+            resolved_at=read_time(row.resolved_at) if row.resolved_at is not None else None,
             actor=row.actor,
             model_identifier=row.model_identifier,
             model_version=row.model_version,

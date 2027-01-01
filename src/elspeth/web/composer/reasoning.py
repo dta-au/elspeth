@@ -32,9 +32,12 @@ Neutral module: ``pipeline_planner`` consumes this and must not import
 from __future__ import annotations
 
 import logging
-from typing import Literal
+from typing import TYPE_CHECKING, Literal, TypeIs
 
 from elspeth.contracts.literal_values import literal_values
+
+if TYPE_CHECKING:
+    from elspeth.web.composer.provider_request_kwargs import ProviderRequestOptions
 
 ReasoningEffort = Literal["low", "medium", "high"]
 
@@ -43,7 +46,11 @@ _EFFORT_VALUES = literal_values(ReasoningEffort)
 _logger = logging.getLogger(__name__)
 
 
-def apply_reasoning_kwargs(kwargs: dict[str, object], *, model: str, effort: str | None) -> None:
+def _is_reasoning_effort(value: str | None) -> TypeIs[ReasoningEffort]:
+    return value in _EFFORT_VALUES
+
+
+def apply_reasoning_kwargs(kwargs: ProviderRequestOptions, *, model: str, effort: str | None) -> None:
     """Apply a reasoning-effort hint to LiteLLM call kwargs, in place.
 
     Composer and advisor must be reasoning models, so every call is hinted.
@@ -51,7 +58,7 @@ def apply_reasoning_kwargs(kwargs: dict[str, object], *, model: str, effort: str
     (settings refuse them at load) and raise rather than send an unhinted or
     mis-hinted call.
     """
-    if effort not in _EFFORT_VALUES:
+    if not _is_reasoning_effort(effort):
         raise ValueError(
             f"unknown reasoning effort {effort!r}; expected one of {_EFFORT_VALUES} (composer and advisor must be reasoning models)"
         )

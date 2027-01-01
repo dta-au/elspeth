@@ -58,7 +58,7 @@ from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState, NodeSpec
 from elspeth.web.composer.tools import ToolResult, build_set_pipeline_candidate
 from elspeth.web.composer.tools import blobs as blob_tools
-from elspeth.web.composer.tools.sessions import _assert_affected_component, _handle_request_interpretation_review
+from elspeth.web.composer.tools.sessions import _assert_affected_component
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.interpretation_state import (
@@ -82,6 +82,7 @@ from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.session_fences import fenced_operation_context
 from tests.helpers.tool_calls import execute_tool as _execute_tool
+from tests.helpers.tool_calls import handle_request_interpretation_review as _handle_request_interpretation_review
 from tests.unit.web._sync_asgi_client import SyncASGITestClient
 from tests.unit.web.composer.test_set_pipeline_candidate import _empty_state, _structured_llm_args, _trained_context
 from tests.unit.web.composer.test_set_pipeline_review_finalization import _wire_pending_tone_review
@@ -935,7 +936,6 @@ async def test_an_already_stranded_session_with_no_card_gives_the_user_nothing_t
 def _session_arguments(env: dict[str, Any], tmp_path: Path) -> dict[str, Any]:
     """The admitted pipeline restated for the tool session (the source path is session-scoped)."""
     arguments = _arguments(tmp_path)
-    arguments["source"]["options"]["path"] = str(tmp_path / "blobs" / env["session_id"] / "input.csv")
     return arguments
 
 

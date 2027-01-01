@@ -34,7 +34,6 @@ from typing import TYPE_CHECKING, Any, Protocol
 from elspeth.contracts import (
     ExportStatus,
     RunStatus,
-    SecretResolutionInput,
 )
 from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.coordination import (
@@ -162,7 +161,7 @@ class InitializeDatabasePhase(Protocol):
         self,
         config: PipelineConfig,
         payload_store: PayloadStore,
-        secret_resolutions: list[SecretResolutionInput] | None,
+        secret_occurrence_id: str | tuple[str, ...] | None,
         *,
         run_id: str | None = None,
         initiated_by_user_id: str | None = None,
@@ -322,7 +321,7 @@ class RunLifecycleCoordinator:
         self,
         config: PipelineConfig,
         payload_store: PayloadStore,
-        secret_resolutions: list[SecretResolutionInput] | None,
+        secret_occurrence_id: str | tuple[str, ...] | None,
         *,
         run_id: str | None = None,
         initiated_by_user_id: str | None = None,
@@ -343,7 +342,7 @@ class RunLifecycleCoordinator:
         Args:
             config: Pipeline configuration.
             payload_store: PayloadStore for audit compliance.
-            secret_resolutions: Optional secret resolution records.
+            secret_occurrence_id: Pre-run secret-access occurrence or occurrences.
             run_id: Optional caller-supplied run ID for audit correlation.
             initiated_by_user_id: Optional authenticated web user that initiated the run.
             auth_provider_type: Optional auth provider namespace for the initiating user.
@@ -476,7 +475,7 @@ class RunLifecycleCoordinator:
 
             # Until the caller receives the token this phase owns the seat.
             try:
-                self._record_deferred_secret_resolutions(factory, secret_resolutions, coordination_token=coordination_token)
+                self._link_secret_occurrence(factory, secret_occurrence_id, coordination_token=coordination_token)
                 started = RunStarted(
                     timestamp=_canonical_trace_started_at(run.started_at),
                     run_id=run.run_id,
@@ -513,15 +512,16 @@ class RunLifecycleCoordinator:
         return factory, run, coordination_token
 
     @staticmethod
-    def _record_deferred_secret_resolutions(
+    def _link_secret_occurrence(
         factory: RecorderFactory,
-        secret_resolutions: list[SecretResolutionInput] | None,
+        secret_occurrence_id: str | tuple[str, ...] | None,
         *,
         coordination_token: CoordinationToken,
     ) -> None:
-        """Forward the epoch-1 leader token by value into the deferred secret-resolution write (ADR-048 §3)."""
-        if secret_resolutions:
-            factory.run_lifecycle.record_secret_resolutions(secret_resolutions, coordination_token=coordination_token)
+        """Bind pre-run accesses to the run under the epoch-1 leader fence."""
+        occurrence_ids = (secret_occurrence_id,) if isinstance(secret_occurrence_id, str) else (secret_occurrence_id or ())
+        for occurrence_id in occurrence_ids:
+            factory.run_lifecycle.link_secret_occurrence(occurrence_id, coordination_token=coordination_token)
 
     @staticmethod
     def _record_preflight_results(
@@ -639,7 +639,7 @@ class RunLifecycleCoordinator:
         payload_policy: RunPayloadPolicy | None = None,
         audit_export_content_store: AuditExportContentStore | None = None,
         audit_export_content_store_resolver: AuditExportContentStoreResolver | None = None,
-        secret_resolutions: list[SecretResolutionInput] | None = None,
+        secret_occurrence_id: str | tuple[str, ...] | None = None,
         preflight_results: PreflightResult | None = None,
         shutdown_event: threading.Event | None = None,
         sink_factory: Callable[[str], SinkEffectRuntimeBinding] | None = None,
@@ -813,7 +813,7 @@ class RunLifecycleCoordinator:
             factory, run, coordination_token = initialize_database_phase(
                 config,
                 payload_store,
-                secret_resolutions,
+                secret_occurrence_id,
                 run_id=run_id,
                 initiated_by_user_id=initiated_by_user_id,
                 auth_provider_type=auth_provider_type,

@@ -66,6 +66,7 @@ from elspeth.web.sessions.protocol import (
     CompositionStateNotFoundError,
     CompositionStateRecord,
     CompositionValidationError,
+    DamagedRunRow,
     IllegalRunTransitionError,
     MessageIngressFresh,
     RunAlreadyActiveError,
@@ -85,6 +86,7 @@ from elspeth.web.sessions.state_envelope import envelope_state_column
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from elspeth.web.sessions.transcript_reads import validate_transcript_private_custody
 from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
+from tests.fixtures.stored_run_events import progress
 from tests.helpers.session_fences import acquire_compose_context, seed_session_operation_fence
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
@@ -478,7 +480,7 @@ class TestRunEvents:
             run_id=run_id,
             timestamp=created_at,
             event_type="progress",
-            data={"source_rows_processed": 1},
+            data=progress(1).model_dump(mode="json"),
         )
         await service.append_run_event(
             run_id=run_id,
@@ -497,11 +499,18 @@ class TestRunEvents:
 
         assert [record.event_type for record in records] == ["progress", "error", "failed"]
         assert [record.sequence for record in records] == [1, 2, 3]
-        assert records[0].data == {"source_rows_processed": 1}
+        assert records[0].data == progress(1).model_dump(mode="json")
         assert records[1].data["message"] == "bad row"
         assert records[2].data["detail"] == "boom"
         with engine.connect() as conn:
             assert conn.execute(select(run_events_table.c.id)).fetchall()
+        with engine.begin() as conn:
+            conn.execute(
+                update(run_events_table).where(run_events_table.c.id == str(records[2].id)).values(data={"detail": "boom", "node_id": None})
+            )
+        with pytest.raises(AuditIntegrityError, match=r"run_events\.data"):
+            await service.list_run_events(run_id)
+        assert await service.list_run_events(uuid.uuid4()) == []
 
 
 class TestMessagePersistence:
@@ -539,6 +548,8 @@ class TestMessagePersistence:
             {
                 "id": "call-1",
                 "type": "function",
+                "strict_sent": None,
+                "wire_conformant": None,
                 "function": {
                     "name": "set_source",
                     "arguments": '{"type":"csv"}',
@@ -595,7 +606,8 @@ class TestCompositionStateVersioning:
         await service.save_composition_state(
             session.id,
             CompositionStateData(
-                source={"type": "csv", "path": "old.csv"},
+                source={**_CURRENT_SOURCE, "options": {"path": "old.csv"}},
+                metadata_={"name": "Pipeline", "description": ""},
                 is_valid=False,
             ),
             provenance="session_seed",
@@ -603,7 +615,8 @@ class TestCompositionStateVersioning:
         await service.save_composition_state(
             session.id,
             CompositionStateData(
-                source={"type": "csv", "path": "new.csv"},
+                source={**_CURRENT_SOURCE, "options": {"path": "new.csv"}},
+                metadata_={"name": "Pipeline", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -674,6 +687,7 @@ class TestCompositionStateVersioning:
         session = await service.create_session("alice", "Pipeline", "local")
         state_data = CompositionStateData(
             is_valid=True,
+            metadata_={"name": "Pipeline", "description": ""},
             composer_meta={"repair_turns_used": 1},
         )
         saved = await service.save_composition_state(session.id, state_data, provenance="session_seed")
@@ -695,13 +709,13 @@ class TestCompositionStateVersioning:
     ) -> None:
         """``composer_meta`` defaulting to ``None`` round-trips as ``None``.
 
-        Honest absence: revert/fork paths and historical pre-plumbing rows
+        Honest absence: revert/fork paths
         must not synthesise a fake ``repair_turns_used: 0``. The eval scorer
         relies on this distinction (absent => AMBER with explanation, not
         silent pass).
         """
         session = await service.create_session("alice", "Pipeline", "local")
-        state_data = CompositionStateData(is_valid=True)
+        state_data = CompositionStateData(is_valid=True, metadata_={"name": "Pipeline", "description": ""})
         saved = await service.save_composition_state(session.id, state_data, provenance="session_seed")
         assert saved.composer_meta is None
 
@@ -742,7 +756,8 @@ class TestCompositionStateVersioning:
 @pytest.mark.parametrize("errors", [None, (), (CompositionValidationError(message="detail", error_code="known", component="node"),)])
 async def test_structured_validation_errors_persist_exactly(service, engine, errors):
     session = await service.create_session("alice", "Pipeline", "local")
-    saved = await service.save_composition_state(session.id, CompositionStateData(validation_errors=errors), provenance="session_seed")
+    data = CompositionStateData(validation_errors=errors, metadata_={"name": "Pipeline", "description": ""})
+    saved = await service.save_composition_state(session.id, data, provenance="session_seed")
     loaded = await service.get_current_state(session.id)
     assert loaded is not None
     assert loaded.validation_errors == errors
@@ -915,7 +930,8 @@ class TestGetState:
         saved = await service.save_composition_state(
             session.id,
             CompositionStateData(
-                source={"type": "csv"},
+                source=_CURRENT_SOURCE,
+                metadata_={"name": "Pipeline", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -933,19 +949,16 @@ class TestGetState:
 class TestGetStateInSession:
     """Tests for get_state_in_session -- scoped read with Tier 1 invariant check.
 
-    Regression guard (P2f): list_session_runs resolves each run's
-    state_id without a session-scope check. Migration 007's composite FK
-    prevents future cross-session state refs at the schema layer, but
-    pre-007 orphans repaired with Variant-A (delete orphans) have no
-    runtime defense-in-depth. ``get_state_in_session`` is that
-    defense-in-depth.
+    The requested session must own the stored graph.
     """
 
     @pytest.mark.asyncio
     async def test_returns_record_when_session_matches(self, service) -> None:
         session = await service.create_session("alice", "Pipeline", "local")
         saved = await service.save_composition_state(
-            session.id, CompositionStateData(source={"type": "csv"}, is_valid=True), provenance="session_seed"
+            session.id,
+            CompositionStateData(source=_CURRENT_SOURCE, is_valid=True, metadata_={"name": "Pipeline", "description": ""}),
+            provenance="session_seed",
         )
         fetched = await service.get_state_in_session(saved.id, session.id)
         assert fetched.id == saved.id
@@ -959,7 +972,9 @@ class TestGetStateInSession:
         session_a = await service.create_session("alice", "Pipeline A", "local")
         session_b = await service.create_session("alice", "Pipeline B", "local")
         state_in_a = await service.save_composition_state(
-            session_a.id, CompositionStateData(source={"type": "csv"}, is_valid=True), provenance="session_seed"
+            session_a.id,
+            CompositionStateData(source=_CURRENT_SOURCE, is_valid=True, metadata_={"name": "Pipeline A", "description": ""}),
+            provenance="session_seed",
         )
         with pytest.raises(AuditIntegrityError, match="Tier 1 audit anomaly"):
             await service.get_state_in_session(state_in_a.id, session_b.id)
@@ -1072,9 +1087,7 @@ class TestUpdateRunStatusExpanded:
         assert fetched.rows_failed == 3
 
 
-class TestAdr019LegacyCounterReadCompatibility:
-    """Pre-ADR-019 sessions.db rows used disjoint routed/quarantine counters."""
-
+class TestStoredRunCounters:
     @staticmethod
     def _accounting_from_run(run: RunRecord) -> RunAccounting:
         return RunAccounting(
@@ -1108,60 +1121,31 @@ class TestAdr019LegacyCounterReadCompatibility:
             status=run.status,
             started_at=run.started_at,
             finished_at=run.finished_at,
-            accounting=TestAdr019LegacyCounterReadCompatibility._accounting_from_run(run),
+            accounting=TestStoredRunCounters._accounting_from_run(run),
             error=run.error,
             landscape_run_id=run.landscape_run_id,
         )
 
     @pytest.mark.asyncio
-    async def test_get_run_normalizes_legacy_gate_routed_success_counter(self, service) -> None:
+    @pytest.mark.parametrize("field", ["rows_routed_success", "rows_routed_failure", "rows_quarantined"])
+    async def test_refuses_counts_outside_their_totals_and_lists_the_neighbour(self, service, engine, field) -> None:
         session = await service.create_session("alice", "Pipeline", "local")
         state = await service.save_composition_state(session.id, CompositionStateData(is_valid=True), provenance="session_seed")
         run = await service.create_run(session.id, state.id)
         await service.update_run_status(run.id, "running")
         await service.update_run_status(
-            run.id,
-            "completed",
-            landscape_run_id="lscp-legacy-gate",
-            rows_processed=4,
-            rows_succeeded=0,
-            rows_failed=0,
-            rows_routed_success=4,
-            rows_routed_failure=0,
-            rows_quarantined=0,
+            run.id, "completed_with_failures", landscape_run_id="lscp-counts", rows_processed=4, rows_succeeded=1, rows_failed=1
         )
+        neighbour = await service.create_run(session.id, state.id)
+        with engine.begin() as conn:
+            conn.execute(runs_table.update().where(runs_table.c.id == str(run.id)).values({field: 2}))
 
-        fetched = await service.get_run(run.id)
-
-        assert fetched.rows_succeeded == 4
-        assert fetched.rows_routed_success == 4
-        response = self._status_response_from_run(fetched)
-        assert response.status == "completed"
-
-    @pytest.mark.asyncio
-    async def test_get_run_normalizes_legacy_quarantine_failure_counter(self, service) -> None:
-        session = await service.create_session("alice", "Pipeline", "local")
-        state = await service.save_composition_state(session.id, CompositionStateData(is_valid=True), provenance="session_seed")
-        run = await service.create_run(session.id, state.id)
-        await service.update_run_status(run.id, "running")
-        await service.update_run_status(
-            run.id,
-            "completed_with_failures",
-            landscape_run_id="lscp-legacy-quarantine",
-            rows_processed=3,
-            rows_succeeded=1,
-            rows_failed=0,
-            rows_routed_success=0,
-            rows_routed_failure=0,
-            rows_quarantined=2,
-        )
-
-        fetched = await service.get_run(run.id)
-
-        assert fetched.rows_failed == 2
-        assert fetched.rows_quarantined == 2
-        response = self._status_response_from_run(fetched)
-        assert response.status == "completed_with_failures"
+        for read in (service.get_run, service.find_run):
+            with pytest.raises(AuditIntegrityError, match=f"{field} must be a subset"):
+                await read(run.id)
+        listed = {row.id: row for row in await service.list_runs_for_session(session.id)}
+        assert isinstance(listed[run.id], DamagedRunRow)
+        assert listed[neighbour.id] == neighbour
 
     @pytest.mark.asyncio
     async def test_get_run_leaves_current_subset_counters_unchanged(self, service) -> None:
@@ -1185,6 +1169,7 @@ class TestAdr019LegacyCounterReadCompatibility:
 
         assert fetched.rows_succeeded == 4
         assert fetched.rows_routed_success == 2
+        assert self._status_response_from_run(fetched).status == "completed"
 
     @pytest.mark.asyncio
     async def test_update_not_found_raises(self, service) -> None:
@@ -1698,6 +1683,7 @@ class TestRunDiagnosticsAuditMessage:
     @pytest.mark.asyncio
     async def test_run_diagnostics_insert_has_no_private_call_custody(self, service, engine, monkeypatch) -> None:
         from elspeth.web.composer.diagnostic_evidence import build_private_tool_evidence
+        from elspeth.web.sessions.routes.messages import _project_listing
 
         session, state, run = await self._session_state_run(service)
         authority = RunDiagnosticsAuditAuthority(run_id=run.id, session_id=session.id, state_id=state.id)
@@ -1727,6 +1713,13 @@ class TestRunDiagnosticsAuditMessage:
             for attempt, (prompt, completion) in zip(attempts, usage, strict=True)
         )
         await _persist_run_diagnostics_llm_calls(service, authority, calls, plugin_crash_pending=False)
+        messages = await service.get_messages(session.id, include_private_evidence=False, for_listing=True)
+        audits = [row for row in messages if row.role == "audit"]
+        listed, unavailable = _project_listing(audits, audits, state_versions_by_id={}, include_raw_content=False, rejections=None)
+        assert unavailable == 0
+        assert [row.model_dump(mode="json")["tool_calls"] for row in listed] == [
+            [{**llm_call_audit_envelope(call), "run_id": str(run.id)}] for call in calls
+        ]
         with engine.connect() as conn:
             validate_transcript_private_custody(conn, str(session.id))
         # Once the attempts are checkpointed, replay keeps the same audit and ledger rows.

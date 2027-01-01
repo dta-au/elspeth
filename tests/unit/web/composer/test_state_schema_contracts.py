@@ -143,6 +143,17 @@ class TestSchemaContractValidation:
             on_write_failure="discard",
         )
 
+    def test_csv_header_coverage_in_stored_output(self) -> None:
+        schema = {"mode": "fixed", "fields": ["id: str", "name: str?"]}
+        state = self._empty_state().with_source(self._make_source(on_success="main", options={"schema": schema}))
+        options = {"path": "out.csv", "schema": schema, "collision_policy": "auto_increment"}
+        output = self._make_output()
+        invalid = state.with_output(replace(output, options={**options, "headers": {"id": "ID"}})).validate()
+        assert not invalid.is_valid
+        assert any("Map every declared CSV field in headers or use headers: normalized." in e.message for e in invalid.errors)
+        for headers in ("normalized", {"id": "ID", "name": "Name"}):
+            assert state.with_output(replace(output, options={**options, "headers": headers})).validate().is_valid
+
     def _make_typed_edge_state(self, producer_type: str, consumer_type: str) -> CompositionState:
         """Build csv(fixed age:<producer_type>) -> value_transform(fixed age:<consumer_type>) -> sink.
 
@@ -1601,6 +1612,7 @@ class TestSchemaContractValidation:
                             "event_id": "e831b8ee-2c3e-449b-975e-d213fb7eecad",
                             "accepted_value": "Drop the scraped raw HTML fields.",
                             "accepted_artifact_hash": "871d0cf160b91d8dadc0f58504a86bbed14b9fe28d05bdd0a7c918b1e5b07aa9",
+                            "resolved_prompt_template_hash": None,
                         }
                     ],
                 },

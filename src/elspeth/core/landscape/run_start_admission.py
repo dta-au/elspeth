@@ -24,7 +24,6 @@ from elspeth.core.landscape.schema import (
     rows_table,
     run_sources_table,
     run_start_admissions_table,
-    secret_resolutions_table,
     sink_effects_table,
 )
 
@@ -107,7 +106,6 @@ class RunStartAdmissionRepository:
             conn.execute(delete(run_sources_table).where(run_sources_table.c.run_id == binding.run_id))
             conn.execute(delete(nodes_table).where(nodes_table.c.run_id == binding.run_id))
             conn.execute(delete(preflight_results_table).where(preflight_results_table.c.run_id == binding.run_id))
-            conn.execute(delete(secret_resolutions_table).where(secret_resolutions_table.c.run_id == binding.run_id))
 
     def mark_executing(self, binding: RunStartPermitBinding, *, coordination_token: CoordinationToken) -> None:
         if coordination_token.run_id != binding.run_id:

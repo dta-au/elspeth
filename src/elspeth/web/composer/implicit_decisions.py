@@ -10,7 +10,7 @@ state-derived report that survives reload and can be inspected by auditors.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal, TypedDict
+from typing import Any
 from uuid import UUID
 
 from elspeth.contracts.blobs import BLOB_REF_PATH_PREFIX
@@ -22,6 +22,13 @@ from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.plugins.infrastructure.config_base import OutputCollisionPolicy
 from elspeth.web.composer.redaction import REDACTED_BLOB_SOURCE_PATH
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, SourceSpec
+from elspeth.web.composer_metadata import (
+    ComposerMetadata,
+    DecisionCategory,
+    DecisionProvenance,
+    ImplicitDecisionEntry,
+    ImplicitDecisionsReport,
+)
 from elspeth.web.interpretation_state import (
     SOURCE_AUTHORING_KEY,
     parse_interpretation_requirements,
@@ -29,41 +36,6 @@ from elspeth.web.interpretation_state import (
 )
 from elspeth.web.paths import SOURCE_LOCAL_PATH_OPTION_KEYS
 from elspeth.web.plugin_policy.validation import _PROFILE_LOWERING_METADATA_OPTION_KEYS
-
-DecisionCategory = Literal[
-    "error_routing",
-    "identity",
-    "model",
-    "output",
-    "plugin_option",
-    "policy_control",
-    "source",
-]
-DecisionProvenance = Literal[
-    "composer_selected",
-    "default",
-    "derived_from_content",
-    "explicit_source_required",
-    "picked",
-    "policy_required",
-    "server_stamped",
-    "user_acknowledged",
-]
-
-
-class ImplicitDecisionEntry(TypedDict, total=False):
-    path: str
-    value: object
-    category: DecisionCategory
-    provenance: DecisionProvenance
-    candidate_alternatives: list[object]
-    note: str
-
-
-class ImplicitDecisionsReport(TypedDict):
-    schema_version: int
-    entries: list[ImplicitDecisionEntry]
-
 
 _FORMAT_ALTERNATIVES = ["html", "markdown", "text"]
 _ALLOWED_HOSTS_ALTERNATIVES = ["public_only", "same_site", "explicit_allowlist"]
@@ -101,12 +73,12 @@ def build_implicit_decisions_report(state: CompositionState) -> ImplicitDecision
 
 
 def merge_implicit_decisions_meta(
-    composer_meta: Mapping[str, Any] | None,
+    composer_meta: ComposerMetadata | None,
     state: CompositionState,
-) -> dict[str, object]:
+) -> ComposerMetadata:
     """Merge the current implicit-decision report into ``composer_meta``."""
 
-    merged: dict[str, object] = dict(deep_thaw(composer_meta)) if composer_meta is not None else {}
+    merged: ComposerMetadata = deep_thaw(composer_meta) if composer_meta is not None else {}
     merged["implicit_decisions"] = build_implicit_decisions_report(state)
     return merged
 
@@ -271,7 +243,7 @@ def _entry(
     *,
     category: DecisionCategory,
     provenance: DecisionProvenance,
-    candidate_alternatives: Sequence[object] | None = None,
+    candidate_alternatives: Sequence[str] | None = None,
     note: str | None = None,
 ) -> ImplicitDecisionEntry:
     entry: ImplicitDecisionEntry = {
@@ -331,19 +303,8 @@ def _is_structural_blob_rows_guarantee(source: SourceSpec, field_path: str) -> b
     )
 
 
-def _acknowledged_guarantee_fields(source: SourceSpec, field_path: str) -> frozenset[str]:
-    """Return the coherent subset stamped by a data-contract answer.
-
-    The structural marker is the resolved ``source_data_contract``
-    interpretation requirement the resolve arm upserts beside the stamp
-    (sessions/service.py::_resolve_source_data_contract): the user
-    acknowledged the graph's demanded field set as a forward-looking promise
-    about rows that will arrive (elspeth-da68332faf work item 2). Checked
-    before the content arm — an acknowledged uploaded source never carries
-    ``source_authoring``, so the two markers are disjoint today, but the
-    ordering keeps the USER ANSWER attribution authoritative if that ever
-    changes.
-    """
+def _contract_guarantee_fields(source: SourceSpec, field_path: str, *, automatic: bool) -> frozenset[str]:
+    """Return only the subset supported by the requested form of settlement."""
     if field_path not in ("schema.guaranteed_fields", "schema_config.guaranteed_fields"):
         return frozenset()
     requirements = parse_interpretation_requirements(source.options)
@@ -351,6 +312,8 @@ def _acknowledged_guarantee_fields(source: SourceSpec, field_path: str) -> froze
         return frozenset()
     for row in requirements:
         if InterpretationKind(row["kind"]) is not InterpretationKind.SOURCE_DATA_CONTRACT:
+            continue
+        if row["status"] != "resolved" or row["settled_by_opt_out"] is not automatic:
             continue
         acknowledged = resolved_source_data_contract_fields(row)
         if acknowledged is not None:
@@ -373,7 +336,7 @@ def _string_field_set(value: object) -> frozenset[str] | None:
 
 
 def _is_user_acknowledged_guarantee(source: SourceSpec, field_path: str, value: object) -> bool:
-    acknowledged = _acknowledged_guarantee_fields(source, field_path)
+    acknowledged = _contract_guarantee_fields(source, field_path, automatic=False)
     declared = _string_field_set(value)
     return bool(acknowledged) and declared == acknowledged
 
@@ -381,6 +344,9 @@ def _is_user_acknowledged_guarantee(source: SourceSpec, field_path: str, value: 
 def _source_provenance(source: SourceSpec, field_path: str, value: object) -> DecisionProvenance:
     if _is_user_acknowledged_guarantee(source, field_path, value):
         return "user_acknowledged"
+    automatic = _contract_guarantee_fields(source, field_path, automatic=True)
+    if automatic and automatic == _string_field_set(value):
+        return "server_stamped"
     if _is_content_derived_guarantee(source, field_path) or _is_structural_blob_rows_guarantee(source, field_path):
         return "derived_from_content"
     return _provenance_for_path(f"source.{field_path}", value)
@@ -393,8 +359,14 @@ def _note_for_source_option(source: SourceSpec, field_path: str, value: object) 
             "acknowledgement — the user's answer, not the planner, is the "
             "evidence for this claim; enforced per-row at runtime (ADR-016)."
         )
-    acknowledged = _acknowledged_guarantee_fields(source, field_path)
+    acknowledged = _contract_guarantee_fields(source, field_path, automatic=False)
     declared = _string_field_set(value)
+    automatic = _contract_guarantee_fields(source, field_path, automatic=True)
+    if automatic and declared is not None and automatic <= declared:
+        note = f"ELSPETH applied these guarantees without review because session review was off: {', '.join(sorted(automatic))}."
+        if automatic < declared:
+            note += f" Independently composer-authored guarantees: {', '.join(sorted(declared - automatic))}."
+        return note
     if acknowledged and declared is not None and acknowledged < declared:
         acknowledged_text = ", ".join(sorted(acknowledged))
         authored_text = ", ".join(sorted(declared - acknowledged))
@@ -456,7 +428,7 @@ def _provenance_for_path(path: str, value: object) -> DecisionProvenance:
     return "composer_selected"
 
 
-def _routing_provenance(value: object) -> DecisionProvenance:
+def _routing_provenance(value: str) -> DecisionProvenance:
     # "discard" reaches NodeSpec/OutputSpec/SourceSpec through the composer
     # tool layer's default-fill (tools/transforms.py, tools/outputs.py,
     # tools/_common.py), which erases whether the planner asked for it — so
@@ -468,7 +440,7 @@ def _routing_provenance(value: object) -> DecisionProvenance:
     return "composer_selected"
 
 
-def _candidate_alternatives(field_path: str) -> list[object] | None:
+def _candidate_alternatives(field_path: str) -> list[str] | None:
     if field_path == "format":
         return list(_FORMAT_ALTERNATIVES)
     if field_path.endswith("allowed_hosts"):

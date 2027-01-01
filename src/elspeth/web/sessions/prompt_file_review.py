@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, MutableMapping
 from dataclasses import dataclass
 from hashlib import sha256
-from typing import TYPE_CHECKING, Any, Literal, get_args
+from typing import TYPE_CHECKING, Any, Literal, ReadOnly, TypedDict, get_args
 from uuid import UUID
 
 from elspeth.contracts.blobs import ALLOWED_MIME_TYPES, BlobRecord
@@ -20,6 +20,7 @@ from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.open_mappings import PluginOptions
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
     OPT_OUT_PIPELINE_DECISION_USER_TERMS,
@@ -35,6 +36,8 @@ from elspeth.web.interpretation_state import (
 )
 
 if TYPE_CHECKING:
+    from elspeth.web.composer.state import NodeSpec
+
     # protocol imports this module at runtime; the annotation alone needs it.
     from elspeth.web.sessions.protocol import CompositionStateRecord
 
@@ -77,6 +80,49 @@ class PromptFileReviewStale(ValueError):
         super().__init__(f"Node {node_id}: {PROMPT_FILE_CHANGED_MESSAGE}" if node_id is not None else PROMPT_FILE_CHANGED_MESSAGE)
 
 
+class PromptFileProvenance(TypedDict):
+    """Who made a bound prompt file. Every fact is recorded, and null when it does not apply."""
+
+    created_from_message_id: ReadOnly[str | None]
+    creating_model_identifier: ReadOnly[str | None]
+    creating_model_version: ReadOnly[str | None]
+    creating_provider: ReadOnly[str | None]
+    creating_composer_skill_hash: ReadOnly[str | None]
+    creating_arguments_hash: ReadOnly[str | None]
+
+
+class PromptFileAnchorRecord(TypedDict):
+    """One bound prompt file as the review's anchor hashes it."""
+
+    field_path: str
+    blob_id: str
+    content_sha256: str
+    encoding: str
+    byte_length: int
+    filename: str
+    creation_modality: str
+    created_by: str
+    provenance: PromptFileProvenance
+
+
+class PromptFileBindingRecord(PromptFileAnchorRecord):
+    """One bound prompt file in a stored review, with the text that was shown."""
+
+    text: str
+
+
+class PromptReviewSnapshotRecord(TypedDict):
+    """The stored evidence of one prompt review."""
+
+    version: int
+    session_id: str
+    node_id: str
+    authored_surface: Mapping[str, Any]
+    bindings: list[PromptFileBindingRecord]
+    anchor: str
+    effective_artifact_hash: str | None
+
+
 @dataclass(frozen=True, slots=True)
 class PromptFileBinding:
     field_path: str
@@ -87,13 +133,13 @@ class PromptFileBinding:
     filename: str
     creation_modality: str
     created_by: str
-    provenance: Mapping[str, str | None]
+    provenance: PromptFileProvenance
     text: str
 
     def __post_init__(self) -> None:
         freeze_fields(self, "provenance")
 
-    def anchor_payload(self) -> dict[str, object]:
+    def anchor_payload(self) -> PromptFileAnchorRecord:
         return {
             "field_path": self.field_path,
             "blob_id": str(self.blob_id),
@@ -106,7 +152,7 @@ class PromptFileBinding:
             "provenance": deep_thaw(self.provenance),
         }
 
-    def payload(self) -> dict[str, object]:
+    def payload(self) -> PromptFileBindingRecord:
         return {**self.anchor_payload(), "text": self.text}
 
 
@@ -123,7 +169,7 @@ class PromptReviewSnapshot:
     def __post_init__(self) -> None:
         freeze_fields(self, "authored_surface")
 
-    def payload(self) -> dict[str, object]:
+    def payload(self) -> PromptReviewSnapshotRecord:
         return {
             "version": self.version,
             "session_id": str(self.session_id),
@@ -135,37 +181,65 @@ class PromptReviewSnapshot:
         }
 
 
+def _stored_text(value: object) -> str:
+    if type(value) is not str:
+        raise ValueError("prompt review field is not text")
+    return value
+
+
+def _stored_count(value: object) -> int:
+    if type(value) is not int:
+        raise ValueError("prompt review field is not a whole number")
+    return value
+
+
+def _stored_provenance(value: object) -> PromptFileProvenance:
+    if type(value) is not dict or value.keys() != PromptFileProvenance.__annotations__.keys():
+        raise ValueError("prompt review binding provenance does not hold its six facts")
+
+    def fact(name: str) -> str | None:
+        return None if value[name] is None else _stored_text(value[name])
+
+    return {
+        "created_from_message_id": fact("created_from_message_id"),
+        "creating_model_identifier": fact("creating_model_identifier"),
+        "creating_model_version": fact("creating_model_version"),
+        "creating_provider": fact("creating_provider"),
+        "creating_composer_skill_hash": fact("creating_composer_skill_hash"),
+        "creating_arguments_hash": fact("creating_arguments_hash"),
+    }
+
+
 def verify_prompt_review_snapshot_payload(payload: object) -> PromptReviewSnapshot:
     """Parse a persisted snapshot and prove its text, anchor, and artifact."""
     if type(payload) is not dict:
         raise AuditIntegrityError("prompt review snapshot is not an object")
     value = payload
     try:
-        if value["version"] != 1 or type(value["authored_surface"]) is not dict or type(value["bindings"]) is not list:
+        if _stored_count(value["version"]) != 1 or type(value["authored_surface"]) is not dict or type(value["bindings"]) is not list:
             raise ValueError("unsupported prompt review snapshot shape")
         bindings: list[PromptFileBinding] = []
         for raw in value["bindings"]:
-            if type(raw) is not dict or type(raw["text"]) is not str or type(raw["provenance"]) is not dict:
+            if type(raw) is not dict:
                 raise ValueError("invalid prompt review binding")
-            text_bytes = raw["text"].encode("utf-8")
-            if (
-                raw["encoding"] != "utf-8"
-                or raw["byte_length"] != len(text_bytes)
-                or raw["content_sha256"] != sha256(text_bytes).hexdigest()
-            ):
+            text = _stored_text(raw["text"])
+            text_bytes = text.encode("utf-8")
+            byte_length = _stored_count(raw["byte_length"])
+            content_sha256 = sha256(text_bytes).hexdigest()
+            if raw["encoding"] != "utf-8" or byte_length != len(text_bytes) or raw["content_sha256"] != content_sha256:
                 raise ValueError("prompt review binding text disagrees with hash")
             bindings.append(
                 PromptFileBinding(
-                    field_path=raw["field_path"],
-                    blob_id=UUID(raw["blob_id"]),
-                    content_sha256=raw["content_sha256"],
-                    encoding=raw["encoding"],
-                    byte_length=raw["byte_length"],
-                    filename=raw["filename"],
-                    creation_modality=raw["creation_modality"],
-                    created_by=raw["created_by"],
-                    provenance=raw["provenance"],
-                    text=raw["text"],
+                    field_path=_stored_text(raw["field_path"]),
+                    blob_id=UUID(_stored_text(raw["blob_id"])),
+                    content_sha256=content_sha256,
+                    encoding="utf-8",
+                    byte_length=byte_length,
+                    filename=_stored_text(raw["filename"]),
+                    creation_modality=_stored_text(raw["creation_modality"]),
+                    created_by=_stored_text(raw["created_by"]),
+                    provenance=_stored_provenance(raw["provenance"]),
+                    text=text,
                 )
             )
         # An inline review has no bindings; the marker-set check below then
@@ -188,7 +262,7 @@ def verify_prompt_review_snapshot_payload(payload: object) -> PromptReviewSnapsh
         has_parts = PROMPT_TEMPLATE_PARTS_KEY in surface
         if has_parts != (INTERPRETATION_REQUIREMENTS_KEY in surface):
             raise ValueError("prompt review skeleton is half present")
-        # A snapshot from before the skeleton existed has neither key and verifies.
+        # A prompt without structured parts has neither key and verifies.
         if has_parts:
             _verify_review_skeleton(surface[PROMPT_TEMPLATE_PARTS_KEY], surface[INTERPRETATION_REQUIREMENTS_KEY])
         if PROMPT_REQUEST_KEY in surface:
@@ -211,8 +285,8 @@ def verify_prompt_review_snapshot_payload(payload: object) -> PromptReviewSnapsh
         if approved_prompt_artifact_hash_from_options(resolved_surface) != value["effective_artifact_hash"]:
             raise ValueError("prompt review effective artifact hash drifted")
         snapshot = PromptReviewSnapshot(
-            session_id=UUID(value["session_id"]),
-            node_id=value["node_id"],
+            session_id=UUID(_stored_text(value["session_id"])),
+            node_id=_stored_text(value["node_id"]),
             authored_surface=value["authored_surface"],
             bindings=tuple(bindings),
             anchor=anchor,
@@ -281,7 +355,7 @@ def _verify_review_skeleton(parts: object, requirements: object) -> None:
         raise ValueError("prompt review requirement skeleton does not match the slots")
 
 
-def prompt_request_surface(options: Mapping[str, Any]) -> dict[str, list[PromptRequestPayload]]:
+def prompt_request_surface(options: PluginOptions) -> dict[str, list[PromptRequestPayload]]:
     """The part of a card's surface that holds what is sent beside the texts; empty without any item."""
     items = [item.payload() for item in prompt_request_items_from_options(options)]
     if "query_input_mode" in options and options["query_input_mode"] == "ordered":
@@ -328,6 +402,16 @@ def _replace_surface_slot(options: MutableMapping[str, Any], path: str, text: st
     queries[int(selector) if isinstance(queries, list) else selector]["template"] = text
 
 
+def malformed_prompt_file_binding(node: NodeSpec) -> bool:
+    """A mapping in a prompt text slot must identify an inline file."""
+    for _, value in _surface_slots(node.options):
+        if isinstance(value, Mapping):
+            marker = is_widened_blob_ref(deep_thaw(value))
+            if marker is None or marker.mode != "inline_content":
+                return True
+    return False
+
+
 def prompt_file_binding_paths(options: Mapping[str, Any]) -> tuple[str, ...]:
     """Canonical scalar paths whose values are valid inline-content markers."""
     paths: list[str] = []
@@ -346,7 +430,9 @@ def node_binds_prompt_file(state: CompositionStateRecord, node_id: str) -> bool:
     showed, but no one has read the file's bytes until a card is approved.
     """
     node = next((item for item in state.nodes or () if item["id"] == node_id), None)
-    return node is not None and bool(prompt_file_binding_paths(node["options"]))
+    # Only literal text may follow opt-out. A damaged file marker must
+    # still require a person and a verified snapshot.
+    return node is not None and any(isinstance(value, Mapping) for _, value in _surface_slots(node["options"]))
 
 
 def review_follows_opt_out(state: CompositionStateRecord, *, node_id: str, kind: InterpretationKind, user_term: str) -> bool:
@@ -394,6 +480,8 @@ def resolve_prompt_review_snapshot(
     for path, value in _surface_slots(options):
         marker = is_widened_blob_ref(deep_thaw(value))
         if marker is None or marker.mode != "inline_content":
+            if isinstance(value, Mapping):
+                raise PromptFileReviewStale(node_id=node_id)
             continue
         if marker.encoding != "utf-8":
             raise PromptFileReviewStale()

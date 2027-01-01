@@ -14,13 +14,18 @@ This example demonstrates a fully Azure-native ELSPETH pipeline:
 
 ## Prerequisites
 
+From the repository root, run `uv sync --frozen --extra azure --extra llm`.
+Use the Azure CLI for storage commands. Set `umask 077` and disable shell tracing
+before loading credentials. Use [.env.example](.env.example) as a checklist.
+
 ### 1. Azure OpenAI
 
 You need an Azure OpenAI resource with a deployed model:
 
 ```bash
 export AZURE_OPENAI_ENDPOINT="https://your-resource.openai.azure.com"
-export AZURE_OPENAI_KEY="your-api-key"
+: "${AZURE_OPENAI_KEY:?Load the API key from your secret store}"
+export AZURE_OPENAI_KEY
 export AZURE_OPENAI_DEPLOYMENT="gpt-4o"
 export AZURE_OPENAI_API_VERSION="2024-12-01-preview"
 ```
@@ -29,20 +34,33 @@ export AZURE_OPENAI_API_VERSION="2024-12-01-preview"
 
 Use the account name and Blob service URL for your deployment. The CLI
 commands use the name and the pipeline uses the URL. Export both before
-running the example.
+running the example. Create the container with an authorized account first.
 
 ```bash
 : "${AZURE_STORAGE_ACCOUNT:?Set your Azure Storage account name}"
 : "${AZURE_STORAGE_ACCOUNT_URL:?Set your Azure Storage account URL}"
-# Get the SAS token from Azure Portal > Storage Account > Shared access signature
-export AZURE_STORAGE_SAS_TOKEN="sv=2022-11-02&ss=b&srt=sco&sp=rwdlacyx..."
+export AZURE_STORAGE_ACCOUNT AZURE_STORAGE_ACCOUNT_URL
 export AZURE_STORAGE_CONTAINER="elspeth-demo"
+az storage container create --auth-mode login \
+  --account-name "$AZURE_STORAGE_ACCOUNT" \
+  --name "$AZURE_STORAGE_CONTAINER"
+```
+
+Grant a short-lived token read, create, write and list access only to that container.
+
+```bash
+: "${AZURE_STORAGE_SAS_TOKEN:?Load a short-lived token for this container}"
+export AZURE_STORAGE_SAS_TOKEN
 ```
 
 For the controls in `settings.yaml`, set `AZURE_CONTENT_SAFETY_ENDPOINT` to
 your deployment's endpoint and supply `AZURE_CONTENT_SAFETY_KEY`.
 
-Set `ELSPETH_FINGERPRINT_KEY` for audit fingerprints or configure Key Vault as shown below.
+The [Azure CLI](https://learn.microsoft.com/en-us/cli/azure/storage/blob) reads
+`AZURE_STORAGE_SAS_TOKEN` from the environment.
+
+Load a stable `ELSPETH_FINGERPRINT_KEY` from your secret store or use
+[Key Vault](#secret-management-with-azure-key-vault).
 
 ### 3. Upload Input Data
 
@@ -53,7 +71,6 @@ Upload the sample input file to your blob container:
 az storage blob upload \
   --account-name "$AZURE_STORAGE_ACCOUNT" \
   --container-name "$AZURE_STORAGE_CONTAINER" \
-  --sas-token "$AZURE_STORAGE_SAS_TOKEN" \
   --file examples/azure_blob_sentiment/input.csv \
   --name "input/sentiment_data.csv"
 ```
@@ -84,12 +101,14 @@ id,text
 
 ## Running the example
 
-```bash
-# Keyword, Content Safety and Prompt Shield checks, then an LLM pool of 10
-uv run elspeth run -s examples/azure_blob_sentiment/settings.yaml --execute
+Choose one command. Both send data to Azure and can incur charges.
 
-# LLM pool of 3 without those checks
-uv run elspeth run -s examples/azure_blob_sentiment/settings_pooled.yaml --execute
+```bash
+# Keyword, Content Safety and Prompt Shield checks, then one prompt per passing row (pool_size: 10)
+uv run --frozen --extra azure --extra llm elspeth run -s examples/azure_blob_sentiment/settings.yaml --execute
+
+# Alternative without those checks, one prompt per row (pool_size: 3)
+uv run --frozen --extra azure --extra llm elspeth run -s examples/azure_blob_sentiment/settings_pooled.yaml --execute
 ```
 
 ## Output
@@ -117,7 +136,6 @@ The hashes of the prompt template and of the fields that it could see (its
 az storage blob list \
   --account-name "$AZURE_STORAGE_ACCOUNT" \
   --container-name "$AZURE_STORAGE_CONTAINER" \
-  --sas-token "$AZURE_STORAGE_SAS_TOKEN" \
   --prefix "output/" \
   --output table
 
@@ -125,7 +143,6 @@ az storage blob list \
 az storage blob download \
   --account-name "$AZURE_STORAGE_ACCOUNT" \
   --container-name "$AZURE_STORAGE_CONTAINER" \
-  --sas-token "$AZURE_STORAGE_SAS_TOKEN" \
   --name "output/{run_id}/results.csv" \
   --file results.csv
 ```
@@ -195,34 +212,10 @@ source:
 
 For production deployments, store the ELSPETH fingerprint key in Azure Key Vault instead of environment variables.
 
-### Setup
-
-1. Create a Key Vault and add a secret:
-```bash
-# Create Key Vault (if needed)
-az keyvault create --name my-elspeth-vault --resource-group my-rg --location eastus
-
-# Add the fingerprint key secret
-az keyvault secret set \
-  --vault-name my-elspeth-vault \
-  --name elspeth-fingerprint-key \
-  --value "$(openssl rand -base64 32)"
-```
-
-2. Grant access to your workload identity:
-```bash
-# For Managed Identity (recommended for Azure-hosted workloads)
-az keyvault set-policy --name my-elspeth-vault \
-  --object-id <managed-identity-object-id> \
-  --secret-permissions get
-
-# For Service Principal
-az keyvault set-policy --name my-elspeth-vault \
-  --spn <service-principal-app-id> \
-  --secret-permissions get
-```
-
-3. Add this section at the top level of each settings file you run:
+Follow [Steps 1–3 of the Key Vault runbook](../../docs/runbooks/configure-keyvault-secrets.md#step-1-create-azure-key-vault)
+to grant the workload identity read access and store the fingerprint key.
+Add this section at the top level of each settings file you run and use
+your vault URL.
 
 ```yaml
 secrets:
@@ -280,12 +273,16 @@ Available variables:
 - `{{ run_id }}` - The unique run identifier
 - `{{ timestamp }}` - ISO format timestamp at run start
 
-## Pooled Safety Transforms
+## Safety checks
 
-Both Content Safety and Prompt Shield support pooled execution. These fragments show the options to add to the existing steps:
+Content Safety and Prompt Shield should support pooled execution.
+**Not yet met in 0.8.22:** Both checks use the settings in [settings.yaml](settings.yaml) and reject `pool_size`, so set it only on the LLM step.
+
+Both checks use the same deployment credentials. On the LLM step, `pool_size`
+sets how many questions about one row are asked at the same time. This example
+asks one question per row, so it makes no difference here.
 
 ```yaml
-# Content Safety with pooling
 - plugin: azure_content_safety
   options:
     endpoint: "${AZURE_CONTENT_SAFETY_ENDPOINT}"
@@ -296,28 +293,12 @@ Both Content Safety and Prompt Shield support pooled execution. These fragments 
       violence: 2
       sexual: 2
       self_harm: 0
-    pool_size: 5  # Process 5 rows concurrently
-
-# Prompt Shield with pooling
 - plugin: azure_prompt_shield
   options:
     endpoint: "${AZURE_CONTENT_SAFETY_ENDPOINT}"
     api_key: "${AZURE_CONTENT_SAFETY_KEY}"
     fields: text
-    pool_size: 5  # Process 5 rows concurrently
 ```
-
-**Performance impact** (100 rows at 200ms/call):
-
-| Transform | Sequential | Pooled (pool_size=5) |
-|-----------|------------|----------------------|
-| content_safety | 20s | ~4s |
-| prompt_shield | 20s | ~4s |
-| **Total safety checks** | **40s** | **~8s** |
-
-Pooled transforms use AIMD (Additive Increase, Multiplicative Decrease) throttling
-to automatically back off on rate limits (HTTP 429) and gradually increase
-throughput as capacity allows.
 
 ## Audit Trail
 
@@ -330,33 +311,14 @@ The default settings record the audit trail in `runs/audit.db` and the pooled va
 
 Query the default run and its payloads:
 ```bash
-uv run elspeth explain --run latest --settings examples/azure_blob_sentiment/settings.yaml --database examples/azure_blob_sentiment/runs/audit.db
+uv run --frozen --extra azure --extra llm elspeth explain --run latest --settings examples/azure_blob_sentiment/settings.yaml --database examples/azure_blob_sentiment/runs/audit.db
 ```
 
 ## Troubleshooting
 
-### "ResourceNotFoundError: The specified container does not exist"
+### "Failed to download blob ... from container ..."
 
-Create the container first:
-```bash
-az storage container create \
-  --account-name "$AZURE_STORAGE_ACCOUNT" \
-  --sas-token "$AZURE_STORAGE_SAS_TOKEN" \
-  --name "$AZURE_STORAGE_CONTAINER"
-```
-
-### "ResourceNotFoundError: The specified blob does not exist"
-
-Upload the input file:
-```bash
-az storage blob upload \
-  --account-name "$AZURE_STORAGE_ACCOUNT" \
-  --sas-token "$AZURE_STORAGE_SAS_TOKEN" \
-  --container-name "$AZURE_STORAGE_CONTAINER" \
-  --file examples/azure_blob_sentiment/input.csv \
-  --name "input/sentiment_data.csv"
-```
-
-### "ClientAuthenticationError: Server failed to authenticate the request"
-
-Check your SAS token or credentials are correct and not expired. SAS tokens have expiration dates - generate a new one if needed.
+Check the container name and [input upload](#3-upload-input-data). For
+`ResourceNotFoundError` in the audit record, confirm both exist. For
+`ClientAuthenticationError`, check the token's container, permissions and expiry.
+Request a new token if it has expired.

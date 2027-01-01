@@ -27,9 +27,12 @@ from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.sessions.test_routes import _make_app
 
 from elspeth.contracts.blobs import BlobServiceProtocol
+from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.hashing import stable_hash
+from elspeth.web.composer.yaml_importer import RuntimeYamlImportError, composition_state_from_runtime_yaml
 from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.interpretation_state import (
+    PROMPT_SHIELD_USER_TERM,
     InterpretationReviewPending,
     materialize_state_for_execution,
     model_choice_artifact_hash,
@@ -98,7 +101,7 @@ async def _pass_preflight(state, *, settings, secret_service, user_id, session_i
 
 @pytest.mark.asyncio
 async def test_import_without_requirement_rows_stages_pending_reviews(tmp_path: Path) -> None:
-    """Control: the legitimate import stages both reviews and leaves the run gate pending."""
+    """The import stages prompt, model and shield reviews and leaves the run gate pending."""
     app, service = _make_app(tmp_path)
     client = TestClient(app)
     session = await service.create_session("alice", "Import control", "local")
@@ -108,7 +111,11 @@ async def test_import_without_requirement_rows_stages_pending_reviews(tmp_path: 
 
     assert response.status_code == 200, response.text
     events = await service.list_interpretation_events(session.id, status="pending")
-    assert len(events) == 2
+    assert sorted((event.affected_node_id, event.user_term, event.kind) for event in events) == [
+        ("score", "llm_model_choice:score", InterpretationKind.LLM_MODEL_CHOICE),
+        ("score", "llm_prompt_template:score", InterpretationKind.LLM_PROMPT_TEMPLATE),
+        ("score", PROMPT_SHIELD_USER_TERM, InterpretationKind.PIPELINE_DECISION),
+    ]
     record = await service.get_current_state(session.id)
     assert record is not None
     assert isinstance(materialize_state_for_execution(_state_from_record(record)), InterpretationReviewPending)
@@ -167,6 +174,58 @@ async def test_import_keeps_a_character_that_is_written_as_two_escapes(tmp_path:
     assert _state_from_record(record).outputs[0].options["note"] == "\U0001f600"
 
 
+_GATE_YAML = """
+sources:
+  source:
+    plugin: csv
+    on_success: rows
+    on_validation_failure: discard
+    options: {schema: {mode: observed}}
+gates:
+  - name: split
+    input: rows
+    condition: "row['value'] == 'TEXT'"
+    routes: {"true": main, "false": main}
+    on_error: discard
+sinks:
+  main: {plugin: csv, on_write_failure: discard, options: {path: outputs/out.csv, schema: {mode: observed}}}
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/state/yaml", "/state/yaml/missing-files"])
+@pytest.mark.parametrize(
+    ("text", "status"), [("\U0001f600", 200), (r"\ud83d\ude00", 200), (r"\ud83d", 400)], ids=["character", "two-escapes", "one-half"]
+)
+async def test_import_reads_a_gate_condition_with_escapes_as_json_does(tmp_path: Path, route: str, text: str, status: int) -> None:
+    app, service = _make_app(tmp_path)
+    client = TestClient(app, raise_server_exceptions=False)
+    session = await service.create_session("alice", "Gate", "local")
+
+    with patch("elspeth.web.sessions.routes.composer.state._runtime_preflight_for_state", side_effect=_pass_preflight):
+        response = client.post(f"/api/sessions/{session.id}{route}", json={"yaml": _GATE_YAML.replace("TEXT", text)})
+
+    assert response.status_code == status, response.text
+    record = await service.get_current_state(session.id)
+    if status == 200 and route == "/state/yaml":
+        assert record is not None
+        [gate] = _state_from_record(record).nodes
+        assert gate.condition == "row['value'] == '\U0001f600'"
+    else:
+        assert record is None
+    if status == 400:
+        assert "condition is not valid Unicode text" in response.json()["detail"]
+
+
+def test_an_imported_name_in_two_spellings_is_one_name() -> None:
+    path = "path: outputs/out.csv"
+    twice = _GATE_YAML.replace(path, f'{path}, "\U0001f600": a, "\\ud83d\\ude00": b')
+    with pytest.raises(RuntimeYamlImportError, match="duplicate YAML mapping key"):
+        composition_state_from_runtime_yaml(twice)
+    once = composition_state_from_runtime_yaml(_GATE_YAML.replace(path, f'{path}, "\\ud83d\\ude00": [b, "\\ud83d\\ude00"]'))
+    assert dict(once.outputs[0].options)["\U0001f600"] == ("b", "\U0001f600")
+
+
 @pytest.mark.asyncio
 async def test_import_refuses_hand_written_resolved_review_rows(tmp_path: Path) -> None:
     """A pasted YAML cannot mark its own prompt and model reviews as user-approved."""
@@ -174,14 +233,15 @@ async def test_import_refuses_hand_written_resolved_review_rows(tmp_path: Path) 
     client = TestClient(app)
     session = await service.create_session("alice", "Forged import", "local")
 
+    url = f"/api/sessions/{session.id}/state/yaml"
+    body = {"yaml": _llm_yaml(_FORGED_RESOLVED_ROWS)}
+    checked = client.post(f"{url}/missing-files", json=body)
     with patch("elspeth.web.sessions.routes.composer.state._runtime_preflight_for_state", side_effect=_pass_preflight):
-        response = client.post(
-            f"/api/sessions/{session.id}/state/yaml",
-            json={"yaml": _llm_yaml(_FORGED_RESOLVED_ROWS)},
-        )
+        response = client.post(url, json=body)
 
     assert response.status_code == 400, response.text
     detail = response.json()["detail"]
+    assert checked.status_code == 400 and checked.json()["detail"] == detail
     assert "Node 'score'" in detail
     assert "resolved" in detail
     # Audit hygiene: the refusal names the component, never echoes row content.
@@ -191,7 +251,7 @@ async def test_import_refuses_hand_written_resolved_review_rows(tmp_path: Path) 
     assert await service.list_interpretation_events(session.id, status="all") == []
 
 
-_INVENTED_CONTENT_HASH = "deadbeefcafe"
+_INVENTED_CONTENT_HASH = stable_hash("invented rows")
 
 
 def _invented_source_yaml(*, status: str, event_id: str, accepted_value: str, accepted_artifact_hash: str) -> str:
@@ -218,6 +278,7 @@ sources:
         event_id: {event_id}
         accepted_value: {accepted_value}
         accepted_artifact_hash: {accepted_artifact_hash}
+        resolved_prompt_template_hash: null
 sinks:
   main:
     plugin: csv
@@ -315,6 +376,7 @@ def _yaml_with_decision(component: str, user_term: str) -> str:
     [
         pytest.param("Source 'source'", _UNKNOWN_TERM, id="source-unknown-term"),
         pytest.param("Node 'score'", _UNKNOWN_TERM, id="node-unknown-term"),
+        pytest.param("Node 'score'", "null", id="node-malformed-term"),
         pytest.param("Sink 'main'", "drop_raw_html_fields", id="sink-registered-term"),
         pytest.param("Node 'score'", "'prompt_injection_shield_recommendation '", id="node-blank-behind"),
         pytest.param("Node 'score'", "' prompt_injection_shield_recommendation'", id="node-blank-before"),
@@ -332,9 +394,12 @@ async def test_import_refuses_a_review_row_that_the_saved_pipeline_could_not_hol
         control = client.post(url, json={"yaml": _llm_yaml("")})
         assert control.status_code == 200, control.text
         before = await service.get_current_state(session.id)
-        response = client.post(url, json={"yaml": _yaml_with_decision(component, user_term)})
+        body = {"yaml": _yaml_with_decision(component, user_term)}
+        checked = client.post(f"{url}/missing-files", json=body)
+        response = client.post(url, json=body)
 
     assert response.status_code == 400, response.text
+    assert checked.status_code == 400 and checked.json()["detail"] == response.json()["detail"]
     assert response.json()["detail"].startswith(component)
     assert _UNKNOWN_TERM not in response.json()["detail"]
     assert await service.get_current_state(session.id) == before
@@ -347,11 +412,14 @@ async def test_import_keeps_a_pending_decision_row_with_a_registered_term(tmp_pa
     client = TestClient(app)
     session = await service.create_session("alice", "Registered term", "local")
 
+    url = f"/api/sessions/{session.id}/state/yaml"
+    body = {"yaml": _yaml_with_decision("Node 'score'", "prompt_injection_shield_recommendation")}
+    checked = client.post(f"{url}/missing-files", json=body)
+    assert checked.status_code == 200, checked.text
+    assert await service.get_current_state(session.id) is None
+    assert await service.list_interpretation_events(session.id, status="all") == []
     with patch("elspeth.web.sessions.routes.composer.state._runtime_preflight_for_state", side_effect=_pass_preflight):
-        response = client.post(
-            f"/api/sessions/{session.id}/state/yaml",
-            json={"yaml": _yaml_with_decision("Node 'score'", "prompt_injection_shield_recommendation")},
-        )
+        response = client.post(url, json=body)
 
     assert response.status_code == 200, response.text
     record = await service.get_current_state(session.id)

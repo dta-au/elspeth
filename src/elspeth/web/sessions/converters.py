@@ -14,17 +14,15 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime
-from itertools import chain
-from typing import TypedDict
+from typing import Any, TypedDict
 from uuid import UUID
 
 from pydantic import JsonValue
-from sqlalchemy import Dialect
+from sqlalchemy import Dialect, Row
 
 from elspeth.contracts.composer_state import (
     CompositionEdgePayload,
     CompositionJsonObject,
-    CompositionMetadataPayload,
     CompositionNodePayload,
     CompositionOutputPayload,
     CompositionSourcePayload,
@@ -34,16 +32,40 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.composer._state_json import thaw_composition_column
 from elspeth.web.composer.state import CompositionRestoreError, CompositionState, PipelineMetadata, serialize_stored_metadata
 from elspeth.web.composer.yaml_generator import LoweredPipelineDocument, generate_pipeline_dict
+from elspeth.web.composer_metadata import read_composer_metadata
 from elspeth.web.interpretation_state import (
+    StoredDecisionReviewRef,
     metadata_after_decision,
     owed_decisions_after_choice,
-    parse_interpretation_requirements,
-    refuse_unregistered_stored_decision_pipeline,
-    refuse_unregistered_stored_decision_reviews,
+    refuse_unregistered_stored_decision_review_refs,
+    source_component_id,
+    stored_decision_review_refs,
 )
 from elspeth.web.sessions.models import composition_states_table
-from elspeth.web.sessions.protocol import CompositionStateData, CompositionStateRecord
+from elspeth.web.sessions.protocol import CompositionStateData, CompositionStateRecord, decode_stored_composition_validation_errors
 from elspeth.web.sessions.state_envelope import envelope_state_column, unwrap_state_column
+from elspeth.web.sessions.time_normalization import restore_utc
+
+
+def composition_record_from_row(row: Row[Any], *, is_unfinished: bool = False) -> CompositionStateRecord:
+    """Admit a whole composition row before a transaction reads any of its components."""
+    return CompositionStateRecord(
+        id=UUID(row.id),
+        session_id=UUID(row.session_id),
+        version=row.version,
+        source=row.source,
+        sources=unwrap_state_column(row.sources),
+        nodes=unwrap_state_column(row.nodes),
+        edges=unwrap_state_column(row.edges),
+        outputs=unwrap_state_column(row.outputs),
+        metadata_=unwrap_state_column(row.metadata_),
+        is_valid=row.is_valid,
+        validation_errors=decode_stored_composition_validation_errors(row.validation_errors),
+        created_at=restore_utc(row.created_at),
+        derived_from_state_id=UUID(row.derived_from_state_id) if row.derived_from_state_id is not None else None,
+        composer_meta=read_composer_metadata(row.composer_meta),
+        is_unfinished=is_unfinished,
+    ).admitted()
 
 
 class CompositionSaveColumns(TypedDict):
@@ -53,7 +75,7 @@ class CompositionSaveColumns(TypedDict):
     nodes: list[CompositionNodePayload]
     edges: list[CompositionEdgePayload]
     outputs: list[CompositionOutputPayload]
-    metadata_: CompositionMetadataPayload
+    metadata_: StoredCompositionMetadataPayload
 
 
 def composition_save_columns(state: CompositionState) -> CompositionSaveColumns:
@@ -179,6 +201,8 @@ def composition_payload_from_record(record: CompositionStateRecord) -> Compositi
 
 def state_from_record(record: CompositionStateRecord) -> CompositionState:
     """Restore a stored row, reporting an unreadable composition as ``CompositionRestoreError``."""
+    if record._restored is not None:
+        return record._restored
     return CompositionState.from_dict(composition_payload_from_record(record))
 
 
@@ -188,10 +212,19 @@ def state_from_committed_record(record: CompositionStateRecord) -> CompositionSt
     This is the one mapping from a restore refusal to ``AuditIntegrityError``
     for saved rows the caller already owns.
     """
+    return _admit_stored_composition(record, "Saved composition state cannot be restored")
+
+
+def _admit_stored_composition(record: CompositionStateRecord, failure: str) -> CompositionState:
+    if record._restored is not None:
+        return record._restored
     try:
-        return state_from_record(record)
+        state = state_from_record(record)
     except CompositionRestoreError as exc:
-        raise AuditIntegrityError("Saved composition state cannot be restored") from exc
+        raise AuditIntegrityError(failure) from exc
+    object.__setattr__(record, "_decision_refs", _read_decision_refs(state))
+    object.__setattr__(record, "_restored", state)
+    return state
 
 
 def require_copyable_state(record: CompositionStateRecord) -> None:
@@ -205,37 +238,32 @@ def require_copyable_state(record: CompositionStateRecord) -> None:
     refused here with :class:`UnregisteredStoredDecisionReviewError` before
     any row is written.
     """
+    _admit_stored_composition(record, "Saved composition state cannot be copied")
+    require_readable_reviews(record)
+
+
+def _read_decision_refs(state: CompositionState) -> tuple[StoredDecisionReviewRef, ...]:
+    """Parse all review shapes before any decision about registered terms."""
+    refs: list[StoredDecisionReviewRef] = []
     try:
-        state = state_from_record(record)
-    except CompositionRestoreError as exc:
-        raise AuditIntegrityError("Saved composition state cannot be copied") from exc
-    require_readable_reviews(state)
+        for name, source in state.sources.items():
+            refs.extend(stored_decision_review_refs(source, component_id=source_component_id(name)))
+        for node in state.nodes:
+            refs.extend(stored_decision_review_refs(node, component_id=node.id))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise AuditIntegrityError("Saved composition state has an unreadable review row") from exc
+    return tuple(refs)
 
 
-def refuse_unregistered_stored_decision_record(record: CompositionStateRecord) -> None:
-    """Refuse a stored composition state record whose raw nodes or sources hold an unregistered decision review.
-
-    Reads the record's stored component JSON without restoring the whole
-    state, so a reader that does not otherwise hydrate the record (a fork
-    point, a revert target, an attested checkpoint) observes the review.
-    """
-    refuse_unregistered_stored_decision_pipeline({"nodes": record.nodes, "sources": record.sources})
-
-
-def require_readable_reviews(state: CompositionState) -> None:
-    """Validate every stored row before refusing unregistered review terms."""
-    for options in chain((source.options for source in state.sources.values()), (node.options for node in state.nodes)):
-        try:
-            parse_interpretation_requirements(options)
-        except (KeyError, TypeError, ValueError) as exc:
-            raise AuditIntegrityError("Saved composition state has an unreadable review row") from exc
-    refuse_unregistered_stored_decision_reviews(state)
+def require_readable_reviews(record: CompositionStateRecord) -> None:
+    """Check registration at the checkpoint guard, using the admitted terms."""
+    refuse_unregistered_stored_decision_review_refs(record.admitted()._decision_refs)
 
 
 def require_readable_stored_state(record: CompositionStateRecord) -> CompositionState:
     """Admit an owned checkpoint before a durable operation uses it."""
     state = state_from_committed_record(record)
-    require_readable_reviews(state)
+    require_readable_reviews(record)
     return state
 
 

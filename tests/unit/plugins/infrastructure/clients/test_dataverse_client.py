@@ -969,6 +969,34 @@ class TestEmptyPageGuard:
         assert error.status_code == current_page.status_code
         assert error.latency_ms == current_page.latency_ms
 
+    def test_a_third_empty_page_without_a_next_link_is_the_last(self, client: DataverseClient, transport: MockTransport) -> None:
+        for page in (2, 3):
+            transport.add_response(_make_json_response({"value": [], "@odata.nextLink": f"{ENV_URL}/api/data/v9.2/accounts?p={page}"}))
+        transport.add_response(_make_json_response({"value": []}))
+        with patch(
+            "elspeth.plugins.infrastructure.clients.dataverse.validate_url_for_ssrf",
+            side_effect=lambda url, **kw: _make_ssrf_safe(url),
+        ):
+            assert len(list(client.paginate_odata(f"{ENV_URL}/api/data/v9.2/accounts"))) == 3
+
+    @pytest.mark.parametrize(
+        ("more", "cookie", "expected"), [(False, "c", False), (None, "c", True), (True, None, True), (None, None, False)]
+    )
+    def test_a_cookie_announces_more_only_without_a_word_on_more_records(
+        self, client: DataverseClient, transport: MockTransport, more: bool | None, cookie: str | None, expected: bool
+    ) -> None:
+        body: dict[str, object] = {"value": []}
+        if more is not None:
+            body["@Microsoft.Dynamics.CRM.morerecords"] = more
+        if cookie is not None:
+            body["@Microsoft.Dynamics.CRM.fetchxmlpagingcookie"] = _fetchxml_paging_annotation(cookie)
+        transport.add_response(_make_json_response(body))
+        with patch(
+            "elspeth.plugins.infrastructure.clients.dataverse.validate_url_for_ssrf",
+            side_effect=lambda url, **kw: _make_ssrf_safe(url),
+        ):
+            assert client.get_page(f"{ENV_URL}/api/data/v9.2/accounts").announces_more is expected
+
     def test_non_empty_page_resets_counter(self, client: DataverseClient, transport: MockTransport) -> None:
         """A non-empty page resets the consecutive empty counter."""
         next1 = f"{ENV_URL}/api/data/v9.2/accounts?p=2"

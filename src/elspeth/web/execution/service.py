@@ -16,23 +16,22 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import threading
 import time
 import traceback
 from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError as FutureCancelledError
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum
-from functools import partial
+from functools import partial, wraps
 from itertools import batched
 from pathlib import Path, PurePath
 from types import CoroutineType, MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, Never, Protocol, TypeVar, cast
 from uuid import UUID
 
 import structlog
@@ -44,7 +43,6 @@ from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 
 from elspeth.config_loading import load_settings_from_config_dict, load_settings_from_yaml_string
 from elspeth.contracts import hashing
-from elspeth.contracts.audit import SecretResolutionInput
 from elspeth.contracts.auth import AuthProviderType
 from elspeth.contracts.aws_s3 import S3ProfiledAuditIdentities
 from elspeth.contracts.aws_textract import TextractProfiledAuditIdentities
@@ -55,21 +53,23 @@ from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.cli import ProgressEvent
 from elspeth.contracts.coordination import StopCause, StoreUnansweredPolicy
 from elspeth.contracts.database_url import InvalidDatabaseURL
-from elspeth.contracts.enums import CallType, RunStatus, is_llm_authored_creation_modality
+from elspeth.contracts.enums import CallType, CreationModality, RunStatus, is_llm_authored_creation_modality
 from elspeth.contracts.errors import (
     AuditIntegrityError,
     GracefulShutdownError,
     IncompleteSourceResumeError,
+    ModelCheckStopped,
     RunMembershipLostError,
     RunStartStoppedError,
+    RuntimePreflightFailedError,
     RunWorkerEvictedError,
 )
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.generation import ModelCheckRefused
 from elspeth.contracts.hashing import canonical_json_loads, stable_hash
 from elspeth.contracts.payload_identity import PayloadAssociation, PayloadBinding, PayloadLedgerError, PayloadRunMode
 from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.payload_store import PayloadStore
-from elspeth.contracts.plugin_capabilities import PluginCapability
 from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence
 from elspeth.contracts.plugin_semantics import SemanticOutcome, UnknownSemanticPolicy
 from elspeth.contracts.run_prompt_input import RunPromptInputEvidence
@@ -95,6 +95,7 @@ from elspeth.core.landscape.held_locks import LockWaitStopped, RunLockWaits
 from elspeth.core.landscape.query_repository import standing_node_failure
 from elspeth.core.landscape.run_lifecycle_repository import is_valid_sha256_hex
 from elspeth.core.landscape.schema import calls_table, node_states_table, nodes_table, operations_table
+from elspeth.core.landscape.unanswered import setup_store_origin, store_deferral_reason
 from elspeth.core.payload_ledger.arbitration import repeat_while_held
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
 from elspeth.core.payload_ledger.inspection import run_requires_payload_binding
@@ -104,6 +105,7 @@ from elspeth.core.payload_ledger.runtime import RunPayloadContext
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.core.secrets import SecretResolutionError, collect_secret_ref_marker_sites, refuse_deferred_secret_validation_in_run
 from elspeth.engine._tier_1_chain import raise_keeping_own_links, tier_1_error_in_chain
+from elspeth.engine.executors.sink_effects import SinkEffectUnknownError, output_notes
 from elspeth.engine.orchestrator.core import Orchestrator
 from elspeth.engine.orchestrator.preflight import (
     SinkEffectCapabilityError,
@@ -142,7 +144,7 @@ from elspeth.web.blobs.protocol import (
 from elspeth.web.blobs.service import open_source_content
 from elspeth.web.composer._semantic_validator import validate_semantic_contracts
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
-from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.state import COMPOSER_NODE_TYPES, CompositionState, SourceSpec
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.approval_authority import (
     ApprovalBinding,
@@ -153,6 +155,7 @@ from elspeth.web.coordination.contracts import RecoveryRequiredReason, SessionOp
 from elspeth.web.coordination.lifecycle import SessionOperationLease, SessionStoreWaitEnded, release_ended_run_leases
 from elspeth.web.coordination.quota_authority import RUN_TOKEN_USAGE_PAGE, TokenUsageEntry
 from elspeth.web.deployment_contract import resolve_deployment_state_mode
+from elspeth.web.execution import settlement
 from elspeth.web.execution._semantic_helpers import semantic_affected_component_id
 from elspeth.web.execution._validation_materialization import (
     FILE_INJECT_PLUGIN,
@@ -245,21 +248,24 @@ from elspeth.web.execution.secret_guard import (
     annotate_pipeline_yaml_with_secret_guard,
     evaluate_execution_secret_guard,
 )
-from elspeth.web.execution.secret_sites import admit_frozen_secret_sites
+from elspeth.web.execution.secret_sites import admit_frozen_secret_sites, bind_model_wait_entries
 from elspeth.web.execution.settlement import select_recovery_settlement, stored_recovery_settlement, waits_for_its_repair
 from elspeth.web.execution.validation_memo import BlobReadLog, BlobReads, ValidationMemoKey, ValidationResultMemo
 from elspeth.web.execution_lease_cleanup import ExecutionAcquisitionObligation, ExecutionLeaseReleaseRegistry
 from elspeth.web.interpretation_state import (
     InterpretationReviewPending,
+    _source_authoring_metadata,
     materialize_state_for_execution,
+    pending_execution_interpretation_sites,
     refuse_unregistered_stored_decision_reviews,
+    source_component_id,
+    with_prompt_shield_reviews,
 )
-from elspeth.web.landscape_access import audit_store_did_not_answer, open_landscape_db, read_audit_run_status
-from elspeth.web.plugin_policy.coverage import node_has_capability
+from elspeth.web.landscape_access import audit_store_did_not_answer, open_landscape_db, read_audit_run_status, store_refuses_writes
+from elspeth.web.paths import SOURCE_LOCAL_PATH_OPTION_KEYS, source_file_lacks_binding
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, WebPluginPolicy
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
 from elspeth.web.plugin_policy.validation import validate_plugin_policy
-from elspeth.web.provider_config_policy import web_llm_retry_budget_policy_error
 from elspeth.web.required_executor import RequiredGenerationUnavailable
 from elspeth.web.secrets.wiring_policy import runtime_secret_wiring_policy
 from elspeth.web.sessions.converters import state_from_committed_record
@@ -287,8 +293,11 @@ from elspeth.web.sessions.protocol import (
 from elspeth.web.sessions.telemetry import _Counter, _SessionsTelemetry
 
 if TYPE_CHECKING:
+    from elspeth.contracts.audit import SecretResolutionOccurrenceKind
     from elspeth.core.landscape.database import LandscapeDB
+    from elspeth.core.security.secret_audit import SecretAccessRecorder
     from elspeth.web.catalog.protocol import CatalogService
+    from elspeth.web.composer.tools._generation_responses import ProofDiagnosticPayload
     from elspeth.web.composer.tools.generation import (
         ProofEvaluated,
         ProofNotApplicable,
@@ -300,6 +309,16 @@ if TYPE_CHECKING:
 
 slog = structlog.get_logger()
 _DRAIN_RECORDING_REFUSALS: tuple[type[RequiredGenerationUnavailable], ...] = (RequiredGenerationUnavailable,)
+
+
+class RecordedWebSecretResolver(WebSecretResolver, Protocol):
+    """Web resolver whose callers must choose an explicit audit occurrence."""
+
+    def access_recorder(
+        self,
+        occurrence_kind: SecretResolutionOccurrenceKind,
+        run_id: str | None = None,
+    ) -> AbstractContextManager[SecretAccessRecorder]: ...
 
 
 @contextmanager
@@ -499,32 +518,45 @@ def _bounded_proof_text(value: object, *, field_name: str) -> str:
     return value[:_MAX_AUTHORITATIVE_PROOF_TEXT_CHARS]
 
 
-def _proof_component_type(code: str, evidence: Mapping[str, Any]) -> str:
-    """Label a proof blocker with the node kind the DETECTOR recorded.
+def _proof_target(diagnostic: ProofDiagnosticPayload) -> tuple[str, str | None]:
+    """Read the component the detector saw, independent of the current graph.
 
-    A diagnostic that names a node carries that node's ``node_type`` in its
-    evidence_locator, so the kind is read from the detector's own record rather
-    than guessed back out of the diagnostic code. The code-keyed fallbacks below
-    survive only for detectors that do not (yet) record it; guessing was how a
-    collector-hosted batch plugin got labelled "aggregation" on a user-facing
-    blocker (archived issue elspeth-1016a47e8f).
-
-    NOT the same question as the node-kind reads in the path-allowlist and
-    managed-identity loops further down this file (elspeth-df8082552d), which
-    take ``node.node_type`` off the NodeSpec. That asks "what IS this node",
-    against live composition state. This asks "what did the DETECTOR see",
-    against a recorded diagnostic that may predate the current state — which is
-    why it must read the evidence and cannot substitute a NodeSpec lookup. Two
-    derived answers to two questions; do not unify them.
+    Only the numeric detector has a variable node kind. The declared-input
+    detector writes exactly one of a transform ID and an output name.
     """
-    recorded_kind = evidence["node_type"] if "node_type" in evidence else None
-    if type(recorded_kind) is str and recorded_kind:
-        return recorded_kind
-    if code == "gate_expression_type_mismatch_against_source_schema":
-        return "gate"
-    if code == "aggregation_numeric_value_field_type_mismatch_against_source_schema":
-        return "aggregation"
-    return "source"
+    evidence = diagnostic["evidence_locator"]
+    if not isinstance(evidence, Mapping):
+        raise AuditIntegrityError("Invalid proof evidence")
+    code = diagnostic["code"]
+    has_node = "node_id" in evidence
+    has_output = "output_name" in evidence
+    has_kind = "node_type" in evidence
+    if code in (
+        "gate_expression_type_mismatch_against_source_schema",
+        "gate_expression_unbounded_string_amplification",
+        "gate_expression_preview_memory_exhaustion",
+    ):
+        if not has_node or has_output or has_kind:
+            raise AuditIntegrityError("Invalid gate proof target")
+        kind = "gate"
+    elif code == "declared_input_type_mismatch_against_source_schema":
+        if has_node == has_output or has_kind:
+            raise AuditIntegrityError("Invalid declared input proof target")
+        kind = "transform" if has_node else "sink"
+    elif code == "aggregation_numeric_value_field_type_mismatch_against_source_schema":
+        if not has_node or has_output or not has_kind:
+            raise AuditIntegrityError("Invalid numeric field proof target")
+        kind = evidence["node_type"]
+        if type(kind) is not str or kind not in COMPOSER_NODE_TYPES:
+            raise AuditIntegrityError("Invalid numeric field proof node kind")
+    else:
+        if has_node or has_output or has_kind:
+            raise AuditIntegrityError("Unexpected component on source proof")
+        return "source", None
+    identifier = evidence["node_id"] if has_node else evidence["output_name"]
+    if type(identifier) is not str or not identifier or evidence["source"] != "blob":
+        raise AuditIntegrityError("Invalid component proof identifier")
+    return kind, identifier
 
 
 def _insert_proof_check(
@@ -543,6 +575,13 @@ def _insert_proof_check(
     else:
         result.append(proof_check)
     return result
+
+
+class _FileRefusal(NamedTuple):
+    """One refused file, as the error and the readiness blocker that report it."""
+
+    error: ValidationError
+    blocker: ValidationReadinessBlocker
 
 
 def _merge_authoritative_proof_diagnostics(
@@ -577,20 +616,16 @@ def _merge_authoritative_proof_diagnostics(
         message = _bounded_proof_text(diagnostic["message"], field_name="message")
         repair = diagnostic["suggested_repair"]
         suggestion = None if repair is None else _bounded_proof_text(repair, field_name="suggested_repair")
-        evidence = diagnostic["evidence_locator"]
-        if not isinstance(evidence, Mapping):
-            raise RuntimeError("proof diagnostic evidence_locator must be a mapping")
-        raw_node_id = evidence["node_id"] if "node_id" in evidence else None
-        node_id = raw_node_id if type(raw_node_id) is str and raw_node_id else None
-        component_type = _proof_component_type(code, evidence)
+        component_type, component_id = _proof_target(diagnostic)
         if diagnostic["severity"] == "warning":
             original = diagnostic["message"]
+            evidence = diagnostic["evidence_locator"]
             source = evidence["source_name"] if "source_name" in evidence else None
-            key = (code, node_id, component_type, original)
+            key = (code, component_id, component_type, original)
             if key in existing or (*key, source) in seen:
                 continue
             seen.add((*key, source))
-            component = (component_type, node_id)
+            component = (component_type, component_id)
             # Reserve one place per component before filling the remaining places.
             target = additional if component in components else first
             components.add(component)
@@ -599,7 +634,7 @@ def _merge_authoritative_proof_diagnostics(
                     message = _bounded_proof_text(f"Source '{source}': {message}", field_name="message")
                 target.append(
                     ValidationWarning(
-                        component_id=node_id,
+                        component_id=component_id,
                         component_type=component_type,
                         message=message,
                         suggestion=suggestion,
@@ -607,11 +642,11 @@ def _merge_authoritative_proof_diagnostics(
                     )
                 )
             continue
-        if node_id is not None and node_id not in affected_nodes:
-            affected_nodes.append(node_id)
+        if component_id is not None and component_id not in affected_nodes:
+            affected_nodes.append(component_id)
         errors.append(
             ValidationError(
-                component_id=node_id,
+                component_id=component_id,
                 component_type=component_type,
                 message=message,
                 suggestion=suggestion,
@@ -623,7 +658,7 @@ def _merge_authoritative_proof_diagnostics(
                 code=code,
                 suggestion=None,
                 note=None,
-                component_id=node_id,
+                component_id=component_id,
                 component_type=component_type,
                 detail=f"Bounded source proof blocked execution: {code}.",
             )
@@ -1107,10 +1142,16 @@ def _sanitize_error_for_client(exc: BaseException) -> str:
     by :func:`_operator_failure_diagnostic` and persisted to ``runs.error``
     by _run_pipeline's except-BaseException block.
     """
+    if isinstance(exc, SinkEffectUnknownError):
+        return exc.web_message
+    if notes := output_notes(exc):
+        return f"Pipeline execution failed ({type(exc).__name__}). {notes}"
     if isinstance(exc, SecretResolutionError):
         return "One or more secret references could not be resolved. Check the Secrets panel."
     if isinstance(exc, InvalidDatabaseURL):
         return f"Pipeline execution failed (InvalidDatabaseURL: {exc.reason.value})"
+    if isinstance(exc, RuntimePreflightFailedError) and isinstance(exc.cause, ModelCheckRefused):
+        return str(exc.cause)
     return f"Pipeline execution failed ({type(exc).__name__})"
 
 
@@ -1355,26 +1396,26 @@ _RUN_RESULT_STATUS_TO_SESSION_STATUS: dict[RunStatus, SessionRunStatus] = {
 def _run_token_usage_entries(
     landscape_db: LandscapeDB, *, landscape_run_id: str, call_id: str | None = None
 ) -> tuple[TokenUsageEntry, ...]:
-    """The run's LLM calls in creation order, as token-ledger entries (Task I1 run adapter).
+    """The run's settled LLM calls in creation order, as token-ledger entries.
 
-    Reads the Landscape ``calls`` token columns (epoch 40): ``call_type='llm'``
+    Reads the Landscape ``calls`` token columns. Settled ``call_type='llm'``
     rows are the logical LLM calls, parented by a node state or by an operation;
     transport rows never carry the charge (sso-design.md:855). Prefer the
     provider-returned model persisted with the outcome. Calls without a
     returned model use node configuration, then plugin name. Missing usage stays
     unknown even for errors: a dispatched timeout may already have been billed.
-    Call identity and creation time preserve replay and UTC-day attribution.
+    Call identity preserves replay. The outcome time determines the UTC day.
 
     With ``call_id`` only that call is read, so settling a call as it returns
     costs the same however many calls the run has already made.
     """
-    wanted = [calls_table.c.call_type == CallType.LLM.value]
+    wanted = [calls_table.c.call_type == CallType.LLM.value, calls_table.c.settled_at.is_not(None)]
     if call_id is not None:
         wanted.append(calls_table.c.call_id == call_id)
     measures = (
         calls_table.c.call_id,
         calls_table.c.created_at,
-        calls_table.c.status,
+        calls_table.c.settled_at,
         calls_table.c.prompt_tokens,
         calls_table.c.completion_tokens,
         calls_table.c.cached_prompt_tokens,
@@ -1422,7 +1463,7 @@ def _run_token_usage_entries(
                 cached_prompt_tokens=row.cached_prompt_tokens,
                 reasoning_tokens=row.reasoning_tokens,
                 call_id=row.call_id,
-                recorded_at=row.created_at.replace(tzinfo=UTC) if row.created_at.tzinfo is None else row.created_at,
+                recorded_at=row.settled_at.replace(tzinfo=UTC) if row.settled_at.tzinfo is None else row.settled_at,
             )
         )
     return tuple(entries)
@@ -1695,6 +1736,34 @@ def _log_run_not_continued_for_its_owner(run_id: UUID, decided: WorkerRecoveryRe
     )
 
 
+type _ReportHold = Callable[[str, settlement.RecoveryDeferralCause | None], None]
+
+
+def _defers_a_refused_write(
+    settle: Callable[
+        [ExecutionServiceImpl, UUID, SessionOperationLease, ResumeRefusalCause | None], Coroutine[Never, Never, WorkerRecoveryRefusalResult]
+    ],
+) -> Callable[
+    [ExecutionServiceImpl, UUID, SessionOperationLease, ResumeRefusalCause | None], Coroutine[Never, Never, WorkerRecoveryRefusalResult]
+]:
+    """A store that refuses the settlement decides nothing: the run waits for the next pass."""
+
+    @wraps(settle)
+    async def settle_or_defer(
+        service: ExecutionServiceImpl, run_id: UUID, lease: SessionOperationLease, cause: ResumeRefusalCause | None
+    ) -> WorkerRecoveryRefusalResult:
+        try:
+            return await settle(service, run_id, lease, cause)
+        except (DBAPIError, AuditIntegrityError) as error:
+            if service._audit_engine is None or not store_refuses_writes(error, service._audit_engine):
+                raise
+            if service._takeover_got_no_answer is not None:
+                service._takeover_got_no_answer(str(run_id), settlement.RecoveryDeferralCause.STORE_WRITE_REFUSED)
+            return WorkerRecoveryRefusalResult.DEFER_TO_RECOVERY
+
+    return settle_or_defer
+
+
 class ExecutionServiceImpl:
     """Pipeline execution service with ThreadPoolExecutor backend.
 
@@ -1724,11 +1793,12 @@ class ExecutionServiceImpl:
         telemetry: _SessionsTelemetry,
         execution_lease_release_registry: ExecutionLeaseReleaseRegistry,
         blob_service: BlobServiceProtocol | None = None,
-        secret_service: WebSecretResolver | None = None,
+        secret_service: RecordedWebSecretResolver,
         plugin_snapshot_factory: Callable[[str], PluginAvailabilitySnapshot] | None,
         operator_profile_registry: OperatorProfileRegistry | None,
         web_plugin_policy: WebPluginPolicy | None,
         catalog: CatalogService,
+        session_engine: Engine | None = None,
         principal_is_active: Callable[[str], bool] | None = None,
         _composition_root: object | None = None,
     ) -> None:
@@ -1746,6 +1816,7 @@ class ExecutionServiceImpl:
         self._broadcaster = broadcaster
         self._settings = settings
         self._session_service = session_service
+        self._session_engine = session_engine
         self._yaml_generator = yaml_generator
         self._telemetry = telemetry
         self._blob_service = blob_service
@@ -1798,7 +1869,7 @@ class ExecutionServiceImpl:
         # left run waits for the periodic pass, and an audit read that failed
         # is judged by the run's own audit engine.
         self._early_recovery_passes: EarlyRecoveryPasses | None = None
-        self._takeover_got_no_answer: Callable[[str], None] | None = None
+        self._takeover_got_no_answer: _ReportHold | None = None
         self._audit_engine: Engine | None = None
         # Advisory validate_state memo: collapses the POST /validate +
         # GET /audit-readiness pair for one composition version. Execution
@@ -1834,12 +1905,13 @@ class ExecutionServiceImpl:
             raise
 
     @classmethod
-    def for_trained_operator(cls, **kwargs: Any) -> ExecutionServiceImpl:
+    def for_trained_operator(cls, *, secret_service: RecordedWebSecretResolver, **kwargs: Any) -> ExecutionServiceImpl:
         """Explicit non-web composition root with unrestricted local policy context."""
         from elspeth.web.dependencies import create_catalog_service
 
         catalog, snapshot = _trained_operator_catalog_and_snapshot(kwargs, create_catalog_service)
         return cls(
+            secret_service=secret_service,
             plugin_snapshot_factory=lambda _user_id: snapshot,
             operator_profile_registry=None,
             web_plugin_policy=None,
@@ -1971,14 +2043,16 @@ class ExecutionServiceImpl:
                     digest = hashlib.file_digest(stream, "sha256").hexdigest()
             options["path"] = str(retained_root / f"{digest}{source_path.suffix}")
         admitted_secret_sites = frozen.admitted_secret_sites
-        if self._secret_service is not None and admitted_secret_sites is not None and admitted_secret_sites.sites:
+        if admitted_secret_sites is not None and admitted_secret_sites.sites:
             # Only the admitted positions; the frozen settings carry them.
-            executable_config, _ = resolve_secret_refs(
-                executable_config,
-                self._secret_service,
-                user_id,
-                sites=admitted_secret_sites,
-            )
+            with self._secret_service.access_recorder("web_launch") as secret_recorder:
+                executable_config, _ = resolve_secret_refs(
+                    executable_config,
+                    self._secret_service,
+                    user_id,
+                    sites=admitted_secret_sites,
+                    recorder=secret_recorder,
+                )
         # Before any blob is substituted: afterwards a literal and an attached
         # upload are both strings.
         file_inject_refusals = file_inject_runtime_config_refusals(executable_config)
@@ -2245,7 +2319,7 @@ class ExecutionServiceImpl:
             except BlobNotFoundError:
                 if blob_reads is not None:
                     blob_reads.record(parsed_blob_id, None)
-                resolved_by_blob_id[blob_id] = _unresolved(blob_id)
+                resolved_by_blob_id[blob_id] = UnresolvedClaimedProofBlob(missing=True)
                 return resolved_by_blob_id[blob_id]
             if type(record) is not BlobRecord:
                 raise TypeError("BlobServiceProtocol.get_blob() must return an exact BlobRecord")
@@ -2289,10 +2363,10 @@ class ExecutionServiceImpl:
                         session_operation_context=session_operation_context,
                     )
                 )
-            except (BlobNotFoundError, BlobContentMissingError, BlobStateError):
+            except (BlobNotFoundError, BlobContentMissingError, BlobStateError) as exc:
                 if blob_reads is not None:
                     blob_reads.mark_uncacheable()
-                resolved_by_blob_id[blob_id] = _unresolved(blob_id)
+                resolved_by_blob_id[blob_id] = UnresolvedClaimedProofBlob(missing=type(exc) in (BlobNotFoundError, BlobContentMissingError))
                 return resolved_by_blob_id[blob_id]
             resolved = ResolvedProofBlob(
                 metadata=metadata,
@@ -2315,11 +2389,17 @@ class ExecutionServiceImpl:
         session_operation_context: SessionOperationContext,
         blob_reads: BlobReadLog | None = None,
     ) -> ValidationResult:
-        """Run the canonical 23 checks and bounded source proof in one worker.
+        """Run the canonical core checks and bounded source proof in one worker.
 
         ``blob_reads`` is supplied only by the advisory validate_state memo.
         """
-        from elspeth.web.composer.tools.generation import compute_proof_diagnostics
+        from elspeth.web.composer.tools.generation import (
+            MISSING_SOURCE_FILE_REPAIR,
+            ResolvedProofBlob,
+            UnresolvedClaimedProofBlob,
+            compute_proof_diagnostics,
+            missing_source_file_message,
+        )
         from elspeth.web.execution.validation import validate_pipeline
 
         def _blob_get_metadata(blob_id: UUID) -> BlobRecord | None:
@@ -2380,54 +2460,109 @@ class ExecutionServiceImpl:
         if not result.is_valid:
             return result
 
-        if session_id is not None:
+        proof = self._authoritative_proof_blob_resolver(
+            state, session_id=session_id, session_operation_context=session_operation_context, blob_reads=blob_reads
+        )
+
+        def refuse(component: str | None, kind: str, code: str, message: str, advice: str) -> _FileRefusal:
+            return _FileRefusal(
+                ValidationError(component_id=component, component_type=kind, message=message, suggestion=advice, error_code=code),
+                ValidationReadinessBlocker(
+                    code=code, component_id=component, component_type=kind, detail=message, suggestion=advice, note=None
+                ),
+            )
+
+        def verified_source(blob_id: str) -> ResolvedProofBlob | UnresolvedClaimedProofBlob | None:
             try:
-                self._assert_state_prompt_file_approvals(
-                    state,
-                    session_id=session_id,
-                    session_operation_context=session_operation_context,
-                )
+                return proof.resolve(blob_id)
+            except (OSError, RunBridgeUnsettledError):
+                if blob_reads is not None:
+                    blob_reads.mark_uncacheable()
+                return None
+
+        def stale_source_refusal(name: str, reason: str, advice: str) -> _FileRefusal:
+            message = f"Source '{name}' {reason}. Ask Composer to {advice.lower()} to '{name}', then review the rows."
+            return refuse(source_component_id(name), "source", "source_file_review_stale", message, advice + ".")
+
+        def source_refusal(name: str, source: SourceSpec) -> _FileRefusal | None:
+            """Refuse a file unless this read shows who wrote it and that its rows were reviewed."""
+            component = source_component_id(name)
+            authoring = _source_authoring_metadata(source.options)
+            review = f"Source '{name}' needs review. Ask Composer to connect its file to '{name}', then review the rows."
+            review_advice = "Connect the file, then review the rows."
+            if "blob_ref" not in source.options:
+                if authoring is not None:
+                    return stale_source_refusal(name, "is missing", "Create a new file and connect it")
+                if source_file_lacks_binding(source.options):
+                    review += " If the file is not in this session's files, upload it first."
+                    return refuse(component, "source", "source_file_review_required", review, review_advice)
+                return None
+            blob = verified_source(source.options["blob_ref"])
+            if type(blob) is not ResolvedProofBlob:
+                # A later read may succeed, but it does not ask who wrote the file.
+                if type(blob) is not UnresolvedClaimedProofBlob or not blob.missing:
+                    message = f"Source '{name}' could not be read now. Try again."
+                    if blob is not None:
+                        message += f" If that does not help, ask Composer to connect its file to '{name}' again."
+                    return refuse(component, "source", "source_blob_unavailable", message, "Try again.")
+                if authoring is not None:
+                    return stale_source_refusal(name, "is missing", "Create a new file and connect it")
+                return refuse(component, "source", "source_blob_unavailable", missing_source_file_message(name), MISSING_SOURCE_FILE_REPAIR)
+            if authoring is not None:
+                if blob.verified_content_hash == authoring["content_hash"]:
+                    return None
+                return stale_source_refusal(name, "has changed", "Reconnect the file")
+            if CreationModality(blob.metadata["creation_modality"]).requires_llm_provenance():
+                return refuse(component, "source", "source_file_review_required", review, review_advice)
+            return None
+
+        def file_refusals() -> list[_FileRefusal]:
+            """Return the files, up to the response cap, whose review does not cover what would run."""
+            if session_id is None:
+                return []
+            refusals: list[_FileRefusal] = []
+            try:
+                self._assert_state_prompt_file_approvals(state, session_id=session_id, session_operation_context=session_operation_context)
             except PromptFileReviewStale as exc:
-                error = ValidationError(
-                    component_id=None,
-                    component_type="transform",
-                    message=str(exc),
-                    suggestion="Review the current prompt file card.",
-                    error_code=exc.error_code,
-                )
-                blocker = ValidationReadinessBlocker(
-                    code=exc.error_code,
-                    component_id=None,
-                    component_type="transform",
-                    detail=str(exc),
-                    suggestion="Review the current prompt file card.",
-                    note=None,
-                )
-                readiness = result.readiness.model_copy(
+                refusals.append(refuse(None, "transform", exc.error_code, str(exc), "Review the current prompt file card."))
+            for name, source in state.sources.items():
+                if len(refusals) == _MAX_AUTHORITATIVE_PROOF_DIAGNOSTICS:
+                    break
+                refusal = source_refusal(name, source)
+                if refusal is not None:
+                    refusals.append(refusal)
+            return refusals
+
+        refusals = file_refusals()
+        try:
+            known = _merge_authoritative_proof_diagnostics(result, compute_proof_diagnostics(state, context=proof))
+        except (OSError, RunBridgeUnsettledError):
+            if not refusals:
+                raise
+            known = result
+        if not refusals:
+            return known
+        # Findings that stand without the refused files must not wait for the
+        # next attempt. An unread file already has its own refusal.
+        return known.model_copy(
+            update={
+                "is_valid": False,
+                "errors": [
+                    *(error for error in known.errors if error.error_code != "source_blob_unavailable"),
+                    *(refusal.error for refusal in refusals),
+                ],
+                "readiness": known.readiness.model_copy(
                     update={
                         "execution_ready": False,
                         "completion_ready": False,
-                        "blockers": [*result.readiness.blockers, blocker],
+                        "blockers": [
+                            *(blocker for blocker in known.readiness.blockers if blocker.code != "source_blob_unavailable"),
+                            *(refusal.blocker for refusal in refusals),
+                        ],
                     }
-                )
-                return result.model_copy(
-                    update={
-                        "is_valid": False,
-                        "errors": [*result.errors, error],
-                        "readiness": readiness,
-                    }
-                )
-
-        diagnostics = compute_proof_diagnostics(
-            state,
-            context=self._authoritative_proof_blob_resolver(
-                state,
-                session_id=session_id,
-                session_operation_context=session_operation_context,
-                blob_reads=blob_reads,
-            ),
+                ),
+            }
         )
-        return _merge_authoritative_proof_diagnostics(result, diagnostics)
 
     async def _authoritative_state_preflight(
         self,
@@ -2487,9 +2622,7 @@ class ExecutionServiceImpl:
         self._openrouter_catalog_sha256 = sha256
         self._openrouter_catalog_source = cast(Literal["live", "bundled"], source)
 
-    def connect_run_recovery(
-        self, *, early_passes: EarlyRecoveryPasses, takeover_got_no_answer: Callable[[str], None], audit_engine: Engine
-    ) -> None:
+    def connect_run_recovery(self, *, early_passes: EarlyRecoveryPasses, takeover_got_no_answer: _ReportHold, audit_engine: Engine) -> None:
         """Connect the application's run recovery; called once, from the lifespan.
 
         ``early_passes`` takes requests for a recovery pass ahead of the
@@ -3099,6 +3232,7 @@ class ExecutionServiceImpl:
                         prepared.frozen_run_settings,
                         prepared.user_id,
                         prepared.auth_provider_type,
+                        prepared.launch_secret_occurrence_id,
                         session_operation_lease=session_operation_lease,
                         durable_admission=True,
                     ),
@@ -3160,9 +3294,8 @@ class ExecutionServiceImpl:
 
         # An unreadable owned row is an integrity failure, not absence or policy refusal.
         authored_state = state_from_committed_record(state_record)
-        # Run gate: a stored decision review whose term this release does not
-        # register refuses the session (409, earlier release) before any other
-        # check, pending or resolved alike. The validation lane keeps reporting
+        # Refuse unregistered stored decisions before any other run check,
+        # pending or resolved alike. The validation lane keeps reporting
         # the review through materialize_state_for_execution.
         refuse_unregistered_stored_decision_reviews(authored_state)
         try:
@@ -3238,7 +3371,7 @@ class ExecutionServiceImpl:
         # authenticated user could skip validation and execute a state that
         # reads files outside the allowed directories.
         if composition_state.sources:
-            from elspeth.web.paths import SOURCE_LOCAL_PATH_OPTION_KEYS, allowed_source_directories, resolve_data_path
+            from elspeth.web.paths import allowed_source_directories, resolve_data_path
 
             allowed_dirs = allowed_source_directories(str(self._settings.data_dir), session_id=str(session_id))
             for source_name, source in composition_state.sources.items():
@@ -3299,7 +3432,7 @@ class ExecutionServiceImpl:
             #
             # ``node.node_type`` here is the node's OWN kind, read off live
             # composition state — a different question from
-            # ``_proof_component_type``'s evidence-recorded kind near the top
+            # ``_proof_target``'s evidence-recorded kind near the top
             # of this file (elspeth-1016a47e8f). Both derive rather than guess;
             # they are not competing vocabularies and must not be merged.
             for node in composition_state.nodes:
@@ -3326,18 +3459,6 @@ class ExecutionServiceImpl:
                                 f"{node.node_type.capitalize()} '{node.id}' {key}='{value}' resolves outside allowed output directories"
                             )
 
-        # The sequential-multi-query retry-budget policy gate
-        # was previously evaluated HERE, on the un-lowered ``composition_state``.
-        # That false-positived operator-profiled multi-query LLM nodes: an
-        # operator profile supplies the web-safe ``max_capacity_retry_seconds``
-        # only at LOWERING, so the persisted
-        # authored-minimal options legitimately omit the retry budget and would
-        # trip ``web_llm_retry_budget_policy_error`` before the profile resolved.
-        # The gate now runs below on ``policy_result.executable_state`` (the
-        # profile-lowered state), mirroring the authoritative ``validate_pipeline``
-        # check (validation.py, after its ``state = policy_result.executable_state``
-        # rebind).
-
         # Every execution request, the tutorial's included, passes the same authoritative
         # preflight as /validate before a run is created, and an invalid pipeline is
         # rejected with a structured PipelineValidationError. Whether a step's output holds
@@ -3359,6 +3480,9 @@ class ExecutionServiceImpl:
                 errors=tuple(preflight_result.errors),
                 readiness=preflight_result.readiness,
             )
+        reviewed = with_prompt_shield_reviews(authored_state, plugin_snapshot)
+        if reviewed is not authored_state and (sites := pending_execution_interpretation_sites(reviewed)):
+            raise UnresolvedInterpretationPlaceholderError(sites=sites, needs_shield_edit=True)
         if not preflight_result.readiness.execution_ready:
             raise ExecutionReadinessError(blockers=tuple(preflight_result.readiness.blockers))
 
@@ -3370,57 +3494,6 @@ class ExecutionServiceImpl:
         )
         if policy_result.findings:
             raise RuntimeError("Plugin policy validation diverged between execution preflight and runtime preparation.")
-
-        # Defence-in-depth sequential-multi-query retry-budget gate, evaluated on
-        # the PROFILE-LOWERED executable state so an operator profile's injected
-        # retry budget is honoured (raw authored options omit it). Azure AI Search
-        # needs no mirror here: the ``validate_plugin_policy`` call above refuses any
-        # node without a clean operator-profile binding. ``validate_pipeline`` above
-        # already runs the identical check on this same lowered state; this mirror keeps the
-        # execution service fail-closed even if that gate were bypassed (the
-        # tutorial path calls ``execute`` directly). Running it on the un-lowered
-        # ``composition_state`` false-positived operator-profiled multi-query nodes.
-        # Every PLUGIN-BEARING node (elspeth-df8082552d) — same widening as
-        # the validate_pipeline gates this mirrors. This loop's own comment
-        # above calls it the fail-closed backstop "even if that gate were
-        # bypassed"; before this change it shared the blind spot with the
-        # gate, so it could not have caught that bypass.
-        for node in policy_result.executable_state.nodes:
-            if node.plugin is None:
-                continue
-            llm_retry_policy_error = (
-                web_llm_retry_budget_policy_error(node.options) if node_has_capability(node, PluginCapability.LLM) else None
-            )
-            if llm_retry_policy_error is not None:
-                raise PipelineValidationError(
-                    errors=(
-                        ValidationError(
-                            component_id=node.id,
-                            component_type="transform",
-                            message=llm_retry_policy_error,
-                            suggestion=(
-                                "Set max_capacity_retry_seconds to a small positive value "
-                                "or configure pool_size > 1 for pooled retry handling."
-                            ),
-                            error_code=None,
-                        ),
-                    ),
-                    readiness=ValidationReadiness(
-                        authoring_valid=False,
-                        execution_ready=False,
-                        completion_ready=False,
-                        blockers=[
-                            ValidationReadinessBlocker(
-                                code="llm_retry_budget_policy",
-                                suggestion=None,
-                                note=None,
-                                component_id=node.id,
-                                component_type="transform",
-                                detail=f"transform {node.id} uses an unsafe sequential multi-query LLM retry budget",
-                            )
-                        ],
-                    ),
-                )
 
         pipeline_yaml = self._yaml_generator.generate_yaml(composition_state)
         executable_pipeline_yaml = self._yaml_generator.generate_yaml(policy_result.executable_state)
@@ -3512,7 +3585,7 @@ class ExecutionServiceImpl:
         # deployment settings, which are server-authored and need no
         # per-run user approval — and must never appear in this disclosure.
         secret_guard_env_ref_names: frozenset[str] = frozenset()
-        if self._secret_service is not None and user_id is not None:
+        if user_id is not None:
             secret_guard_env_ref_names = frozenset(item.name for item in self._secret_service.list_refs(user_id))
         secret_guard = evaluate_execution_secret_guard(
             composition_state,
@@ -3642,21 +3715,28 @@ class ExecutionServiceImpl:
             if reference.blob_id not in parsed_blob_ids:
                 parsed_blob_ids.append(reference.blob_id)
         implementation = await run_sync_in_worker(runtime_implementation_fingerprint, plugin_snapshot)
-        envelope = await run_sync_in_worker(
-            capture_execution_envelope,
-            frozen_run_settings,
-            user_id=user_id,
-            auth_provider_type=auth_provider_type,
-            resolver=self._secret_service,
-            implementation_fingerprint=implementation,
-            deployment_generation=implementation,
-            secret_wiring_hash=secret_wiring_policy.canonical_hash,
-            retained_inputs=retained_inputs,
-            blob_inputs=tuple(retained_blobs),
-            openrouter_catalog_sha256=self._openrouter_catalog_sha256,
-            openrouter_catalog_source=self._openrouter_catalog_source,
-            web_plugin_policy_evidence=_build_web_plugin_policy_evidence(snapshot=plugin_snapshot, policy=self._web_plugin_policy),
-        )
+
+        def _capture_with_secret_audit() -> tuple[ExecutionEnvelope, str | None]:
+            with self._secret_service.access_recorder("web_launch") as secret_recorder:
+                captured = capture_execution_envelope(
+                    frozen_run_settings,
+                    user_id=user_id,
+                    auth_provider_type=auth_provider_type,
+                    resolver=self._secret_service,
+                    implementation_fingerprint=implementation,
+                    deployment_generation=implementation,
+                    secret_wiring_hash=secret_wiring_policy.canonical_hash,
+                    secret_recorder=secret_recorder,
+                    retained_inputs=retained_inputs,
+                    blob_inputs=tuple(retained_blobs),
+                    openrouter_catalog_sha256=self._openrouter_catalog_sha256,
+                    openrouter_catalog_source=self._openrouter_catalog_source,
+                    web_plugin_policy_evidence=_build_web_plugin_policy_evidence(snapshot=plugin_snapshot, policy=self._web_plugin_policy),
+                )
+                occurrence_id = secret_recorder.activity.occurrence_id if secret_recorder.has_persistent_records() else None
+                return captured, occurrence_id
+
+        envelope, launch_secret_occurrence_id = await run_sync_in_worker(_capture_with_secret_audit)
         execution_input = build_run_execution_input(envelope, frozen_run_settings, implementation, implementation, retained_inputs)
 
         await run_sync_in_worker(session_operation_lease.guard_external_effect)
@@ -3704,8 +3784,10 @@ class ExecutionServiceImpl:
             frozen_run_settings=frozen_run_settings,
             user_id=user_id,
             auth_provider_type=auth_provider_type,
+            launch_secret_occurrence_id=launch_secret_occurrence_id,
         )
 
+    @_defers_a_refused_write
     async def _settle_worker_recovery_refusal(
         self, run_id: UUID, lease: SessionOperationLease, cause: ResumeRefusalCause | None
     ) -> WorkerRecoveryRefusalResult:
@@ -4183,7 +4265,8 @@ class ExecutionServiceImpl:
                         repositories.run_coordination.release_seat(token=token)
                     return
                 existing = repositories.run_lifecycle.get_run(str(run.id))
-                config = json.loads(existing.settings_json) if existing is not None else deep_thaw(cancellation.audit_safe_config)
+                # Integral doubles in the prepared header must round-trip through the permit hash.
+                config = canonical_json_loads(existing.settings_json) if existing is not None else deep_thaw(cancellation.audit_safe_config)
                 repositories.run_lifecycle.materialize_cancelled_permit(
                     binding,
                     config,
@@ -4242,21 +4325,25 @@ class ExecutionServiceImpl:
             ):
                 raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.SOURCE_UNAVAILABLE)
 
-        return await run_sync_in_worker(
-            restore_execution_envelope,
-            execution_input.envelope_json,
-            current_snapshot=snapshot,
-            user_id=user_id,
-            auth_provider_type=auth_provider_type,
-            resolver=self._secret_service,
-            implementation_fingerprint=implementation,
-            deployment_generation=implementation,
-            secret_wiring_hash=self._secret_wiring_policy.canonical_hash,
-            configured_profiles=frozenset()
-            if self._operator_profile_registry is None
-            else self._operator_profile_registry.configured_profiles,
-            blob_verifier=verify_blob,
-        )
+        def _restore_with_secret_audit() -> RestoredExecutionEnvelope:
+            with self._secret_service.access_recorder("web_launch", run.landscape_run_id) as secret_recorder:
+                return restore_execution_envelope(
+                    execution_input.envelope_json,
+                    current_snapshot=snapshot,
+                    user_id=user_id,
+                    auth_provider_type=auth_provider_type,
+                    resolver=self._secret_service,
+                    implementation_fingerprint=implementation,
+                    deployment_generation=implementation,
+                    secret_wiring_hash=self._secret_wiring_policy.canonical_hash,
+                    secret_recorder=secret_recorder,
+                    configured_profiles=frozenset()
+                    if self._operator_profile_registry is None
+                    else self._operator_profile_registry.configured_profiles,
+                    blob_verifier=verify_blob,
+                )
+
+        return await run_sync_in_worker(_restore_with_secret_audit)
 
     async def _record_recovery_refusal(
         self, run_id: UUID, session_operation_lease: SessionOperationLease, error: ExecutionEnvelopeRefused
@@ -4528,9 +4615,7 @@ class ExecutionServiceImpl:
         does not register refuses the session here, before any validation.
         """
         refuse_unregistered_stored_decision_reviews(state)
-        secret_inventory = (
-            frozenset(self._secret_service.list_refs(user_id)) if self._secret_service is not None and user_id is not None else frozenset()
-        )
+        secret_inventory = frozenset(self._secret_service.list_refs(user_id)) if user_id is not None else frozenset()
         env_ref_names = frozenset(item.name for item in secret_inventory)
         plugin_snapshot = self._plugin_snapshot_for_user(user_id, operation="validation")
 
@@ -4665,6 +4750,7 @@ class ExecutionServiceImpl:
         frozen_run_settings: FrozenRunSettings | None = None,
         user_id: str | None = None,
         auth_provider_type: str | None = None,
+        launch_secret_occurrence_id: str | None = None,
         *,
         session_operation_lease: SessionOperationLease,
         durable_admission: bool = False,
@@ -4680,8 +4766,7 @@ class ExecutionServiceImpl:
         B2 fix: shutdown_event is ALWAYS passed to orchestrator.run().
         B3 fix: LandscapeDB and PayloadStore from WebSettings resolvers.
 
-        Secret resolution: If secret_service and user_id are available,
-        resolves {"secret_ref": "NAME"} patterns in the YAML config before
+        For an authenticated user, resolve admitted secret references before
         loading settings. Resolved values exist only in the worker thread's
         local memory — never persisted.
         """
@@ -4919,7 +5004,31 @@ class ExecutionServiceImpl:
                 file_inject_refusals = file_inject_runtime_config_refusals(resolved_dict)
                 if file_inject_refusals:
                     raise InlineBlobPromptSurfaceAdmissionError(file_inject_admission_message(file_inject_refusals))
-            secret_resolution_inputs: list[SecretResolutionInput] = []
+            if landscape_db is None:
+                landscape_db = open_landscape_db(self._settings)
+            from elspeth.contracts.audit import SecretAuditActivity
+            from elspeth.core.ids import generate_id
+            from elspeth.core.landscape.secret_use_repository import SecretUseRepository
+            from elspeth.core.security.secret_audit import SecretAccessRecorder
+
+            active_worker_secret_occurrence_id = generate_id()
+            worker_secret_repository = SecretUseRepository(landscape_db)
+            run_already_exists = worker_secret_repository.run_exists(run_id)
+            worker_secret_recorder = SecretAccessRecorder(
+                worker_secret_repository,
+                SecretAuditActivity(
+                    occurrence_id=active_worker_secret_occurrence_id,
+                    occurrence_kind="web_worker",
+                    run_id=run_id if run_already_exists else None,
+                ),
+            )
+            unresolved_secret_occurrence_ids = [] if run_already_exists else [active_worker_secret_occurrence_id]
+            if launch_secret_occurrence_id is not None:
+                launch_rows = worker_secret_repository.get_for_occurrence(launch_secret_occurrence_id)
+                if run_already_exists and any(row.run_id is None for row in launch_rows):
+                    worker_secret_repository.link_occurrence_to_existing_run(launch_secret_occurrence_id, run_id)
+                elif any(row.run_id is None for row in launch_rows):
+                    unresolved_secret_occurrence_ids.append(launch_secret_occurrence_id)
             inline_blob_candidate = (
                 bool(_discover_blob_content_refs(executable_config))
                 if executable_config is not None
@@ -4935,7 +5044,7 @@ class ExecutionServiceImpl:
             # config tree is loaded even when nothing else needs one.
             needs_config_tree = (
                 executable_config is not None
-                or (self._secret_service is not None and user_id is not None)
+                or user_id is not None
                 or inline_blob_candidate
                 or blob_rows_candidate
                 or FILE_INJECT_PLUGIN in pipeline_yaml
@@ -4960,7 +5069,7 @@ class ExecutionServiceImpl:
                 # evidence was judged, so nothing resolves and every reference
                 # stays the literal text it is.
                 runtime_secret_sites = None if frozen_run_settings is None else frozen_run_settings.admitted_secret_sites
-                if runtime_secret_resolver is not None and user_id is not None and runtime_secret_sites is not None:
+                if user_id is not None and runtime_secret_sites is not None:
                     from elspeth.core.secrets import resolve_secret_refs
 
                     resolved_dict, resolutions = resolve_secret_refs(
@@ -4968,40 +5077,9 @@ class ExecutionServiceImpl:
                         runtime_secret_resolver,
                         user_id,
                         sites=runtime_secret_sites,
+                        recorder=worker_secret_recorder,
                     )
-
-                    # Map ResolvedSecret.scope (web domain) to
-                    # SecretResolutionInput.source (audit domain).
-                    # "server" secrets are env vars on the host → audit source "env".
-                    _SCOPE_TO_AUDIT_SOURCE: dict[str, str] = {
-                        "user": "user",
-                        "server": "env",
-                    }
-                    for rs in resolutions:
-                        # Offensive lookup against our own code-controlled
-                        # mapping: rs.scope is a typed SecretScope Literal, so
-                        # an unmapped scope (e.g. a valid "org" with no audit
-                        # mapping added yet) is a programmer coverage gap, not
-                        # external absence. Direct subscript surfaces it as a
-                        # KeyError, re-raised as a meaningful ValueError.
-                        try:
-                            audit_source = _SCOPE_TO_AUDIT_SOURCE[rs.scope]
-                        except KeyError as exc:
-                            raise ValueError(
-                                f"No audit source mapping for secret scope {rs.scope!r} "
-                                f"(secret: {rs.name!r}) — add mapping to _SCOPE_TO_AUDIT_SOURCE"
-                            ) from exc
-                        secret_resolution_inputs.append(
-                            SecretResolutionInput(
-                                env_var_name=rs.name,
-                                source=audit_source,
-                                vault_url=None,
-                                secret_name=None,
-                                timestamp=time.time(),
-                                resolution_latency_ms=0.0,
-                                fingerprint=rs.fingerprint,
-                            )
-                        )
+                    del resolutions
 
                 inline_refs = _discover_blob_content_refs(resolved_dict) if inline_blob_candidate else []
                 if inline_refs:
@@ -5289,6 +5367,12 @@ class ExecutionServiceImpl:
                         (blob_id, cast(str, rows_records_by_id[blob_id].content_hash)) for blob_id in unique_rows_blob_ids
                     ]
 
+            unresolved_secret_occurrence_ids = [
+                occurrence_id
+                for occurrence_id in unresolved_secret_occurrence_ids
+                if worker_secret_repository.get_for_occurrence(occurrence_id)
+            ]
+
             if frozen_run_settings is not None:
                 # Rebuild the principal snapshot after secret resolution and
                 # immediately before runtime config use. A queued run must not
@@ -5339,6 +5423,8 @@ class ExecutionServiceImpl:
             )
             bundle = runtime_graph.plugin_bundle
             graph = runtime_graph.graph
+            if frozen_run_settings is not None and frozen_run_settings.admitted_secret_sites is not None:
+                bind_model_wait_entries(bundle.transforms, frozen_run_settings.admitted_secret_sites)
 
             # The composer validation surface intentionally remains ungated.
             # Only the executable service admits exact factory-owned bindings.
@@ -5404,8 +5490,7 @@ class ExecutionServiceImpl:
             # These are the first durable runtime resources. The exact sink
             # instances have already earned admission above.
             session_operation_lease.guard_external_effect()
-            if landscape_db is None:
-                landscape_db = open_landscape_db(self._settings)
+            assert landscape_db is not None
             if resume_existing:
                 # Replay committed outcomes before the resumed executor can
                 # request another admission. This is independent of whether
@@ -5683,7 +5768,7 @@ class ExecutionServiceImpl:
                         payload_context=payload_context,
                         audit_export_content_store=audit_export_content_store,
                         audit_export_content_store_resolver=audit_export_content_store_resolver,
-                        secret_resolutions=secret_resolution_inputs or None,
+                        secret_occurrence_id=tuple(unresolved_secret_occurrence_ids),
                         shutdown_event=shutdown_event,  # B2: NEVER omit this
                         sink_factory=make_policy_bound_sink_factory(
                             settings,
@@ -5981,6 +6066,11 @@ class ExecutionServiceImpl:
             return None
 
         except ExecutionEnvelopeRefused as exc:
+            if durable_admission and settlement.waits_for_a_secret(exc.reason):
+                if self._takeover_got_no_answer is not None:
+                    unavailable = settlement.RecoveryDeferralCause.SECRET_UNAVAILABLE
+                    self._loop.call_soon_threadsafe(self._takeover_got_no_answer, run_id, unavailable)
+                return None
             _log_failure_before_recording(
                 "run_pipeline_recovery_required",
                 run_id=run_id,
@@ -6107,6 +6197,17 @@ class ExecutionServiceImpl:
                     operator_action="none; a recovery pass continues this run or says why it cannot",
                 )
                 return None
+            if durable_admission and handed_to_engine:
+                from elspeth.core.landscape.errors import LandscapeRecordError
+
+                # The cancel is durable. Keep the run recoverable until the audit agrees.
+                try:
+                    if read_audit_run_status(self._settings, run_id) is not RunStatus.INTERRUPTED:
+                        self._note_left_to_recovery(run_id, session_operation_lease.execution_obligation)
+                        return None
+                except (SQLAlchemyError, LandscapeRecordError, DamagedRunRecordError) as unread:
+                    slog.warning("run_cancel_audit_record_not_read", run_id=run_id, exc_class=type(unread).__name__)
+                    return None
             bridged_run.ended = True
             # Orchestrator detected shutdown during processing and raised
             # after flushing in-progress work. Finalize → status → broadcast.
@@ -6131,6 +6232,7 @@ class ExecutionServiceImpl:
                     self._session_service.update_run_status(
                         run_uuid,
                         status="cancelled",
+                        error=str(gse) if isinstance(gse, ModelCheckStopped) else output_notes(gse) or None,
                         rows_processed=gse.rows_processed,
                         rows_succeeded=gse.rows_succeeded,
                         rows_failed=gse.rows_failed,
@@ -6208,6 +6310,22 @@ class ExecutionServiceImpl:
             # A refusal that is recorded as recovery-required below is a
             # decision about the run, not a failure of it: it keeps its record.
             refused_for_recovery = durable_admission and isinstance(exc, (SinkEffectCapabilityError, IncompleteSourceResumeError))
+            db = setup_store_origin(exc)
+            deferral = store_deferral_reason(exc)
+            store_wait = durable_admission and (
+                deferral is not None or isinstance(exc, SessionStoreWaitEnded) or (db is not None and audit_store_did_not_answer(exc, db))
+            )
+            if store_wait and not handed_to_engine and not continues_a_recorded_run:
+                wait = settlement.RecoveryDeferralCause.AUDIT_STORE_UNANSWERED
+                if deferral == "write_refused":
+                    wait = settlement.RecoveryDeferralCause.STORE_WRITE_REFUSED
+                elif deferral == "pool_timeout":
+                    wait = settlement.RecoveryDeferralCause.POOL_UNANSWERED
+                elif isinstance(exc, SessionStoreWaitEnded) or (db is not None and db is self._session_engine):
+                    wait = settlement.RecoveryDeferralCause.SESSION_STORE_UNANSWERED
+                if self._takeover_got_no_answer is not None:
+                    self._loop.call_soon_threadsafe(self._takeover_got_no_answer, run_id, wait)
+                return None
             may_have_an_audit_record = (continues_a_recorded_run or landscape_db is not None) and not refused_for_recovery
             # A signal interrupted the run; it did not fail at a node.
             failed_node_id = None if exc_is_signal else self._lookup_failed_node_id(landscape_db, run_id=run_id).node_id
@@ -6220,24 +6338,30 @@ class ExecutionServiceImpl:
             class_chain = tuple(_exception_class_chain(exc))
             earlier_chain, failure_logged = self._left_open.get(run_id, ((), False))
             logged = earlier_chain == class_chain
-            only_the_worker_ended = self._waits_for_its_repair(exc)
+            write_refused = deferral == "write_refused"
+            only_the_worker_ended = store_wait or self._waits_for_its_repair(exc)
             tells_failure = (
                 exc is not diagnosed_failure and (may_have_an_audit_record or not exc_is_signal) and not (logged and failure_logged)
             )
             if tells_failure and only_the_worker_ended:
-                if not logged:
+                # Recovery reports a refused write once across workers.
+                if not logged and not write_refused:
                     _log_worker_ended_early(run_id=run_id, exc=exc, failed_node_id=failed_node_id)
             elif tells_failure:
                 _log_failure_before_recording("run_pipeline_failed", run_id=run_id, exc=exc, failed_node_id=failed_node_id)
             # Only a run that recovery started reads kept inputs, and it does so
             # before the engine has it: there may be no audit record to ask yet.
-            kept_input_away = isinstance(exc, RetainedInputStoreAway)
-            if kept_input_away or (may_have_an_audit_record and not self._audit_record_allows_failed(run_id, landscape_db)):
+            action = "fail"
+            if isinstance(exc, RetainedInputStoreAway):
+                action = "wait"
+            elif may_have_an_audit_record:
+                action = self._worker_failure_action(run_id, landscape_db, needs_record=store_wait)
+            if action != "fail":
                 # The audit record does not say this run failed, or could not
                 # be asked. Record nothing and finalize nothing: the recovery
                 # pass carries the audit record's own outcome across, or
                 # continues a run that has none yet.
-                if not logged:
+                if not logged and not write_refused:
                     slog.warning(
                         "run_worker_failure_left_to_recovery",
                         run_id=run_id,
@@ -6246,9 +6370,10 @@ class ExecutionServiceImpl:
                         operator_action="none; the next recovery pass settles or continues this run",
                     )
                 self._left_open[run_id] = (class_chain, not only_the_worker_ended or (logged and failure_logged))
-                if handed_to_engine:
-                    # A failure before the engine waits for the periodic pass:
-                    # asking at once would repeat the same setup at once.
+                if handed_to_engine and ((action == "recover" and not write_refused) or self._stop_cause(run_id) is StopCause.USER):
+                    # A failure before the engine and a refused write wait for the
+                    # periodic pass: asking at once would repeat the same step at
+                    # once. A run that its user cancelled repeats nothing.
                     self._note_left_to_recovery(run_id, session_operation_lease.execution_obligation)
                 # A run whose payload store cannot be used, whose own record is
                 # damaged, or that a store gave no answer, waits: it does not
@@ -6256,7 +6381,8 @@ class ExecutionServiceImpl:
                 # engine seat are counted, so this needs no look at how far this one came.
                 if self._takeover_got_no_answer is not None and only_the_worker_ended:
                     # Before the lease is released, so before a pass can take the run again.
-                    self._loop.call_soon_threadsafe(self._takeover_got_no_answer, run_id)
+                    cause = settlement.RecoveryDeferralCause.STORE_WRITE_REFUSED if write_refused else None
+                    self._loop.call_soon_threadsafe(self._takeover_got_no_answer, run_id, cause)
                 if exc_is_signal or exc is diagnosed_failure:
                     raise
                 return None
@@ -6409,7 +6535,9 @@ class ExecutionServiceImpl:
                             status_update_exc_class = self._persist_failed_run_status(
                                 run_uuid,
                                 landscape_db=landscape_db,
-                                error=_operator_failure_diagnostic(
+                                error=client_msg
+                                if isinstance(exc, SinkEffectUnknownError) or output_notes(exc)
+                                else _operator_failure_diagnostic(
                                     class_chain=_exception_class_chain(exc),
                                     exc_message=_operator_exc_message(exc),
                                     node_id=failed_node_id,
@@ -6593,11 +6721,13 @@ class ExecutionServiceImpl:
             return True
         return self._audit_engine is not None and audit_store_did_not_answer(error, self._audit_engine)
 
-    def _audit_record_allows_failed(self, run_id: str, landscape_db: LandscapeDB | None) -> bool:
-        """Whether a worker that failed may record its run as failed in Sessions.
+    def _worker_failure_action(
+        self, run_id: str, landscape_db: LandscapeDB | None, *, needs_record: bool
+    ) -> Literal["fail", "wait", "recover"]:
+        """Decide once whether to fail, wait for a periodic pass or reconcile promptly.
 
-        Only when the audit record says FAILED, or holds no record of the run,
-        so that both records end the same. Any other status belongs to the
+        Only FAILED or a pipeline error with no record permits failure.
+        A store error before the first record waits. Other statuses belong to the
         recovery pass, and so do an audit store that gives no answer and
         damage to the run's own row there: recovery sets that run aside until
         its record is repaired. Runs on the pipeline's worker thread, on a
@@ -6611,15 +6741,17 @@ class ExecutionServiceImpl:
             status = read_audit_run_status(self._settings, run_id)
         except DamagedRunRecordError as damage:
             slog.warning("run_audit_record_not_read", run_id=run_id, exc_class=damage.error_type, unanswered=False)
-            return False
+            return "recover"
         except Exception as unread:
             engine = self._audit_engine
             if engine is None and landscape_db is not None:
                 engine = landscape_db.engine
             unanswered = engine is not None and audit_store_did_not_answer(unread, engine)
             slog.warning("run_audit_record_not_read", run_id=run_id, exc_class=type(unread).__name__, unanswered=unanswered)
-            return not unanswered
-        return status is None or status is RunStatus.FAILED
+            return "wait" if unanswered or (engine is not None and store_refuses_writes(unread, engine)) else "fail"
+        if status is None:
+            return "wait" if needs_record else "fail"
+        return "fail" if status is RunStatus.FAILED else "recover"
 
     def _note_left_to_recovery(self, run_id: str, obligation: ExecutionAcquisitionObligation | None) -> None:
         """Remember, on the worker thread, that this run needs a recovery pass once its lease is released."""
@@ -7301,6 +7433,7 @@ class _PreparedPipelineExecution:
     frozen_run_settings: FrozenRunSettings
     user_id: str | None
     auth_provider_type: str | None
+    launch_secret_occurrence_id: str | None
 
 
 @dataclass(frozen=True, slots=True)

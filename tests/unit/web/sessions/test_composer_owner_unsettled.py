@@ -23,6 +23,7 @@ import pytest
 from elspeth.web.coordination.composer_operation_authority import ComposerAsyncOperationAuthority
 from elspeth.web.sessions import composer_async_worker as worker_module
 from elspeth.web.sessions.composer_operation_errors import operation_failure_diagnostic_id
+from tests.fixtures.credential_samples import SYNTHETIC_OPENAI_KEY
 from tests.unit.web.sessions.test_composer_async_worker import _admit, _BudgetedComposer, _file_app, _worker
 from tests.unit.web.sessions.test_composer_settled_log_pointer import _RecordingLog
 
@@ -133,7 +134,7 @@ def test_owner_leaf_fields_bound_and_filter_text() -> None:
     from elspeth.contracts.credential_material import REDACTED_CREDENTIAL_TEXT
 
     inner = ValueError("x" * 600)
-    secret = RuntimeError("Provider rejected key sk-" + "a" * 24)
+    secret = RuntimeError(f"Provider rejected key {SYNTHETIC_OPENAI_KEY}")
     caused = KeyError("missing")
     caused.__cause__ = OSError("disk")
     group = BaseExceptionGroup("outer", [inner, BaseExceptionGroup("nested", [secret, caused]), inner])

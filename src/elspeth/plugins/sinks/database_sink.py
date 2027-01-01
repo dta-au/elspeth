@@ -248,7 +248,11 @@ class DatabaseSinkConfig(DataPluginConfig):
 
     _plugin_component_type: ClassVar[str | None] = "sink"
 
-    url: str = Field(description="Database connection URL for SQLAlchemy.", repr=False)
+    url: str = Field(
+        description="Database connection URL for SQLAlchemy.",
+        repr=False,
+        json_schema_extra={"elspeth_secret_config": True},
+    )
     table: str = Field(description="Database table name to write rows into.")
     if_exists: Literal["append"] = Field(
         default="append",
@@ -307,7 +311,7 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
     name = "database"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:48d214212eedaa79"
+    source_file_hash: str | None = "sha256:08a0aeff62d042b9"
     config_model = DatabaseSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.SQL

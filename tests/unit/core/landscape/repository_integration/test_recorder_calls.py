@@ -18,6 +18,7 @@ from tests.helpers.payload_writes import owner_uses
 from elspeth.contracts import CallStatus, CallType, NodeType
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.coordination import WorkerMembershipToken
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.row_data import CallDataState
@@ -161,6 +162,7 @@ class TestRecordCall:
     def test_record_failed_call_with_error(self, landscape_factory: RecorderFactory, state_id: str) -> None:
         """Test recording a failed call with error details."""
         call = landscape_factory.execution.record_call(
+            effect_class=CallEffect.READS,
             state_id=state_id,
             member_token=_state_member(landscape_factory, state_id),
             work_item=_state_claim(landscape_factory, state_id),
@@ -265,6 +267,7 @@ class TestRecordCall:
         error_data = {"code": 500, "message": "Internal Server Error"}
 
         landscape_factory.execution.record_call(
+            effect_class=CallEffect.READS,
             state_id=state_id,
             member_token=_state_member(landscape_factory, state_id),
             work_item=_state_claim(landscape_factory, state_id),
@@ -379,6 +382,7 @@ class TestRecordCall:
     def test_record_http_call(self, landscape_factory: RecorderFactory, state_id: str) -> None:
         """Test recording an HTTP call type."""
         call = landscape_factory.execution.record_call(
+            effect_class=CallEffect.READS,
             state_id=state_id,
             member_token=_state_member(landscape_factory, state_id),
             work_item=_state_claim(landscape_factory, state_id),
@@ -444,6 +448,7 @@ class TestRecordCall:
     def test_error_call_without_response(self, landscape_factory: RecorderFactory, state_id: str) -> None:
         """Test recording an error call with no response data."""
         call = landscape_factory.execution.record_call(
+            effect_class=CallEffect.READS,
             state_id=state_id,
             member_token=_state_member(landscape_factory, state_id),
             work_item=_state_claim(landscape_factory, state_id),
@@ -678,6 +683,7 @@ class TestCallPayloadPersistence:
         """Error calls without response_data should not have response_ref."""
         factory = managed_call.factory
         call = factory.execution.record_call(
+            effect_class=CallEffect.READS,
             state_id=managed_call.state_id,
             member_token=managed_call.member,
             work_item=managed_call.claim,

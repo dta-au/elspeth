@@ -26,23 +26,15 @@ link. A recipient of such a link sees **Import a copy into my workspace**,
 which creates a new session of their own holding a copy of the graph and of
 every uploaded file it uses (see [Import-time](#import-time)). The shared
 session is never modified. Links created without that option stay view-only.
-ELSPETH 0.8.21 refuses links from earlier releases.
+ELSPETH 0.8.22 refuses links from earlier releases.
 
 ## Deployment requirements
 
-### Required: `web.shareable_link_signing_key`
+### Required: `ELSPETH_WEB__SHAREABLE_LINK_SIGNING_KEY`
 
-The web service refuses to start without this key configured. Generate
-it once per deployment:
-
-```bash
-openssl rand -base64 32
-```
-
-The output is a 44-character base64 string (32 bytes of entropy). Store
-the result in your staging / production configuration under
-`web.shareable_link_signing_key` or set the environment variable
-`ELSPETH_WEB__SHAREABLE_LINK_SIGNING_KEY` to the same value.
+Web refuses to start without this key. Generate it once with
+`openssl rand -base64 32` and keep the 44-character result in your secret
+store. Supply the same encoded value on every Web replica and restart.
 
 The key must:
 
@@ -58,7 +50,7 @@ rotate, every link a user previously copied returns 401. Document the
 planned rotation cadence with your operations team, and prefer NOT to
 rotate unless the key has been leaked.
 
-### Optional: `web.shareable_link_lifetime_seconds`
+### Optional: `ELSPETH_WEB__SHAREABLE_LINK_LIFETIME_SECONDS`
 
 Default: **30 days** (`2592000`).
 
@@ -78,88 +70,10 @@ See [payload storage and capacity](../runbooks/database-maintenance.md#payload-r
 
 ## First-deploy operator action
 
-Since 0.8.1, shareable-review state is part of the broader web session
-database contract. ELSPETH 0.8.21 expects `SESSION_SCHEMA_EPOCH=85`
-and `SQLITE_SCHEMA_EPOCH=57`. Confirm both against the deployed service's
-live schema constants before a fresh installation.
-
-Sessions epoch 85 records the version of the credential check as 3 and stores
-advisor checkpoint records without `email_redactions`. Epoch 84 records the
-operation that every completed web Composer tool call was admitted as. Epoch 83 records the tools required
-by each post-call hint and omits hints from source and sink inventories.
-Epoch 82 records shared pipeline
-imports, their files and publication attempts. It retains the Composer tool
-effect receipts from epoch 80 and the private replay indexes from epoch 81.
-Finish imports and export pipelines with the original application.
-Preserve its stores together. Provision a fresh epoch-85 Sessions store,
-epoch-57 Landscape database and empty payload directory, including when
-upgrading from epoch 56 or an earlier epoch-85 Sessions build. The
-`shared_imports` layout changed. There is no migration.
-Only version 3 review links work. Discard older links, share again from
-the new deployment and republish any library entries you need.
-Drain and isolate old and new workers. They must never share these stores.
-Compatibility keys do not automatically evict old replicas.
-
-**Temporary deployment policy:** only fresh/new stores are supported until
-explicit revision; this policy has no fixed expiry. Preserve existing stores:
-do not delete, recreate, restamp, migrate or silently modify them to satisfy
-the release. A stale store or predecessor transition is a stop condition,
-not permission to reset it. An approved historical compatibility receipt cannot
-override this policy.
-
-### Historical schema changes
-
-The following records explain earlier schema boundaries; they do not authorize
-an existing-store transition under the current policy. Landscape epoch 30 adds durable
-row_union barrier
-attribution, and epoch 31 closes scheduler work-item status over the public
-six-state vocabulary. Epoch 32 adds atomic, durable aggregation result receipts
-for transform, passthrough, and empty outputs so recovery does not replay a
-completed plugin call. Epoch 33 gives token outcomes a composite
-(run_id, token_id) access path so run-scoped per-token reads resolve through
-one index. Epoch 34 adds the unified-lineage groundwork tables
-(`token_lineage_frames`, `group_records`, `group_losses`) and
-`token_work_items.lineage_path_json`. Epoch 35 flips lineage onto that
-groundwork: the tri-column `fork_group_id`/`expand_group_id`/`branch_name`
-discriminators are retired and `token_lineage_frames`/`lineage_path_json`
-become the sole lineage truth. Epoch 36 binds coalesce effects to their
-non-null lineage group. Epoch 37 widens the auth provider CHECK constraints on
-`auth_events` and `run_attributions`, and epoch 38 adds the
-`scheduler_events.seq` replay key that orders scheduler transitions. Epoch 39
-adds immutable web run-start permit binding and recoverable pre-effect admission
-state. Session epoch 54 adds durable Composer progress snapshots and exact
-request lifecycle leases. Session epoch 55 adds identity ownership constraints,
-approval revocation provenance and durable admission decisions. Session epoch 56
-preserves sparse proposal arguments and structured validation errors. Landscape epoch
-40 adds call token measures and quota-policy/secret-wiring admission evidence.
-Session epoch 57 and Landscape epoch 41 replace the fallback-template digest
-with the approved prompt artifact anchor. Session epoch 58 widens the three quota
-policy limits to 64-bit integers and makes token-ledger prompt/completion measures
-nullable: unknown usage is NULL, never zero. Landscape epoch 42 requires
-admission evidence v2 with per-principal token quota usage and limits; stored
-v1 evidence is incompatible. Session epoch 59 adds timestamp-leading indexes for
-container-wide quota scans. Session epoch 61 established freeform as the
-Composer default; predecessor session databases do not match that schema.
-Session epoch 62 requires nullable backend suggestions in durable advisor
-completion gates and rejects older stores at startup before session reload.
-Session epoch 63 makes the `blob_inline_resolutions.content_hash` CHECK and the
-four `blob_replacement_cleanups` evidence-hash CHECKs enforce the full lowercase
-SHA-256 shape rather than the length alone, and gives every remaining session
-digest column its own shape CHECK. Landscape epoch 43 does the same for every
-Landscape digest column.
-It also adds `interpretation_events.surface_origin`: review cards raised by
-the state-revert, YAML-import and E2E-seed routes now record that origin with
-empty LLM provenance, where they previously wrote the route name into the
-model, provider and `composer_skill_hash` columns.
-A Landscape store below the deployed epoch is stale. Current SQLite and
-PostgreSQL inspection does not transform a predecessor schema in place.
-Preserve the store and stop deployment. The
-[staging session DB recreation runbook](../runbooks/staging-session-db-recreation.md)
-describes a historical reset procedure; it does not authorize deletion,
-recreation, restamping or migration under the current fresh-store-only policy.
-
-The shareable-link signing key is still required. Generate and configure it
-before returning the service to users.
+ELSPETH 0.8.22 expects `SESSION_SCHEMA_EPOCH=89` and `SQLITE_SCHEMA_EPOCH=59`.
+Follow the [store cutover procedure](../runbooks/staging-session-db-recreation.md#current-procedure).
+Keep existing stores with their application. Set the signing key before starting
+Web on new stores. Issue new review links and republish required library entries.
 
 ## Lifecycle of a shareable link
 
@@ -233,7 +147,7 @@ and readiness gates, records a new audit event and stores a snapshot.
 
 Published library YAML lives under `<web payload store base>/library`. Include
 it in the web payload backup set. Republish the entries you need after the
-0.8.21 cutover. The new deployment has no record of entries in the old store.
+0.8.22 cutover. The new deployment has no record of entries in the old store.
 If an entry exists in the current deployment but its payload is unavailable,
 a fork returns 409 `library_payload_unavailable` with a republish instruction.
 
@@ -308,7 +222,7 @@ even after the original grant expires. The owner receives no notification.
 ## YAML export audit
 
 Every successful call to `GET /api/sessions/{session_id}/state/yaml` records an
-`event_type='export_yaml'` row in `composer_completion_events_table`.
+`event_type='export_yaml'` row in `composer_completion_events`.
 The row carries the actor (user_id), the composition_state_id, and the
 timestamp. `payload_digest` and `expires_at` stay NULL — YAML export
 does not mint a token or write a blob. The completion counter is updated
@@ -326,9 +240,8 @@ requires a signed-in user and an active grant.
 
 **Procedure:**
 
-1. **Generate a new signing key** with `openssl rand -base64 32`.
-2. **Update the deployment configuration** with the new value (env var
-   or config file).
+1. Have the secret store capture a replacement with `openssl rand -base64 32`.
+2. Update `ELSPETH_WEB__SHAREABLE_LINK_SIGNING_KEY` on every replica.
 3. **Restart the web service.** The service will load the new key and
    reject every outstanding token immediately.
 4. **Notify users** that previously shared links have been invalidated.
@@ -357,7 +270,7 @@ trail records both events.
 
 ### The sessions database is lost
 
-The `composer_completion_events_table` rows record who shared each
+The `composer_completion_events` rows record who shared each
 snapshot. A signing key and the snapshot bytes cannot reconstruct that
 history. Keep the affected deployment offline and follow the
 [matched restore procedure](../runbooks/staging-session-db-recreation.md).
@@ -367,13 +280,11 @@ Do not attach the old payload store to a fresh database.
 
 ### Service refuses to start with "shareable_link_signing_key Field required"
 
-The `web.shareable_link_signing_key` field is not set. Generate one
-with `openssl rand -base64 32` and add it to the configuration.
+Load `ELSPETH_WEB__SHAREABLE_LINK_SIGNING_KEY` from the secret store.
 
 ### Service refuses to start with "shareable_link_signing_key must be at least 32 bytes"
 
-The configured key is shorter than 32 bytes (base64-decoded). Regenerate
-with `openssl rand -base64 32` and replace.
+The configured key is shorter than 32 bytes (base64-decoded). Check the saved value and encoding before rotating it.
 
 ### Service refuses to start with "shareable_link_signing_key string inputs must be base64-encoded"
 

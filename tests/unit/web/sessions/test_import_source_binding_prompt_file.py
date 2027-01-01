@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from sqlalchemy import select
 
 from elspeth.contracts.composer_effect_receipts import UserRequest
@@ -138,6 +139,47 @@ class _Env:
 
 # ── The import request shapes ────────────────────────────────────────────────
 #
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pasted", [False, True])
+async def test_import_refuses_large_template_before_review(tmp_path: Path, pasted: bool) -> None:
+    env = _Env(tmp_path)
+    sid = await env.session()
+    csv = await env.upload(sid, "reviews.csv", CSV, "text/csv")
+    template = await env.upload(sid, "template.txt", b"x" * 65537, "text/plain")
+    marker = f"    prompt_template:\n      blob_ref: {template.id}\n      mode: inline_content\n      sha256: {template.content_hash}\n"
+    response = env.import_yaml(
+        sid,
+        {
+            "yaml": _yaml(node_extra=marker if pasted else ""),
+            "inline_blob_bindings": {} if pasted else {PROMPT_SLOT: {"blob_id": str(template.id)}},
+            "source_blob_ids": {"source": str(csv.id)},
+            "sink_path_bindings": SINK_BINDING,
+        },
+    )
+    assert response.status_code == 413, response.text[:500]
+    assert all(str(n) in response.text for n in (65537, 65536, 262144))
+    assert await env.service.get_current_state(sid) is None and not await env.pending(sid)
+
+
+@pytest.mark.asyncio
+async def test_import_refuses_large_system_prompt_at_binding(tmp_path: Path) -> None:
+    env = _Env(tmp_path)
+    session_id = await env.session()
+    csv = await env.upload(session_id, "reviews.csv", CSV, "text/csv")
+    system = await env.upload(session_id, "system.txt", b"x" * 262145, "text/plain")
+    response = env.import_yaml(
+        session_id,
+        {
+            "yaml": _yaml(node_extra=INLINE_USER),
+            "inline_blob_bindings": {SYSTEM_SLOT: {"blob_id": str(system.id)}},
+            "source_blob_ids": {"source": str(csv.id)},
+        },
+    )
+    assert response.status_code == 413, response.text
+    assert "262145" in response.text and "262144" in response.text, response.text
+    assert not await env.pending(session_id)
+
+
 # A: one prompt file + source_blob_ids, no sink binding.   V2: A plus a sink binding.
 # D: one prompt file + a sink binding, no source binding.
 # B: V2 with ``mode: bind_source`` written in the YAML.     C: B with two files.
@@ -298,6 +340,41 @@ async def test_revert_restores_an_unmoded_source_and_resurfaces_its_prompt_card(
     assert restored.sources["source"]["options"]["blob_ref"] == str(csv.id)
     cards = [event for event in await env.pending(session_id) if event.kind is InterpretationKind.LLM_PROMPT_TEMPLATE]
     assert [(event.affected_node_id, event.composition_state_id) for event in cards] == [(NODE, restored.id)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nested", [False, True], ids=["fragment", "extra_key"])
+async def test_fork_of_imported_fragment_names_only_the_field(tmp_path: Path, nested: bool) -> None:
+    env = _Env(tmp_path)
+    sid = await env.session()
+    csv = await env.upload(sid, "reviews.csv", CSV, "text/csv")
+    document = yaml.safe_load(_yaml())
+    options = {"mode": "inline_content", "sha256": "private-marker-value"}
+    if nested:
+        options = {
+            "schema": {"mode": "observed"},
+            "custom": {"mode": "inline_content", "blob_ref": str(csv.id), "sha256": csv.content_hash, "extra": "private-marker-value"},
+        }
+    document["transforms"][0].update(plugin="passthrough", options=options)
+    imported = env.import_yaml(
+        sid,
+        {
+            "yaml": yaml.safe_dump(document),
+            "source_blob_ids": {"source": str(csv.id)},
+            "sink_path_bindings": SINK_BINDING,
+        },
+    )
+    assert imported.status_code == 200, imported.text
+    draft = await env.service.get_current_state(sid)
+    assert draft.nodes[0]["options"] == options
+    message = await env.service.add_message(sid, "user", "Go", composition_state_id=draft.id, writer_principal="route_user_message")
+    body = {"operation_id": str(uuid.uuid4()), "from_message_id": str(message.id), "new_message_content": "Continue"}
+    for _ in range(2):
+        fork = env.client.post(f"/api/sessions/{sid}/fork", json=body)
+        assert fork.status_code == 409, fork.text
+        assert ("nodes[0].options.custom" if nested else "nodes[0].options") in fork.json()["detail"]
+        assert "private-marker-value" not in fork.text
+        assert str(csv.id) not in fork.text
 
 
 def test_fork_rebases_an_unmoded_source_binding_without_adding_mode() -> None:

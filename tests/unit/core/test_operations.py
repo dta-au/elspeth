@@ -99,7 +99,8 @@ def test_track_operation_records_completed_status_and_output_data() -> None:
 def test_track_operation_scrubs_structured_input_metadata_before_persisting() -> None:
     factory = _FakeFactory()
     ctx = make_context(run_id="run-001")
-    secret = "sk-or-v1-" + ("B" * 24)
+    secret = "sk-or-v1-" + ("B" * 40)
+    nested_secret = "ghp_" + "a" * 36
 
     with track_operation(
         recorder=cast(ExecutionRepository, factory),
@@ -110,14 +111,14 @@ def test_track_operation_scrubs_structured_input_metadata_before_persisting() ->
         input_data={
             "source": "api",
             "headers": {"Authorization": f"Bearer {secret}"},
-            "nested": [{"password": "operator-password"}],
+            "nested": [{"password": nested_secret}],
         },
     ):
         pass
 
     persisted_input = factory.begin_calls[0]["input_data"]
     assert secret not in repr(persisted_input)
-    assert "operator-password" not in repr(persisted_input)
+    assert nested_secret not in repr(persisted_input)
     assert persisted_input == {
         "source": "api",
         "headers": {"Authorization": _REDACTED},
@@ -128,7 +129,7 @@ def test_track_operation_scrubs_structured_input_metadata_before_persisting() ->
 def test_track_operation_scrubs_structured_output_metadata_before_persisting() -> None:
     factory = _FakeFactory()
     ctx = make_context(run_id="run-001")
-    token = "sk-" + ("C" * 24)
+    token = "sk-" + "c" * 20 + "T3Bl" + "bkFJ" + "C" * 20
 
     with track_operation(
         recorder=cast(ExecutionRepository, factory),
@@ -312,7 +313,7 @@ def test_track_operation_scrubs_secret_bearing_error_before_persisting() -> None
     # Build the key-shaped value at runtime so the source carries no literal
     # secret for the repo secret-scan hook to flag (cf. tests/unit/contracts/
     # test_errors.py); the runtime value still matches an audit-scrub pattern.
-    secret = "sk-or-v1-" + ("A" * 24)
+    secret = "sk-or-v1-" + ("A" * 40)
     cause = RuntimeError(f"401 unauthorized (Authorization: Bearer {secret})")
     preflight_error = RuntimePreflightFailedError(plugin_name="llm", provider="openrouter", cause=cause)
     # Sanity: the raw, unscrubbed message really does carry the secret.

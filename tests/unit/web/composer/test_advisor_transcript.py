@@ -8,7 +8,8 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from elspeth.contracts.composer_audit import ComposerToolStatus
+from elspeth.contracts.composer_audit import ComposerToolStatus, ToolArgumentErrorCategory
+from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
 from elspeth.contracts.composer_messages import (
     AssistantMessage,
     ComposerMessage,
@@ -19,19 +20,23 @@ from elspeth.contracts.composer_messages import (
 )
 from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.prompt_guard import PromptGuardContentPart
 from elspeth.web.composer.advisor_transcript import AdvisorTranscriptHistory, AdvisorTranscriptOwner
+from elspeth.web.composer.audit import llm_call_audit_envelope
 from elspeth.web.composer.hint_projection import project_hatch_transcript
 from elspeth.web.composer.provider_thinking import attach_provider_thinking
-from elspeth.web.composer.stored_tool_invocation import EarlierReleaseStoredToolInvocationError
+from elspeth.web.composer.redaction import redact_arg_error_response, redact_failure_response, redact_tool_call_response
+from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.tool_batch import _BatchAssistant
 from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_RESPONSE_CONTRACT
-from elspeth.web.composer.visible_tool_event import VisibleToolEvent
+from elspeth.web.composer.visible_tool_event import VisibleToolEvent, validate_visible_response_gap, visible_response_gap
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.sessions.protocol import ChatMessageRecord
 from elspeth.web.validation import _redact_sensitive_content
 from tests.helpers.proposal_admission import stored_admission
 from tests.helpers.session_fences import make_compose_context
+from tests.unit.web.composer.test_llm_call_audit_summary import _call
 
 _CURRENT_INVOCATION_FIELDS = {
     "error_class": None,
@@ -166,7 +171,7 @@ def test_transcript_redacts_secrets_and_losslessly_guards_long_tail_and_nested_j
     owner.begin_messages([])
     body = "Read these supplied rules. " * 1700 + "TAIL_REQUIREMENT_CANARY"
     owner.observe_messages([_tool_result("read-1", json.dumps({"content": body}), _READ_ORIGIN)])
-    secret = "sk-" + "z" * 48
+    secret = "sk-" + "z" * 20 + "T3Bl" + "bkFJ" + "Z" * 20
     owner.observe_messages([AssistantMessage("Visible " + secret)])
     snapshot = owner.snapshot()
     assert secret not in snapshot.provider_json
@@ -185,14 +190,24 @@ def test_transcript_redacts_secrets_and_losslessly_guards_long_tail_and_nested_j
 def test_text_redaction_hides_a_key_under_any_name_and_keeps_an_ordinary_identity():
     from elspeth.web.composer.advisor_transcript import _redact_text
 
-    assert "t" * 30 not in _redact_text(json.dumps({"api_key": "sk-" + "t" * 30}))
+    secret = "sk-" + "t" * 20 + "T3Bl" + "bkFJ" + "T" * 20
+    assert "t" * 20 not in _redact_text(json.dumps({"api_key": secret}))
     digit_identity = "12345678-1234-1234-1234-123456789012"
     for key in ("blob_id", "ordinary_key"):
         value = json.dumps({key: digit_identity})
         assert _redact_text(value) == _redact_sensitive_content(value) == value
-        assert "t" * 30 not in _redact_text(json.dumps({key: "sk-" + "t" * 30}))
+        assert "t" * 20 not in _redact_text(json.dumps({key: secret}))
     ordinary = '{ "safe": "ordinary visible value" }'
     assert _redact_text(ordinary) == ordinary
+
+
+def test_text_redaction_finds_a_key_after_a_written_line_break() -> None:
+    from elspeth.web.composer.advisor_transcript import _redact_text
+
+    candidate = "gh" + "p_" + "aB3" * 12
+    retained = json.dumps("ordinary line\n" + candidate)
+
+    assert candidate not in _redact_text(retained)
 
 
 def test_cross_session_rows_and_forged_current_human_are_refused():
@@ -221,7 +236,7 @@ _READ_ORIGIN = ToolResultOrigin("get_blob_content", ToolResultVariant.COMPLETED)
 _STATE_ORIGIN = ToolResultOrigin("get_pipeline_state", ToolResultVariant.COMPLETED)
 
 
-def _read_history(*, offset=0, end=None, session_id=None, current_variant=True, body_suffix=""):
+def _read_history(*, offset=0, end=None, session_id=None, omit_companion=False, body_suffix=""):
     sid = session_id or uuid4()
     # Keep the fixture selector stable through the visible event's PII redaction.
     blob = "abcdefab-cdef-4abc-8def-abcdefabcdef"
@@ -242,6 +257,8 @@ def _read_history(*, offset=0, end=None, session_id=None, current_variant=True, 
             {
                 "id": "read-call",
                 "type": "function",
+                "strict_sent": None,
+                "wire_conformant": None,
                 "function": {
                     "name": "get_blob_content",
                     "arguments": arguments,
@@ -251,35 +268,38 @@ def _read_history(*, offset=0, end=None, session_id=None, current_variant=True, 
     )
     result = {
         "success": True,
+        "version": 1,
+        "affected_nodes": [],
         "data": {
-            "blob_id": "<redacted>",
-            "content": {"_type": "str", "length": end - offset},
+            "blob_id": blob,
+            "filename": "example.txt",
+            "mime_type": "text/plain",
+            "content": text[offset:end],
             "content_hash": digest,
             "size_bytes": len(raw),
             "total_chars": len(text),
             "start_char": offset,
             "end_char": end,
+            "next_offset_chars": end if end < len(text) else None,
             "truncated": end < len(text),
             "created_by": "user",
-            "creation_modality": "user_upload",
+            "creation_modality": "verbatim",
         },
     }
-    content = json.dumps(result)
-    tool_calls = None
-    if current_variant:
-        visible = VisibleToolEvent.capture(
-            context=context,
-            request_id=None,
-            tool_call_id="read-call",
-            tool_name="get_blob_content",
-            received_arguments=arguments,
-            effective_arguments=arguments,
-            selected_result=None,
-            result_variant=ToolResultVariant.COMPLETED,
-            display_arguments=arguments,
-            display_result=content,
-        ).with_parent(str(assistant.id))
-        tool_calls = [visible.to_envelope()]
+    content = json.dumps(redact_tool_call_response("get_blob_content", result, telemetry=NoopRedactionTelemetry()))
+    visible = VisibleToolEvent.capture(
+        context=context,
+        request_id=None,
+        tool_call_id="read-call",
+        tool_name="get_blob_content",
+        received_arguments=arguments,
+        effective_arguments=arguments,
+        selected_result=None,
+        result_variant=ToolResultVariant.COMPLETED,
+        display_arguments=arguments,
+        display_result=content,
+    ).with_parent(str(assistant.id))
+    tool_calls = None if omit_companion else [visible.to_envelope()]
     tool = _row(
         sid,
         "tool",
@@ -305,17 +325,23 @@ def _read_history(*, offset=0, end=None, session_id=None, current_variant=True, 
         "size_bytes": len(raw),
         "content_hash": digest,
         "created_by": "user",
-        "creation_modality": "user_upload",
+        "creation_modality": "verbatim",
     }
     return history, metadata, raw, text
+
+
+def test_stored_read_without_its_visible_companion_is_refused_at_hydration():
+    with pytest.raises(AuditIntegrityError, match="unsupported provenance"):
+        _read_history(omit_companion=True)
 
 
 @pytest.mark.parametrize("representation", ["selected", "canonical"])
 @pytest.mark.parametrize("variant", ["missing", "invalid"])
 def test_historical_recovery_requires_read_variant(representation, variant):
-    history, metadata, raw, _ = _read_history(current_variant=False)
+    history, metadata, raw, _ = _read_history()
     events = json.loads(history.events_json)
     event = events[1]
+    del event["display_variant"]
     if representation == "canonical":
         call = events[0]["tool_calls"][0]
         result_record = {
@@ -337,7 +363,7 @@ def test_historical_recovery_requires_read_variant(representation, variant):
             owner.snapshot()
         assert not calls
     else:
-        with pytest.raises(EarlierReleaseStoredToolInvocationError):
+        with pytest.raises(AuditIntegrityError, match="lacks its result variant"):
             owner.snapshot()
         assert not calls
 
@@ -347,7 +373,7 @@ def test_rehydrate_only_actual_recorded_read_under_current_custody(case):
     if case == "partial":
         history, metadata, raw, text = _read_history(offset=17, end=73)
     elif case == "credential":
-        history, metadata, raw, text = _read_history(body_suffix="sk-" + "x" * 48)
+        history, metadata, raw, text = _read_history(body_suffix=" sk-" + "x" * 20 + "T3Bl" + "bkFJ" + "X" * 20)
     else:
         history, metadata, raw, text = _read_history()
     calls = []
@@ -425,7 +451,7 @@ def test_visible_transcript_changes_exact_binding_but_repeated_evidence_does_not
 
 
 @pytest.mark.parametrize("stored_role", ["tool", "audit"])
-@pytest.mark.parametrize("tagged", [False, True], ids=["earlier-release", "current"])
+@pytest.mark.parametrize("tagged", [False, True], ids=["missing", "present"])
 def test_audit_recovery_requires_variant_tags_and_canonical_hashes_before_disclosure(stored_role, tagged):
     history, metadata, raw, _text = _read_history()
     events = json.loads(history.events_json)
@@ -450,7 +476,7 @@ def test_audit_recovery_requires_variant_tags_and_canonical_hashes_before_disclo
     tool = _row(sid, stored_role, canonical_result, sequence_no=1, tool_calls=[{"_kind": "audit", "invocation": invocation}])
     current = _row(sid, "user", "Continue", writer="route_user_message", sequence_no=2)
     if not tagged:
-        with pytest.raises(EarlierReleaseStoredToolInvocationError):
+        with pytest.raises(AuditIntegrityError, match="missing display_result_variant"):
             AdvisorTranscriptHistory.from_records(
                 session_id=str(sid), actor_user_id="actor", current_request_id=str(current.id), request="Continue", records=(tool, current)
             )
@@ -528,7 +554,7 @@ def test_invocation_only_history_refuses_impossible_public_variants(status, has_
         )
 
     if "display_result_variant" not in variants:
-        with pytest.raises(EarlierReleaseStoredToolInvocationError):
+        with pytest.raises(AuditIntegrityError, match="missing display_result_variant"):
             read_history()
     else:
         with pytest.raises(AuditIntegrityError, match="invalid stored result variant"):
@@ -536,7 +562,7 @@ def test_invocation_only_history_refuses_impossible_public_variants(status, has_
 
 
 @pytest.mark.parametrize("status", [*(member.value for member in ComposerToolStatus), "unknown_status"])
-def test_legacy_audit_admits_owned_tool_statuses_and_refuses_unknown(status: str) -> None:
+def test_audit_admits_owned_tool_statuses_and_refuses_unknown(status: str) -> None:
     sid = uuid4()
     arguments = "{}"
     projected_invocation = {
@@ -565,7 +591,20 @@ def test_legacy_audit_admits_owned_tool_statuses_and_refuses_unknown(status: str
         "version_before": 1,
         "version_after": 1 if status in {"success", "failed"} else None,
     }
-    tool = _row(sid, "audit", "", sequence_no=1, tool_calls=[{"_kind": "audit", "invocation": _admission_fields(invocation)}])
+    if status == "failed":
+        display = result
+    else:
+        if status == "arg_error":
+            invocation["error_category"] = ToolArgumentErrorCategory.MODEL_VALIDATION.value
+            projection = redact_arg_error_response(
+                error_class="ToolArgumentError", error_category=ToolArgumentErrorCategory.MODEL_VALIDATION, error_message="invalid"
+            )
+        else:
+            projection = redact_failure_response(status=status, error_class=None, error_message=None)
+        display = canonical_json(projection)
+        for key in ("error_class", "error_message"):
+            invocation[key] = projected_invocation[key] = projection[key]
+    tool = _row(sid, "audit", display, sequence_no=1, tool_calls=[{"_kind": "audit", "invocation": _admission_fields(invocation)}])
     current = _row(sid, "user", "Continue", writer="route_user_message", sequence_no=2)
 
     def read_history() -> AdvisorTranscriptHistory:
@@ -577,8 +616,73 @@ def test_legacy_audit_admits_owned_tool_statuses_and_refuses_unknown(status: str
         with pytest.raises(AuditIntegrityError, match="Historical tool audit"):
             read_history()
     else:
+        valid = tool
+        tool = replace(valid, content="7")
+        with pytest.raises(AuditIntegrityError, match="Stored display differs"):
+            read_history()
+        tool = valid
         event = json.loads(read_history().events_json)[0]
         assert event["legacy_invocations"] == [projected_invocation]
+
+
+@pytest.mark.parametrize("status", list(ComposerLLMCallStatus))
+@pytest.mark.parametrize("companion", [False, True])
+def test_advisor_reads_current_public_status_with_nullable_call_id(status: ComposerLLMCallStatus, companion: bool) -> None:
+    sid = uuid4()
+    call = _call(status=status)
+    public = llm_call_audit_envelope(call)
+    gap = visible_response_gap(call, make_compose_context(sid), public)
+    assert validate_visible_response_gap(gap, public).status is status
+    audit = _row(sid, "audit", "Call recorded", sequence_no=1, tool_calls=[public, gap] if companion else [public])
+    current = _row(sid, "user", "Continue", writer="route_user_message", sequence_no=2)
+    history = AdvisorTranscriptHistory.from_records(
+        session_id=str(sid), actor_user_id="actor", current_request_id=str(current.id), request="Continue", records=(audit, current)
+    )
+    coverage = json.loads(history.events_json)[0]["visible_response_coverage_gap"]
+    assert coverage["status"] == status.value
+    assert coverage["provider_call_id"] is None
+    assert history.anchor_calls[0].succeeded is (status is ComposerLLMCallStatus.SUCCESS)
+
+
+@pytest.mark.parametrize("bad_status", [None, False, 1, "unknown", ["success"]])
+def test_agreeing_gap_and_public_call_require_a_real_status(bad_status: object) -> None:
+    sid = uuid4()
+    call = _call()
+    public = llm_call_audit_envelope(call)
+    gap = visible_response_gap(call, make_compose_context(sid), public)
+    bad_public, bad_gap = json.loads(json.dumps([public, gap]))
+    bad_public["call"]["status"] = bad_gap["status"] = bad_status
+    bad_gap["public_call_hash"] = hashlib.sha256(json.dumps(bad_public, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    with pytest.raises(AuditIntegrityError, match="status"):
+        validate_visible_response_gap(bad_gap, bad_public)
+    with pytest.raises(AuditIntegrityError, match="binding"):
+        validate_visible_response_gap(bad_gap, public)
+    current = _row(sid, "user", "Continue", writer="route_user_message", sequence_no=2)
+    for envelopes in ([bad_public], [bad_public, bad_gap]):
+        audit = _row(sid, "audit", "Call recorded", sequence_no=1, tool_calls=envelopes)
+        with pytest.raises(AuditIntegrityError, match="status"):
+            AdvisorTranscriptHistory.from_records(
+                session_id=str(sid), actor_user_id="actor", current_request_id=str(current.id), request="Continue", records=(audit, current)
+            )
+    assert validate_visible_response_gap(gap, public).status is ComposerLLMCallStatus.SUCCESS
+
+
+def test_public_call_does_not_bind_a_detached_gap() -> None:
+    sid = uuid4()
+    call = replace(_call(), call_id="call")
+    public = llm_call_audit_envelope(call)
+    gap = visible_response_gap(call, make_compose_context(sid), public)
+    first = _row(sid, "audit", "Call recorded", sequence_no=1, tool_calls=[public])
+    second = _row(sid, "audit", "No response", sequence_no=2, tool_calls=[gap])
+    current = _row(sid, "user", "Continue", writer="route_user_message", sequence_no=3)
+    with pytest.raises(AuditIntegrityError, match="exact public Composer audit"):
+        AdvisorTranscriptHistory.from_records(
+            session_id=str(sid),
+            actor_user_id="actor",
+            current_request_id=str(current.id),
+            request="Continue",
+            records=(first, second, current),
+        )
 
 
 def test_withheld_visible_prose_is_recovered_without_replaying_private_provider_packets():

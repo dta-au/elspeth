@@ -40,6 +40,7 @@ from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
 from tests.helpers.composer_pg_http import pg_http_settings
 from tests.helpers.process_diagnostics import ProcessDiagnostics, trace_child_process
 from tests.helpers.tcp_relay import TcpRelay
+from tests.helpers.web_sources import upload_source
 from tests.integration.web.conftest import _save_composition_state_with_compose_authority
 from tests.testcontainer.web.test_cross_process_run_reconciliation_postgres import _close_owned_recovery_process, recovery_databases
 from tests.testcontainer.web.test_web_recovery_dead_owner_seat_postgres import (
@@ -97,15 +98,12 @@ async def _admit_a_run(app: Any, client: AsyncClient, data_dir: Path) -> dict[st
     created = await client.post("/api/sessions", headers=headers, json={"title": "lease ran out"})
     assert created.status_code == 201, created.text
     session_id = created.json()["id"]
-    input_dir = data_dir / "blobs" / session_id
-    input_dir.mkdir(parents=True, mode=0o700)
-    input_path = input_dir / "input.csv"
-    input_path.write_bytes(_INPUT_CSV)
+    source = await upload_source(app.state.session_engine, data_dir, session_id, _INPUT_CSV)
     output_path = data_dir / "outputs" / session_id / "result.csv"
     await _save_composition_state_with_compose_authority(
         app.state.session_service,
         UUID(session_id),
-        _composition(input_path, output_path),
+        _composition(source, output_path),
         provenance="session_seed",
     )
     started = await client.post(f"/api/sessions/{session_id}/execute", headers=headers)

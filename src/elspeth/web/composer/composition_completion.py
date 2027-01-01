@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
-from typing import Any, Final, Literal, cast
+from typing import Final, Literal, cast
 from uuid import UUID
 
 import structlog
@@ -57,7 +57,7 @@ from elspeth.web.composer.control_messages import advisor_signoff_withheld_contr
 from elspeth.web.composer.discovery_cache import (
     RuntimePreflightCache as _RuntimePreflightCache,
 )
-from elspeth.web.composer.graph_recovery import qualify_editable_checkpoint
+from elspeth.web.composer.graph_recovery import checkpoint_identity_problems, qualify_editable_checkpoint
 from elspeth.web.composer.interpretation_surfacing import InterpretationSurfacing
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.no_tool_policy import (
@@ -109,6 +109,7 @@ from elspeth.web.composer.protocol import (
 from elspeth.web.composer.provider_quota import ProviderInvocationOwner
 from elspeth.web.composer.reply_stage_refusal import ReplyStageRefusal
 from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.tools._generation_responses import ProofDiagnosticPayload
 from elspeth.web.composer.tools.generation import (
     ComposerProofContext,
     MalformedSourceProofClaim,
@@ -138,7 +139,6 @@ from elspeth.web.execution.schemas import (
 )
 from elspeth.web.interpretation_state import (
     PROMPT_SHIELD_USER_TERM,
-    PROMPT_SHIELD_WARNING_DRAFT,
     RAW_HTML_CLEANUP_REVIEW_DRAFT,
     RAW_HTML_CLEANUP_USER_TERM,
     interpretation_sites,
@@ -210,7 +210,9 @@ async def _attempt_checkpoint_repair(
         UserMessage(
             "[composer-system] This draft cannot be saved in the editor ("
             + ", ".join(qualification.reason_codes)
-            + "). Within the user's request, repair the affected graph elements before finishing. "
+            + "). "
+            + " ".join(sentence for code, sentence in checkpoint_identity_problems(state) if code == "graph_namespace_collision")
+            + " Within the user's request, repair the affected graph elements before finishing. "
             "For an unresolved edge, add its missing endpoint or correct or remove the edge. "
             "The draft may remain incomplete."
         )
@@ -218,7 +220,7 @@ async def _attempt_checkpoint_repair(
     return True
 
 
-def _log_surfacing_skipped_for_runtime_findings(
+def _log_review_runtime_findings(
     *,
     state: CompositionState,
     session_id: str | None,
@@ -226,24 +228,9 @@ def _log_surfacing_skipped_for_runtime_findings(
     runtime_findings: ValidationResult,
     path: Literal["no_tool_finalize", "advisor_terminal"],
 ) -> None:
-    """One warning line when runtime findings pre-empt review-card surfacing.
-
-    Both callers deliberately skip surfacing while structural findings stand
-    (graph repair comes before new cards), so the head keeps its pending
-    interpretation review with no card. The findings themselves reach the
-    reply and the persisted state's validation; nothing records that
-    surfacing was skipped because of them. That cost an hour of diagnosis
-    when a moved data directory put a stored sink path outside the allowed
-    directories (blocker ``path_allowlist``).
-
-    A diagnostic of a skipped write, not audit: no interpretation event or
-    Landscape row is written, no run exists at this seam, and there is no
-    telemetry stream for surfacing, so logging is the last resort. Codes and
-    counts only: finding messages and blocker details carry paths and user
-    text, so none of them is logged.
-    """
+    """Record codes and counts only. Reviews and runtime findings can coexist."""
     slog.warning(
-        "composer_interpretation.surface_skipped_runtime_findings",
+        "composer_interpretation.review_runtime_findings",
         session_id=session_id,
         composition_state_id=current_state_id,
         path=path,
@@ -251,7 +238,7 @@ def _log_surfacing_skipped_for_runtime_findings(
         blocker_count=len(runtime_findings.readiness.blockers),
         error_codes=sorted({error.error_code for error in runtime_findings.errors if error.error_code is not None}),
         blocker_codes=sorted({blocker.code for blocker in runtime_findings.readiness.blockers}),
-        unsurfaced_site_count=len(interpretation_sites(state)),
+        review_site_count=len(interpretation_sites(state)),
     )
 
 
@@ -367,6 +354,13 @@ def _source_proof_unavailable_validation(
     )
 
 
+def _auto_surfaceable(site: tuple[str, str, InterpretationKind]) -> bool:
+    _, term, kind = site
+    return kind in _FINALIZATION_AUTO_SURFACEABLE_KINDS or (
+        kind is InterpretationKind.PIPELINE_DECISION and term == PROMPT_SHIELD_USER_TERM
+    )
+
+
 def _pending_interpretation_review_repair_message(
     missing_sites: tuple[tuple[str, str, InterpretationKind], ...],
     *,
@@ -398,7 +392,7 @@ def _pending_interpretation_review_repair_message(
         '{"kind": "interpretation_ref", "requirement_id": "<the requirement id>"} '
         "referencing it. A requirement with no wiring cannot be resolved, so the "
         "review would dead-end; if either is missing, patch the node before "
-        "calling request_interpretation_review. Omit llm_draft — the server resolves "
+        "calling request_interpretation_review. Omit llm_draft (pass null if required) — the server resolves "
         "the staged interpretation_requirements draft (or the current options value) "
         "itself; never re-type multi-line draft text into the tool call. Provide "
         "llm_draft only for a site with no staged draft, where it must match the "
@@ -409,14 +403,7 @@ def _pending_interpretation_review_repair_message(
         "the target field_mapper node first with an interpretation_requirements "
         "entry whose kind is 'pipeline_decision', user_term is "
         f"{RAW_HTML_CLEANUP_USER_TERM!r}, and draft is "
-        f"{RAW_HTML_CLEANUP_REVIEW_DRAFT!r}. "
-        # The repair turn cannot observe true shield availability
-        # (available_plugins is a superset of resolvable secrets), so it
-        # stages the fail-safe C-draft unconditionally.
-        f"If user_term is {PROMPT_SHIELD_USER_TERM!r}, patch the target LLM node first "
-        "with an interpretation_requirements entry whose kind is 'pipeline_decision', "
-        f"user_term is {PROMPT_SHIELD_USER_TERM!r}, and draft is {PROMPT_SHIELD_WARNING_DRAFT!r}; if the "
-        "workflow cannot add the shield, keep going with the warning instead of blocking. "
+        f"{RAW_HTML_CLEANUP_REVIEW_DRAFT!r}."
     )
 
 
@@ -445,15 +432,13 @@ def _rate_capped_vague_term_fallback_message(
 
 
 def _proof_repair_exhausted_validation(
-    blocking_diagnostics: tuple[Mapping[str, Any], ...],
+    blocking_diagnostics: tuple[ProofDiagnosticPayload, ...],
 ) -> ValidationResult:
     """Build a non-runnable result when proof blockers outlive repair."""
 
     if not blocking_diagnostics:
         raise AuditIntegrityError("proof repair exhaustion requires blocking diagnostics")
-    # Diagnostic codes are internal builder-owned discriminants. Direct access
-    # deliberately crashes on contract drift instead of fabricating a fallback.
-    codes = tuple(cast(str, diagnostic["code"]) for diagnostic in blocking_diagnostics)
+    codes = tuple(diagnostic["code"] for diagnostic in blocking_diagnostics)
     detail = (
         "The pre-finalisation proof still has blocking diagnostics after the automatic repair budget was exhausted: "
         + ", ".join(codes[:3])
@@ -875,7 +860,7 @@ class _ProofRepairOutcome:
     """Explicit proof-gate state; budget exhaustion is not proof clearance."""
 
     action: Literal["clear", "repair_injected", "blocked"]
-    blocking_diagnostics: tuple[Mapping[str, Any], ...] = ()
+    blocking_diagnostics: tuple[ProofDiagnosticPayload, ...] = ()
 
     def __post_init__(self) -> None:
         freeze_fields(self, "blocking_diagnostics")
@@ -1262,18 +1247,6 @@ class CompositionCompletion:
         if type(proof) is not ProofEvaluated:
             raise TypeError("Only evaluated source diagnostics may enter configuration repair")
         diagnostics = proof.diagnostics
-        # The diagnostic dict shape is the documented contract of
-        # ``compute_proof_diagnostics`` (see ``tools.py``): every entry
-        # has ``severity``, ``code``, ``message``, ``suggested_repair``,
-        # ``evidence_locator``. This is an internal-package invariant,
-        # not a Tier-3 trust boundary — a missing key is a bug in the
-        # diagnostic builder, not malformed external data, so direct
-        # subscript access is correct and a ``KeyError`` here is the
-        # right failure mode (informative crash) per the
-        # engine-patterns-reference skill §Offensive Programming Examples.
-        # ``.get()`` fallbacks would bury contract drift and ship
-        # ``[unknown]`` codes / empty messages into the audit trail and the
-        # LLM's repair-message context.
         blocking = [d for d in diagnostics if d["severity"] == "blocking"]
         if not blocking:
             return _ProofRepairOutcome(action="clear")
@@ -1808,16 +1781,14 @@ class CompositionCompletion:
                 session_id=session_id,
             )
             if missing_interpretation_sites:
-                # Prompt-template and source-data-contract reviews are surfaced
+                # Prompt-template, shield and source-data-contract reviews are surfaced
                 # by the backend at finalization (immediately before the orphan
                 # gate), not authored by the model. Exclude them from the repair
                 # ask so a server-computable card does not spend the finite model
                 # repair budget. The site tuple is (component_id, user_term, kind),
                 # so site[2] is the kind. The orphan gate below stays UNFILTERED:
                 # any site still missing after backend surfacing fails closed.
-                model_repairable = tuple(
-                    site for site in missing_interpretation_sites if site[2] not in _FINALIZATION_AUTO_SURFACEABLE_KINDS
-                )
+                model_repairable = tuple(site for site in missing_interpretation_sites if not _auto_surfaceable(site))
                 if model_repairable:
                     # A vague_term site whose review request a rate cap refuses
                     # would be refused again, so it gets the documented
@@ -2140,6 +2111,7 @@ class CompositionCompletion:
         recorder: BufferingRecorder,
         progress: ComposerProgressSink | None,
         runtime_findings: ValidationResult | None = None,
+        path: Literal["no_tool_finalize", "advisor_terminal"] = "no_tool_finalize",
     ) -> ComposerResult | None:
         """Auto-surface backend-derived reviews + run the UNFILTERED orphan gate.
 
@@ -2167,24 +2139,6 @@ class CompositionCompletion:
         unfiltered gate keeps it fail-closed. Likewise a genuine bare-token
         vague-term orphan (non-PT) is left fail-closed by the gate.
         """
-
-        if runtime_findings is not None:
-            _log_surfacing_skipped_for_runtime_findings(
-                state=state,
-                session_id=session_id,
-                current_state_id=current_state_id,
-                runtime_findings=runtime_findings,
-                path="no_tool_finalize",
-            )
-            content = assistant_message.content or ""
-            return ComposerResult(
-                message=_compose_preflight_failure_message(content, runtime_result=runtime_findings),
-                state=state,
-                runtime_preflight=runtime_findings,
-                raw_assistant_content=content,
-                tool_invocations=recorder.invocations,
-                llm_calls=recorder.llm_calls,
-            )
 
         # Backend-derived surfacing (elspeth-e51216d305 Case B): surface every
         # review whose writer-boundary precondition holds against the FINAL
@@ -2223,6 +2177,26 @@ class CompositionCompletion:
             state,
             session_id=session_id,
         )
+        if runtime_findings is not None:
+            _log_review_runtime_findings(
+                state=state,
+                session_id=session_id,
+                current_state_id=current_state_id,
+                runtime_findings=runtime_findings,
+                path=path,
+            )
+            if path == "advisor_terminal":
+                # The caller includes the cause in the advisor's blocked reply.
+                return None
+            content = assistant_message.content or ""
+            return ComposerResult(
+                message=_compose_preflight_failure_message(content, runtime_result=runtime_findings),
+                state=state,
+                runtime_preflight=runtime_findings,
+                raw_assistant_content=content,
+                tool_invocations=recorder.invocations,
+                llm_calls=recorder.llm_calls,
+            )
         if not orphaned_sites:
             return None
 
@@ -2522,7 +2496,7 @@ class CompositionCompletion:
         # Backend-auto-surfaceable sites are pseudo-orphans: the
         # surface+unfiltered-gate pair runs on EVERY terminal no-tool return, so
         # they must not suppress the advisor. Genuine model-authored orphans do.
-        genuine_orphans = tuple(s for s in orphaned_precheck if s[2] not in _FINALIZATION_AUTO_SURFACEABLE_KINDS)
+        genuine_orphans = tuple(s for s in orphaned_precheck if not _auto_surfaceable(s))
 
         # R2-F14 (elspeth-5403f346c0): a checkpoint that could not render a
         # verdict (unavailable/malformed) used to terminal-block on the FIRST
@@ -2685,28 +2659,20 @@ class CompositionCompletion:
                     session_operation_context=session_operation_context,
                     deadline=deadline,
                 )
-            orphan_result = None
+            orphan_result = await self._surface_pt_and_gate_orphans_or_none(
+                state=state,
+                session_operation_context=session_operation_context,
+                session_id=session_id,
+                current_state_id=current_state_id,
+                assistant_message=assistant_message,
+                recorder=recorder,
+                progress=progress,
+                runtime_findings=runtime_findings,
+                path="advisor_terminal",
+            )
             if runtime_findings is not None:
-                # Keep the fresh advisor verdict and its publication below;
-                # graph repair takes precedence over surfacing new cards.
-                _log_surfacing_skipped_for_runtime_findings(
-                    state=state,
-                    session_id=session_id,
-                    current_state_id=current_state_id,
-                    runtime_findings=runtime_findings,
-                    path="advisor_terminal",
-                )
+                # Keep the advisor verdict and the runtime findings together.
                 runtime_preflight = runtime_findings
-            else:
-                orphan_result = await self._surface_pt_and_gate_orphans_or_none(
-                    state=state,
-                    session_operation_context=session_operation_context,
-                    session_id=session_id,
-                    current_state_id=current_state_id,
-                    assistant_message=assistant_message,
-                    recorder=recorder,
-                    progress=progress,
-                )
             if orphan_result is not None:
                 orphan_result = _with_advisor_gate_decision(orphan_result, completion_gates, None)
                 if not publication_admitted:

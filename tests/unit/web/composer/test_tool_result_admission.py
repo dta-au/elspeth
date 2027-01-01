@@ -72,6 +72,12 @@ def test_admits_validation_guidance_with_codes() -> None:
     assert "c" in result.validation_guidance["codes"]
 
 
+@pytest.mark.parametrize("changes", ["not a list", (42,), ["mutable"]])
+def test_refuses_malformed_change_list(changes: object) -> None:
+    with pytest.raises(AuditIntegrityError, match="draft_changes"):
+        _result(draft_changes=changes)
+
+
 def test_refuses_applied_component_with_a_key_outside_the_registry() -> None:
     with pytest.raises(AuditIntegrityError, match="applied_component"):
         _result(applied_component={"gates": []})

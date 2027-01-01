@@ -24,7 +24,7 @@ _ROWS = [{"id": 1, "colour": "red"}, {"id": 2}, {"id": 3, "colour": None}, {"id"
 @pytest.mark.parametrize("fallback", [False, True], ids=["discard", "fallback"])
 async def test_the_other_rows_are_written_and_the_run_page_names_the_reason(tmp_path: Path, fallback: bool) -> None:
     async with _session(tmp_path) as session:
-        path = await session.upload("rows.jsonl", "".join(json.dumps(row) + "\n" for row in _ROWS).encode(), "application/x-ndjson")
+        source = await session.upload("rows.jsonl", "".join(json.dumps(row) + "\n" for row in _ROWS).encode(), "application/x-ndjson")
 
         def output(name: str, schema: dict[str, object], on_write_failure: str) -> OutputSpec:
             options = {"path": f"outputs/{session.session_id}/{name}.jsonl", "format": "jsonl", "schema": schema}
@@ -35,7 +35,7 @@ async def test_the_other_rows_are_written_and_the_run_page_names_the_reason(tmp_
             source=SourceSpec(
                 plugin="json",
                 on_success="primary",
-                options={"path": path, "format": "jsonl", "schema": {"mode": "observed"}},
+                options={**source, "format": "jsonl", "schema": {"mode": "observed"}},
                 on_validation_failure="discard",
             ),
             nodes=(),

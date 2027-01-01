@@ -365,22 +365,19 @@ this path only when an assessment has a v1 manifest and recorded hashes:
    worktree-local environment. Never use the primary checkout's editable
    installation for a historical rerun.
 3. Reconstruct a recorded behavioral overlay, if any, and verify its digest.
-4. Compare environment facts, then execute the literal recorded argument
-   vectors. Rewrite only output transport (`--junitxml`, stdout, and stderr) to
-   a new `reruns/<timestamp>/` directory; preserve every selector and behavioral
-   option.
+4. Compare the environment with the recorded one. Meet the package’s
+   prerequisites, such as a quiet host for contention-sensitive probes. Redirect
+   `--junitxml`, `--state-engine-profile-report`, stdout and stderr to a fresh
+   `reruns/<timestamp>/` outside the repository. The recorded paths hold the
+   evidence. Reusing them would overwrite it.
 5. Apply each record's `safe_environment`, timeout, and relative working
-   directory. Treat historical tracker/index captures as evidence and new live
-   state as a separate observation.
+   directory. Run the recorded commands exactly, changing only those output
+   paths. Keep every selector and behavioural option. Treat historical
+   tracker/index captures as evidence and new live state as a separate
+   observation.
 6. Compare deterministic artifacts by hash and logs/JUnit by declared semantic
    fields. Write a divergence report without modifying the original assessment
    or retained artifacts.
-7. Rewrite the output-transport arguments (`--junitxml`,
-   `--state-engine-profile-report`) to throwaway paths outside the repository
-   before replaying any recorded argv: the recorded paths are the retained
-   evidence, and a verbatim replay overwrites what it is verifying. Honor any
-   reproduction preconditions the package declares (for example, a quiet-host
-   load bar for contention-sensitive process probes).
 
 The maintained v3 catalog checks the checkout's current plugin inventory and
 runtime vocabulary. Frozen v1/v2 catalogs retain their historical contracts and

@@ -9,6 +9,7 @@ before a run admits it; other kinds keep following the opt-out.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -65,7 +66,7 @@ _RENDERED = "Rate pending interpretation this is."
 
 
 def _prompt_session(
-    tmp_path: Path, *, vague_term: bool, opt_out: bool = True, inline: bool = False, mixed: bool = False
+    tmp_path: Path, *, vague_term: bool, opt_out: bool = True, inline: bool = False, mixed: bool = False, prefix: str = ""
 ) -> tuple[SyncASGITestClient, SessionServiceImpl, BlobServiceImpl, str, CompositionStateRecord, str]:
     app, service, blob_service = _make_app(tmp_path)
     client = SyncASGITestClient(app)
@@ -90,9 +91,9 @@ def _prompt_session(
     if vague_term:
         if not inline:
             options["system_prompt"] = marker
-        options["prompt_template"] = _RENDERED
+        options["prompt_template"] = prefix + _RENDERED
         options[PROMPT_TEMPLATE_PARTS_KEY] = [
-            {"kind": "text", "text": "Rate "},
+            {"kind": "text", "text": prefix + "Rate "},
             {"kind": "interpretation_ref", "requirement_id": "cool"},
             {"kind": "text", "text": " this is."},
         ]
@@ -223,7 +224,7 @@ def _approve_and_admit(client: Any, service: Any, blob_service: Any, session_id:
         json={"choice": "accepted_as_drafted", "reviewed_anchor": review["anchor"]},
     )
     assert resolved.status_code == 200, resolved.text
-    assert [snapshot.node_id for snapshot in _admit(service, blob_service, session_id)] == ["first"]
+    assert [snapshot.node_id for snapshot in _admit(service, blob_service, session_id)] == (["first"] if review["bindings"] else [])
     surface: dict[str, Any] = review["authored_surface"]
     return surface
 
@@ -334,10 +335,18 @@ def _parent_reviews(engine: Engine, parent: str) -> tuple[object, ...]:
         )
 
 
+def test_session_fork_copies_an_existing_long_prompt(tmp_path: Path) -> None:
+    """Applying import limits to a copy would prevent the user opening this fork."""
+    client, service, blobs, parent, _, _ = _prompt_session(tmp_path, vague_term=True, inline=True, opt_out=False, prefix="word " * 101)
+    child = _fork(client, service, blobs._engine, parent)
+    assert state_from_record(_current(service, child)).nodes[0].options["prompt_template"] == "word " * 101 + _RENDERED
+
+
 @pytest.mark.parametrize("case", ["opt_out", "accepted", "amended", "mixed"])
-def test_forked_session_reviews_its_file_prompt_and_terms(tmp_path: Path, case: str) -> None:
+@pytest.mark.parametrize("inline", [False, True])
+def test_forked_session_reviews_its_prompt_and_terms(tmp_path: Path, case: str, inline: bool) -> None:
     client, service, blobs, parent, initial, blob_id = _prompt_session(
-        tmp_path, vague_term=True, opt_out=case == "opt_out", mixed=case == "mixed"
+        tmp_path, vague_term=True, opt_out=case == "opt_out", mixed=case == "mixed", inline=inline
     )
     engine = blobs._engine
     _surface(service, engine, parent)
@@ -369,7 +378,10 @@ def test_forked_session_reviews_its_file_prompt_and_terms(tmp_path: Path, case: 
     assert rows["model_choice_review:first"] == old["model_choice_review:first"]
     prompt = rows["prompt_template_review:first"]
     assert prompt["status"] == "pending" and prompt["event_id"] is None
-    assert options["system_prompt"]["blob_ref"] != blob_id
+    if inline:
+        assert options["system_prompt"] == initial_options["system_prompt"]
+    else:
+        assert options["system_prompt"]["blob_ref"] != blob_id
     assert options[PROMPT_TEMPLATE_PARTS_KEY] == initial_options[PROMPT_TEMPLATE_PARTS_KEY]
     assert options["prompt_template"] == initial_options["prompt_template"]
     assert "approved_prompt_artifact_hash" not in options
@@ -379,15 +391,24 @@ def test_forked_session_reviews_its_file_prompt_and_terms(tmp_path: Path, case: 
     assert record.composer_meta is not None
     assert record.composer_meta["validation_lane"] == "authoring_only"
     assert deep_thaw(record.composer_meta["implicit_decisions"]) == build_implicit_decisions_report(state)
-    assert _pending(client, child) == []
+    opened = {event.id for event in _pending(client, child)}
+    assert opened
 
+    # The copy already shows every open decision. Another look adds none.
     _surface(service, engine, child)
+    assert {event.id for event in _pending(client, child)} == opened
     events = [event for event in _pending(client, child) if event.kind is InterpretationKind.VAGUE_TERM]
+    child_record = asyncio.run(service.get_session(UUID(child)))
+    assert asyncio.run(service.fork_term_answers(replace(child_record, user_id="another-owner"))) == {}
+    assert asyncio.run(service.fork_term_answers(replace(child_record, forked_from_session_id=None, forked_from_message_id=None))) == {}
     assert len(events) == len(terms)
     assert {event.user_term for event in events} == terms.keys()
     for event in events:
         assert event.session_id == UUID(child) and event.user_term is not None
         assert event.llm_draft == terms[event.user_term]["draft"]
+        # Replacing the draft loses attribution. Omitting the prior answer loses the user's amendment.
+        expected_answer = old[event.user_term]["accepted_value"] if case != "opt_out" else None
+        assert event.earlier_answer == expected_answer
         _answer(client, event, amend=case == "amended")
     _surface(service, engine, child)
     (card,) = _pending(client, child)
@@ -419,11 +440,11 @@ def test_forked_session_waits_for_its_term_after_prompt_approval(tmp_path: Path)
     assert [(site.kind, site.user_term) for site in admission.sites] == [(InterpretationKind.VAGUE_TERM, "cool")]
 
 
-def test_forked_session_keeps_inline_reviews(tmp_path: Path) -> None:
-    client, service, blobs, parent, _, _ = _prompt_session(tmp_path, vague_term=True, inline=True)
+def test_forked_session_keeps_pending_inline_terms(tmp_path: Path) -> None:
+    client, service, blobs, parent, _, _ = _prompt_session(tmp_path, vague_term=True, inline=True, opt_out=False)
     _surface(service, blobs._engine, parent)
     original = state_from_record(_current(service, parent)).nodes[0].options
-    assert all(row["status"] == "resolved" for row in original[INTERPRETATION_REQUIREMENTS_KEY])
+    assert all(row["status"] == "pending" for row in original[INTERPRETATION_REQUIREMENTS_KEY])
     child = _fork(client, service, blobs._engine, parent)
     assert state_from_record(_current(service, child)).nodes[0].options == original
 

@@ -416,6 +416,36 @@ def test_a_token_whose_retried_attempt_was_delivered_is_neither_failed_nor_disca
     assert _counts(setup) == _NOTHING_FAILED
 
 
+def test_error_analysis_keeps_nodes_with_the_same_plugin_separate() -> None:
+    setup = _setup("same-plugin")
+    register_test_node(setup.data_flow, setup.run_id, "second", node_type=NodeType.TRANSFORM, plugin_name="mapper")
+    register_test_node(setup.data_flow, setup.run_id, "other", node_type=NodeType.SOURCE, plugin_name="source")
+    for index, transform in enumerate(("xform", "second")):
+        token = _token(setup, index)
+        _error(setup, token, transform, reason="api_error", destination="discard")
+        _terminal(setup, token, TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE)
+    for source in ("src", "other", None):
+        setup.data_flow.record_validation_error(
+            source, {}, "missing field", "observed", "discard", coordination_token=leader_coordination_token(setup.factory, setup.run_id)
+        )
+    analysis = get_error_analysis(setup.db, setup.factory, setup.run_id)
+    assert "error" not in analysis
+    assert analysis["transform_errors"]["by_node"] == [
+        {"node_id": "second", "transform_plugin": "mapper", "count": 1},
+        {"node_id": "xform", "transform_plugin": "mapper", "count": 1},
+    ]
+    assert analysis["transform_errors"]["by_transform"] == [{"transform_plugin": "mapper", "count": 2}]
+    assert analysis["validation_errors"]["by_node"] == [
+        {"node_id": None, "source_plugin": None, "schema_mode": "observed", "count": 1},
+        {"node_id": "other", "source_plugin": "source", "schema_mode": "observed", "count": 1},
+        {"node_id": "src", "source_plugin": "source", "schema_mode": "observed", "count": 1},
+    ]
+    assert analysis["validation_errors"]["by_source"] == [
+        {"source_plugin": None, "schema_mode": "observed", "count": 1},
+        {"source_plugin": "source", "schema_mode": "observed", "count": 2},
+    ]
+
+
 def test_a_token_counts_once_at_the_node_whose_error_decided_it() -> None:
     """An attempt failed at X, a resumed attempt passed X, and the token was then discarded at Y.
 
@@ -448,6 +478,9 @@ def test_the_category_is_the_deciding_attempts_not_every_attempts() -> None:
     assert _error_created_order(setup, token) == ["xform", "xform"]
 
     counts = _counts(setup)
+    analysis = get_error_analysis(setup.db, setup.factory, setup.run_id)
+    assert "error" not in analysis
+    assert analysis["transform_errors"]["sample_details"] == [{"reason": "validation_failed"}]
 
     assert counts.categories == [("xform", "validation_failed", 1)]
     assert counts.discarded == {"xform": 1}
@@ -537,6 +570,8 @@ def test_a_token_that_completed_the_node_did_not_fail_there() -> None:
     _terminal(setup, token, TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE)
 
     assert _counts(setup) == _NOTHING_FAILED
+    analysis = get_error_analysis(setup.db, setup.factory, setup.run_id)
+    assert "error" not in analysis and analysis["transform_errors"]["by_node"] == []
 
 
 _PASSED, _FAILED = True, False

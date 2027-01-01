@@ -9,6 +9,7 @@ from jsonschema import Draft202012Validator
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
+from elspeth.contracts.composer_provider_request import FunctionTool, SentToolFunction
 from elspeth.web.composer._compose_loop_carriers import UnusableModelResponse
 from elspeth.web.composer.bounded_json import JsonBoundaryError, bounded_tool_arguments
 from elspeth.web.composer.graph_recovery import GraphRecoveryContext, GraphRecoveryIntent
@@ -38,23 +39,25 @@ class RestoreArguments(BaseModel):
     message: str = Field(min_length=1, max_length=16000)
 
 
-def recovery_tool_definitions(dialect: ToolContractDialect) -> list[dict[str, object]]:
+def recovery_tool_definitions(dialect: ToolContractDialect) -> list[FunctionTool]:
     """Fresh function schemas; every property is required for strict transports."""
-    result: list[dict[str, object]] = []
+    result: list[FunctionTool] = []
     for name, model, description in (
         (
             "handoff_to_user",
             HandoffArguments,
             "Use alone to end this turn and talk to the user. Park keeps the visible draft. "
-            "reset_to_turn_start restores the starting graph. reset_to_safe_checkpoint opens an editable checkpoint "
-            "or an empty draft if none exists. Resets keep decisions owed without saving the broken draft. "
+            "reset_to_turn_start restores the starting graph or an empty draft if none was saved. reset_to_safe_checkpoint opens an editable checkpoint "
+            "or an empty draft if none exists. Resets keep decisions owed and need not save the broken draft. "
+            "Saving a new draft version closes a pending pipeline proposal without approval. "
             "Wait for the server receipt before claiming success.",
         ),
         (
             "restore_parked_graph",
             RestoreArguments,
             "Use alone to restore the advertised draft and end this turn with your message. "
-            "Both drafts must have matching questions and answers. This neither approves a run nor undoes external effects.",
+            "Restoring a draft closes a pending pipeline proposal without approval. "
+            "Match decisions owed, pending review sites, source contract demands and ordered sources and nodes except their descriptions. This neither approves a run nor undoes external effects.",
         ),
     ):
         schema = model.model_json_schema()
@@ -65,7 +68,7 @@ def recovery_tool_definitions(dialect: ToolContractDialect) -> list[dict[str, ob
                 del property_schema["minLength"]
             if "maxLength" in property_schema:
                 del property_schema["maxLength"]
-        function: dict[str, object] = {"name": name, "description": description, "parameters": schema}
+        function: SentToolFunction = {"name": name, "description": description, "parameters": schema}
         if dialect is ToolContractDialect.OPENAI_STRICT:
             function["strict"] = True
         result.append({"type": "function", "function": function})

@@ -31,13 +31,14 @@ def test_plugin_contract_violation_is_audit_evidence() -> None:
 
 
 def test_plugin_contract_violation_audit_message_is_scrubbed() -> None:
-    err = PluginContractViolation("contract failed with api_key=sk-1234567890abcdef1234567890abcdef")  # secret-scan: allow-this-line
+    secret = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
+    err = PluginContractViolation(f"contract failed with api_key={secret}")
     payload = err.to_audit_dict()
     assert payload["message"] == REDACTED
 
 
 def test_zero_emission_success_violation_audit_message_is_scrubbed() -> None:
-    secret = "sk-" + ("a" * 32)
+    secret = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     err = ZeroEmissionSuccessContractViolation(
         transform="x",
         transform_node_id="n",
@@ -58,7 +59,7 @@ def test_zero_emission_success_violation_audit_message_is_scrubbed() -> None:
 
 
 def test_pass_through_violation_audit_message_is_scrubbed() -> None:
-    secret = "sk-" + ("a" * 32)
+    secret = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     err = PassThroughContractViolation(
         transform="x",
         transform_node_id="n",

@@ -42,13 +42,41 @@ def test_csv_source_hints_declare_tool_requirements() -> None:
     ("kind", "name", "phrase", "required"),
     [
         ("sink", "database", "composer preview", "preview_pipeline"),
-        ("transform", "web_scrape", "when discovery lists it", "list_transforms"),
+        ("transform", "llm", "when discovery lists it", "list_transforms"),
     ],
 )
 def test_catalog_guidance_declares_its_discovery_tool(kind: PluginKind, name: str, phrase: str, required: str) -> None:
     card = create_catalog_service().get_schema(kind, name)
     [hint] = [hint for hint in card.composer_hints if phrase in hint.text]
     assert hint.requires_tools == frozenset({required})
+
+
+def test_llm_shield_guidance_keeps_the_general_instruction_without_transform_discovery() -> None:
+    from elspeth.web.composer.hint_projection import project_wire_result
+
+    card = create_catalog_service().get_schema("transform", "llm")
+    first = "Whenever you add or feed an LLM, put the selected prompt shield directly before it without asking, even for uploads."
+    second = "Use azure_prompt_shield only when discovery lists it."
+    assert one_hint(card.composer_hints, first).requires_tools == frozenset()
+    for offer in (frozenset(), frozenset({"list_transforms"})):
+        projected = project_wire_result(
+            {
+                "success": True,
+                "validation": {},
+                "affected_nodes": [],
+                "version": 0,
+                "data": PLUGIN_SCHEMA_RESPONSE_CONTRACT.admit(card).to_wire(),
+            },
+            offer,
+            "get_plugin_schema",
+            ToolResultVariant.COMPLETED,
+        )
+        data = projected["data"]
+        assert isinstance(data, dict)
+        hints = data["composer_hints"]
+        assert isinstance(hints, list)
+        assert first in hints
+        assert (second in hints) is ("list_transforms" in offer)
 
 
 def test_unknown_required_tool_fails_closed() -> None:
@@ -214,14 +242,15 @@ def test_real_source_discovery_is_projected_for_each_receiving_offer(path: str) 
     canary = {"text": "Use the proposal tool for this canary.", "requires_tools": ["emit_pipeline_proposal"]}
     csv_card["composer_hints"].append(canary)
     original_snapshot = json.dumps(payload, sort_keys=True)
-    if path in {"web_loop", "last_chance"}:
+    if path == "web_loop":
         offered = frozenset(tool["function"]["name"] for tool in composer_loop_tool_definitions(ToolContractDialect.NONE))
     elif path in {"planner", "planner_retry"}:
         offered = frozenset(tool["function"]["name"] for tool in planner_tool_definitions(dialect=ToolContractDialect.NONE))
     elif path == "escape_hatch":
         offered = frozenset(tool["function"]["name"] for tool in planner_tool_definitions(dialect=ToolContractDialect.OPENAI_STRICT))
-    elif path in {"recovery_reply", "recovery_size_retry"}:
+    elif path in {"last_chance", "recovery_reply", "recovery_size_retry"}:
         offered = frozenset(tool["function"]["name"] for tool in recovery_tool_definitions(ToolContractDialect.NONE))
+        assert offered == {"handoff_to_user", "restore_parked_graph"}
     else:
         offered = frozenset(tool["name"] for tool in _build_tool_defs())
     content = json.dumps(payload)
