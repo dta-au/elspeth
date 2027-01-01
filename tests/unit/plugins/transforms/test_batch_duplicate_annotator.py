@@ -115,7 +115,8 @@ def test_complete_window_row_capacity_never_splits_or_drops_members(excess: bool
     rows = [make_pipeline_row({"first": str(index), "second": f"other-{index}"}) for index in range(4096 + excess)]
     result = BatchDuplicateAnnotator(options()).process(rows, context(len(rows)))
     if excess:
-        assert result.status == "error" and result.reason["cause"] == "comparison_capacity_exceeded"
+        assert result.status == "error"
+        assert result.reason == {"reason": "too_many_rows", "cause": "batch_too_large", "batch_size": 4097, "expected": "at most 4096 rows"}
         assert result.rows is None
     else:
         assert result.status == "success" and result.rows is not None and len(result.rows) == 4096

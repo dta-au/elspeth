@@ -177,7 +177,7 @@ class BatchOutlierAnnotator(BaseTransform):
     name = "batch_outlier_annotator"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:4dc1dbc5a6bc33dc"
+    source_file_hash: str | None = "sha256:48e8a5e1eab75adb"
     config_model = BatchOutlierAnnotatorConfig
     is_batch_aware = True
     max_batch_rows: int = MAX_BATCH_ROWS
@@ -438,7 +438,7 @@ class BatchOutlierAnnotator(BaseTransform):
     @staticmethod
     def _error_for_batch_too_large(*, batch_size: int, max_batch_rows: int) -> TransformResult:
         reason: TransformErrorReason = {
-            "reason": "validation_failed",
+            "reason": "too_many_rows",
             "cause": "batch_too_large",
             "batch_size": evidence_count(batch_size),
             "expected": f"at most {evidence_count(max_batch_rows)} rows",

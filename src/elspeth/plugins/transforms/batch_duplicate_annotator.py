@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field, PrivateAttr, model_validator
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.emitted_option import EmittedToOutput
+from elspeth.contracts.evidence_excerpt import evidence_count
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition
 from elspeth.contracts.schema_contract import FieldContract, PipelineRow, SchemaContract
@@ -112,7 +113,7 @@ class BatchDuplicateAnnotator(BaseTransform):
     name = "batch_duplicate_annotator"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:59cd515ecd64e38d"
+    source_file_hash: str | None = "sha256:0a51617ff092e89e"
     config_model = BatchDuplicateConfig
     is_batch_aware = True
     max_batch_rows: int = MAX_BATCH_ROWS
@@ -198,6 +199,10 @@ class BatchDuplicateAnnotator(BaseTransform):
                     requires_tools=frozenset(),
                 ),
                 ComposerHint(
+                    f"A source with more than {MAX_BATCH_ROWS} rows fails as a whole at its end, after the steps before it have run. If the user expects more rows, say so and do not build it with this step.",
+                    requires_tools=frozenset(),
+                ),
+                ComposerHint(
                     "Finite serial one-member-per-source-case flow only for unchanged source identity; no append/cross-run or arbitrary forked/partitioned completeness claim. Transform output mode instead creates ordinary child tokens.",
                     requires_tools=frozenset(),
                 ),
@@ -213,7 +218,15 @@ class BatchDuplicateAnnotator(BaseTransform):
             return self._refuse("nonempty_batch_required")
         rows = row
         if len(rows) > self.max_batch_rows:
-            return self._refuse("comparison_capacity_exceeded")
+            return TransformResult.error(
+                {
+                    "reason": "too_many_rows",
+                    "cause": "batch_too_large",
+                    "batch_size": evidence_count(len(rows)),
+                    "expected": f"at most {evidence_count(self.max_batch_rows)} rows",
+                },
+                retryable=False,
+            )
         window = ctx.aggregation_batch
         if window is None or not (
             window.trigger_type == "end_of_source"

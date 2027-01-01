@@ -186,7 +186,7 @@ class BatchPairedPreference(BaseTransform):
     name = "batch_paired_preference"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:9cafdc462f4f1667"
+    source_file_hash: str | None = "sha256:5e4a0c7e96204208"
     config_model = BatchPairedPreferenceConfig
     is_batch_aware = True
     max_batch_rows: int = MAX_BATCH_ROWS
@@ -408,7 +408,7 @@ class BatchPairedPreference(BaseTransform):
     @staticmethod
     def _error_for_batch_too_large(*, batch_size: int, max_batch_rows: int) -> TransformResult:
         reason: TransformErrorReason = {
-            "reason": "validation_failed",
+            "reason": "too_many_rows",
             "cause": "batch_too_large",
             "batch_size": evidence_count(batch_size),
             "expected": f"at most {evidence_count(max_batch_rows)} rows",

@@ -424,7 +424,7 @@ this chain. Each query still has its own effective user prompt and validated
 outputs under the node's shared system/model configuration.
 Per-query structured extraction checks types before a dependent query runs;
 node-level `result_checks` run after all queries. Keep a separate node boundary
-when a required check must run before another model call.
+by using separate model steps with the required check between them.
 Preserve each field's requested meaning when writing postconditions. Validate
 independent outputs independently; never copy a score-to-verdict relationship
 from one question/query group into another unless the request specifies it for

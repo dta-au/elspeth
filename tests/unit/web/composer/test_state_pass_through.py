@@ -362,6 +362,7 @@ class TestPassThroughComposerParity:
             forwards_input_fields = False
             removed_input_fields = frozenset()
             is_batch_aware = False  # Required by _known_batch_aware_transform_plugins()
+            max_batch_rows = None
 
         class _StubPluginManager(DelegatingPluginManagerDouble):
             def get_transforms(self) -> list[type]:

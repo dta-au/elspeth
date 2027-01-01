@@ -338,7 +338,7 @@ class TestBatchOutlierAnnotator:
 
         assert result.status == "error"
         assert result.reason is not None
-        assert result.reason["reason"] == "validation_failed"
+        assert result.reason["reason"] == "too_many_rows"
         assert result.reason["cause"] == "batch_too_large"
         assert result.reason["batch_size"] == 4
         assert result.reason["expected"] == "at most 3 rows"

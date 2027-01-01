@@ -1788,12 +1788,12 @@ def explain(
     import json as json_module
 
     from elspeth.cli_helpers import resolve_run_id
+    from elspeth.contracts.errors import AuditIntegrityError
     from elspeth.core.landscape import (
         LandscapeDB,
     )
     from elspeth.core.landscape import explain as explain_lineage
     from elspeth.core.landscape.factory import RecorderFactory
-    from elspeth.core.landscape.lineage import DamagedAttemptError
     from elspeth.core.landscape.lineage_text import PAYLOAD_UNCHECKED, LineageTextFormatter
     from elspeth.core.landscape.serialization import dataclass_to_dict
 
@@ -1898,7 +1898,7 @@ def explain(
                     row_id=row,
                     sink=sink,
                 )
-            except (ValueError, DamagedAttemptError) as e:
+            except (ValueError, AuditIntegrityError) as e:
                 if json_output:
                     machine_document().write(json_module.dumps({"error": str(e)}))
                 else:
@@ -2825,6 +2825,8 @@ def validate(
 
     for message in _prompt_shield_advice(config):
         typer.echo(f"Advice: {message}")
+    for message in _batch_cap_advice(config):
+        typer.echo(f"Advice: {message}")
     typer.echo("✅ Pipeline configuration valid!")
     typer.echo(f"  Sources: {', '.join(f'{name}={s.plugin}' for name, s in config.sources.items())}")
     typer.echo(f"  Transforms: {len(config.transforms)}")
@@ -2839,6 +2841,26 @@ def _prompt_shield_advice(config: ElspethSettings) -> tuple[str, ...]:
 
     state = prompt_shield_advice_state(config)
     return tuple(message for _, message in prompt_shield_recommendation_warning_groups(state, has_card=None))
+
+
+def _batch_cap_advice(config: ElspethSettings) -> tuple[str, ...]:
+    """Show the same batch limits as the Composer for settings from a file."""
+    from elspeth.plugins.infrastructure.base import aggregation_batch_cap_notice
+    from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
+
+    notices = []
+    for aggregation in config.aggregations:
+        cls = get_shared_plugin_manager().get_transform_by_name(aggregation.plugin)
+        notices.append(
+            aggregation_batch_cap_notice(
+                aggregation.name,
+                aggregation.plugin,
+                cls.max_batch_rows,
+                has_count=aggregation.trigger.has_count,
+                needs_whole_source=cls.requires_complete_source_batch,
+            )
+        )
+    return tuple(notice for notice in notices if notice is not None)
 
 
 # Plugins subcommand group
