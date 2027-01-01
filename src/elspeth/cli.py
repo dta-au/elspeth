@@ -1026,14 +1026,11 @@ def _files_dependencies_replace(config: ElspethSettings, settings_path: Path) ->
         # The dependency's own start reports a malformed shape.
         for sink in sinks.values() if isinstance(sinks, dict) else ():
             options = sink.get("options") if isinstance(sink, dict) else None
-            if (
-                not isinstance(options, dict)
-                or options.get("mode", "write") != "write"
-                or options.get("collision_policy") == "auto_increment"
-            ):
+            if not isinstance(options, dict) or not isinstance(options.get("path"), str):
                 continue
-            if isinstance(path := options.get("path"), str):
-                replaced.add(Path(_expand_env_vars({"path": path})["path"]).resolve())
+            file = _expand_env_vars({key: options[key] for key in ("path", "mode", "collision_policy") if key in options})
+            if file.get("mode", "write") == "write" and file.get("collision_policy") != "auto_increment":
+                replaced.add(Path(file["path"]).resolve())
     return frozenset(replaced)
 
 

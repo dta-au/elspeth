@@ -582,9 +582,12 @@ def test_every_local_output_that_can_append_is_checked_at_the_start(tmp_path):
         early(root, path, b'"open', run(root, cfg), "Cannot append to")
 
 
-def test_a_file_that_a_dependency_replaces_does_not_stop_the_run(tmp_path):
+@pytest.mark.parametrize("mode", [None, "write", "${WRITE_MODE:-write}"])
+def test_a_file_that_a_dependency_replaces_does_not_stop_the_run(tmp_path, mode):
     child = tmp_path / "child"
     child_cfg = config(child, [row(0, "aux", "fresh", added="x")])
+    if mode:
+        child_cfg["sinks"]["aux"]["options"]["mode"] = mode
     shared = child / "aux.csv"
     (child / "settings.yaml").write_text(yaml.safe_dump(child_cfg, sort_keys=False), encoding="utf-8")
     cfg = config(tmp_path, [row(1, "aux", "new", added="y")], append=True)
