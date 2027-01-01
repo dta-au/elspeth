@@ -25,6 +25,8 @@ ELSPETH's telemetry system provides operational visibility into pipeline executi
 
 ### When to Use Which
 
+Facts about the meaning, status or content of a pipeline belong in the audit trail. Facts about the state of ELSPETH as a system, such as memory pressure, belong in telemetry.
+
 | Scenario | Use Landscape | Use Telemetry |
 |----------|---------------|---------------|
 | "Why did row 42 get routed to quarantine?" | Yes | No |

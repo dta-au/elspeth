@@ -47,6 +47,11 @@ Full configuration guide (exporters, granularity levels, backpressure): `docs/gu
 
 ## The Superset Rule
 
+**The quick test:**
+
+- Does it tell us about the semantics, status or content of a pipeline's internals? Then it is **audit**.
+- Does it tell us about the status or state of ELSPETH as a system? Then it is **telemetry**. Memory pressure, for example, has no place in the audit trail.
+
 Everything that goes to telemetry should also go to audit, unless it lacks probative value — meaning an auditor subpoenaed to explain a past run's outcomes would never reference it. The key determinant is evidential value, not volume. A high-frequency event that carries probative value (e.g., per-row gate decisions) must be audited regardless of volume. A low-frequency event that lacks probative value (e.g., "cache evicted 3 keys") should not be audited regardless of how easy it would be to include.
 
 **Telemetry-only exemptions** (no audit required):
