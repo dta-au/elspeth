@@ -85,7 +85,8 @@ three consequences worth understanding before you register anything.
    which lives only in the server's memory, and the PKCE verifier, which lives
    only in a sealed cookie belonging to that one login attempt. An attacker who
    captures a callback URL from a log, a proxy, or a shoulder-surfed address
-   bar holds a code they cannot spend.
+   bar holds a code they cannot spend. If you enable load-balancer access
+   logs, set a short retention period and approve who may read them.
 2. **Provider tokens never reach the browser.** The ID token is verified
    server-side and discarded. What the browser receives is a single-use handoff
    code delivered in the URL *fragment* — which browsers do not transmit, so it

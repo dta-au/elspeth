@@ -107,7 +107,9 @@ def test_azure_vm_retains_one_stop_before_start_linux_vm() -> None:
     assert "runtime contract and" in matrix
     assert "are implemented" in matrix
     assert "desktop acceptance" in matrix
-    assert "elspeth-5ec3befc1a" in matrix
+    azure = _section(matrix, "## Azure", "### Durable run handoff")
+    assert "The desktop acceptance review closed on 2026-09-10." in azure
+    assert "Desktop acceptance does not require that receipt." in azure
     assert "| Azure Container Apps |" in matrix
 
 

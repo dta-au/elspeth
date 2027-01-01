@@ -10,8 +10,7 @@ PostgreSQL Flexible Server, an NFS 4.1 Azure Files share, Key Vault, Log
 Analytics, separate runtime and schema-owner managed identities and vaults,
 the web app and its Jobs.
 
-> **Status.** The implemented ACA slice received desktop acceptance:
-> `elspeth-5ec3befc1a` closed on 2026-09-10 by operator ruling. No live cloud
+> **Status.** The desktop acceptance review closed on 2026-09-10. No live cloud
 > acceptance is claimed. This is an executable operator procedure; steps marked
 > **LIVE** require measurements during execution. A future acceptance receipt at
 > `docs/operator/evidence/azure-container-apps/0.8.22.json` is no longer a tracker

@@ -17,7 +17,11 @@ zero-overlap, single-task deployment.
 > path with the selected release before using this acceptance program.
 
 > Use new, empty stores and leave the previous application, databases and files
-> together unchanged. Scenario B (Cognito/OIDC upgrade) is unsupported in 0.8.22.
+> together unchanged.
+
+> **Not yet met in 0.8.22:** Acceptance should also cover sign-in through an
+> identity provider. Scenario A uses local sign-in. Scenario B (Cognito/OIDC)
+> is unsupported. The controller refuses it with `compatibility_transition_unsupported`.
 
 > **Not yet met in 0.8.22:** Full acceptance requires the resolved inventory
 > to identify the operator's Terraform variables and binding file.
@@ -263,7 +267,9 @@ activate_scenario_tls() {
 Host-side HTTP clients trust only the active scenario certificate. Use
 `--cacert "$ACCEPTANCE_TLS_CA_BUNDLE"` for curl,
 `SSL_CERT_FILE="$ACCEPTANCE_TLS_CA_BUNDLE"` for Python/httpx and
-`NODE_EXTRA_CA_CERTS="$ACCEPTANCE_TLS_CA_BUNDLE"` for Node. Never use curl `-k`, `verify=False`, Playwright
+`NODE_EXTRA_CA_CERTS="$ACCEPTANCE_TLS_CA_BUNDLE"` for Node. Browser checks
+also require the exact Chromium SPKI pin for the active certificate.
+Never use curl `-k`, `verify=False`, Playwright
 `ignoreHTTPSErrors`, or a general Chromium certificate-error bypass. The CA
 files and pins are live-only material and are removed with the protected local
 acceptance evidence after final export.
@@ -274,7 +280,7 @@ Start every operator shell with strict mode and protected capture. Every AWS
 CLI call in rollout, acceptance, diagnosis, and cleanup goes through
 `aws_capture`, or through `aws_waiter_capture` for an ECS waiter; raw logs are
 never printed or persisted. A non-zero AWS call emits only a static class.
-Plan 10's packaged acceptance module supplies the closed `sanitize-evidence`
+The packaged acceptance module supplies the closed `sanitize-evidence`
 projectors used below.
 
 ```bash
@@ -963,6 +969,11 @@ Use the tracked [Terraform package](../../deploy/aws-ecs/terraform/README.md)
 in a private checkout. Its `bootstrap/` root keeps protected local state and
 creates the versioned S3 backend bucket, application and CloudWatch Agent
 ECR repositories and IAM permissions boundary. Keep that state for cleanup.
+Confirm SSE-S3 encryption, public access blocking, native S3 lockfiles and
+scan on push for both repositories. Check the full run ID and owner tags.
+Keep all three roots under one protected parent. Arm cleanup with the planned
+ECR identity before applying bootstrap and checkpoint shared cleanup as
+pending immediately afterwards.
 Complete the [bootstrap inputs](aws-ecs-cold-install.md#3-bootstrap-remote-state-and-image-repositories)
 and matching backend files before initialization. Use the bucket name below
 in each file. Keep the manifest's separate backend bindings, including the
@@ -1082,7 +1093,7 @@ bootstrap can be destroyed.
 
 ### Temporary image publication
 
-The acceptance run uses unique temporary tags for both the Plan 10 rollback
+The acceptance run uses unique temporary tags for both the rollback
 baseline and the frozen candidate. The control manifest is armed before the
 first push so interruption always routes to cleanup:
 
@@ -1097,14 +1108,12 @@ Never open 0.8.22 databases with an earlier build.
 
 ```bash
 set -Eeuo pipefail
-test -n "${ROLLBACK_BASELINE_SHA:?restore the Plan 10 baseline SHA}"
+test -n "${ROLLBACK_BASELINE_SHA:?restore the approved baseline SHA}"
 test "$ROLLBACK_BASELINE_SHA" != "$CANDIDATE_SHA"
 git merge-base --is-ancestor "$ROLLBACK_BASELINE_SHA" "$CANDIDATE_SHA"
 test "${TARGET_PLATFORM:?}" = linux/amd64 || test "$TARGET_PLATFORM" = linux/arm64
 
-# The rollback SHA is the pre-Plan-10 source identity. Its historical Docker
-# context predates Plan 10's production-only test-source exclusions and is not
-# itself buildable. Package that exact runtime source and lock tree with the
+# Keep the baseline runtime source and lock tree intact. Use the
 # frozen candidate's reviewed Dockerfile and .dockerignore. The image still
 # contains the exact rollback source tree consumed by the runtime; only its
 # packaging control files come from the candidate that earned this runbook.
@@ -1309,6 +1318,9 @@ activate_scenario_stack A
 After section 7 or an interruption, follow [cleanup](#disposable-acceptance-cleanup).
 
 ## Authentication and secret injection
+
+For provider configuration, the exact callback URL and how to admit the
+first two administrators, see [Identity Providers](../guides/identity-providers.md).
 
 Local auth (`auth_provider=local`) is an explicit single-task option. Mount
 `data_dir/auth.db` on EFS and keep SQLite journal mode `DELETE`, never WAL.
@@ -1918,7 +1930,7 @@ publishes immutable numeric versions, injects private identifier/version/
 region bindings behind opaque profile aliases, records configuration hashes,
 and destroys them during reviewed teardown. `DRAFT` is forbidden.
 
-Plan 15B's kind-qualified allowlist, ordered preferences, and control modes
+The kind-qualified allowlist, ordered preferences, and control modes
 place explicit `aws_bedrock_prompt_shield` before the target LLM and
 `aws_bedrock_content_safety` on returned content. Raw web bindings, static
 credentials, and treating provider refusal as shield evidence are forbidden.
@@ -1942,7 +1954,7 @@ For S3, grant only `s3:GetObject` for approved source prefixes,
 `s3:PutObject` for approved sink prefixes. Never grant wildcard buckets. The
 disposable acceptance role additionally gets `s3:DeleteObject` only for
 `ELSPETH_ACCEPTANCE_S3_BUCKET` plus its UUID-scoped
-`ELSPETH_ACCEPTANCE_S3_PREFIX`; the Plan 12 operator receives the same narrow
+`ELSPETH_ACCEPTANCE_S3_PREFIX`. The operator receives the same narrow
 cleanup backstop. Steady-state production does not inherit test-only delete.
 Also grant bucket-scoped `s3:ListBucket` on the acceptance bucket, and grant
 it unconditioned: without it S3 cannot distinguish a missing object from a
@@ -3047,12 +3059,15 @@ sanitized log receipts until the incident record is complete.
 Before creating the disposable environment, record the infrastructure owner,
 sanitized evidence destination, non-secret UUID
 `ACCEPTANCE_RUN_ID`, and a teardown deadline no later than four hours after
-the live gate. Tag every disposable resource. Promotion is forbidden before Plan 12 final GO
+the live gate. Tag every disposable resource. Promotion is forbidden before final approval
 and while cleanup is pending.
 
 On success, failure, interruption, or timeout:
 
-1. Export only approved sanitized evidence.
+1. Export only approved sanitized evidence. Set `INITIAL_EXPORT_PATH` to a new
+   protected absolute path for the first export. On retry use the same path
+   or leave it unset to use the bound path. The manifest checks the original
+   receipt against its stored digest before cleanup continues.
 2. Match the account, region, bucket and all workspaces to this run. Preserve
    required records. Destroy only this run's Scenario A and prove that the
    unused backend and Cognito test identity inventory are empty.
@@ -3069,17 +3084,29 @@ On success, failure, interruption, or timeout:
 ```bash
 set -Eeuo pipefail
 : "${AWS_PROFILE:?export the installer profile used by the backend}"
-: "${INITIAL_EXPORT_PATH:?set a new protected initial-export receipt path}"
 load_cleanup_state
 test "$(aws_capture aws sts get-caller-identity --query Account --output text)" = "$AWS_ACCOUNT_ID"
-test -z "$EVIDENCE_EXPORT_RECEIPT"
-EVIDENCE_EXPORT_RECEIPT="$INITIAL_EXPORT_PATH"
-: "${INITIAL_EVIDENCE_ARTIFACT_COUNT:?set the verified initial export artifact count}"
-uv run --frozen python -m elspeth.web.aws_ecs_acceptance evidence-export-receipt \
-  --file "$CONTROL_MANIFEST" --ledger "$GATE_LEDGER" \
-  --output "$EVIDENCE_EXPORT_RECEIPT" \
-  --artifact-count "$INITIAL_EVIDENCE_ARTIFACT_COUNT" >/dev/null
-bind_initial_evidence_export "$EVIDENCE_EXPORT_RECEIPT"
+if test -z "$EVIDENCE_EXPORT_RECEIPT"; then
+  EVIDENCE_EXPORT_RECEIPT=${INITIAL_EXPORT_PATH:?set a new protected initial-export receipt path}
+  : "${INITIAL_EVIDENCE_ARTIFACT_COUNT:?set the verified initial export artifact count}"
+  uv run --frozen python -m elspeth.web.aws_ecs_acceptance evidence-export-receipt \
+    --file "$CONTROL_MANIFEST" --ledger "$GATE_LEDGER" \
+    --output "$EVIDENCE_EXPORT_RECEIPT" \
+    --artifact-count "$INITIAL_EVIDENCE_ARTIFACT_COUNT" >/dev/null
+  bind_initial_evidence_export "$EVIDENCE_EXPORT_RECEIPT"
+else
+  if test "${INITIAL_EXPORT_PATH-$EVIDENCE_EXPORT_RECEIPT}" != "$EVIDENCE_EXPORT_RECEIPT" ||
+     test ! -f "$EVIDENCE_EXPORT_RECEIPT" || test -L "$EVIDENCE_EXPORT_RECEIPT"; then
+    echo 'Stop. The initial export receipt is missing or its path differs from the manifest.' >&2
+    exit 1
+  fi
+  # With an existing binding the controller verifies the original receipt and digest.
+  if ! bind_initial_evidence_export "$EVIDENCE_EXPORT_RECEIPT"; then
+    echo 'Stop. The manifest could not verify the bound initial export receipt.' >&2
+    exit 1
+  fi
+  echo 'Initial export receipt already bound and verified. Continuing cleanup.' >&2
+fi
 cleanup_failures=()
 SCENARIO_B_COGNITO_POOL_ID=$(jq -r '.values.COGNITO_USER_POOL_ID // ""' "$SCENARIO_B_INVENTORY")
 SCENARIO_B_COGNITO_POOL_OWNED=$(jq -r '.orphan_sweep.cognito_pool_owned' "$SCENARIO_B_INVENTORY")
@@ -3258,14 +3285,15 @@ else
   destroy_scenario A "$SCENARIO_A_TF_DIR" "$SCENARIO_A_TF_VARS" \
     "$SCENARIO_A_TF_BINDING_SHA" "$SCENARIO_A_TF_BINDING_FILE" \
     "$SCENARIO_A_DESTROY_APPROVAL_FILE" terraform_scenario_a
-  unused_inventory=$(aws_capture aws s3api list-object-versions --bucket "$BACKEND_STATE_BUCKET" \
-    --expected-bucket-owner "$AWS_ACCOUNT_ID" --output json)
-  if jq -se 'length == 1 and (.[0] | type == "object" and
+  if unused_inventory=$(aws_capture aws s3api list-object-versions --bucket "$BACKEND_STATE_BUCKET" \
+    --expected-bucket-owner "$AWS_ACCOUNT_ID" --output json) &&
+    jq -se 'length == 1 and (.[0] | type == "object" and
       all((.Versions[]?, .DeleteMarkers[]?); .Key != "elspeth/scenario-b/terraform.tfstate"))' \
       <<<"$unused_inventory" >/dev/null; then
     checkpoint_cleanup terraform_scenario_b confirmed
     scenario_b_destroyed=1
   else
+    checkpoint_cleanup terraform_scenario_b failed || true
     cleanup_failures+=(terraform_scenario_b)
   fi
 fi
@@ -3301,9 +3329,10 @@ else
   cleanup_failures+=(shared_resource_cleanup)
 fi
 
-# ECS can recreate Scenario A's log group after the cluster goes inactive.
-# Restart the quiet window after each deletion. Fail if it cannot finish
-# within the time limit.
+# The final metrics flush can recreate Scenario A's untagged log group
+# minutes after the cluster goes inactive. Check its exact name separately
+# from the tag sweep. Require a full quiet window even on initial absence
+# and restart it after each deletion. Exceeding the maximum fails cleanup.
 cleanup_container_insights_log_group() {
   local inventory="$1"
   if (
@@ -3398,9 +3427,11 @@ fi
 Destroy bootstrap only after verifying all scenario states and image tags.
 Failed or timed-out actions are checkpointed `failed`; they do not prevent
 other independent cleanup attempts unless a later action depends on them.
+The log group has no separate manifest checkpoint. Keep its result with
+the cleanup evidence and treat a failed check as a failed cleanup.
 
 The evidence owner binds an initial export before deletion and a distinct
-final export after the cleanup receipts exist. Plan 12 then prepares final
+final export after the cleanup receipts exist. The operator then prepares final
 cleanup evidence, removes local images and temporary evidence through
 `remove_local_acceptance_images` and `remove_local_acceptance_evidence`,
 checkpoints those operations, and commits the finalizer. No checkpoint may be

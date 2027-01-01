@@ -1,6 +1,7 @@
 # ELSPETH AWS ECS Terraform package
 
 This package installs a disposable environment on AWS ECS/Fargate.
+Verify the live inventory separately for each deployment.
 **Not yet met in 0.8.22:** Scenario C has yet to pass live acceptance.
 
 **The ordered end-to-end install sequence is not here.** It lives in the
@@ -36,6 +37,9 @@ ELSPETH scheduler leaders, multi-host followers, or multiple web replicas. See
 [ADR-041](../../../docs/architecture/adr/041-state-engine-supported-profiles.md).
 
 ### Scenario B: OIDC acceptance variant
+
+**Not yet met in 0.8.22:** AWS acceptance should also cover sign-in through
+an identity provider. Scenario A uses local sign-in.
 
 **Unsupported in 0.8.22.** The controller refuses Scenario B with
 `compatibility_transition_unsupported`. For sign-in setup, see the
@@ -179,7 +183,7 @@ on a branch without the commit fails the same way. Check a candidate against
 the revision label described below:
 
 ```bash
-git merge-base --is-ancestor def3d6a1f <image revision label>
+git merge-base --is-ancestor def3d6a1f "${IMAGE_REVISION:?set the image revision label}"
 ```
 
 Do not edit this number on its own. It is re-derived from the tree on every
@@ -1034,7 +1038,7 @@ returned a `422` at the wall clock: six calls summing to roughly 270s
 (45+50+123+29+17+6), the worst of them a 123s thinking tail — the budget was
 consumed by the chain, not by any single call. At `medium` the same graph
 completed in roughly 200s, and the `g01` regression graph was unchanged (184s
-against 192s). The operator decision is recorded on `elspeth-930a163c85`.
+against 192s).
 
 Treat the pin as evidence, not as a default worth tidying: every green
 acceptance result on this module was obtained at `medium`, so changing it
@@ -1240,7 +1244,7 @@ After the bootstrap destroy succeeds — both destroys still need those
 policies — detach and delete all six through the same paths used to attach
 them.
 
-### Container Insights log-group orphan on redeploy (R2-D3, elspeth-a229c247a1)
+### Container Insights log-group orphan on redeploy
 
 `module.scenario.aws_cloudwatch_log_group.container_insights` shares the
 exact name ECS's service-linked role auto-creates for the cluster's

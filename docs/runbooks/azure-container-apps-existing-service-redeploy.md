@@ -1,10 +1,10 @@
 # Runbook: Redeploy an existing Azure Container Apps service
 
-> **On hold.** Do not run these steps.
+> **On hold.** Do not run the image rollout or rollback.
 > **Not yet met in 0.8.22:** The release does not support in-place redeployment.
-> Leave the existing application,
-> databases and stored files unchanged. Install this release separately with
-> new, empty stores. The steps below are for reference only.
+> Keep the installed image, databases and stored files together. Install this
+> release separately with new, empty stores. [Credential isolation](#one-time-credential-isolation)
+> is a separate maintenance procedure.
 
 For a first installation use
 [Azure Container Apps cold install](azure-container-apps-cold-install.md); for
@@ -13,8 +13,7 @@ the release-specific replica > 1 acceptance program use
 Every platform literal below is measured in the
 [platform facts](https://github.com/dta-au/elspeth/blob/58b25d524d9c5a2550b0f895ea8f70e1dea9ea51/docs/plans/2026-09-05-phase6b-azure-container-apps-platform-facts.md).
 
-> **Status.** The implemented ACA slice received desktop acceptance:
-> `elspeth-5ec3befc1a` closed on 2026-09-10 by operator ruling. No live cloud
+> **Status.** The desktop acceptance review closed on 2026-09-10. No live cloud
 > acceptance is claimed. Steps marked **LIVE** require live measurements. A future acceptance receipt at
 > `docs/operator/evidence/azure-container-apps/0.8.22.json` is no longer a tracker
 > closure or documentation-promotion condition.
@@ -38,8 +37,78 @@ no-affinity deployment qualification. The legacy v2 P4b receipt remains
 conservative `cannot_pass`; it does not measure the new runtime capabilities.
 Receipt evolution is deferred.
 
+## One-time credential isolation
+
+Use a separate maintenance window to give the schema owner a dedicated
+managed identity and vault. Keep the installed image digest and source SHA.
+Leave both schemas and all stored data in place. Keep the service in
+maintenance until rotation, secret removal and access checks are complete.
+Never print secret values or resolved references.
+
+1. Confirm the subscription, resource group, registry, app, Jobs, identities
+   and vaults against live Azure state. Save the concrete environment and
+   workload parameters privately and compare them with the live resources.
+   Review direct and inherited role assignments. Incremental deployment
+   leaves unlisted grants and secrets in place. Confirm permissions to manage
+   the resources and role assignments, including registry access.
+2. Review the what-if for `deploy/azure-container-apps/environment.bicep`
+   with the retained environment inputs. Stop on unrelated changes or
+   resource replacement. Deploy in Incremental mode. Save the outputs,
+   including `schemaOwnerKeyVaultName`, `schemaOwnerKeyVaultUri`,
+   `schemaOwnerIdentityResourceId`, `identityResourceId` and `identityClientId`.
+   Grant the operator Key Vault Secrets Officer separately on both vaults
+   as in [environment setup](azure-container-apps-cold-install.md#2-deploy-the-environment).
+   Both identities need registry pull and runtime vault read access.
+   Remove any direct or inherited grant giving the runtime identity access
+   to the owner vault or owner credentials.
+3. Rotate the PostgreSQL password for `elspeth_schema_owner` through the
+   private database administration process and terminate existing sessions
+   for that role. Store the two updated database URLs only in the owner vault
+   as `elspeth-session-db-url-schema-owner` and `elspeth-landscape-url-schema-owner`.
+   Capture their versioned IDs. Remove all versions of owner URLs and any
+   owner password secrets from the runtime vault. Do not run
+   `bootstrap-roles.sql` or `doctor-schema-init` on this installation.
+4. Copy the retained workload parameters. Confirm the runtime
+   `identityResourceId`, set `identityClientId` and `schemaOwnerIdentityResourceId`
+   from the outputs and pin `sessionDbUrlSchemaOwnerSecretUrl` and
+   `landscapeUrlSchemaOwnerSecretUrl` to the captured IDs. Use a fresh
+   `revisionSuffix` for the configuration change. Preserve runtime URL and
+   application secret versions. Validate the copy with
+   `jq -e -f deploy/azure-container-apps/scripts/validate-workload-parameters.jq "$WORKLOAD_PARAMETERS" >/dev/null`
+   where `WORKLOAD_PARAMETERS` points to the copy. Stop on failure.
+5. Review the full `workload.bicep` what-if. Check the identity and secret
+   references on `doctor-schema-init`, the identity-free `provision-storage`
+   Job and the runtime `AZURE_CLIENT_ID` on web and `doctor-runtime`.
+   Stop on any unrelated change. Apply the reviewed configuration in
+   Incremental mode with `deployWebApp=false`. Run
+   `bash deploy/azure-container-apps/scripts/run-job.sh "$RESOURCE_GROUP" doctor-runtime`
+   for the confirmed group. Require `Succeeded` before applying the same
+   configuration with `deployWebApp=true` in Incremental mode.
+6. Verify that only `doctor-schema-init` attaches the owner identity and
+   that the root provisioner has no identity. Confirm the owner identity
+   can read both pinned owner secrets without displaying their values.
+   Require an access denial for the runtime identity on the same secrets.
+   A connection failure is inconclusive. Confirm that the runtime
+   vault contains no owner credentials. Exercise an Azure plugin from the
+   web container with managed identity. Require one active revision at
+   100 % traffic with the installed digest, all expected replicas running,
+   HTTP 200 from `/api/health` and `/api/ready` with `ready: true` on the latter,
+   and an `X-Elspeth-Instance` header on `/api/system/status`. Confirm
+   `deployment_target: azure-container-apps` and check the instance,
+   `composer_available`, `composer_missing_keys` and `tutorial_ready`.
+   Sign in, verify `/api/auth/me` and run
+   a small pipeline through Composer as a user with a workload role.
+   Inspect its output and audit history. Review the revision logs and
+   retain the verified parameters. Preserve this separation on future changes.
+
+## Image rollout (on hold)
+
+The remaining sections are for reference only. Stop here.
+
 ## Safety contract
 
+- Keep the existing infrastructure. Stop if an image-only change would
+  create or destroy Azure resources.
 - Discover the subscription, resource group, environment, app, active
   revision, image digest, identity and registry from live Azure state; never
   from memory.
@@ -59,6 +128,10 @@ Receipt evolution is deferred.
 - Never print secret values or the resolved secret references.
 
 ## Prerequisites
+
+Complete [one-time credential isolation](#one-time-credential-isolation) first.
+An image-only update cannot change vault access, Job identities or the web
+container's `AZURE_CLIENT_ID`.
 
 - Azure CLI with the `containerapp` extension, `jq`, `curl`, Docker Buildx,
   and an authenticated `az login` context with `Contributor` on the
@@ -231,7 +304,7 @@ curl --silent --fail-with-body "$ELSPETH_BASE_URL/api/system/status" \
   | jq '{deployment_target, frontend_build, instance_id}'
 ```
 
-Require HTTP 200 on both probes, an `X-Elspeth-Instance` header (6b-3) and
+Require HTTP 200 on both probes, an `X-Elspeth-Instance` header and
 `deployment_target: azure-container-apps`. Then run the authenticated flow
 appropriate to the change: verify `/api/auth/me`, perform a real Composer
 request as a user with a workload role, execute a small pipeline through the

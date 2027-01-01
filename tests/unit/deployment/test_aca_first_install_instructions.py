@@ -232,6 +232,7 @@ PY
             script += selections
     env = {
         "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "TMPDIR": str(tmp_path),
         "HOME": str(tmp_path),
         "REHEARSAL_ROOT": str(tmp_path),
         "XDG_STATE_HOME": str(tmp_path / "state"),

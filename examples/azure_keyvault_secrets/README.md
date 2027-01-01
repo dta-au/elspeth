@@ -244,12 +244,15 @@ done
 ### "Failed to load secret ... from Key Vault"
 
 For connection errors, compare `secrets.vault_url` with the vault URI.
+List vaults in the selected subscription with `az keyvault list --output table`.
 For a forbidden request, check the pipeline identity's
 [role assignment](../../docs/runbooks/configure-keyvault-secrets.md#22-grant-access-to-a-service-principal-for-production).
 
 ### "Secret ... not found in Key Vault"
 
 Check the vault URL and each name in `secrets.mapping` against the selected vault.
+To list names only, run
+`az keyvault secret list --vault-name "$VAULT_NAME" --query '[].name' --output table`.
 
 Create the missing secret using the [file upload procedure](../../docs/runbooks/configure-keyvault-secrets.md#31-common-secrets).
 

@@ -2,8 +2,7 @@
 
 Mirrors ``test_aws_ecs_runbook_contract.py`` for the ACA trio. The two rules
 that matter most here are the ECS lessons: every current epoch literal in prose
-or JSON is byte-bound to the live constants, declared history is pinned to its
-historical contract, and every platform call in the
+or JSON is byte-bound to the live constants, and every platform call in the
 acceptance runbook goes through the protected capture wrappers so raw output
 never reaches a receipt.
 """
@@ -40,7 +39,6 @@ FACTS_LINK = (
 )
 CURRENT_VERSION = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
 RECEIPT_PATH = f"docs/operator/evidence/azure-container-apps/{CURRENT_VERSION}.json"
-HISTORICAL_REDEPLOY_SCHEMA_STATEMENT = "**Historical 0.8.6:** The 0.8.6 candidate expects session epoch 76 and Landscape epoch 49."
 HISTORICAL_0821_SCHEMA_STATEMENTS = (
     "> **LIVE:** for 0.8.21 acceptance, run the Jobs with the candidate digest and\n"
     "> require both schema checks to pass after initial creation at session epoch 85\n"
@@ -196,26 +194,30 @@ def test_protected_command_wrappers_are_bounded_and_redacted() -> None:
 
 
 @pytest.mark.parametrize("stream", ["stdout", "stderr"])
-def test_documented_capture_rejects_output_overflow_without_exposing_it(stream: str) -> None:
+def test_documented_capture_rejects_output_overflow_without_exposing_it(stream: str, tmp_path: Path) -> None:
     text = _text(ACCEPTANCE_RUNBOOK)
     capture = text[text.index("### Protected command capture") : text.index("### Inputs")]
     script = _fences(capture, "bash")[0]
     redirect = " >&2" if stream == "stderr" else ""
     script += "\nexport ELSPETH_COMMAND_OUTPUT_LIMIT_BYTES=16\n"
     script += f"protected_capture http expected_failure bash -c 'printf PRIVATE_OUTPUT_MUST_NOT_ESCAPE{redirect}'\n"
-    result = subprocess.run(["bash"], input=script, capture_output=True, text=True, check=False, timeout=10)
+    result = subprocess.run(
+        ["bash"], input=script, env={**os.environ, "TMPDIR": str(tmp_path)}, capture_output=True, text=True, check=False, timeout=10
+    )
     assert result.returncode == 1
     assert result.stdout == ""
     assert result.stderr == "command_output_limit_exceeded\n"
 
 
-def test_documented_capture_preserves_child_file_size_limit_and_failure_status() -> None:
+def test_documented_capture_preserves_child_file_size_limit_and_failure_status(tmp_path: Path) -> None:
     text = _text(ACCEPTANCE_RUNBOOK)
     capture = text[text.index("### Protected command capture") : text.index("### Inputs")]
     script = _fences(capture, "bash")[0]
     script += '\nbefore=$(ulimit -f)\nafter=$(protected_capture http expected_failure bash -c "ulimit -f")\n'
     script += 'test "$before" = "$after"\nprotected_capture http expected_failure bash -c "exit 7"\n'
-    result = subprocess.run(["bash"], input=script, capture_output=True, text=True, check=False, timeout=10)
+    result = subprocess.run(
+        ["bash"], input=script, env={**os.environ, "TMPDIR": str(tmp_path)}, capture_output=True, text=True, check=False, timeout=10
+    )
     assert result.returncode == 7
     assert result.stdout == ""
     assert result.stderr == "expected_failure\n"
@@ -249,10 +251,7 @@ def test_compatibility_record_is_byte_bound_to_the_live_derivation() -> None:
         assert stale_subject not in json.dumps(record), stale_subject
 
 
-def _assert_epoch_literals(text: str, *, historical_statement: str | None = None) -> tuple[int, int]:
-    if historical_statement is not None:
-        assert text.count(historical_statement) == 1, "historical schema statement must retain its exact contract"
-        text = text.replace(historical_statement, "")
+def _assert_epoch_literals(text: str) -> tuple[int, int]:
     session_hits = 0
     landscape_hits = 0
     for match in re.finditer(r"session epoch (\d+)", text, flags=re.IGNORECASE):
@@ -279,7 +278,7 @@ def test_live_acceptance_rejects_0821_schema_statements(statement: str) -> None:
         _assert_epoch_literals(changed)
 
 
-def test_every_current_epoch_literal_matches_live_constants_and_history_is_pinned() -> None:
+def test_every_current_epoch_literal_matches_live_constants() -> None:
     session_hits = 0
     landscape_hits = 0
     for runbook in RUNBOOKS:
@@ -291,47 +290,21 @@ def test_every_current_epoch_literal_matches_live_constants_and_history_is_pinne
 
 
 @pytest.mark.parametrize(
-    "mutation",
+    ("current", "expected"),
     [
-        "current-session",
-        "current-landscape",
-        "json-session",
-        "json-landscape",
-        "historical-epoch",
-        "historical-removed",
-        "historical-duplicated",
+        (f"session epoch {SESSION_SCHEMA_EPOCH}", "session epoch 79"),
+        (f"Landscape epoch {SQLITE_SCHEMA_EPOCH}", "Landscape epoch 48"),
+        (f'"session_epoch": {SESSION_SCHEMA_EPOCH}', '"session_epoch": 79'),
+        (f'"landscape_epoch": {SQLITE_SCHEMA_EPOCH}', '"landscape_epoch": 48'),
     ],
 )
-def test_epoch_gate_rejects_current_drift_and_historical_corruption(mutation: str) -> None:
-    if mutation.startswith("historical"):
-        historical_statement = HISTORICAL_REDEPLOY_SCHEMA_STATEMENT
-        original = historical_statement
-        if mutation == "historical-epoch":
-            changed = original.replace("session epoch 76", "session epoch 77", 1)
-        elif mutation == "historical-removed":
-            changed = original.replace(historical_statement, "", 1)
-        else:
-            changed = original.replace(historical_statement, historical_statement + "\n" + historical_statement, 1)
-        expected = "historical schema statement must retain its exact contract"
-    else:
-        original = _text(ACCEPTANCE_RUNBOOK)
-        historical_statement = None
-        if mutation == "current-session":
-            changed = original.replace(f"session epoch {SESSION_SCHEMA_EPOCH}", "session epoch 79", 1)
-            expected = "session epoch 79"
-        elif mutation == "current-landscape":
-            changed = original.replace(f"Landscape epoch {SQLITE_SCHEMA_EPOCH}", "Landscape epoch 48", 1)
-            expected = "Landscape epoch 48"
-        elif mutation == "json-session":
-            changed = original.replace(f'"session_epoch": {SESSION_SCHEMA_EPOCH}', '"session_epoch": 79', 1)
-            expected = '"session_epoch": 79'
-        else:
-            changed = original.replace(f'"landscape_epoch": {SQLITE_SCHEMA_EPOCH}', '"landscape_epoch": 48', 1)
-            expected = '"landscape_epoch": 48'
-    _assert_epoch_literals(original, historical_statement=historical_statement)
+def test_epoch_gate_rejects_current_drift(current: str, expected: str) -> None:
+    original = _text(ACCEPTANCE_RUNBOOK)
+    _assert_epoch_literals(original)
+    changed = original.replace(current, expected, 1)
     assert changed != original, "document mutation must activate"
     with pytest.raises(AssertionError, match=re.escape(expected)):
-        _assert_epoch_literals(changed, historical_statement=historical_statement)
+        _assert_epoch_literals(changed)
 
 
 def test_storage_contract_is_stated_identically_in_every_runbook() -> None:
@@ -645,7 +618,7 @@ elif args[:3] != ["deployment", "group", "what-if"]:
         vault = "aca-schema-vault" if secret_name.endswith("-schema-owner") else "aca-vault"
         (tmp_path / f"{secret_name}.version").write_text(f"https://{vault}.vault.azure.net/secrets/{secret_name}/" + "a" * 32)
     env = {
-        **os.environ,
+        "TMPDIR": str(tmp_path),
         "PATH": f"{tmp_path}:{os.environ['PATH']}",
         "OPERATOR_DIR": str(tmp_path),
         "WORKLOAD_PARAMETERS": str(params),
@@ -658,7 +631,6 @@ elif args[:3] != ["deployment", "group", "what-if"]:
         "FAILED_JOB": failed_job,
     }
     ceiling_name = "ELSPETH_WEB__COMPOSER_TRANSPORT_IDLE_CEILING_SECONDS"
-    env.pop(ceiling_name, None)
     text = _text(COLD_INSTALL_RUNBOOK)
     setup = next(block for block in _fences(text, "bash") if f': "${{{ceiling_name}:?' in block)
     # Execute the documented check/export with an ordinary, unexported shell
@@ -883,7 +855,7 @@ else:
         )
     )
     env = {
-        **os.environ,
+        "TMPDIR": str(tmp_path),
         "PATH": f"{tmp_path}:{os.environ['PATH']}",
         "FAKE_STATE": str(tmp_path),
         "MAIN_PARAMETERS": str(main),
@@ -979,7 +951,8 @@ def test_receipt_vocabulary_is_closed_and_named() -> None:
     for kind in CHECK_KINDS:
         assert f"`{kind}`" in receipt, kind
     assert "only after the live procedure completes" in receipt
-    assert "Task `elspeth-5ec3befc1a` already closed through desktop acceptance" in receipt
+    assert "The desktop acceptance review closed on 2026-09-10 without a live receipt." in receipt
+    assert "documentation claim about live results must cite the validated receipt and its measured scope." in receipt
     assert "Never create a receipt from desktop analysis" in receipt
     assert "legacy v2 P4b" in text
     assert "does not measure the new runtime capabilities" in " ".join(text.split())

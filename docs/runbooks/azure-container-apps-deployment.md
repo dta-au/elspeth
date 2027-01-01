@@ -1,5 +1,9 @@
 # Runbook: Full disposable Azure Container Apps acceptance environment
 
+> **On hold in 0.8.22.** Do not start live acceptance.
+> **Not yet met in 0.8.22:** The driver must use the selected private
+> directory for all working files. The procedure below is for reference.
+
 Deploy ELSPETH web to Azure Container Apps at replica count > 1 with Azure
 Database for PostgreSQL Flexible Server, an NFS 4.1 Azure Files share, Key
 Vault secret references, separate runtime and schema-owner managed identities, and Log Analytics;
@@ -9,9 +13,8 @@ the resource group. This runbook is the Azure equivalent of
 **evidence**, not in code: where the Azure control plane already produces a
 fact, the receipt records a sanitized projection of it.
 
-> **Status.** The implemented ACA slice received desktop acceptance:
-> `elspeth-5ec3befc1a` closed on 2026-09-10 by operator ruling. No live cloud
-> acceptance is claimed. This executable procedure can produce a future receipt
+> **Status.** The desktop acceptance review closed on 2026-09-10. No live cloud
+> acceptance is claimed. A future operator run would produce a receipt
 > at `docs/operator/evidence/azure-container-apps/0.8.22.json` for the 0.8.22 release. Steps marked
 > **LIVE** require measurements from that operator run. Neither a live run nor
 > a receipt is an outstanding closure condition. See
@@ -19,6 +22,7 @@ fact, the receipt records a sanitized projection of it.
 
 > Scenario A covers initial creation only. Use new, empty stores. Leave
 > existing stores unchanged with their matching application.
+> Examples illustrate the contract and provide no evidence of a live run.
 
 The supported configuration retains `Single` revision mode, `sticky` session
 affinity and 2–4 replicas with one web process per replica. External PostgreSQL
@@ -42,7 +46,8 @@ no-affinity deployment qualification.
 > (environment, workload, jobs, parameter examples, KQL evidence queries and
 > the thin `scripts/acceptance.sh` driver). Every platform literal below is
 > measured in the
-> [platform facts](https://github.com/dta-au/elspeth/blob/58b25d524d9c5a2550b0f895ea8f70e1dea9ea51/docs/plans/2026-09-05-phase6b-azure-container-apps-platform-facts.md);
+> [platform facts](https://github.com/dta-au/elspeth/blob/58b25d524d9c5a2550b0f895ea8f70e1dea9ea51/docs/plans/2026-09-05-phase6b-azure-container-apps-platform-facts.md).
+> Cite the relevant section when recording platform requirements.
 > Existing-service redeployment is [on hold](azure-container-apps-existing-service-redeploy.md).
 > For a first installation use
 > [Azure Container Apps cold install](azure-container-apps-cold-install.md).
@@ -51,13 +56,13 @@ no-affinity deployment qualification.
 
 ## Symptoms
 
-Use this runbook when you need to:
+The acceptance procedure has three goals.
 
-- provision, exercise at replicas > 1, and destroy the disposable Azure
-  Container Apps acceptance environment for one release candidate;
-- prove schema, persistence, identity-based blob access, replica fencing,
-  run-start coordination, lease takeover and shared state visibility; or
-- produce a sanitized receipt of an actual cloud acceptance run.
+- Provision, exercise at replicas > 1, and destroy the disposable Azure
+  Container Apps acceptance environment for one release candidate.
+- Prove schema, persistence, identity-based blob access, replica fencing,
+  run-start coordination, lease takeover and shared state visibility.
+- Produce a sanitized receipt of an actual cloud acceptance run.
 
 Do not use it to publish a durable image, to operate a long-lived
 environment, to automate a destructive database reset, or to infer that Log
@@ -88,7 +93,8 @@ Analytics evidence replaces the Landscape audit record.
   Secrets User` on the runtime vault. Only the schema-owner identity reads the owner vault.
   Only the runtime identity has `Storage Blob Data Contributor` on the
   acceptance blob container. Key Vault holds each PostgreSQL role password
-  inside its database URL.
+  inside its database URL. This procedure excludes Entra token authentication
+  for PostgreSQL.
 - Every response carries `X-Elspeth-Instance` and `/api/system/status`
   reports `instance_id`, `deployment_revision` and
   `deployment_replica` (facts §2.1). The probe driver
@@ -201,6 +207,8 @@ psql_capture() { protected_capture psql psql_command_failed psql --no-psqlrc --q
 
 `psql_capture` never receives a connection URI on its command line. The driver loads database URLs
 from the private `parameters/acceptance-env.json` written by `bootstrap`.
+Use PostgreSQL directly on port 5432 with `sslmode=verify-full`. Keep
+PgBouncer on port 6432 out of this path (facts §4.3). Never echo passwords.
 
 ### Inputs
 
@@ -377,6 +385,7 @@ before evidence collection and deletion of the disposable resource group.
 
 Run `environment`. Check `what-if.json`, `deployment.json` and the resulting
 `inventory.json` in your private evidence directory.
+Verify the inventory checksum with `sha256sum -c "$EVIDENCE_DIR/inventory.sha256"`.
 
 The resource group is tagged `elspeth.acceptance-run-id`. The environment
 deployment creates the virtual network, the Container Apps environment with
@@ -589,7 +598,16 @@ table exists to prevent. The AWS ECS Terraform path covers the same requirement
 through `ALTER DEFAULT PRIVILEGES` in
 `deploy/aws-ecs/terraform/modules/scenario/database_bootstrap.tf`.
 
-Use `prepare` to create fresh sessions, then run `probes`.
+Check both label addresses from the deployed environment before creating
+fresh sessions with `prepare` and running `probes`.
+
+```bash
+APP_DOMAIN=$(jq -er '.environmentDefaultDomain.value' "$EVIDENCE_DIR/inventory.json")
+export LABEL_A_URL="https://elspeth-web---a.${APP_DOMAIN}"
+export LABEL_B_URL="https://elspeth-web---b.${APP_DOMAIN}"
+curl_capture "$LABEL_A_URL/api/system/status" | jq -e '.instance_id' >/dev/null
+curl_capture "$LABEL_B_URL/api/system/status" | jq -e '.instance_id' >/dev/null
+```
 
 Run the probes in the order **P1, P2, P4, P3** (P3 is destructive and last),
 then the Single-revision `minReplicas = maxReplicas = 2` pass of P1 and P4a. Every receipt
@@ -606,6 +624,8 @@ tree proves, and overclaiming is a schema violation rather than a convention.
 The P2, P3 and P4b evidence does not measure durable permit admission or handoff.
 Only cancellation satisfies P3. The legacy v2 P4b result remains `cannot_pass`
 and does not measure the new runtime capabilities.
+Keep the existing receipt validators. Local PostgreSQL tests cannot qualify
+routing without affinity or turn a checkpoint resume into a P3 cancellation.
 
 ### Final Single-revision pass
 
@@ -729,7 +749,10 @@ and the receipt derives the two fields from the same variable, so it can say
 `provisioned` only when the suites ran there. The `testcontainer` stage loads
 the administrator URL from the bootstrap file. Set `PGSSLROOTCERT` to a
 readable PEM file before bootstrap. Verify the target is the disposable
-Flexible Server. These tests create and drop databases and roles. Check
+Flexible Server. Use `sslmode=verify-full` and the Azure PostgreSQL roots.
+The suites hash the PEM file, so `sslrootcert=system` is unsuitable here.
+These tests create and drop databases and roles and terminate connections.
+Record any failure of the administrator's permissions. Check
 `testcontainer-pytest.exit` and `testcontainer-run.json` before rollout.
 
 ---
@@ -788,7 +811,7 @@ vault fates separately in the cleanup receipt: `runtime_key_vault_purged` /
 `runtime_key_vault_tombstoned` / `runtime_scheduled_purge_date` and
 `schema_owner_key_vault_purged` / `schema_owner_key_vault_tombstoned` /
 `schema_owner_scheduled_purge_date`. The ECS gate ledger and HMAC
-approvals are not reproduced for this disposable group (plan D1).
+approvals are not reproduced for this disposable group.
 
 ---
 
@@ -809,6 +832,6 @@ sanitized account of measured facts at
 procedure completes and the bundle passes. Never create a receipt from desktop
 analysis or treat skipped or failed probes as passes. If a run fails, retain
 its diagnostics, fix the defect and rerun before claiming live acceptance.
-Task `elspeth-5ec3befc1a` already closed through desktop acceptance. Any later
+The desktop acceptance review closed on 2026-09-10 without a live receipt. Any later
 documentation claim about live results must cite the validated receipt and its
 measured scope.

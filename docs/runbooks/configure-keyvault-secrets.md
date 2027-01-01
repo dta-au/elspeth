@@ -160,7 +160,7 @@ az keyvault secret set \
   --value "$AZURE_OPENAI_ENDPOINT" \
   --output none
 
-# Generate once for a new installation. Keep the same key for later runs.
+# Generate the audit fingerprint key once for a new installation. Keep it for later runs.
 fingerprint_key=$(openssl rand -hex 32)
 printf '%s' "$fingerprint_key" >"$SECRET_FILE"
 unset fingerprint_key

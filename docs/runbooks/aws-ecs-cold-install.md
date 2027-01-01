@@ -961,6 +961,9 @@ CloudWatch logs. Fix forward, rerun both doctors, and only then re-enable.
 
 ## Teardown
 
+In a new shell, restore strict mode, the recorded inputs, policy arrays and
+function definitions from steps 1–3 first. Do not repeat the installation.
+
 Only remove the disposable installation you created here. Match `RUN_ID`,
 account, region, state bucket and every workspace to the installation record.
 Stop if the inventory is incomplete or ownership is uncertain. Preserve any
@@ -1030,12 +1033,23 @@ re-deriving it from another name.
 
 ### Empty the disposable state bucket
 
-Complete teardown of every applied scenario and workspace first. Reconcile the
+The bucket is shared across scenarios and workspaces. Complete teardown of
+every applied scenario and workspace first. Reconcile the
 full version and delete-marker inventory with the installation record before
 proceeding. Stop on a missing state, an active lock or an unknown key.
 The versioned bucket has no `force_destroy`. Define this helper in the same
 shell. It checks the current state of each approved installation and deletes
 only the exact versions and markers it inventoried.
+
+Keep the downloaded state separate from the CLI response metadata.
+Before deletion, verify offline that this helper refuses tracked resources
+and accepts an empty state. Run from the repository root with the test
+dependencies installed. The test uses a fake AWS command.
+
+```bash
+(cd "$(git rev-parse --show-toplevel)" &&
+  python -m pytest -n 0 tests/unit/docs/test_aws_ecs_cold_install_docs.py::test_empty_state_bucket_checks_every_batch_and_final_listing)
+```
 
 ```bash
 empty_state_bucket() (
@@ -1103,7 +1117,6 @@ test -z "$remaining"
 `terraform destroy` deregisters only the revisions Terraform holds in state —
 one revision per family, the current one. Any revision registered out of band
 during the run is invisible to it and survives a destroy that reports complete.
-Round 4 left twelve ACTIVE revisions behind this way (`elspeth-a9967c55ff`).
 
 This is not a cost leak; task definitions are not chargeable. It is a hygiene
 and evidence-accuracy defect: the terminal tag query below reads as proof the
@@ -1225,7 +1238,7 @@ printf '%s\n' '{"taskDefinitionArns":["arn:aws:ecs:'"$AWS_REGION"':1:task-defini
   | jq -e --arg family a-x-web "$FILTER" >/dev/null; echo "other family -> $? (want 0)"
 ```
 
-### Container Insights log-group orphan (R2-D3, elspeth-a229c247a1)
+### Container Insights log-group orphan
 
 ECS's service-linked role re-creates
 `/aws/ecs/containerinsights/${ECS_CLUSTER}/performance` a few minutes after

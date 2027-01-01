@@ -50,6 +50,8 @@ for local volumes, Amazon EFS and Azure Files.
   and `USAGE` on the public schema. As schema owner, grant default privileges
   of `SELECT, INSERT, UPDATE, DELETE` on tables, `USAGE, SELECT, UPDATE` on
   sequences and `EXECUTE` on functions. Keep schema changes with the owner.
+  A PostgreSQL replica registers at startup and needs `INSERT` and `UPDATE`
+  on the Sessions table `web_instances`. A read-only role cannot start it.
   See [bootstrap-roles.sql](../../deploy/azure-container-apps/scripts/bootstrap-roles.sql).
 - Initialize empty external schemas once with
   `elspeth doctor deployment --init-schema`, then run the same command without
@@ -142,10 +144,9 @@ including external PostgreSQL, shared NFS storage, membership and session
 fencing. Use the [cold-install](../runbooks/azure-container-apps-cold-install.md)
 procedure with new, empty stores. The [redeploy](../runbooks/azure-container-apps-existing-service-redeploy.md)
 and [live acceptance](../runbooks/azure-container-apps-deployment.md) procedures
-are on hold in 0.8.22. Task `elspeth-5ec3befc1a` closed on 2026-09-10
-by operator-directed desktop acceptance. No live cloud acceptance is claimed;
-a sanitized live receipt may be produced by a future operator run, but is no
-longer a condition of that task's closure or this documentation status.
+are on hold in 0.8.22. The desktop acceptance review closed on 2026-09-10.
+No live cloud acceptance is claimed. A future operator run may produce a
+sanitized live receipt. Desktop acceptance does not require that receipt.
 
 The supported ACA operating configuration uses `Single` revision mode,
 `sticky` session affinity, 2 to 4 replicas, and one web process per replica.
@@ -180,10 +181,9 @@ schema, protocol, source and distribution compatibility before execution.
 
 Central plugin version, source and determinism checks apply to both CLI and
 web resume. The full engine/runtime source and distribution fingerprint is
-bound to the web handoff envelope. Direct CLI resume across engine or
-interpreter drift without a version change remains open in
-`elspeth-f321e3ff21` (closure review, comment 10110); this handoff contract does
-not establish universal CLI resume identity protection.
+bound to the web handoff envelope. This guarantee covers web handoff only.
+For direct CLI resume, keep the engine and interpreter unchanged even
+when the version number stays the same.
 
 The implemented automatic transitions cover admission before dispatch,
 permit-bound `PREPARED` initialization with proof that no effects occurred, and

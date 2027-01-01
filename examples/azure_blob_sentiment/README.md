@@ -35,14 +35,22 @@ export AZURE_OPENAI_API_VERSION="2024-12-01-preview"
 Use the account name and Blob service URL for your deployment. The CLI
 commands use the name and the pipeline uses the URL. Export both before
 running the example. Create the container with an authorized account first.
-Grant a short-lived token read, create, write and list access only to that container.
 
 ```bash
 : "${AZURE_STORAGE_ACCOUNT:?Set your Azure Storage account name}"
 : "${AZURE_STORAGE_ACCOUNT_URL:?Set your Azure Storage account URL}"
-: "${AZURE_STORAGE_SAS_TOKEN:?Load a short-lived token for this container}"
-export AZURE_STORAGE_ACCOUNT AZURE_STORAGE_ACCOUNT_URL AZURE_STORAGE_SAS_TOKEN
+export AZURE_STORAGE_ACCOUNT AZURE_STORAGE_ACCOUNT_URL
 export AZURE_STORAGE_CONTAINER="elspeth-demo"
+az storage container create --auth-mode login \
+  --account-name "$AZURE_STORAGE_ACCOUNT" \
+  --name "$AZURE_STORAGE_CONTAINER"
+```
+
+Grant a short-lived token read, create, write and list access only to that container.
+
+```bash
+: "${AZURE_STORAGE_SAS_TOKEN:?Load a short-lived token for this container}"
+export AZURE_STORAGE_SAS_TOKEN
 ```
 
 For the controls in `settings.yaml`, set `AZURE_CONTENT_SAFETY_ENDPOINT` to
@@ -206,7 +214,8 @@ For production deployments, store the ELSPETH fingerprint key in Azure Key Vault
 
 Follow [Steps 1–3 of the Key Vault runbook](../../docs/runbooks/configure-keyvault-secrets.md#step-1-create-azure-key-vault)
 to grant the workload identity read access and store the fingerprint key.
-Use your vault URL in each settings file you run.
+Add this section at the top level of each settings file you run and use
+your vault URL.
 
 ```yaml
 secrets:
@@ -269,17 +278,26 @@ Available variables:
 Content Safety and Prompt Shield should support pooled execution.
 **Not yet met in 0.8.22:** Both checks use the settings in [settings.yaml](settings.yaml) and reject `pool_size`, so set it only on the LLM step.
 
-Both checks use the same deployment credentials.
+Both checks use the same deployment credentials. The pooled LLM step uses
+additive increase and multiplicative decrease (AIMD) to back off on rate
+limits and gradually increase throughput again.
 
 ```yaml
 - plugin: azure_content_safety
   options:
     endpoint: "${AZURE_CONTENT_SAFETY_ENDPOINT}"
     api_key: "${AZURE_CONTENT_SAFETY_KEY}"
+    fields: text
+    thresholds:
+      hate: 2
+      violence: 2
+      sexual: 2
+      self_harm: 0
 - plugin: azure_prompt_shield
   options:
     endpoint: "${AZURE_CONTENT_SAFETY_ENDPOINT}"
     api_key: "${AZURE_CONTENT_SAFETY_KEY}"
+    fields: text
 ```
 
 ## Audit Trail
@@ -303,3 +321,4 @@ uv run --frozen --extra azure --extra llm elspeth explain --run latest --setting
 Check the container name and [input upload](#3-upload-input-data). For
 `ResourceNotFoundError` in the audit record, confirm both exist. For
 `ClientAuthenticationError`, check the token's container, permissions and expiry.
+Request a new token if it has expired.

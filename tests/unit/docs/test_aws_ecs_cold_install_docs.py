@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 RUNBOOK = REPO_ROOT / "docs" / "runbooks" / "aws-ecs-cold-install.md"
@@ -138,6 +144,93 @@ def test_cold_install_teardown_is_scenario_then_bootstrap_with_orphan_check() ->
     for root in ("scenario-a", "bootstrap"):
         assert f'remaining=$(terraform -chdir={root} state list)\ntest -z "$remaining"' in teardown
     assert "no active ECS tasks, Aurora instances, ALBs, NAT gateways, EFS" in teardown
+
+
+@pytest.mark.parametrize("failure", ["none", "tracked", "delete-command", "delete-item", "final-list"])
+def test_empty_state_bucket_checks_every_batch_and_final_listing(tmp_path: Path, failure: str) -> None:
+    text = _read(RUNBOOK)
+    start = text.index("empty_state_bucket() (")
+    helper = text[start : text.index("\n```", start)]
+    key = "elspeth/scenario-a/terraform.tfstate"
+    # The CLI combines service pages into one JSON document. Use three
+    # pages including a lock marker, and require each version exactly once.
+    versions = [{"Key": key, "VersionId": str(i), "IsLatest": i == 0} for i in range(2000)]
+    marker = {"Key": key + ".tflock", "VersionId": "marker", "IsLatest": True}
+    (tmp_path / "inventory").write_text(json.dumps({"Versions": versions, "DeleteMarkers": [marker]}))
+    aws = tmp_path / "aws"
+    aws.write_text(
+        f"#!{sys.executable}\n"
+        """import json, os, sys
+from pathlib import Path
+
+failure = os.environ["FAILURE"]
+service, operation, *args = sys.argv[1:]
+assert service == "s3api"
+assert args[-10:] == ["--profile", "installer", "--region", "region", "--bucket", "state",
+                      "--expected-bucket-owner", "123456789012", "--output", "json"]
+args = args[:-10]
+with open("calls", "a") as calls:
+    print(operation, file=calls)
+if operation == "list-object-versions":
+    assert not args
+    if Path("batches").exists():
+        print("{}")
+        if failure == "final-list":
+            sys.exit(255)
+    else:
+        print(Path("inventory").read_text())
+elif operation == "get-object":
+    assert args[:2] == ["--key", os.environ["STATE_KEY"]]
+    Path(args[2]).write_text(json.dumps({"resources": [{}] if failure == "tracked" else []}))
+    print(json.dumps({"ETag": "state-metadata"}))
+elif operation == "delete-objects":
+    assert args[0] == "--delete"
+    batch = json.loads(args[1])["Objects"]
+    with open("batches", "a") as batches:
+        print(json.dumps(batch), file=batches)
+    if failure == "delete-command":
+        sys.exit(255)
+    result = {"Deleted": batch}
+    if failure == "delete-item":
+        result = {"Deleted": batch[1:], "Errors": [batch[0]]}
+    print(json.dumps(result))
+else:
+    sys.exit(64)
+"""
+    )
+    aws.chmod(0o700)
+    result = subprocess.run(
+        ["bash", "-Eeuo", "pipefail"],
+        input=helper + '\nempty_state_bucket state "$STATE_KEY"\n',
+        cwd=tmp_path,
+        env={
+            "PATH": f"{tmp_path}:{os.defpath}",
+            "TMPDIR": str(tmp_path),
+            "AWS_PROFILE": "installer",
+            "AWS_REGION": "region",
+            "AWS_ACCOUNT_ID": "123456789012",
+            "STATE_KEY": key,
+            "FAILURE": failure,
+        },
+        text=True,
+        capture_output=True,
+    )
+    assert (result.returncode == 0) == (failure == "none"), result.stderr
+    calls = (tmp_path / "calls").read_text().splitlines()
+    if failure == "tracked":
+        assert calls == ["list-object-versions", "get-object"]
+        assert not (tmp_path / "batches").exists()
+        return
+    batches = [json.loads(line) for line in (tmp_path / "batches").read_text().splitlines()]
+    if failure in {"delete-command", "delete-item"}:
+        assert calls == ["list-object-versions", "get-object", "delete-objects"]
+        assert len(batches) == 1
+    else:
+        assert calls == ["list-object-versions", "get-object", *(["delete-objects"] * 3), "list-object-versions"]
+        assert [len(batch) for batch in batches] == [1000, 1000, 1]
+        assert [obj for batch in batches for obj in batch] == [
+            {"Key": obj["Key"], "VersionId": obj["VersionId"]} for obj in [*versions, marker]
+        ]
 
 
 def test_cold_install_container_insights_cleanup_is_bounded_and_fails_closed() -> None:

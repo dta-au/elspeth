@@ -93,8 +93,8 @@ the image source; the deployment configuration checkout may have a newer
 
 ## 4. Doctor Job with the candidate digest
 
-Complete the existing-service runbook's one-time credential isolation migration
-before using this image-only path on an older shared-identity installation.
+For the separate maintenance procedure, see
+[One-time credential isolation](../../../../docs/runbooks/azure-container-apps-existing-service-redeploy.md#one-time-credential-isolation).
 The retained parameters must contain `schemaOwnerIdentityResourceId` and
 `identityClientId`, owner URLs must point at the dedicated owner vault, and the
 web container must already select the runtime identity with `AZURE_CLIENT_ID`.
