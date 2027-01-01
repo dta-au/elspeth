@@ -1888,21 +1888,6 @@ export async function downloadBlobContent(
   return { data, filename };
 }
 
-/** Fetch blob content as text for inline preview. */
-export async function previewBlobContent(
-  sessionId: string,
-  blobId: string,
-): Promise<string> {
-  const response = await authFetch(
-    `/api/sessions/${sessionId}/blobs/${blobId}/content`,
-    { headers: authHeaders() },
-  );
-  if (!response.ok) {
-    await parseResponse<never>(response);
-  }
-  return response.text();
-}
-
 /** Read the text and its server-observed hash from one verified blob response. */
 export async function readPromptFileText(
   sessionId: string,
@@ -1936,11 +1921,14 @@ export async function previewBlobContentSnippet(
   if (!response.ok) {
     await parseResponse<never>(response);
   }
-  const headerLimit = Number(response.headers.get("X-Preview-Limit"));
+  const headerLimit = response.headers.get("X-Preview-Limit");
+  if (headerLimit === null) {
+    throw new Error("No preview because the response was not this file. Sign in again and try again.");
+  }
   return {
     text: await response.text(),
     truncated: response.headers.get("X-Preview-Truncated") === "true",
-    limit: Number.isFinite(headerLimit) && headerLimit > 0 ? headerLimit : limit,
+    limit: Number(headerLimit),
   };
 }
 

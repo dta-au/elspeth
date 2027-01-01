@@ -2,7 +2,7 @@ import { describe, expect, it, vi, beforeEach } from "vitest";
 import { act } from "react";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { previewBlobContent, previewBlobContentSnippet } from "@/api/client";
+import { previewBlobContentSnippet } from "@/api/client";
 import type { BlobMetadata } from "@/types/api";
 import { BlobRow } from "./BlobRow";
 import { usePreferencesStore } from "@/stores/preferencesStore";
@@ -10,7 +10,6 @@ import { resetStore } from "@/test/store-helpers";
 import { expectNoIdentifiersInDefaultDom } from "@/test/defaultDomPins";
 
 vi.mock("@/api/client", () => ({
-  previewBlobContent: vi.fn(),
   previewBlobContentSnippet: vi.fn(),
 }));
 
@@ -96,7 +95,6 @@ describe("BlobRow preview", () => {
         5000,
       );
     });
-    expect(previewBlobContent).not.toHaveBeenCalled();
     expect(screen.getByText("preview text")).toBeInTheDocument();
   });
 });

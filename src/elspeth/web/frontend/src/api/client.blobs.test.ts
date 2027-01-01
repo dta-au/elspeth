@@ -65,6 +65,14 @@ describe("api/client blob preview", () => {
     });
   });
 
+  it("refuses a preview that did not come from the server, before reading it", async () => {
+    const page = new Response("<html>Sign in</html>", { headers: { "Content-Type": "text/html" } });
+    fetchSpy.mockResolvedValue(page);
+
+    await expect(previewBlobContentSnippet("session-1", "blob-1", 5000)).rejects.toThrow("the response was not this file");
+    expect(page.bodyUsed).toBe(false);
+  });
+
   it("sends the editor's observed hash as a concurrency precondition", async () => {
     fetchSpy.mockResolvedValue({
       ok: true,
