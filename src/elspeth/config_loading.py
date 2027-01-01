@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, get_args, get_origin
 import yaml
 from pydantic import BaseModel
 
-from elspeth.contracts.emitted_option import emitted_option_fields, emitted_option_values, env_placeholders_in
+from elspeth.contracts.emitted_option import ENV_VAR_REFERENCE_PATTERN, emitted_option_fields, emitted_option_values, env_placeholders_in
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.config import (
@@ -26,6 +26,7 @@ from elspeth.core.config import (
     ElspethSettings,
     LandscapeSettings,
     PayloadStoreSettings,
+    SecretsConfig,
     TemplateOptionMaterializer,
     _expand_config_templates,
     _expand_env_vars,
@@ -503,16 +504,39 @@ def _merge_file_and_variables(
     return {key: value for key, value in normalized.items() if key in known_fields}
 
 
-def load_store_settings(config_path: Path) -> tuple[LandscapeSettings, PayloadStoreSettings]:
-    """Say where the audit database and the payloads of :func:`load_settings` are, before any secret is loaded.
+def load_store_settings(
+    config_path: Path, *, secrets: SecretsConfig, database_url: str | None = None
+) -> tuple[LandscapeSettings, PayloadStoreSettings] | None:
+    """Resolve only the stores, deferring both if a mapped value can change their selection."""
+    from elspeth.core.security.command_accesses import active_accesses
 
-    A ``${VAR}`` in a value is still text here.
-    """
+    def pending(value: object) -> bool:
+        if isinstance(value, dict):
+            return any(pending(item) for item in value.values())
+        if isinstance(value, list):
+            return any(pending(item) for item in value)
+        return isinstance(value, str) and any(m.group(1) in deferred for m in ENV_VAR_REFERENCE_PATTERN.finditer(value))
+
     merged = _merge_file_and_variables(config_path)
-    return (
-        LandscapeSettings.model_validate(merged.get("landscape", {})),
-        PayloadStoreSettings.model_validate(merged.get("payload_store", {})),
-    )
+    stores = {key: merged[key] for key in ("landscape", "payload_store") if key in merged}
+    if database_url is not None and isinstance(landscape := stores.setdefault("landscape", {}), dict):
+        landscape.pop("url", None)  # The given address is used as it is, after the variables of the file.
+    deferred = secrets.mapping if secrets.source == "keyvault" else {}
+    for name in deferred:
+        setting = name.upper().replace(".", "__")
+        if database_url is not None and setting == "ELSPETH_LANDSCAPE__URL":
+            continue
+        if setting.partition("__")[0] in ("ELSPETH_LANDSCAPE", "ELSPETH_PAYLOAD_STORE"):
+            return None
+    if deferred and pending(stores):
+        return None
+    ctx = active_accesses()
+    merged = _expand_env_vars(stores, secret_paths=frozenset({("landscape", "url")}), secret_reader=ctx.environment if ctx else None)
+    landscape = merged.get("landscape", {})
+    if database_url is not None and isinstance(landscape, dict):
+        backend = "sqlcipher" if landscape.get("backend") == "sqlcipher" else "sqlite"
+        landscape = {**landscape, "url": database_url, "backend": backend}
+    return LandscapeSettings.model_validate(landscape), PayloadStoreSettings.model_validate(merged.get("payload_store", {}))
 
 
 def declared_cli_secret_env_paths(config_path: Path) -> frozenset[tuple[str | int, ...]]:

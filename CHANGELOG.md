@@ -30,6 +30,7 @@ stays in the commit history.
 
 ### Fixed
 
+- `resume` accepts environment variables and their defaults in the audit database address.
 - An empty secret in Key Vault stops the command before the run and names the secret.
 - **Rows sent to a fallback output keep all their fields.** If a field already
   has the name of one of the three added details, the detail takes the next

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+from functools import partial
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -16,6 +17,7 @@ from typer.testing import CliRunner
 from elspeth.cli import _validate_existing_sqlite_db_url
 from elspeth.config_loading import load_settings, load_store_settings
 from elspeth.contracts import ReproducibilityGrade
+from elspeth.core.config import SecretsConfig
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.journal import LandscapeJournal
 from elspeth.core.payload_ledger import activation
@@ -107,7 +109,7 @@ def test_managed_purge_refuses_even_explicit_default_retention(tmp_path: Path, v
         case.settings.write_text(yaml.safe_dump(config))
         before = _database_rows(case.db)
         assert_refused(["--managed", "purge", "--settings", str(case.settings), "--yes"], case.env)
-        for loader in (load_store_settings, load_settings):
+        for loader in (partial(load_store_settings, secrets=SecretsConfig()), load_settings):
             with pytest.raises(ValueError, match=r"Remove payload_store\.retention_days because this build cannot clean up payloads"):
                 loader(case.settings)
         assert _database_rows(case.db) == before

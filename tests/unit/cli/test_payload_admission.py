@@ -21,6 +21,7 @@ from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import runs_table
 from elspeth.core.payload_ledger.provisioning import POPULATED_ROOT_MESSAGE, require_ready_payload_root
 from elspeth.core.payload_ledger.runtime import RunPayloadContext
+from elspeth.core.security.command_accesses import CommandSecretAccesses, command_accesses
 from elspeth.engine.bootstrap import resolve_preflight
 from tests.fixtures.run_payload_admission import WEB_POLICY, promoted
 from tests.integration.cli.test_cli import _make_jsonl_settings
@@ -215,7 +216,9 @@ def test_replay_resume_refuses_before_loading_secrets(tmp_path: Path, flags: lis
     secrets.assert_not_called()
 
 
-@pytest.mark.parametrize("named_by", ["variable", "capitals"])
+@pytest.mark.parametrize(
+    "named_by", ["variable", "capitals", "default", "environment", "embedded", "explicit", "other backend", "other path"]
+)
 @pytest.mark.parametrize("replay", ["used", "other"])
 def test_the_early_check_of_a_resume_reads_the_database_that_the_resume_uses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, named_by: str, replay: str
@@ -231,7 +234,29 @@ def test_the_early_check_of_a_resume_reads_the_database_that_the_resume_uses(
     _record_mode(other, parent, replay=replay == "other")
     run_id = "candidate"
     config = yaml.safe_load(settings.read_text())
-    if named_by == "variable":
+    flags = []
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    if named_by == "explicit":
+        config["landscape"]["url"] = "${DATABASE_URL}"
+        flags = ["--database", str(used)]
+    elif named_by == "other backend":
+        config["landscape"] |= {"backend": "postgresql", "url": "postgresql://database.example/audit"}
+        flags = ["--database", str(used)]
+    elif named_by == "other path":  # A given path is no text with variables.
+        folder = tmp_path / "a${NOT_A_VARIABLE}b"
+        folder.mkdir()
+        with sqlite3.connect(used) as recorded, sqlite3.connect(folder / used.name) as copy:
+            recorded.backup(copy)
+        used = folder / used.name
+        flags = ["--database", str(used)]
+    elif named_by == "embedded":
+        config["landscape"]["url"] = f"sqlite:///{tmp_path}/${{DATABASE_URL:-landscape.db}}"
+    elif named_by in ("default", "environment"):
+        default = used if named_by == "default" else other
+        config["landscape"]["url"] = f"${{DATABASE_URL:-sqlite:///{default}}}"
+        if named_by == "environment":
+            monkeypatch.setenv("DATABASE_URL", f"sqlite:///{used}")
+    elif named_by == "variable":
         config["landscape"]["url"] = f"sqlite:///{other}"
         monkeypatch.setenv("ELSPETH_LANDSCAPE__URL", f"sqlite:///{used}")
     else:
@@ -241,10 +266,161 @@ def test_the_early_check_of_a_resume_reads_the_database_that_the_resume_uses(
         config["LANDSCAPE"] = config.pop("landscape")
     settings.write_text(yaml.dump(config))
     with patch("elspeth.cli.load_secrets_from_config", return_value=[]) as secrets:
-        result = CliRunner().invoke(app, ["resume", run_id, "-s", str(settings), "--format", "json"])
+        result = CliRunner().invoke(app, ["--no-dotenv", "resume", run_id, "-s", str(settings), "--format", "json", *flags])
     assert result.exit_code == 1, result.output
     assert secrets.called == (replay == "other")
     assert ("mode-aware resume" in result.stderr) == (replay == "used")
+
+
+@pytest.mark.parametrize("mapping", ["DATABASE_URL", "ELSPETH_LANDSCAPE__URL"])
+def test_explicit_replay_database_is_checked_before_loading_the_mapped_address(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mapping: str
+) -> None:
+    settings = _make_jsonl_settings(tmp_path)
+    parent = bootstrap_and_run(settings).run_id
+    target = tmp_path / "landscape.db"
+    _record_mode(target, parent, replay=True)
+    config = yaml.safe_load(settings.read_text())
+    config["landscape"]["url"] = "${DATABASE_URL:-sqlite:///unused.db}"
+    config["secrets"] = {"source": "keyvault", "vault_url": "https://example.vault.azure.net", "mapping": {mapping: "audit-url"}}
+    settings.write_text(yaml.safe_dump(config))
+    monkeypatch.delenv(mapping, raising=False)
+    args = ["--no-dotenv", "resume", "candidate", "-s", str(settings), "--database", str(target)]
+    with patch.object(cli, "load_secrets_from_config") as secrets:
+        result = CliRunner().invoke(app, args)
+    assert result.exit_code == 1, result.output
+    assert "mode-aware resume" in result.output
+    secrets.assert_not_called()
+
+
+@pytest.mark.parametrize("present", [False, True])
+@pytest.mark.parametrize("flags", [[], ["--execute"]])
+def test_resume_checks_the_replay_store_selected_by_a_mapped_variable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, present: bool, flags: list[str]
+) -> None:
+    settings = _make_jsonl_settings(tmp_path)
+    parent = bootstrap_and_run(settings).run_id
+    _record_mode(tmp_path / "landscape.db", parent, replay=True)
+    config = yaml.safe_load(settings.read_text())
+    url = config["landscape"]["url"]
+    config["landscape"]["url"] = "${DATABASE_URL:-sqlite:///unused.db}"
+    config["secrets"] = {
+        "source": "keyvault",
+        "vault_url": "https://example.vault.azure.net",
+        "mapping": {"DATABASE_URL": "audit-url"},
+    }
+    settings.write_text(yaml.safe_dump(config))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    if present:
+        monkeypatch.setenv("DATABASE_URL", "sqlite:///other.db")
+
+    def load(_config: object, *, recorder: CommandSecretAccesses) -> None:
+        assert not recorder.waiting_accesses
+        admit.assert_not_called()
+        monkeypatch.setenv("DATABASE_URL", url)
+
+    with (
+        patch.object(cli, "admit_pipeline_stores", wraps=cli.admit_pipeline_stores) as admit,
+        patch.object(cli, "load_secrets_from_config", side_effect=load) as secrets,
+    ):
+        result = CliRunner().invoke(app, ["--no-dotenv", "resume", "candidate", "-s", str(settings), *flags])
+    secrets.assert_called_once()
+    assert result.exit_code == 1, result.output
+    assert "Cannot resume replay run 'candidate'" in result.output
+
+
+def test_resume_missing_address_and_explicit_database_diagnostics(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = _make_jsonl_settings(tmp_path)
+    parent = bootstrap_and_run(settings).run_id
+    target = tmp_path / "landscape.db"
+    _record_mode(target, parent, replay=False)
+    config = yaml.safe_load(settings.read_text())
+    config["landscape"]["url"] = "${DATABASE_URL}"
+    settings.write_text(yaml.safe_dump(config))
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    args = ["--no-dotenv", "resume", "candidate", "-s", str(settings)]
+    missing = tmp_path / "missing.db"
+    with patch.object(cli, "load_secrets_from_config") as secrets:
+        result = CliRunner().invoke(app, args)
+        explicit = CliRunner().invoke(app, [*args, "--database", str(missing)])
+    assert result.exit_code == explicit.exit_code == 1
+    assert "Required environment variable 'DATABASE_URL' is not set." in result.output
+    assert f"Database file not found: {missing}" in explicit.output
+    assert not missing.exists()
+    secrets.assert_not_called()
+    with patch.object(cli, "load_secrets_from_config", return_value=[]) as loaded:
+        selected = CliRunner().invoke(app, [*args, "--database", str(target)])
+    loaded.assert_called_once()
+    assert selected.exit_code == 1, selected.output
+    assert "Required environment variable 'DATABASE_URL' is not set." in selected.output
+
+
+@pytest.mark.parametrize("other", [None, "payload_store", "landscape"])
+def test_command_end_replaces_only_the_address_before_checking_mappings(tmp_path: Path, other: str | None) -> None:
+    settings = _make_jsonl_settings(tmp_path)
+    config = yaml.safe_load(settings.read_text())
+    config["landscape"]["url"] = "${DATABASE_URL}"
+    mapping = {"DATABASE_URL": "audit-url"}
+    if other == "payload_store":
+        config["payload_store"]["base_path"] = "${DATABASE_URL}"
+    if other == "landscape":
+        mapping["ELSPETH_LANDSCAPE__BACKEND"] = "backend"
+    config["secrets"] = {"source": "keyvault", "vault_url": "https://example.vault.azure.net", "mapping": mapping}
+    settings.write_text(yaml.safe_dump(config))
+    target = tmp_path / "selected.db"
+    with (
+        command_accesses("resume") as accesses,
+        patch.object(cli, "admit_pipeline_stores") as admit,
+        patch.object(cli, "_open_command_access_store", return_value=None) as opened,
+    ):
+        cli._open_command_access_store_from_settings(settings, str(target))
+        assert not accesses.waiting_accesses
+        if other is None:
+            assert admit.call_args.args[0].url == f"sqlite:///{target}"
+            opened.assert_called_once_with(f"sqlite:///{target}", None, no_wait=True)
+        else:
+            admit.assert_not_called()
+            opened.assert_not_called()
+
+
+def test_command_end_reads_a_store_address_that_the_command_has_loaded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = _make_jsonl_settings(tmp_path)
+    config = yaml.safe_load(settings.read_text())
+    config["secrets"] = {
+        "source": "keyvault",
+        "vault_url": "https://example.vault.azure.net",
+        "mapping": {"ELSPETH_LANDSCAPE__URL": "audit-url"},
+    }
+    settings.write_text(yaml.safe_dump(config))
+    monkeypatch.setenv("ELSPETH_LANDSCAPE__URL", f"sqlite:///{tmp_path / 'loaded.db'}")
+    with patch.object(cli, "admit_pipeline_stores"), patch.object(cli, "_open_command_access_store", return_value=None) as opened:
+        cli._open_command_access_store_from_settings(settings, None)
+    opened.assert_called_once_with(f"sqlite:///{tmp_path / 'loaded.db'}", None, no_wait=True)
+
+
+def test_command_end_expands_only_store_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = _make_jsonl_settings(tmp_path)
+    config = yaml.safe_load(settings.read_text())
+    url = config["landscape"]["url"]
+    config["landscape"]["url"] = f"${{DATABASE_URL:-{url}}}"
+    config["payload_store"]["base_path"] = "${PAYLOAD_ROOT}"
+    config["sinks"] = {"unused": {"options": {"path": "${ABSENT_SINK_PATH}"}}}
+    settings.write_text(yaml.safe_dump(config))
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("ABSENT_SINK_PATH", raising=False)
+    monkeypatch.setenv("PAYLOAD_ROOT", str(tmp_path))
+    with (
+        command_accesses("resume") as accesses,
+        patch.object(cli, "admit_pipeline_stores") as admit,
+        patch.object(cli, "_open_command_access_store", return_value=None) as opened,
+    ):
+        cli._open_command_access_store_from_settings(settings, None)
+        opened.assert_called_once_with(url, None, no_wait=True)
+        assert admit.call_args.args[1].base_path == tmp_path
+        assert [(item.declaration.env_var_name, item.failure_class) for item in accesses.waiting_accesses] == [
+            ("DATABASE_URL", "not_found")
+        ]
 
 
 def test_the_early_check_of_a_resume_leaves_a_database_that_a_secret_names_to_the_resume(

@@ -888,25 +888,14 @@ def _refuse_cli_nonlive_resume(settings_path: Path, run_id: str, database: str |
     mode = _raw_run_mode_before_secrets(raw_config)
     if mode is not RunMode.LIVE:
         raise ValueError("Replay/verify runs cannot be resumed until mode-aware resume is implemented")
-    if any(
-        name.upper().startswith(("ELSPETH_LANDSCAPE", "ELSPETH_PAYLOAD_STORE")) for name in _parse_raw_secrets_config(raw_config).mapping
-    ):
-        return  # A secret names one of the stores. The resume checks both and the run there, once it is loaded.
-    # The resume itself opens the stores that the variables and the file name together.
-    landscape, payloads = load_store_settings(settings_path)
-    if database is not None:
-        database_path = Path(database).expanduser().resolve()
-        if not database_path.exists():
-            return  # The ordinary resume path reports the existing CLI error.
-        db_url = f"sqlite:///{database_path}"
-    else:
-        if "${" in landscape.url:
-            raise ValueError("Resume requires a literal Landscape URL before secret resolution")
-        db_url = landscape.url
+    explicit = _explicit_database_url(database) if database is not None else None
+    if (stores := load_store_settings(settings_path, secrets=_parse_raw_secrets_config(raw_config), database_url=explicit)) is None:
+        return
+    landscape, payloads = stores
     admit_pipeline_stores(landscape, payloads)
     try:
         db = LandscapeDB.from_url(
-            db_url,
+            landscape.url,
             passphrase=resolve_audit_passphrase(landscape) if landscape.backend == "sqlcipher" else None,
             create_tables=False,
             read_only=True,
@@ -1090,12 +1079,18 @@ def _open_command_access_store(url: str, passphrase: str | None, *, no_wait: boo
 def _open_command_access_store_from_settings(settings_path: Path, database: str | None) -> LandscapeDB | None:
     """Use the ordinary store settings and the canonical non-creating open at command end."""
     from elspeth.cli_helpers import resolve_audit_passphrase
+    from elspeth.core.config import SecretsConfig
 
-    landscape, payloads = load_store_settings(settings_path)
+    explicit = None if database is None else f"sqlite:///{Path(database).expanduser().resolve()}"
+    secrets = _parse_raw_secrets_config(_load_raw_yaml(settings_path))
+    if all(name in os.environ for name in secrets.mapping):
+        secrets = SecretsConfig()  # The command has loaded them, so nothing is pending.
+    if (stores := load_store_settings(settings_path, secrets=secrets, database_url=explicit)) is None:
+        return None
+    landscape, payloads = stores
     admit_pipeline_stores(landscape, payloads)
-    selected_url = landscape.url if database is None else f"sqlite:///{Path(database).expanduser().resolve()}"
     passphrase = resolve_audit_passphrase(landscape) if landscape.backend == "sqlcipher" else None
-    return _open_command_access_store(selected_url, passphrase, no_wait=True)
+    return _open_command_access_store(landscape.url, passphrase, no_wait=True)
 
 
 def _configure_command_access_store(config: ElspethSettings, passphrase: str | None) -> None:
