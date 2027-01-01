@@ -519,7 +519,7 @@ optional group-claim assertion no longer exist.
 
 **Not yet met in 0.8.22:** For local sign-in, the record uses one failure category for an unknown user name and a wrong password.
 
-**Not yet met in 0.8.22:** When many authentication failures arrive in a short time, some are counted by category instead of being recorded one by one.
+**Not yet met in 0.8.22:** Above the authentication rate limit, attempts are not recorded one by one. [Security assurance 08, section 1.3](../security-assurance/08-logging-audit-and-monitoring.md#13-authentication-and-administrative-events) describes what is counted.
 
 ### 11.4 Authentication Is Not Authorisation
 
