@@ -28,8 +28,8 @@ in the agents' memory, not here.
    undo. A branch lead decides, lands and answers for one release line. The
    integration monitor watches all lines from outside, holds the scope and
    shares out the machine. (2)
-2. Builders and reviewers are temporary agents with a written brief. They are
-   not standing roles. (2, 5)
+2. Builders and reviewers are temporary AI agents with a written brief. They
+   are not standing roles. (2, 5)
 3. A release has a short list of packages that must go in. Everything else
    waits, except a proven serious fault. (3)
 4. At most five packages in active development and fifty worktrees, for the
@@ -87,13 +87,31 @@ in the agents' memory, not here.
 | **Maintainer** | The project owner | Direction, the scope of each release, and everything that is hard to undo | |
 | **Integration monitor** | One session for the whole project | The independent view of all lines, the scope, the shared machine, the first point of contact for the maintainer | Ordinary fixes, fix reviews, landings |
 | **Branch lead** | One session for each release line | The plan, triage, briefs, the decisive read of every change, landing, the integration branch and its board | Bulk building. A lead's context is the scarcest resource in its line |
-| **Builder, reviewer** | Temporary agents, started by a branch lead for one piece of work | The brief they were given | Merging, pushing, editing the CHANGELOG, stopping processes, starting more work |
+| **Builder, bug fixer, reviewer** | Temporary AI agents, started by a branch lead for one piece of work | The brief they were given | Merging, pushing, editing the CHANGELOG, stopping processes, starting more work |
 
-The role texts are
-[the integration monitor](integration-team/integration-monitor.md) and
-[the branch lead](integration-team/branch-lead.md). Each is given to its
-session at the start. Where a role text and this book disagree, this book wins
-and the role text is corrected.
+Every role except the maintainer's is held by an AI agent. "Independent
+reviewer" in this book means an agent that has not worked on the piece. It
+never means a review by a person, and no text may suggest one.
+
+**The role texts**
+
+| Text | Given to | How |
+|---|---|---|
+| [Integration monitor](integration-team/integration-monitor.md) | The monitor's session | At its start, as an addition to the system prompt |
+| [Branch lead](integration-team/branch-lead.md) | Each lead's session | At its start, as an addition to the system prompt |
+| [Bug fixer](integration-team/bug-fixer.md) | Every agent that repairs a fault, and a lead whose line only repairs faults | In the brief, or as an addition to the system prompt |
+
+In Claude Code the addition is made with an option:
+
+```bash
+claude --append-system-prompt-file docs/maintainer/integration-team/branch-lead.md
+```
+
+The session reads this book beside its role text. A private supplement in the
+lane folder can add live state, names and the maintainer's own words; start with
+a file that holds the role text followed by the supplement. A running session
+keeps the text it started with. Where a role text and this book disagree, this
+book wins and the role text is corrected.
 
 **How the roles work together**
 
@@ -259,7 +277,8 @@ it, or decline it, from this folder alone.
 
 ## 5. Building and reviewing
 
-**From fault to repair**
+**From fault to repair.** The brief carries the
+[bug fixer's text](integration-team/bug-fixer.md).
 
 1. Reproduce it with a run.
 2. Find the cause. The worker shows it, proposes the repair with its size in
@@ -332,6 +351,8 @@ skips are in AGENTS.md, Test Verification Policy. In addition:
 - **A release candidate** gets everything, on one frozen commit: the full
   suite, PostgreSQL, timing tests, browser tests and the release's acceptance
   gates. These runs are made locally and they decide. CI is the formal record.
+  Use the Python version that CI uses, down to the last number: the standard
+  library changes between patch releases.
 - **Batch.** Collect finds by the files they touch, repair them in one round,
   and plan one wide run for the set.
 
@@ -414,8 +435,9 @@ base. Reading alone gives "closing proposed", and the fault stays on the list.
    does not count. Set the label with `gh api`, because `gh pr edit` can fail
    without setting it. Push nothing to the branch while CI runs. After a later
    push, remove the label and set it again.
-5. **A red in CI.** Cause first. If the cause is known and is not in the
-   program, repeat only that job.
+5. **A red in CI.** Cause first. If the cause is known and lies in the machine,
+   repeat only that job. If a file has to change, the new commit needs a new full
+   run: let the present run finish, collect every red, and repair them together.
 6. **Merge.** An ordinary merge, on the maintainer's word, when the required
    checks are green.
 7. **Tag.** On the maintainer's word, after the checks on `main` are green.
@@ -492,7 +514,8 @@ names, pull requests, issues and release notes.
 
 **Never in tracked text**
 
-- an open weakness, or how a check could be passed by or weakened;
+- an open weakness, or how a check could be passed by or weakened. It is
+  reported and handled as [SECURITY.md](../../SECURITY.md) describes;
 - names of deployments, their organisations and users, of agent sessions, and
   of persons;
 - home folder paths and machine names;
