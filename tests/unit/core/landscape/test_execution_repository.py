@@ -2984,11 +2984,13 @@ class TestResolveGroupMemberToken:
         )
         return "row-1"
 
-    def _merge(self, factory: RecorderFactory, children, row_id: str):
+    def _merge(self, factory: RecorderFactory, children, row_id: str, *, step: int):
         from elspeth.contracts.audit import TokenRef
         from elspeth.contracts.schema_contract import SchemaContract
 
         return factory.data_flow.coalesce_tokens(
+            coalesce_node_id="merge",
+            step_in_pipeline=step,
             parent_refs=[TokenRef(token_id=child.token_id, run_id="run-1") for child in children],
             row_id=row_id,
             merged_payload={"merged": True},
@@ -3025,7 +3027,7 @@ class TestResolveGroupMemberToken:
             member_token=leader_coordination_token(factory, "run-1").membership,
             work_item=_work_item_for_token(factory, (TokenRef(token_id=branch_b.token_id, run_id="run-1")).token_id),
         )
-        merged_1 = self._merge(factory, inner_children, row_id)
+        merged_1 = self._merge(factory, inner_children, row_id, step=2)
 
         resolve = lambda: factory.execution.resolve_group_member_token(  # noqa: E731
             run_id="run-1", kind=FrameKind.FORK, group_id=outer_group, member_key="b"
@@ -3046,7 +3048,7 @@ class TestResolveGroupMemberToken:
             member_token=leader_coordination_token(factory, "run-1").membership,
             work_item=_work_item_for_token(factory, (TokenRef(token_id=merged_1.token_id, run_id="run-1")).token_id),
         )
-        merged_2 = self._merge(factory, second_children, row_id)
+        merged_2 = self._merge(factory, second_children, row_id, step=4)
         assert resolve() == merged_2.token_id
 
     def test_two_unrelated_tokens_at_one_frame_still_fail_closed(self) -> None:

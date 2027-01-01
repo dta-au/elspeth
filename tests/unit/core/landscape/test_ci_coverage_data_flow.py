@@ -653,6 +653,8 @@ def test_coalesce_refuses_to_erase_unrelated_lineage(flow_setup: RecorderSetup, 
         )
     with pytest.raises(AuditIntegrityError, match=r"strict pop|remaining lineage"):
         setup.data_flow.coalesce_tokens(
+            coalesce_node_id="merge",
+            step_in_pipeline=2,
             parent_refs=[TokenRef(child.token_id, setup.run_id) for child in children],
             row_id=row.row_id,
             merged_payload={"value": 1},
@@ -733,6 +735,8 @@ def test_coalesce_refuses_invalid_parent_roster_before_writing(flow_setup: Recor
         states = ["one-state", "one-state"]
     with pytest.raises(AuditIntegrityError, match=r"parent|identities"):
         setup.data_flow.coalesce_tokens(
+            coalesce_node_id="merge",
+            step_in_pipeline=2,
             parent_refs=refs,
             parent_state_ids=states,
             row_id=row.row_id,
@@ -796,6 +800,8 @@ def test_payload_store_identity_violation_cannot_create_lineage(flow_setup: Reco
     ):
         if verb == "coalesce":
             setup.data_flow.coalesce_tokens(
+                coalesce_node_id="merge",
+                step_in_pipeline=2,
                 parent_refs=[TokenRef(member.token_id, setup.run_id) for member in members],
                 row_id=row.row_id,
                 merged_payload={"value": 3},

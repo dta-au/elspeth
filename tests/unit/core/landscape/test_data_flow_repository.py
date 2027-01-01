@@ -1405,7 +1405,15 @@ class TestCoalesceTokensAtomicity:
         before = (_count_tokens(db), _count_token_outcomes(db), _count_token_parents(db))
         intercepted = _intercept_insert(monkeypatch, "token_parents", zero_rowcount=False)
         with pytest.raises(RuntimeError, match="Injected failure"):
-            repo.coalesce_tokens(refs, row_id, {"merged": True}, merged_contract=_MINIMAL_CONTRACT, coordination_token=leader)
+            repo.coalesce_tokens(
+                refs,
+                row_id,
+                {"merged": True},
+                coalesce_node_id="merge",
+                step_in_pipeline=1,
+                merged_contract=_MINIMAL_CONTRACT,
+                coordination_token=leader,
+            )
         assert intercepted == ["token_parents"]
         assert (_count_tokens(db), _count_token_outcomes(db), _count_token_parents(db)) == before
 
@@ -1456,7 +1464,15 @@ class TestCoalesceTokensRowcountValidation:
         before = (_count_tokens(db), _count_token_outcomes(db), _count_token_parents(db))
         intercepted = _intercept_insert(monkeypatch, "tokens", zero_rowcount=True)
         with pytest.raises(AuditIntegrityError, match="zero rows"):
-            repo.coalesce_tokens(refs, row_id, {"merged": True}, merged_contract=_MINIMAL_CONTRACT, coordination_token=leader)
+            repo.coalesce_tokens(
+                refs,
+                row_id,
+                {"merged": True},
+                coalesce_node_id="merge",
+                step_in_pipeline=1,
+                merged_contract=_MINIMAL_CONTRACT,
+                coordination_token=leader,
+            )
         assert intercepted == ["tokens"]
         assert (_count_tokens(db), _count_token_outcomes(db), _count_token_parents(db)) == before
 

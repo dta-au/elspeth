@@ -407,6 +407,7 @@ class TokenLifecycleStateMachine(RuleBasedStateMachine):
 
         # Coalesce in database
         merged = self.factory.data_flow.coalesce_tokens(
+            coalesce_node_id="merge",
             coordination_token=self.authority,
             parent_refs=[TokenRef(token_id=sid, run_id=self.run.run_id) for sid in sibling_ids],
             row_id=model.row_id,
@@ -987,6 +988,7 @@ class TestTokenLifecycleInvariants:
 
             # Coalesce the children
             merged = factory.data_flow.coalesce_tokens(
+                coalesce_node_id="merge",
                 coordination_token=leader_coordination_token(factory, run.run_id),
                 parent_refs=[TokenRef(token_id=c.token_id, run_id=run.run_id) for c in children],
                 row_id=row.row_id,

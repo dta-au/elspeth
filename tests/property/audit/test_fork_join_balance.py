@@ -887,6 +887,7 @@ class TestForkRecoveryInvariant:
         }
 
         merged_token = factory.data_flow.coalesce_tokens(
+            coalesce_node_id="merge",
             coordination_token=coordination_token,
             parent_refs=[
                 TokenRef(token_id=token_a.token_id, run_id=run.run_id),
@@ -1691,6 +1692,7 @@ class TestForkRecoveryInvariant:
         fork_opener = factory.data_flow.create_token(row.row_id, coordination_token=coordination_token)
         ensure_fork_group_record(factory, run_id=run.run_id, group_id="fork-join-balance-domain-grp", opener_token_id=fork_opener.token_id)
         merged = factory.data_flow.coalesce_tokens(
+            coalesce_node_id="merge",
             coordination_token=coordination_token,
             parent_refs=[
                 TokenRef(token_id=token_x.token_id, run_id=run.run_id),

@@ -14,6 +14,7 @@ from elspeth.cli import app
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.landscape import LandscapeDB, explain
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.tui.screens.explain_screen import ExplainScreen, LoadingFailedState
 
 
 def _fork(name: str, source: str, branches: list[str]) -> dict[str, Any]:
@@ -120,8 +121,45 @@ def test_explain_merge(tmp_path: Path, policy: str, counts: list[int]) -> None:
             result = explain(reader.query, reader.data_flow, run, token_id=token)
             assert result is not None
             assert [parent.token_id for parent in result.parent_tokens] == expected
+            response = CliRunner().invoke(
+                app, ["--no-dotenv", "explain", "--database", str(path), "--run", run, "--token", token, "--json"]
+            )
+            assert response.exit_code == 0, response.output
+            assert [item["token_id"] for item in json.loads(response.stdout)["parent_tokens"]] == expected
             if policy == "best_effort":
                 assert result.parent_tokens[0].lineage_path[-1].member_key == "right"
+
+
+@pytest.mark.parametrize("damage", ["effect", "parent"])
+def test_explain_reports_damaged_outer_merge(tmp_path: Path, damage: str) -> None:
+    original = _record(tmp_path, "nested")
+    path = tmp_path / "damaged.db"
+    with closing(sqlite3.connect(original)) as src, closing(sqlite3.connect(path)) as conn, conn:
+        src.backup(conn)
+        conn.execute("PRAGMA foreign_keys=ON")
+        ((run, token, effect),) = conn.execute(
+            "SELECT run_id,result_token_id,effect_id FROM coalesce_effects JOIN token_outcomes "
+            "USING (run_id) WHERE result_token_id=token_id AND sink_name='out'"
+        )
+        if damage == "effect":
+            conn.execute("DELETE FROM coalesce_effect_members WHERE effect_id=?", (effect,))
+            assert conn.execute("DELETE FROM coalesce_effects WHERE effect_id=?", (effect,)).rowcount == 1
+        else:
+            assert conn.execute("DELETE FROM token_parents WHERE token_id=? AND ordinal=1", (token,)).rowcount == 1
+    with closing(LandscapeDB.from_url(f"sqlite:///{path}", read_only=True, create_tables=False)) as db:
+        reader = RecorderFactory.read_only(db)
+        with pytest.raises(AuditIntegrityError, match=r"token_parents.*coalesce_effects") as failure:
+            explain(reader.query, reader.data_flow, run, token_id=token)
+        message = str(failure.value)
+        state = ExplainScreen(db, run, token_id=token).state
+        assert isinstance(state, LoadingFailedState) and state.error == message
+    args = ["--no-dotenv", "explain", "--database", str(path), "--run", run, "--token", token]
+    text = CliRunner().invoke(app, [*args, "--no-tui"])
+    assert text.exit_code == 1 and isinstance(text.exception, SystemExit)
+    assert text.output.splitlines() == [f"Error: {message}"]
+    data = CliRunner().invoke(app, [*args, "--json"])
+    assert data.exit_code == 1 and isinstance(data.exception, SystemExit)
+    assert json.loads(data.stdout) == {"error": message}
 
 
 def test_cli_explains_first_merge(tmp_path: Path) -> None:

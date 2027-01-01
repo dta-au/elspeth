@@ -79,6 +79,8 @@ def test_fork_coalesce_export_round_trips_lineage_path_and_group_records() -> No
     )
     minimal_contract = SchemaContract(mode="OBSERVED", fields=(), locked=True)
     factory.data_flow.coalesce_tokens(
+        coalesce_node_id="merge",
+        step_in_pipeline=2,
         coordination_token=authority,
         parent_refs=[TokenRef(token_id=c.token_id, run_id=setup.run_id) for c in children],
         row_id=row.row_id,

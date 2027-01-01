@@ -897,7 +897,7 @@ _EXPECTED_DML_COUNT = 188
 # Admission records fresh inputs separately from both dialects' idempotent uses.
 # Inheritance, grants, import decisions and refusals replace the holder and purge writes.
 # The canonical postgresql_insert name changes only write_uses_on (0676472a5241b806 -> f85307d995f69a81).
-_EXPECTED_DML_INVENTORY_SHA256 = "f166d1974e604e67cadfdc72acb9c0c62ca4bc90b3697610b992c420ea24f540"
+_EXPECTED_DML_INVENTORY_SHA256 = "1c3c21615a3c7b7e83e733dd1357e8c1bf817a3695cd5ab34759dcf4ba78fc50"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),

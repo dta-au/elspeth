@@ -309,10 +309,10 @@ class DataFlowRepository:
         merged_payload: Mapping[str, object],
         *,
         coordination_token: CoordinationToken,
-        coalesce_node_id: str | None = None,
+        coalesce_node_id: str,
         parent_state_ids: Sequence[str] | None = None,
         merged_contract: SchemaContract,
-        step_in_pipeline: int | None = None,
+        step_in_pipeline: int,
         parent_lineage_paths: Mapping[str, tuple[LineageFrame, ...]] | None = None,
     ) -> Token:
         """Coalesce multiple tokens into one (join operation)."""

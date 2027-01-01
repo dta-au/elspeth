@@ -290,12 +290,22 @@ def test_coalesce_materialization_is_leader_fenced(harness: _Harness, stale: boo
                 refs,
                 h.token.row_id,
                 {"value": 3},
+                coalesce_node_id="coalesce",
+                step_in_pipeline=1,
                 merged_contract=_CONTRACT,
                 coordination_token=replace(h.leader, leader_epoch=h.leader.leader_epoch + 1),
             )
         assert _snapshot(h) == before
     else:
-        h.factory.data_flow.coalesce_tokens(refs, h.token.row_id, {"value": 3}, merged_contract=_CONTRACT, coordination_token=h.leader)
+        h.factory.data_flow.coalesce_tokens(
+            refs,
+            h.token.row_id,
+            {"value": 3},
+            coalesce_node_id="coalesce",
+            step_in_pipeline=1,
+            merged_contract=_CONTRACT,
+            coordination_token=h.leader,
+        )
         assert _snapshot(h) != before
 
 
@@ -331,6 +341,7 @@ def test_coalesce_finalization_is_leader_fenced(harness: _Harness, stale: bool) 
         refs,
         h.token.row_id,
         {"value": 3},
+        step_in_pipeline=1,
         merged_contract=_CONTRACT,
         coordination_token=h.leader,
         coalesce_node_id="coalesce",
@@ -402,6 +413,8 @@ def test_coalesce_finalization_late_parent_conflict_rolls_back_all_evidence(harn
         refs,
         h.token.row_id,
         {"value": 3},
+        coalesce_node_id="coalesce",
+        step_in_pipeline=1,
         merged_contract=_CONTRACT,
         coordination_token=h.leader,
     )

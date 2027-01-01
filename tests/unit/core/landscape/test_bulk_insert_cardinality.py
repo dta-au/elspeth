@@ -130,7 +130,15 @@ def _prepare_write(db: LandscapeDB, seam: str) -> tuple[str, Callable[[], None]]
         refs = [TokenRef(child.token_id, run.run_id) for child in children]
 
         def coalesce() -> None:
-            factory.data_flow.coalesce_tokens(refs, token.row_id, {"value": 4}, merged_contract=_CONTRACT, coordination_token=leader)
+            factory.data_flow.coalesce_tokens(
+                refs,
+                token.row_id,
+                {"value": 4},
+                coalesce_node_id="merge",
+                step_in_pipeline=1,
+                merged_contract=_CONTRACT,
+                coordination_token=leader,
+            )
 
         return run.run_id, coalesce
 

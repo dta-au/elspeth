@@ -240,6 +240,8 @@ class TestRecorderFactoryTokens:
 
         # Coalesce back together
         merged = factory.data_flow.coalesce_tokens(
+            coalesce_node_id="merge",
+            step_in_pipeline=1,
             parent_refs=[TokenRef(token_id=c.token_id, run_id=run.run_id) for c in children],
             row_id=row.row_id,
             merged_payload={"merged": True},
@@ -376,6 +378,7 @@ class TestRecorderFactoryTokens:
 
         # Coalesce with step_in_pipeline
         merged = factory.data_flow.coalesce_tokens(
+            coalesce_node_id="merge",
             parent_refs=[TokenRef(token_id=c.token_id, run_id=run.run_id) for c in children],
             row_id=row.row_id,
             merged_payload={"merged": True},
@@ -848,6 +851,8 @@ class TestAtomicTokenOperations:
 
         # Coalesce the two fork children
         merged = factory.data_flow.coalesce_tokens(
+            coalesce_node_id="merge",
+            step_in_pipeline=1,
             parent_refs=[TokenRef(token_id=c.token_id, run_id=run.run_id) for c in children],
             row_id=row.row_id,
             merged_payload={"merged": True},
@@ -906,6 +911,8 @@ class TestAtomicTokenOperations:
 
         # Step 1: Coalesce creates merged token + parent links
         merged = factory.data_flow.coalesce_tokens(
+            coalesce_node_id="merge",
+            step_in_pipeline=1,
             parent_refs=[TokenRef(token_id=c.token_id, run_id=run.run_id) for c in children],
             row_id=row.row_id,
             merged_payload={"merged": True},
@@ -975,6 +982,8 @@ class TestAtomicTokenOperations:
 
         # Coalesce all three fork children
         merged = factory.data_flow.coalesce_tokens(
+            coalesce_node_id="merge",
+            step_in_pipeline=1,
             parent_refs=[TokenRef(token_id=c.token_id, run_id=run.run_id) for c in children],
             row_id=row.row_id,
             merged_payload={"merged": True},
@@ -1029,6 +1038,8 @@ class TestAtomicTokenOperations:
         )
 
         merged = factory.data_flow.coalesce_tokens(
+            coalesce_node_id="merge",
+            step_in_pipeline=1,
             parent_refs=[TokenRef(token_id=c.token_id, run_id=run.run_id) for c in children],
             row_id=row.row_id,
             merged_payload={"merged": True},

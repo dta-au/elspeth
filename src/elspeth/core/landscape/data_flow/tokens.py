@@ -28,6 +28,7 @@ from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, 
 from elspeth.contracts.engine import CollectorSuccessVerdict
 from elspeth.contracts.enums import FrameKind, NodeStateStatus, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError, RunLeadershipLostError
+from elspeth.contracts.freeze import require_int
 from elspeth.contracts.identity import LineageFrame, innermost_own_frame, pop_fork_frame, truncate_at_closer_frame
 from elspeth.contracts.payload_dependencies import DependencyManifest
 from elspeth.contracts.payload_identity import PayloadRunMode
@@ -1192,10 +1193,10 @@ class RowTokenRepository:
         merged_payload: Mapping[str, object],
         *,
         coordination_token: CoordinationToken,
-        coalesce_node_id: str | None = None,
+        coalesce_node_id: str,
         parent_state_ids: Sequence[str] | None = None,
         merged_contract: SchemaContract,
-        step_in_pipeline: int | None = None,
+        step_in_pipeline: int,
         parent_lineage_paths: Mapping[str, tuple[LineageFrame, ...]] | None = None,
     ) -> Token:
         """Coalesce multiple tokens into one (join operation).
@@ -1229,6 +1230,7 @@ class RowTokenRepository:
                 Uses checkpoint_dumps (type-faithful: preserves datetime via type-tagged
                 envelopes) — NOT canonical_json, which would stringify datetime.
             step_in_pipeline: Step in the DAG where the coalesce occurs
+            coalesce_node_id: Node that merges the parents.
 
         Returns:
             Merged Token model
@@ -1237,10 +1239,13 @@ class RowTokenRepository:
             AuditIntegrityError: If parent tokens do not belong to specified row,
                 if parent tokens span multiple runs, or if no payload store is configured
         """
+        require_int(step_in_pipeline, "step_in_pipeline", min_value=0)
+        if not isinstance(coalesce_node_id, str) or not coalesce_node_id:
+            raise AuditIntegrityError("coalesce_tokens requires a non-empty coalesce_node_id")
         if self._payload_store is None:
             raise AuditIntegrityError(
                 "coalesce_tokens requires a configured payload store — the merged token's "
-                "payload must be persisted for resume correctness (epoch 11 invariant). "
+                "payload must be persisted for resume correctness. "
                 "Pass payload_store= to DataFlowRepository or RecorderFactory."
             )
         if not parent_refs:
@@ -1260,9 +1265,6 @@ class RowTokenRepository:
                 raise AuditIntegrityError("coalesce_tokens parent_state_ids must align one-for-one with parent_refs")
             if any(not state_id for state_id in normalized_state_ids) or len(set(normalized_state_ids)) != len(normalized_state_ids):
                 raise AuditIntegrityError("coalesce_tokens parent_state_ids must be distinct non-empty identities")
-        resolved_node_id = coalesce_node_id or f"legacy-step:{step_in_pipeline if step_in_pipeline is not None else 'unknown'}"
-        if not resolved_node_id:
-            raise AuditIntegrityError("coalesce_tokens requires a non-empty coalesce_node_id")
 
         # Validate all parent tokens belong to the same row and run (Tier 1 invariant)
         run_id: str | None = None
@@ -1306,7 +1308,7 @@ class RowTokenRepository:
         )
         scope = (
             coalesce_effects_table.c.run_id == run_id,
-            coalesce_effects_table.c.coalesce_node_id == resolved_node_id,
+            coalesce_effects_table.c.coalesce_node_id == coalesce_node_id,
             coalesce_effects_table.c.row_id == row_id,
             coalesce_effects_table.c.parent_set_hash == parent_set_hash,
         )
@@ -1343,7 +1345,7 @@ class RowTokenRepository:
                 conn,
                 parent_refs=parent_refs,
                 parent_state_ids=normalized_state_ids,
-                coalesce_node_id=resolved_node_id,
+                coalesce_node_id=coalesce_node_id,
             )
             existing = conn.execute(effect_query.with_for_update()).mappings().one_or_none()
             if existing is not None:
@@ -1448,7 +1450,7 @@ class RowTokenRepository:
                 coalesce_effects_table.insert().values(
                     effect_id=effect_id,
                     run_id=coordination_token.run_id,
-                    coalesce_node_id=resolved_node_id,
+                    coalesce_node_id=coalesce_node_id,
                     row_id=row_id,
                     # elspeth-8655045f98: the closing FORK group, captured
                     # pre-pop above (shared_group_id) — NOT re-derived from
@@ -1673,7 +1675,7 @@ class RowTokenRepository:
         *,
         ordered_parent_ids: Sequence[str],
         parent_state_ids: Sequence[str] | None,
-        step_in_pipeline: int | None,
+        step_in_pipeline: int,
         effect_hash: str,
         expected_token_data_ref: str,
     ) -> Token:

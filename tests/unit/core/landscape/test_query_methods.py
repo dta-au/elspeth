@@ -745,6 +745,8 @@ class TestGetTokenParents:
         )
 
         merged = factory.data_flow.coalesce_tokens(
+            coalesce_node_id="merge",
+            step_in_pipeline=1,
             parent_refs=[TokenRef(token_id=c.token_id, run_id="run-1") for c in children],
             row_id="row-1",
             merged_payload={"merged": True},
@@ -1553,6 +1555,8 @@ class TestGetAllTokenParentsForRun:
         )
 
         merged = factory.data_flow.coalesce_tokens(
+            coalesce_node_id="merge",
+            step_in_pipeline=1,
             parent_refs=[TokenRef(token_id=c.token_id, run_id="run-1") for c in children],
             row_id="row-1",
             merged_payload={"merged": True},

@@ -3,9 +3,10 @@ from __future__ import annotations
 from collections.abc import Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from unittest.mock import patch
 
 import pytest
-from sqlalchemy import func, select, update
+from sqlalchemy import event, func, select, update
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import OperationalError
 
@@ -18,7 +19,8 @@ from elspeth.contracts.identity import LineageFrame, path_branch_name, path_expa
 from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import SchemaContract
-from elspeth.core.landscape import LandscapeDB, run_coordination_repository
+from elspeth.core.landscape import LandscapeDB, explain, run_coordination_repository
+from elspeth.core.landscape.data_flow.tokens import _TokenEnvelope
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution.batches import add_batch_member_guarded
 from elspeth.core.landscape.factory import RecorderFactory
@@ -611,11 +613,76 @@ def _make_coalesce_parents(factory: RecorderFactory, row_id: str, branches: list
 class TestCoalesceTokens:
     """Tests for DataFlowRepository.coalesce_tokens."""
 
+    @pytest.mark.parametrize("direct", [False, True])
+    @pytest.mark.parametrize("node_id", ["omit", None, "", 1])
+    def test_merge_requires_node_before_preparation(self, direct: bool, node_id: object) -> None:
+        db, factory = _setup()
+        with db:
+            row, root = _make_row(factory)
+            parents = fork_for_merge(factory, root)
+            writer = factory.data_flow.tokens if direct else factory.data_flow
+            args = {} if node_id == "omit" else {"coalesce_node_id": node_id}
+            with (
+                patch.object(_TokenEnvelope, "encode", wraps=_TokenEnvelope.encode) as encode,
+                pytest.raises(TypeError if node_id == "omit" else AuditIntegrityError, match="coalesce_node_id"),
+            ):
+                writer.coalesce_tokens(
+                    [TokenRef(p.token_id, "run-1") for p in parents],
+                    row.row_id,
+                    {"merged": True},
+                    step_in_pipeline=1,
+                    merged_contract=_MINIMAL_CONTRACT,
+                    coordination_token=leader_coordination_token(factory, "run-1"),
+                    **args,
+                )
+            encode.assert_not_called()
+
+    @pytest.mark.parametrize("direct", [False, True])
+    @pytest.mark.parametrize("step", ["omit", None, True, -1, 1.5, 1])
+    def test_merge_requires_step_before_preparation(self, direct: bool, step: object) -> None:
+        db, factory = _setup()
+        with db:
+            row, root = _make_row(factory)
+            parents = fork_for_merge(factory, root)
+            register_test_node(factory.data_flow, "run-1", "merge", node_type=NodeType.COALESCE, plugin_name="coalesce:merge", sequence=1)
+            writer = factory.data_flow.tokens if direct else factory.data_flow
+            args = {
+                "parent_refs": [TokenRef(p.token_id, "run-1") for p in parents],
+                "row_id": row.row_id,
+                "merged_payload": {"merged": True},
+                "merged_contract": _MINIMAL_CONTRACT,
+                "coalesce_node_id": "merge",
+                "coordination_token": leader_coordination_token(factory, "run-1"),
+            }
+            if step != "omit":
+                args["step_in_pipeline"] = step
+            if type(step) is int and step == 1:
+                merged = writer.coalesce_tokens(**args)
+                result = explain(factory.query, factory.data_flow, "run-1", token_id=merged.token_id)
+                assert result is not None and result.token.step_in_pipeline == 1
+                assert [p.token_id for p in result.parent_tokens] == [p.token_id for p in parents]
+                return
+
+            writes = []
+
+            @event.listens_for(db.engine, "before_cursor_execute")
+            def capture(conn, cursor, statement, parameters, context, many):
+                if context.isinsert or context.isupdate or context.isdelete:
+                    writes.append(statement)
+
+            with patch.object(_TokenEnvelope, "encode", wraps=_TokenEnvelope.encode) as encode:
+                with pytest.raises(ValueError if type(step) is int else TypeError, match="step_in_pipeline"):
+                    writer.coalesce_tokens(**args)
+                encode.assert_not_called()
+            assert writes == []
+
     def test_creates_merged_token(self):
         _db, factory = _setup()
         row, _root = _make_row(factory, row_index=0)
         token_a, token_b = _make_coalesce_parents(factory, row.row_id, ["a", "b"])
         merged = factory.data_flow.coalesce_tokens(
+            coalesce_node_id="merge",
+            step_in_pipeline=1,
             parent_refs=[TokenRef(token_id=token_a.token_id, run_id="run-1"), TokenRef(token_id=token_b.token_id, run_id="run-1")],
             row_id=row.row_id,
             merged_payload={"merged": True},
@@ -649,6 +716,8 @@ class TestCoalesceTokens:
 
             with pytest.raises(AuditIntegrityError, match=diagnostic) as failure:
                 factory.data_flow.coalesce_tokens(
+                    coalesce_node_id="merge",
+                    step_in_pipeline=1,
                     parent_refs=[TokenRef(token_id=parent.token_id, run_id="run-1") for parent in parents],
                     row_id=row.row_id,
                     merged_payload={"merged": True},
@@ -663,6 +732,8 @@ class TestCoalesceTokens:
         row, _root = _make_row(factory, row_index=0)
         token_a, token_b = _make_coalesce_parents(factory, row.row_id, ["a", "b"])
         merged = factory.data_flow.coalesce_tokens(
+            coalesce_node_id="merge",
+            step_in_pipeline=1,
             parent_refs=[TokenRef(token_id=token_a.token_id, run_id="run-1"), TokenRef(token_id=token_b.token_id, run_id="run-1")],
             row_id=row.row_id,
             merged_payload={"merged": True},
@@ -676,6 +747,8 @@ class TestCoalesceTokens:
         row, _root = _make_row(factory, row_index=0)
         token_a, token_b, token_c = _make_coalesce_parents(factory, row.row_id, ["a", "b", "c"])
         merged = factory.data_flow.coalesce_tokens(
+            coalesce_node_id="merge",
+            step_in_pipeline=1,
             parent_refs=[
                 TokenRef(token_id=token_a.token_id, run_id="run-1"),
                 TokenRef(token_id=token_b.token_id, run_id="run-1"),
@@ -694,6 +767,7 @@ class TestCoalesceTokens:
         row, _root = _make_row(factory, row_index=0)
         token_a, token_b = _make_coalesce_parents(factory, row.row_id, ["a", "b"])
         merged = factory.data_flow.coalesce_tokens(
+            coalesce_node_id="merge",
             parent_refs=[TokenRef(token_id=token_a.token_id, run_id="run-1"), TokenRef(token_id=token_b.token_id, run_id="run-1")],
             row_id=row.row_id,
             merged_payload={"merged": True},
@@ -2805,6 +2879,8 @@ class TestCrossRunContaminationPrevention:
         # coalesce requires row_id match, so this will fail on row ownership first
         with pytest.raises(AuditIntegrityError):
             factory.data_flow.coalesce_tokens(
+                coalesce_node_id="merge",
+                step_in_pipeline=1,
                 parent_refs=[TokenRef(token_id=token_a.token_id, run_id="run-A"), TokenRef(token_id=token_b.token_id, run_id="run-B")],
                 row_id=row_a.row_id,
                 merged_payload={"merged": True},
@@ -2838,6 +2914,8 @@ class TestCrossRunContaminationPrevention:
         # Both tokens belong to row_a, but we say row_b
         with pytest.raises(AuditIntegrityError, match="Cross-row lineage"):
             factory.data_flow.coalesce_tokens(
+                coalesce_node_id="merge",
+                step_in_pipeline=1,
                 parent_refs=[TokenRef(token_id=token_a.token_id, run_id="run-A"), TokenRef(token_id=token_b.token_id, run_id="run-A")],
                 row_id=row_b.row_id,
                 merged_payload={"merged": True},
@@ -2860,6 +2938,8 @@ class TestCrossRunContaminationPrevention:
         token_a, token_b = _make_coalesce_parents(factory, row_a.row_id, ["a", "b"], run_id="run-A")
 
         merged = factory.data_flow.coalesce_tokens(
+            coalesce_node_id="merge",
+            step_in_pipeline=1,
             parent_refs=[TokenRef(token_id=token_a.token_id, run_id="run-A"), TokenRef(token_id=token_b.token_id, run_id="run-A")],
             row_id=row_a.row_id,
             merged_payload={"merged": True},
@@ -2931,6 +3011,8 @@ class TestTokenRunIdConsistency:
         row, _root = _make_row(factory, row_index=0)
         token_a, token_b = _make_coalesce_parents(factory, row.row_id, ["a", "b"])
         merged = factory.data_flow.coalesce_tokens(
+            coalesce_node_id="merge",
+            step_in_pipeline=1,
             parent_refs=[TokenRef(token_id=token_a.token_id, run_id="run-1"), TokenRef(token_id=token_b.token_id, run_id="run-1")],
             row_id=row.row_id,
             merged_payload={"merged": True},
