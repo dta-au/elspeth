@@ -20,7 +20,6 @@ Invariants proven here:
 from __future__ import annotations
 
 import json
-import logging
 import sys
 import threading
 from collections.abc import Callable
@@ -32,7 +31,6 @@ from unittest.mock import patch
 import pytest
 import structlog.testing
 
-import elspeth.core.logging as logging_module
 import elspeth.engine.orchestrator.cleanup as cleanup_module
 from elspeth.contracts import Determinism, SinkProtocol, SourceProtocol
 from elspeth.contracts.events import RunSummary
@@ -270,14 +268,6 @@ class TestCleanupDiagnosticAttribution:
         )
         ctx = make_context(node_id="outer")
         logging_config = structlog.get_config()
-        root = logging.getLogger()
-        monkeypatch.setattr(root, "handlers", list(root.handlers))
-        monkeypatch.setattr(root, "level", root.level)
-        monkeypatch.setattr(logging_module, "_elspeth_handler_ids", set(logging_module._elspeth_handler_ids))
-        monkeypatch.setattr(logging_module, "_elspeth_stream_handler", logging_module._elspeth_stream_handler)
-        for logger_name in logging_module._NOISY_LOGGERS:
-            logger = logging.getLogger(logger_name)
-            monkeypatch.setattr(logger, "level", logger.level)
         try:
             configure_logging(json_output=True)
             with structlog.contextvars.bound_contextvars(request_id="known-positive"), pytest.raises(RuntimeError) as raised:

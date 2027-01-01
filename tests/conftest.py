@@ -13,6 +13,7 @@ from __future__ import annotations
 import gc
 import hashlib
 import importlib
+import logging
 import os
 import stat
 import sys
@@ -22,6 +23,7 @@ from pathlib import Path
 import pytest
 from hypothesis import Phase, Verbosity, settings
 
+from elspeth.core import logging as elspeth_logging
 from elspeth.core.litellm_policy import configure_litellm_pricing
 from tests.helpers.app_session_engines import close_app_session_engines
 
@@ -269,6 +271,30 @@ def _no_run_marks_the_test_thread() -> Iterator[None]:
     module = sys.modules.get("elspeth.web.execution.service")
     if module is not None:
         module._BRIDGED_RUN.set(None)
+
+
+@pytest.fixture(autouse=True)
+def _logging_as_before_the_test() -> Iterator[None]:
+    """Take back what a test's ``configure_logging()`` did to the process.
+
+    It installs a handler on pytest's capture stream, which closes with the
+    test, and sets the level of the root and of the noisy libraries. A later
+    test in the process would write to the dead stream or miss their records.
+    """
+    root = logging.getLogger()
+    loggers = [root, *(logging.getLogger(name) for name in elspeth_logging._NOISY_LOGGERS)]
+    levels = [logger.level for logger in loggers]
+    handlers = list(root.handlers)
+    handler_ids = set(elspeth_logging._elspeth_handler_ids)
+    stream_handler = elspeth_logging._elspeth_stream_handler
+    yield
+    for logger, level in zip(loggers, levels, strict=True):
+        if logger.level != level:
+            logger.setLevel(level)
+    root.handlers = handlers
+    elspeth_logging._elspeth_handler_ids.clear()
+    elspeth_logging._elspeth_handler_ids.update(handler_ids)
+    elspeth_logging._elspeth_stream_handler = stream_handler
 
 
 @pytest.fixture(autouse=True)

@@ -3,34 +3,8 @@
 
 import json
 import logging
-from collections.abc import Iterator
 
 import pytest
-
-
-@pytest.fixture(autouse=True)
-def _restore_logging() -> Iterator[None]:
-    """Save/restore what configure_logging() changes, so that it doesn't leak.
-
-    It adds a StreamHandler(sys.stdout) to the root logger. Under pytest,
-    sys.stdout is a capture wrapper that gets closed after each test. Without
-    cleanup, subsequent tests hit the dead stream (221 times). It also sets the
-    levels of the root logger and of the noisy libraries' loggers, which decide
-    what a later test in the same process can see.
-    """
-    from elspeth.core.logging import _NOISY_LOGGERS, _elspeth_handler_ids
-
-    root = logging.getLogger()
-    loggers = [root, *(logging.getLogger(name) for name in _NOISY_LOGGERS)]
-    saved_levels = [logger.level for logger in loggers]
-    saved_handlers = list(root.handlers)
-    saved_ids = set(_elspeth_handler_ids)
-    yield
-    root.handlers = saved_handlers
-    for logger, level in zip(loggers, saved_levels, strict=True):
-        logger.setLevel(level)
-    _elspeth_handler_ids.clear()
-    _elspeth_handler_ids.update(saved_ids)
 
 
 class TestLoggingConfig:
