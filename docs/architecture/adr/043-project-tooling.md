@@ -150,17 +150,16 @@ which was retired later (below). No replacement completion gate was introduced.
 
 The command recovered lanes registered with the `orchestrator` skill after a
 usage limit or a crash. It was used once, for an independent review, and the
-maintainer approved its removal. Lanes recover from their lane folder
-(`docs/maintainer/integration-book.md`, section 5, "How lanes run"). The
-command file was removed.
+maintainer approved its removal. Work recovers from its lane folder
+(`docs/maintainer/integration-book.md`). The command file was removed.
 
 ### orchestrator skill — retired 2026-12-06
 
 The skill kept a single-writer lane lock, a model preflight and a resumable
 step log in a local `.orchestrator/` database. It was used once, for an
 independent review, and the maintainer approved its removal. The lead
-integrator's lane folder, test runner and `.exit` files cover the lane
-process in use (integration book, section 5, "How lanes run"). The skill,
+integrator's lane folder, test runner and `.exit` files covered the lane
+process then in use. The skill,
 its helper CLI, its runbook and its `.claude/skills` link were removed.
 Local `.orchestrator/` state stays gitignored until it is deleted.
 
@@ -168,13 +167,23 @@ Local `.orchestrator/` state stays gitignored until it is deleted.
 
 The skill's per-run state under `.lanes/` and its verify-then-merge loop,
 which ran the full suite for each lane and after each merge, were no longer
-used, and the maintainer approved its removal. Lanes run from a lane folder
-with the custody holder's test runner, `.exit` files and a HANDOFF per lane;
-the lead integrator's landing gates check each landing once on the merged
-tree, and one full gate runs on the release branch (integration book,
-section 5, "How lanes run"). The skill, its helper CLI, its pytest plugin
+used, and the maintainer approved its removal. At that time lanes ran from a
+lane folder with a shared test runner, `.exit` files and a hand-off per lane,
+and the lead integrator checked each landing once on the merged tree. The
+skill, its helper CLI, its pytest plugin
 and its `.claude/skills` link were removed. Local `.lanes/` state stays
 gitignored until it is deleted.
+
+### Integration registers and their tools — retired 2027-01-01
+
+Integration now runs with one integration monitor and one branch lead for each
+release line (`docs/maintainer/integration-book.md`). The registers for
+branches, packages, bookings and check-ins had no reader in that model. On the
+maintainer's instruction the landing scheduler, the branch-drift check, the
+booking check, the check-in tool, the register editor, the records helper and
+the role-text check were removed from `.agents/integration/`, together with the
+role texts for traffic control, architecture, policy, tooling, stewardship and
+review. The scan for quoted private text and the check for private paths stay.
 
 ## Consequences
 

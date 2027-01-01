@@ -8,4 +8,4 @@ def test_verbatim_scan_controls(tmp_path):
 
 
 def test_verbatim_scan_mutants(tmp_path):
-    check("mutants.py", ["--verbatim-scan", VERBATIM_SCAN], ["--tool", "verbatim-scan"], tmp_path, "KILLED")
+    check("mutants.py", ["--verbatim-scan", VERBATIM_SCAN], [], tmp_path, "KILLED")
