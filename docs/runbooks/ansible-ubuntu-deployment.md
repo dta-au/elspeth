@@ -82,6 +82,7 @@ against the new stores.
 The examples use `/opt/elspeth` for the checked-out release:
 
 ```bash
+set -e
 : "${ELSPETH_RELEASE_REF:?set the approved full 40-character Git commit SHA}"
 [[ "$ELSPETH_RELEASE_REF" =~ ^[0-9a-f]{40}$ ]]
 sudo install -d -o elspeth -g elspeth -m 0750 /opt/elspeth
@@ -93,9 +94,6 @@ sudo -u elspeth git -C /opt/elspeth fetch --tags --force
 sudo -u elspeth git -C /opt/elspeth checkout --detach "$ELSPETH_RELEASE_REF"
 test "$(sudo -u elspeth git -C /opt/elspeth rev-parse HEAD)" = "$ELSPETH_RELEASE_REF"
 cd /opt/elspeth
-sudo --preserve-env=ELSPETH_JUDGE_METADATA_HMAC_KEY -u elspeth \
-  uv run --frozen --extra dev elspeth-lints check --rules trust_tier.tier_model \
-  --root src/elspeth --allowlist-dir config/cicd/enforce_tier_model
 sudo -u elspeth uv sync --frozen --extra webui --extra azure --extra llm --extra aws --extra postgres
 node --version  # must report v24.x
 npm --version   # must report 11.x
@@ -103,17 +101,10 @@ sudo -u elspeth npm --prefix src/elspeth/web/frontend ci
 sudo -u elspeth npm --prefix src/elspeth/web/frontend run build
 ```
 
-The supported gate payload is
-`elspeth-lints check --rules trust_tier.tier_model --root src/elspeth --allowlist-dir config/cicd/enforce_tier_model`;
-invoke it through the `uv run --frozen --extra dev` command above so its
-declared dependency is present.
-
-Record `sudo -u elspeth git -C /opt/elspeth rev-parse HEAD` in the deployment log. Do not
-deploy a moving branch. Supply `ELSPETH_JUDGE_METADATA_HMAC_KEY` from the
-operator's protected secret store before the gate; never print or retain it in
-the deployment log. The final exact `uv sync` removes the development-only
-gate dependencies and leaves the production environment with only the five
-listed runtime extras. Stop if the gate or sync fails.
+Record the verified `ELSPETH_RELEASE_REF` in the deployment log. Do not deploy a moving branch.
+Stop if the checkout, commit check, dependency sync or frontend build fails.
+The maintainer verifies the signed trust-tier allowlist before release.
+Keep the signing key off the deployment host.
 
 Install the portable service and its environment file:
 

@@ -3,6 +3,10 @@
 This example demonstrates the unified `llm` transform (with `provider: openrouter`), which
 evaluates multiple case studies against multiple criteria using OpenRouter's unified LLM API.
 
+This example sends case texts to OpenRouter, an external service.
+Use only invented cases. Do not send real health or personal information.
+The scores demonstrate the pipeline and provide no clinical advice.
+
 ## Why OpenRouter?
 
 OpenRouter provides access to **100+ LLM models** through a single API:

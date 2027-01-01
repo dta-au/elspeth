@@ -426,7 +426,7 @@ never block Run.
 **Slide 30 — Trust tiers: what happens when data is wrong.**
 - **Tier 3 — anything from outside** (your CSV, an API, an LLM's reply): zero trust; source validation follows its configured quarantine/discard route so other rows can continue
 - **Tier 2 — your rows once a source has validated them**: types are trusted downstream and never coerced; a wrong type there is an upstream bug to fix, and meanwhile it fails that row (at a batch node, the whole batch) through `on_error` rather than stopping the run
-- **Tier 1 — ELSPETH's own audit records**: fully trusted, so any anomaly *crashes* — "silently coercing bad audit data would be evidence tampering"
+- **Tier 1 — ELSPETH's own audit records**: any anomaly stops processing. Silently changing damaged audit data would give an auditor the wrong answer.
 - A bad CSV row need not stop the pipeline. A corrupted audit record should stop it immediately. See `docs/guides/data-trust-and-error-handling.md`.
 
 *Notes.* One nuance worth saying: tiers follow the *data flow*, not the plugin.

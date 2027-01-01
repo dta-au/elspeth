@@ -152,6 +152,7 @@ Future ADRs may extend the pattern. This ADR establishes the architectural templ
 
 - Audit trail recovers structured violation evidence. `ExecutionError.context` carries the full `to_audit_dict()` payload into `error_data`, queryable via `json_extract` for triage.
 - Production mis-annotations crash loudly instead of corrupting Tier 1 data. The failure mode shifts from silent evidence tampering to a conspicuous pipeline crash at the first violated row.
+  *Note (2027-01-01). “Evidence tampering” here means an inaccurate audit record. It implies no intent.*
 - Telemetry counter `pass_through_cross_check_violations_total{transform=...}` provides operational visibility for SRE. Cardinality bounded by the annotated-transform set (short, known at startup). Counter fires before the raise so the metric survives downstream serialization failure.
 - Pattern is reusable for future declaration-VAL gates. When the next declaration (e.g., `creates_tokens`) needs runtime VAL, the template is already proven.
 

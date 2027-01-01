@@ -1066,11 +1066,9 @@ For comprehensive troubleshooting, see the [Troubleshooting Guide](troubleshooti
 
 ### Quick Fixes
 
-**"ELSPETH_FINGERPRINT_KEY is not set"** - Set the key or allow raw secrets for development:
+**"ELSPETH_FINGERPRINT_KEY is not set"** — Load the saved key or generate one for a new installation.
 ```bash
 export ELSPETH_FINGERPRINT_KEY="$(openssl rand -hex 32)"
-# OR for development only:
-export ELSPETH_ALLOW_RAW_SECRETS=true
 ```
 
 Persist the generated production fingerprint key in the deployment secret

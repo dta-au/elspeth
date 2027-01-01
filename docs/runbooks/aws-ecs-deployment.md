@@ -2243,18 +2243,11 @@ them — that source-level contract is asserted directly against
 
 ### Upgrading an existing install
 
-Applying this module version to an existing install rotates all five Secrets
-Manager database URLs to the canonical immutable-trust query immediately,
-while `aws_ecs_service.web` ignores task-definition changes
-(`lifecycle.ignore_changes`). An old-image task that restarts inside that
-window injects the new canonical URL, lacks the baked bundle, and
-crash-loops. Apply and roll the service in one operation: run
-`terraform apply`, then immediately
-`aws ecs update-service --force-new-deployment` with the new qualified image
-digest. Pinning `ca_cert_identifier` on an existing Aurora instance triggers
-a database modification with engine-dependent restart semantics — expect and
-schedule it. No pre-trust-root image digest is rollback-eligible after the
-upgrade (see the rollback section).
+Leave the existing installation unchanged. Upgrading to 0.8.22 requires
+new Landscape and Sessions databases and an empty payload directory.
+Follow the [cold-install runbook](aws-ecs-cold-install.md) with a new `run_id`.
+For an image change within the same release, follow the
+[existing-service redeploy runbook](aws-ecs-existing-service-redeploy.md).
 
 ## Storage provisioning and cold start
 

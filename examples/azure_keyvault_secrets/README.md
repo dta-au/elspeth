@@ -40,40 +40,15 @@ ELSPETH uses Azure's **DefaultAzureCredential**, which supports these authentica
 az login
 ```
 
-**For production**, use service principal environment variables:
-
-```bash
-export AZURE_TENANT_ID="your-tenant-id"
-export AZURE_CLIENT_ID="your-client-id"
-export AZURE_CLIENT_SECRET="your-client-secret"
-```
+For a service principal, load `AZURE_TENANT_ID`, `AZURE_CLIENT_ID` and
+`AZURE_CLIENT_SECRET` from your approved secret store.
 
 Or for Azure-hosted workloads, enable Managed Identity.
 
 ### 3. Create Secrets in Key Vault
 
-Add the required secrets to your Key Vault:
-
-```bash
-# Generate a random fingerprint key (used for audit integrity)
-FINGERPRINT_KEY=$(openssl rand -base64 32)
-
-# Create the secrets
-az keyvault secret set \
-  --vault-name YOUR-VAULT-NAME \
-  --name azure-openai-api-key \
-  --value "your-azure-openai-key"
-
-az keyvault secret set \
-  --vault-name YOUR-VAULT-NAME \
-  --name azure-openai-endpoint \
-  --value "https://your-resource.openai.azure.com"
-
-az keyvault secret set \
-  --vault-name YOUR-VAULT-NAME \
-  --name elspeth-fingerprint-key \
-  --value "$FINGERPRINT_KEY"
-```
+Follow [Step 3.1 of the Key Vault runbook](../../docs/runbooks/configure-keyvault-secrets.md#31-common-secrets).
+Use the names from `settings.yaml` here and when checking access in Step 3.2. They are `azure-openai-api-key`, `azure-openai-endpoint` and `elspeth-fingerprint-key`.
 
 **Note:** The fingerprint key is used to compute HMAC hashes of actual secrets for the audit trail. Only fingerprints are recorded, never plaintext secrets.
 
@@ -101,13 +76,8 @@ Test that you can access your vault:
 # If using Azure CLI login (dev)
 az login
 
-# If using service principal (prod)
-export AZURE_TENANT_ID="..."
-export AZURE_CLIENT_ID="..."
-export AZURE_CLIENT_SECRET="..."
-
-# Try to fetch a secret directly
-az keyvault secret show --vault-name YOUR-VAULT-NAME --name elspeth-fingerprint-key
+# Check access without printing the secret
+az keyvault secret show --vault-name YOUR-VAULT-NAME --name elspeth-fingerprint-key --output none
 ```
 
 ### Step 3: Run the Pipeline
@@ -266,9 +236,14 @@ az account show
 az login
 
 # If using service principal, verify environment variables:
-echo $AZURE_TENANT_ID
-echo $AZURE_CLIENT_ID
-echo $AZURE_CLIENT_SECRET
+set +x
+for name in AZURE_TENANT_ID AZURE_CLIENT_ID AZURE_CLIENT_SECRET; do
+  if [[ -n ${!name:-} ]]; then
+    printf '%s is set\n' "$name"
+  else
+    printf '%s is missing\n' "$name"
+  fi
+done
 ```
 
 ### "ResourceNotFoundError: The specified vault does not exist"
@@ -292,12 +267,9 @@ az keyvault list --output table
 # List secrets in vault
 az keyvault secret list --vault-name YOUR-VAULT-NAME --output table
 
-# Create the missing secret
-az keyvault secret set \
-  --vault-name YOUR-VAULT-NAME \
-  --name my-secret \
-  --value "secret-value"
 ```
+
+Create the missing secret using the [file upload procedure](../../docs/runbooks/configure-keyvault-secrets.md#31-common-secrets).
 
 ### "Forbidden: Access denied" or "not authorized"
 

@@ -27,7 +27,7 @@ ELSPETH has three fundamentally different trust tiers with distinct handling rul
 
 **Why this matters for audit integrity:**
 
-The audit trail is the legal record. Silently coercing bad data is evidence tampering. If an auditor asks "why did row 42 get routed here?" and we give a confident wrong answer because we coerced garbage into a valid-looking value, we've committed fraud.
+The audit trail must show what happened. If ELSPETH turned a damaged value into one that looked valid, an auditor asking “Why was row 42 routed here?” could get the wrong answer without any sign of the fault. ELSPETH stops when it detects damaged audit data.
 
 **Examples of Tier 1 data:**
 - `landscape.query.get_node_states_for_token(token_id)` results
@@ -46,7 +46,7 @@ node_id = node_states[0].node_id  # Direct access - crash if missing
 node_states = landscape.query.get_node_states_for_token(token_id)
 node_id = getattr(node_states[0], 'node_id', None)  # NO! Hides corruption
 if node_id is None:
-    node_id = "unknown"  # NO! Evidence tampering
+    node_id = "unknown"  # Wrong: records a value that was never there
 ```
 
 ### Tier 2: Pipeline Data (Post-Source) - ELEVATED TRUST ("Probably OK")
@@ -341,7 +341,7 @@ except Exception:
 result = transform.process(row, ctx)  # Let it crash
 ```
 
-If `transform.process()` has a bug, we MUST know about it. Silently passing through the original row means the audit trail now contains data that "looks processed" but wasn't - this is evidence tampering.
+A bug in `transform.process()` must be visible. Passing the original row through silently would record it as processed even though the transform failed.
 
 ### NOT a Plugin Marketplace
 

@@ -38,7 +38,7 @@ This guide covers common errors and their solutions when running ELSPETH pipelin
 
 **Solution:**
 
-Option 1 - Set the fingerprint key (recommended for production):
+For a new installation, generate a fingerprint key. For an existing installation, load the saved key.
 ```bash
 export ELSPETH_FINGERPRINT_KEY="$(openssl rand -hex 32)"
 ```
@@ -48,11 +48,6 @@ development, an untracked `.env` in the folder you start from can hold the
 locally generated value:
 ```bash
 ELSPETH_FINGERPRINT_KEY=fake_replace_with_generated_value_for_docs_only
-```
-
-Option 2 - Allow raw secrets (development only):
-```bash
-export ELSPETH_ALLOW_RAW_SECRETS=true
 ```
 
 **Docker:**

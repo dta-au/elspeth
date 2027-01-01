@@ -63,6 +63,7 @@ has three durability layers:
    slice 3): membership and the BUFFERED outcome are now written atomically
    WITH the adoption marker (`barrier_adopted_epoch` NULL→epoch CAS), AFTER
    the BLOCKED row exists — one `BEGIN IMMEDIATE` transaction.*
+   *Note (2027-01-01). “Legal record” here refers to the authoritative audit trail and makes no claim about its legal status.*
 
 The gap: on resume today, executor buffers are rebuilt *only* from the blob.
 The journal is reconciled *to* the blob via `ensure_blocked_barrier_work_item`
@@ -343,6 +344,7 @@ The following observable behavior changes result from implementing D1–D6:
    first run on the new code (delete-the-DB policy; SESSION_SCHEMA_EPOCH
    untouched). *Amended 2026-06-13: advanced again, 20→21, under ADR-030
    slice 2 (`barrier_adopted_epoch` column + coordination tables).*
+   **Superseded (2027-01-01).** Keep the database, payload store and matching application unchanged. Start with a [new, empty database](../../reference/configuration.md#landscape-settings-audit-trail).
 
 *Consequences 7–9 added by the 2026-06-13 amendment (ADR-030 slice 3):*
 

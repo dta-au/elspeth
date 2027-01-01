@@ -322,6 +322,7 @@ it.
   audit) is closed as of 2026-06: every scheduler transition writes
   an immutable `scheduler_events` row (schema epochs 16–17; see
   *Revision history*).
+  *Note (2027-01-01). “Legal record” here refers to the authoritative audit trail and makes no claim about its legal status.*
 - **Not an in-memory queue.** The `_drain_in_memory_work_queue`
   function on the present branch survives only for tests and is
   marked for deletion (G7 / elspeth-b680e81bce). The production
@@ -411,6 +412,7 @@ it.
   authoritative; future column additions or FK changes must
   advance the schema epoch (elspeth-af13a34ccd) so that
   operator-side *delete the old DB* discipline applies.
+  **Superseded (2027-01-01).** Keep the database, payload store and matching application unchanged. Start with a [new, empty database](../../reference/configuration.md#landscape-settings-audit-trail).
 
 ### Neutral Consequences
 

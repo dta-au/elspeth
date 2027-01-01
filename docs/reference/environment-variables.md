@@ -1214,7 +1214,7 @@ Create a `.env` file in the folder you start `elspeth` from:
 # Every value below is deliberately fake. Replace it from an approved secret
 # store and keep this file untracked.
 
-# Secret fingerprinting key (REQUIRED for production). Generate 32 random bytes
+# Use a fingerprint key in development and production. Generate 32 random bytes
 # and keep the resulting value stable for audit correlation.
 ELSPETH_FINGERPRINT_KEY=fake_fingerprint_key_for_docs_only
 
@@ -1281,13 +1281,6 @@ APPLICATIONINSIGHTS_CONNECTION_STRING=fake_application_insights_connection_strin
 
 # Datadog API key (optional if using local agent)
 DD_API_KEY=fake_datadog_api_key_for_docs_only
-
-# =====================================================================
-# Development Settings (DO NOT USE IN PRODUCTION)
-# =====================================================================
-
-# Skip secret fingerprinting (development only!)
-# ELSPETH_ALLOW_RAW_SECRETS=true
 ```
 
 ---

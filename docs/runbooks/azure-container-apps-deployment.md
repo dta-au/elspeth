@@ -38,8 +38,8 @@ eligible checkpoint resume, using fresh web and Landscape authority. A run that
 the next server cannot continue ends with a message for its user; unsafe
 effects, unavailable inputs and identity failures remain `recovery_required`.
 See the [handoff contract](../reference/deployment-platforms.md#durable-run-handoff).
-Integrated verification is recorded in the
-[ACA plan](https://github.com/dta-au/elspeth/blob/58b25d524d9c5a2550b0f895ea8f70e1dea9ea51/docs/plans/2026-09-10-aca-pivot-and-replica-residuals.md#final-verification).
+Local PostgreSQL tests cover run handoff in
+`tests/testcontainer/web/test_cross_process_engine_handoff_postgres.py`.
 Evidence remains limited to
 local PostgreSQL mechanism and integration evidence, with no cloud receipt or
 no-affinity deployment qualification.
