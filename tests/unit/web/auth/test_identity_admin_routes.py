@@ -529,18 +529,20 @@ async def test_an_admin_cannot_disable_themselves(harness: _Harness) -> None:
 
 async def test_roles_are_granted_listed_and_revoked_with_rows(harness: _Harness) -> None:
     bob_id = _active(harness, "bob")
+    # The server refuses an expiry in the past, so the date follows the clock.
+    expires_at = datetime.now(UTC).replace(microsecond=0) + timedelta(days=30)
     async with _client(harness.app) as client:
         root = await _bearer(client, "root")
         granted = await client.post(
             "/api/auth/admin/roles",
             headers=root,
-            json={"identity_id": bob_id, "role": "approver", "note": "section lead", "expires_at": "2027-01-01T00:00:00Z"},
+            json={"identity_id": bob_id, "role": "approver", "note": "section lead", "expires_at": expires_at.isoformat()},
         )
         assert granted.status_code == 201, granted.text
         grant = granted.json()
         assert grant["role"] == "approver" and grant["identity_id"] == bob_id
         assert grant["granted_by_identity_id"] == harness.root_identity_id
-        assert grant["expires_at"].startswith("2027-01-01")
+        assert datetime.fromisoformat(grant["expires_at"]) == expires_at
 
         listed = await client.get("/api/auth/admin/roles", headers=root, params={"identity_id": bob_id})
         assert [row["role"] for row in listed.json()["roles"]] == ["approver"]
