@@ -56,6 +56,7 @@ from elspeth.contracts.composer_interpretation import (
 )
 from elspeth.contracts.composer_messages import ComposerMessage, lower_for_provider
 from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
+from elspeth.core.dag import ExecutionGraph
 from elspeth.web.composer._compose_loop_carriers import _AdmittedAssistantMessage
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointVerdict
 from elspeth.web.composer.composition_completion import _pending_interpretation_review_repair_message
@@ -72,10 +73,16 @@ from elspeth.web.composer.protocol import ComposerPluginCrashError, ToolArgument
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
 from elspeth.web.composer.session_tool import _INTERPRETATION_REVIEW_BLOCKED_MESSAGE
-from elspeth.web.composer.source_demand import SOURCE_DATA_CONTRACT_USER_TERM
+from elspeth.web.composer.source_demand import (
+    SOURCE_DATA_CONTRACT_USER_TERM,
+    backtraced_source_demand,
+    build_source_data_contract_draft,
+    sample_header_for_source,
+)
 from elspeth.web.composer.state import (
     CompositionState,
     NodeSpec,
+    OutputSpec,
     PipelineMetadata,
     SourceSpec,
 )
@@ -473,6 +480,53 @@ def _state_with_source_data_contract(csv_path: Path) -> CompositionState:
         metadata=PipelineMetadata(),
         version=1,
     )
+
+
+def _wired_source_data_contract_state(tmp_path: Path, *, independent_blocker: bool, size: int) -> CompositionState:
+    state = _state_with_source_data_contract(tmp_path / "colours.csv")
+    output = OutputSpec(
+        name="selected",
+        plugin="csv",
+        on_write_failure="discard",
+        options={
+            "path": str(tmp_path / "selected.csv"),
+            "schema": {"mode": "observed", "required_fields": ["impossible"]} if independent_blocker else {"mode": "observed"},
+        },
+    )
+    select = replace(state.nodes[0], input="rows" if size == 1 else f"q{size - 1}")
+    preceding = tuple(
+        replace(
+            select,
+            id=f"pass_{index}",
+            input="rows" if index == 1 else f"q{index - 1}",
+            on_success=f"q{index}",
+        )
+        for index in range(1, size)
+    )
+    state = replace(state, nodes=(*preceding, select), outputs=(output,))
+    assert backtraced_source_demand(state, "source") == ("colour",)
+    return state
+
+
+async def _save_complete_state(
+    service: SessionServiceImpl,
+    state: CompositionState,
+) -> tuple[UUID, UUID]:
+    session = await service.create_session("alice", "Select colour", "local")
+    document = state.to_dict()
+    record = await service.save_composition_state(
+        session.id,
+        CompositionStateData(
+            sources=document["sources"],
+            nodes=document["nodes"],
+            outputs=document["outputs"],
+            edges=document["edges"],
+            metadata_=document["metadata"],
+            is_valid=state.validate().is_valid,
+        ),
+        provenance="tool_call",
+    )
+    return session.id, record.id
 
 
 def _state_with_source_review() -> CompositionState:
@@ -905,6 +959,110 @@ async def test_compose_loop_dispatches_request_interpretation_review(
     # The event carries the exact prompt bytes used by this no-overlay service.
     expected_hash = hashlib.sha256(render_system_prompt(None).encode("utf-8")).hexdigest()
     assert event.composer_skill_hash == expected_hash
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "size"),
+    [
+        ("request", 1),
+        ("request", 25),
+        ("request", 100),
+        ("independent", 1),
+        ("stale", 1),
+        ("different", 1),
+        ("other", 1),
+    ],
+)
+async def test_wired_source_contract_request_reaches_review_writer(
+    tmp_path: Path,
+    sessions_service: SessionServiceImpl,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    size: int,
+) -> None:
+    state = _wired_source_data_contract_state(tmp_path, independent_blocker=case == "independent", size=size)
+    session_id, state_id = await _save_complete_state(sessions_service, state)
+    composer = _build_composer(tmp_path, sessions_service, with_csv_sink=True)
+    arguments = {
+        "affected_node_id": "source",
+        "kind": SOURCE_DATA_CONTRACT_USER_TERM,
+        "user_term": SOURCE_DATA_CONTRACT_USER_TERM,
+    }
+    if case == "stale":
+        arguments["affected_node_id"] = "source:absent"
+    elif case == "different":
+        arguments["llm_draft"] = build_source_data_contract_draft(["other"], None)
+    elif case == "other":
+        arguments.update(kind=InterpretationKind.VAGUE_TERM.value, llm_draft="other")
+    llm = _ScriptedLLM(
+        [
+            _fake_response_with_tool_call(
+                tool_call_id="ask",
+                tool_name="request_interpretation_review",
+                arguments=arguments,
+            ),
+            _fake_text_response("The review request is ready."),
+        ]
+    )
+    graph_builds = 0
+    build_graph = ExecutionGraph.from_plugin_instances
+
+    def counted_build(*args: Any, **kwargs: Any) -> ExecutionGraph:
+        nonlocal graph_builds
+        graph_builds += 1
+        return build_graph(*args, **kwargs)
+
+    monkeypatch.setattr(ExecutionGraph, "from_plugin_instances", staticmethod(counted_build))
+    observations: list[tuple[int, ValidationResult | None, ToolResult | None]] = []
+    dispatch = composer._session_tools._dispatch_session_aware_tool
+
+    async def record_dispatch(**kwargs: Any) -> Any:
+        outcome = await dispatch(**kwargs)
+        observations.append((graph_builds, kwargs["review_preflight"], outcome.result))
+        return outcome
+
+    monkeypatch.setattr(composer._session_tools, "_dispatch_session_aware_tool", record_dispatch)
+    await composer._run_one_turn_for_test(
+        llm=llm,
+        session_id=str(session_id),
+        current_state_id=str(state_id),
+        initial_state=state,
+    )
+
+    assert len(observations) == 1
+    assert observations[0][0] <= 2
+    events = await sessions_service.list_interpretation_events(session_id, status="pending")
+    direct = [event for event in events if event.tool_call_id == "ask"]
+    tool = observations[0][2]
+    assert "guaranteed_fields" not in state.sources["source"].options["schema"]
+    if case != "request":
+        assert direct == []
+        assert tool is None or not tool.success
+        if case == "independent":
+            assert observations[0][1] is not None
+        return
+
+    assert observations[0][1] is None
+    assert tool is not None and tool.success
+    assert len(direct) == 1 and len(events) == 1
+    event = direct[0]
+    assert event.composition_state_id == state_id
+    assert event.affected_node_id == "source"
+    assert event.llm_draft == build_source_data_contract_draft(["colour"], sample_header_for_source(state.sources["source"]))
+    _, resolved = await sessions_service.resolve_interpretation_event(
+        session_id=session_id,
+        event_id=event.id,
+        choice=InterpretationChoice.ACCEPTED_AS_DRAFTED,
+        amended_value=None,
+        actor="user:alice",
+        **await reviewed_anchor_kwargs(sessions_service, session_id, event.id, event.kind),
+    )
+    accepted = state_from_record(resolved)
+    assert accepted.nodes == state.nodes
+    assert accepted.outputs == state.outputs
+    assert accepted.sources["source"].options["schema"]["guaranteed_fields"] == ["colour"]
+    assert composer._preflight.runtime_preflight(accepted, "alice", str(session_id)).is_valid
 
 
 @pytest.mark.asyncio

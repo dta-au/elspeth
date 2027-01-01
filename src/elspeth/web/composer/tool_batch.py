@@ -22,9 +22,11 @@ from typing import TYPE_CHECKING, Any, Final, Literal, TypedDict, cast
 from uuid import UUID, uuid4
 
 from pydantic import JsonValue
+from pydantic import ValidationError as PydanticValidationError
 
 from elspeth.contracts.composer_audit import PrivateToolAuthoring, ToolArgumentErrorCategory
 from elspeth.contracts.composer_effect_receipts import ComposerToolCall, ToolEffectBinding
+from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.composer_messages import AssistantMessage, ComposerMessage, ToolCallRecord, ToolResultMessage
 from elspeth.contracts.composer_progress import ComposerProgressEvent, ComposerProgressSink
@@ -156,6 +158,12 @@ from elspeth.web.composer.protocol import (
 from elspeth.web.composer.received_arguments import DispatchableArguments, ReceivedToolArguments, ReviewedPipelineArguments
 from elspeth.web.composer.required_controls import required_control_refusal
 from elspeth.web.composer.schema_disclosure import SchemaDisclosureTracker
+from elspeth.web.composer.source_demand import (
+    SOURCE_DATA_CONTRACT_USER_TERM,
+    build_source_data_contract_draft,
+    sample_header_for_source,
+    stamp_source_options_with_guarantees,
+)
 from elspeth.web.composer.state import CompositionState, ValidationSummary
 from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.tool_error_payloads import (
@@ -186,7 +194,12 @@ from elspeth.web.composer.tools.blobs import admit_blob_mutation
 from elspeth.web.composer.tools.declarations import EffectDomain
 from elspeth.web.composer.tools.discovery import is_proposal_eligible_tool
 from elspeth.web.composer.tools.generation import GetPluginSchemaArgumentsModel, MalformedSourceProofClaim, _admit_source_proof_claims
-from elspeth.web.composer.tools.sessions import ADVISOR_TRIGGER_CANNOT_COMPLETE, RequestAdvisorHintArgumentsModel, SetPipelineCandidate
+from elspeth.web.composer.tools.sessions import (
+    ADVISOR_TRIGGER_CANNOT_COMPLETE,
+    RequestAdvisorHintArgumentsModel,
+    SetPipelineCandidate,
+    _RequestInterpretationReviewArgumentsModel,
+)
 from elspeth.web.composer.tools.wire_projection import _WIRE_TOOL_DEFS, decode_wire_arguments, encode_semantic_arguments
 from elspeth.web.coordination.contracts import SessionOperationFenceLost
 from elspeth.web.credential_guard import (
@@ -199,8 +212,10 @@ from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
     InconsistentSessionDataError,
+    current_source_data_contract_demand,
     interpretation_sites,
     server_staged_review_preservation_error,
+    source_name_from_component_id,
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.converters import state_from_committed_record
@@ -2034,7 +2049,6 @@ async def run_tool_batch(
         if explicit_approval_required:
             assert turn_sessions_service is not None
             assert turn_session_uuid is not None
-            from pydantic import ValidationError as PydanticValidationError
 
             # The LLM may produce arguments that fail the redaction
             # MANIFEST's argument_model — most commonly a misplaced
@@ -3132,7 +3146,9 @@ async def run_tool_batch(
             # owner without being recategorized as a handler crash.
             try:
                 review_preflight = await _await_started_tool_stage(
-                    _pending_review_runtime_findings(state, ctx), audit=audit, recorder=recorder
+                    _pending_review_runtime_findings(state, ctx, tool_name, ReceivedToolArguments(arguments)),
+                    audit=audit,
+                    recorder=recorder,
                 )
             except ComposerRuntimePreflightError as preflight_exc:
                 raise ComposerRuntimePreflightError(
@@ -3955,15 +3971,36 @@ async def run_tool_batch(
     return dispatch, advisor_calls_used
 
 
-async def _pending_review_runtime_findings(state: CompositionState, ctx: ToolBatchContext) -> ValidationResult | None:
-    """Check a wired pending-review draft before feedback or card creation.
-
-    Stage 1 does not build the graph, and strict preflight stops at pending
-    reviews. Only publish failures from the masked pass: its green verdict
-    does not authorize execution while the real reviews remain unresolved.
-    """
-    if not state.sources or not state.outputs or not interpretation_sites(state):
+def _source_contract_review_candidate(
+    state: CompositionState,
+    arguments: ReceivedToolArguments,
+) -> CompositionState | None:
+    """Build the state the exact requested source-contract answer would authorize."""
+    try:
+        asked = _RequestInterpretationReviewArgumentsModel.model_validate(arguments.to_wire())
+    except (PydanticValidationError, ToolArgumentError):
+        return None  # The handler refuses these arguments in its own words.
+    if asked.kind is not InterpretationKind.SOURCE_DATA_CONTRACT or asked.user_term != SOURCE_DATA_CONTRACT_USER_TERM:
         return None
+    source_name = source_name_from_component_id(asked.affected_node_id)
+    if source_name is None or source_name not in state.sources:
+        return None
+    source = state.sources[source_name]
+    demand = current_source_data_contract_demand(state, source_name)
+    if not demand:
+        return None
+    expected_draft = build_source_data_contract_draft(demand, sample_header_for_source(source))
+    if asked.llm_draft is not None and asked.llm_draft != expected_draft:
+        return None
+    options = stamp_source_options_with_guarantees(source.options, demand)
+    if options is None:
+        return None
+    sources = dict(state.sources)
+    sources[source_name] = replace(source, options=options)
+    return replace(state, sources=sources)
+
+
+async def _interpretation_tolerant_runtime_findings(state: CompositionState, ctx: ToolBatchContext) -> ValidationResult | None:
     result = await ctx.preflight.cached_runtime_preflight(
         state,
         user_id=ctx.user_id,
@@ -3978,6 +4015,24 @@ async def _pending_review_runtime_findings(state: CompositionState, ctx: ToolBat
         deadline=ctx.deadline,
     )
     return None if result.is_valid else result
+
+
+async def _pending_review_runtime_findings(
+    state: CompositionState,
+    ctx: ToolBatchContext,
+    tool_name: str | None = None,
+    arguments: ReceivedToolArguments | None = None,
+) -> ValidationResult | None:
+    """Check a wired pending-review draft before feedback or card creation."""
+    if not state.sources or not state.outputs or not interpretation_sites(state):
+        return None
+    findings = await _interpretation_tolerant_runtime_findings(state, ctx)
+    if findings is None or tool_name != "request_interpretation_review" or arguments is None:
+        return findings
+    candidate = _source_contract_review_candidate(state, arguments)
+    if candidate is None or await _interpretation_tolerant_runtime_findings(candidate, ctx) is not None:
+        return findings
+    return None
 
 
 _MIN_USEFUL_ADVISOR_SECONDS: Final[float] = 5.0
