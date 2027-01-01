@@ -920,7 +920,6 @@ files:
   src/elspeth/web/composer/source_inspection.py:
     Mapping[str, Any]: 1
     dict[str, Any]: 4
-    mapping[str, JsonValue]: 1
   src/elspeth/web/composer/state.py:
     Mapping[str, Any]: 14
     PluginOptions: 3
@@ -1172,6 +1171,6 @@ totals:
   boundary: 68
   dict[str, Any]: 775
   dict[str, object]: 381
-  mapping[str, JsonValue]: 197
+  mapping[str, JsonValue]: 196
   mapping[str, wider Any]: 17
   soft: 2128

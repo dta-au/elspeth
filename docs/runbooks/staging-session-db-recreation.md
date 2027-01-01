@@ -7,9 +7,9 @@ migration and sets no expiry for the preservation policy.
 
 Use the [upgrade notes](../../CHANGELOG.md#0822---2027-01-02) for the release change.
 
-## Current Cutover: 0.8.22 candidate (session epoch 89, Landscape epoch 59)
+## Current Cutover: 0.8.22 candidate (session epoch 90, Landscape epoch 59)
 
-Sessions epoch 89 preserves declaration order in Composer results and prompt
+Sessions epoch 90 preserves declaration order in Composer results and prompt
 inputs and distinguishes automatic source decisions from user answers.
 It retains the published pipeline version and uses credential detector version 4.
 The prompt shield review card for an unshielded model step is tied to its
@@ -17,7 +17,7 @@ inputs. If the input path changes, review the decision again.
 Earlier Sessions stores are refused at startup.
 
 Finish pending exports and imports with the earlier application. Preserve
-it with its databases and files. Provision a new epoch-89 Sessions store,
+it with its databases and files. Provision a new epoch-90 Sessions store,
 epoch-59 Landscape database and empty payload directory together.
 
 Before importing an exported pipeline, check each inline LLM prompt, including
@@ -98,7 +98,7 @@ Do not open registration or remove token policies to get around this.
    If the installation has admitted users, follow the
    [identity export steps](identity-workflow-cutover.md#export-the-people-from-the-stopped-old-store)
    while it is stopped.
-   Use Sessions 89 and Landscape 59 on fresh targets.
+   Use Sessions 90 and Landscape 59 on fresh targets.
    Choose a new Web data directory and a separate empty or absent payload
    directory per Landscape. For [managed SQLite](../../deploy/linux-systemd/README.md)
    enrol with database files and sidecars absent before writes, account setup or startup.
@@ -111,12 +111,12 @@ Do not open registration or remove token policies to get around this.
    create a database:
 
 ```bash
-sqlite3 -readonly "$DB_PATH" 'PRAGMA user_version;'         # expect 89 (== SESSION_SCHEMA_EPOCH)
+sqlite3 -readonly "$DB_PATH" 'PRAGMA user_version;'         # expect 90 (== SESSION_SCHEMA_EPOCH)
 sqlite3 -readonly "$LANDSCAPE_PATH" 'PRAGMA user_version;'  # expect 59 (== SQLITE_SCHEMA_EPOCH)
 ```
 
 These epoch probes supplement exact shape admission; they do not replace it.
-Record the session-epoch-89/Landscape-epoch-59 result for the candidate. On a
+Record the session-epoch-90/Landscape-epoch-59 result for the candidate. On a
 mismatch, preserve both stores and refuse candidate startup against them.
 After authorized startup, test sign-in and permission to make chargeable
 calls separately. Check that required user secrets have been

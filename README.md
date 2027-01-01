@@ -128,7 +128,7 @@ Finish or abandon interrupted runs. Export pipelines and save uploaded
 files with the old application before upgrading. Preserve that installation
 with its databases and files. Provision a fresh Landscape database (epoch 59)
 and an empty payload folder. For the Web, also provision a fresh Sessions
-store (epoch 89). Earlier stores are refused. There is no migration.
+store (epoch 90). Earlier stores are refused. There is no migration.
 
 ### 0.8.21
 

@@ -115,7 +115,7 @@ Analytics evidence replaces the Landscape audit record.
 - Azure CLI with `containerapp` and `resource-graph`, Docker Buildx, the pinned Bicep CLI
   (facts §1.1), `jq`, `curl`, `psql`, `cosign`, Node 24/npm 11 and Playwright
   Chromium installed from reviewed locks before mutation.
-- The exact image digest in the registry. For 0.8.22 use session epoch 89
+- The exact image digest in the registry. For 0.8.22 use session epoch 90
   and Landscape epoch 59 on fresh targets.
   The epoch literals in this runbook are byte-bound to the live constants by
   `tests/unit/web/test_azure_container_apps_runbook_contract.py`.
@@ -437,7 +437,7 @@ execution name.
   owned `1654:1654`, mode `0700`.
 - `doctor-schema-init` runs `elspeth doctor deployment --init-schema --json`
   with the schema-owner URLs. For 0.8.22 it initializes both fresh schemas at
-  session epoch 89 and Landscape epoch 59. Existing stores must be preserved and refused.
+  session epoch 90 and Landscape epoch 59. Existing stores must be preserved and refused.
   Keep the prior payload store with its database and use a new, empty payload
   directory for the candidate.
 - `doctor-runtime-a` / `doctor-runtime-b` run `elspeth doctor deployment --json`
@@ -451,7 +451,7 @@ execution name.
   where the process runs.
 
 > **LIVE:** for 0.8.22 acceptance, run the Jobs with the candidate digest and
-> require both schema checks to pass after initial creation at session epoch 89
+> require both schema checks to pass after initial creation at session epoch 90
 > and Landscape epoch 59. Record the execution names.
 
 ## 4. Deploy the production shape and prove the rollout
@@ -492,7 +492,7 @@ Fresh/new-store Scenario A only. The controller validates the record with
 parity test feeds one corpus through both).
 
 For 0.8.22 set `candidate_package_version` to `0.8.22` and use
-`"candidate": {"session_epoch": 89, "landscape_epoch": 59, "run_web_plugin_policy_present": true}`.
+`"candidate": {"session_epoch": 90, "landscape_epoch": 59, "run_web_plugin_policy_present": true}`.
 
 ```json
 {
@@ -511,7 +511,7 @@ For 0.8.22 set `candidate_package_version` to `0.8.22` and use
   "rollback_doctor_job_sha256": "",
   "previous_package_version": "",
   "schema_facts": {
-    "candidate": {"session_epoch": 89, "landscape_epoch": 59, "run_web_plugin_policy_present": true},
+    "candidate": {"session_epoch": 90, "landscape_epoch": 59, "run_web_plugin_policy_present": true},
     "previous": null,
     "structural_changes": "initial_create",
     "semantics_only_changes": "none",

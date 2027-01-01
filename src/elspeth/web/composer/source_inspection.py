@@ -1298,9 +1298,9 @@ def _parse_inspection_response(value: object) -> SourceInspectionAnswer:
         raise FrameworkBugError(message) from None
 
 
-def _encode_inspection_response(value: SourceInspectionAnswer) -> dict[str, JsonValue]:
+def _encode_inspection_response(value: SourceInspectionAnswer) -> JsonValue:
     return cast(
-        dict[str, JsonValue],
+        JsonValue,
         facts_to_dict(value.facts)
         | {
             "observed_column_count": value.observed_column_count,

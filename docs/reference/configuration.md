@@ -3296,7 +3296,7 @@ A pending row has no terminal meaning.
 Epoch 57 records each run's payload mode and, for runs with a payload
 store, its namespace and inputs. The [payload ledger](../architecture/landscape.md)
 records file use and refusals. For Web, provision a fresh Sessions store
-at epoch 89 alongside Landscape epoch 59 and the new payload folder. The Sessions
+at epoch 90 alongside Landscape epoch 59 and the new payload folder. The Sessions
 store records the current pipeline version separately from history and records
 credential findings with detector version 4.
 

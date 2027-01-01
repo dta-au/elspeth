@@ -256,7 +256,7 @@ def test_current_epoch_matching_identity_refuses_wrong_quota_shape_and_preserves
 
 
 def test_current_epoch_exact_quota_shape_and_numeric_history_remain_admitted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert SESSION_SCHEMA_EPOCH == schema._COORDINATION_HARD_CUT_EPOCH == 89
+    assert SESSION_SCHEMA_EPOCH == schema._COORDINATION_HARD_CUT_EPOCH == 90
     path = tmp_path / "current.db"
     _source_store(path, epoch=SESSION_SCHEMA_EPOCH, shape="current", identity_only=False, monkeypatch=monkeypatch, journal_mode="wal")
     before = _snapshot(path)

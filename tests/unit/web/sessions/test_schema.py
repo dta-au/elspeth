@@ -518,7 +518,7 @@ def test_current_schema_includes_coordination_hard_cut_tables_and_expiry_indexes
     # 55 pairs with Landscape40 for identity owners and durable admission evidence.
     # _COORDINATION_HARD_CUT_EPOCH tracks this by exact equality, so a bump
     # that missed it would stop every session DB from opening.
-    assert SESSION_SCHEMA_EPOCH == 89
+    assert SESSION_SCHEMA_EPOCH == 90
     assert {"prompt_review_snapshots", "prompt_file_approvals"} <= set(inspector.get_table_names())
     approval_columns = {column["name"]: column for column in inspector.get_columns("prompt_file_approvals")}
     assert approval_columns["blob_id"]["nullable"] is False

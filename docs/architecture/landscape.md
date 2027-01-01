@@ -16,7 +16,7 @@ Landscape subsystem.
 
 [`schema.py`](../../src/elspeth/core/landscape/schema.py) owns the SQLAlchemy
 metadata, constraints, indexes, and `SQLITE_SCHEMA_EPOCH`. ELSPETH 0.8.22
-requires Landscape epoch 59 and Sessions epoch 89. Startup accepts an empty
+requires Landscape epoch 59 and Sessions epoch 90. Startup accepts an empty
 unstamped target or the exact current schema. Epoch 59 records each declared
 secret access. Web accesses commit a begin followed by one terminal outcome;
 command-line accesses commit completed outcomes together. An access made
