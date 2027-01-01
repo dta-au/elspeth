@@ -40,7 +40,7 @@ from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError,
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.core.descriptor import close_on_error
-from elspeth.core.file_queries import lstat_if_present
+from elspeth.core.file_queries import lstat_if_present, stat_if_present
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.blobs.protocol import (
     ALLOWED_MIME_TYPES,
@@ -733,7 +733,7 @@ def _require_output_store_answers(target: Path, *, store: Path) -> None:
 
 def _blob_temp_artifacts(storage: Path) -> tuple[Path, ...]:
     deterministic = storage.with_name(f".{storage.name}.custody.tmp")
-    legacy = tuple(storage.parent.glob(f".{storage.name}.*.tmp")) if storage.parent.exists() else ()
+    legacy = tuple(storage.parent.glob(f".{storage.name}.*.tmp")) if stat_if_present(storage.parent) is not None else ()
     return tuple(dict.fromkeys((deterministic, *legacy)))
 
 
@@ -1344,7 +1344,7 @@ def reconcile_blob_storage_versions(
         return
     if not _regular_custody_file_exists(storage, directory_fd=directory_fd):
         if directory_fd is None:
-            if not storage.parent.exists():
+            if stat_if_present(storage.parent) is None:
                 return
             tombstones = sorted(storage.parent.glob(f".{_blob_storage_id(storage)}.delete-*"))
         else:
@@ -1796,7 +1796,7 @@ def _persist_blob_content(
                 fork_write_fence=fork_write_fence,
                 quota_exceeded_recorder=quota_exceeded_recorder,
             )
-            storage_existed_before_write = storage.exists()
+            storage_existed_before_write = _regular_custody_file_exists(storage)
             try:
                 created_storage = _write_or_validate_reserved_blob(
                     row=row,
@@ -1807,7 +1807,7 @@ def _persist_blob_content(
                     write_guard=write_guard,
                 )
             except Exception:
-                created_storage = not storage_existed_before_write and storage.exists()
+                created_storage = not storage_existed_before_write
                 raise
             return _finalize_reserved_blob(
                 engine=engine,
@@ -2894,7 +2894,7 @@ class BlobServiceImpl:
                         ),
                     )
                     reserved = self._fenced_blob_record(blob_id, session_operation_context)
-                    if reserved.status == "ready" and not storage.exists():
+                    if reserved.status == "ready" and not _regular_custody_file_exists(storage):
                         raise BlobContentMissingError(str(blob_id), storage_path=str(storage))
                     if _regular_custody_file_exists(storage):
                         existing = _read_size_probe(storage, len(content))
@@ -2920,7 +2920,7 @@ class BlobServiceImpl:
                         expected=reservation,
                     )
                     if reconciled is not None and reconciled.status == "ready":
-                        if not storage.exists():
+                        if not _regular_custody_file_exists(storage):
                             raise AuditIntegrityError("committed ready blob is missing canonical bytes during reconciliation") from None
                         actual_hash = content_hash(_read_size_probe(storage, reconciled.size_bytes))
                         if not hmac.compare_digest(actual_hash, reconciled.content_hash or ""):
@@ -3245,12 +3245,12 @@ class BlobServiceImpl:
             canonical, parked = _regular_custody_file_exists(storage), _regular_custody_file_exists(tombstone)
             self._require_uncommitted_deletion_presence(plan, canonical_present=canonical, tombstone_present=parked)
             if plan.expected_file_present:
-                if storage.exists():
+                if _regular_custody_file_exists(storage):
                     self._require_exact_deletion_bytes(storage, plan)
                     self._session_operation_authority.compare_and_swap(context)
                     os.replace(storage, tombstone)
                     _fsync_parent_directory(storage.parent)
-                elif tombstone.exists():
+                elif _regular_custody_file_exists(tombstone):
                     self._require_exact_deletion_bytes(tombstone, plan)
             self._session_operation_authority.compare_and_swap(context)
         except Exception as exc:
@@ -3946,7 +3946,7 @@ class BlobServiceImpl:
         if len(tombstones) != 1:
             raise AuditIntegrityError("output cleanup found multiple operation tombstones")
         tombstone = tombstones[0]
-        if storage.exists():
+        if _regular_custody_file_exists(storage):
             raise AuditIntegrityError("output cleanup found canonical and operation tombstone bytes")
 
         self._session_operation_authority.compare_and_swap(session_operation_context)
@@ -4005,7 +4005,7 @@ class BlobServiceImpl:
         blob_errors: list[BlobFinalizationError] = []
         try:
             if success:
-                if storage.exists():
+                if _regular_custody_file_exists(storage):
                     self._session_operation_authority.compare_and_swap(session_operation_context)
                     file_bytes = _read_size_probe(storage, self._max_storage_per_session)
                     self._session_operation_authority.compare_and_swap(session_operation_context)
@@ -4156,7 +4156,7 @@ class BlobServiceImpl:
         )
         if len(tombstones) > 1:
             raise AuditIntegrityError("output cleanup found multiple operation tombstones")
-        if tombstones and storage.exists():
+        if tombstones and _regular_custody_file_exists(storage):
             raise AuditIntegrityError("output cleanup found canonical and operation tombstone bytes")
         operation_token = _blob_operation_path_token(
             operation_id=session_operation_context.fence.operation_id,
@@ -4166,8 +4166,8 @@ class BlobServiceImpl:
         tombstone = tombstones[0] if tombstones else storage.with_name(f".{blob_id}.output-delete-{operation_token}")
         self._session_operation_authority.compare_and_swap(session_operation_context)
         staged = bool(tombstones)
-        if storage.exists():
-            if tombstone.exists():
+        if _regular_custody_file_exists(storage):
+            if _regular_custody_file_exists(tombstone):
                 raise AuditIntegrityError("output cleanup found canonical and operation tombstone bytes")
             os.replace(storage, tombstone)
             _fsync_parent_directory(storage.parent)
@@ -4190,7 +4190,7 @@ class BlobServiceImpl:
                     ).one_or_none()
                 observed_status = None if observed is None else observed.status
                 if observed_status == "pending":
-                    if storage.exists() or not tombstone.exists():
+                    if _regular_custody_file_exists(storage) or not _regular_custody_file_exists(tombstone):
                         raise AuditIntegrityError("output cleanup could not restore exact staged bytes") from None
                     self._session_operation_authority.compare_and_swap(session_operation_context)
                     os.replace(tombstone, storage)
@@ -4200,7 +4200,7 @@ class BlobServiceImpl:
                     tombstone.unlink(missing_ok=True)
                     _fsync_parent_directory(storage.parent)
                 elif observed_status == "ready":
-                    if storage.exists() or not tombstone.exists():
+                    if _regular_custody_file_exists(storage) or not _regular_custody_file_exists(tombstone):
                         raise AuditIntegrityError("ready output cleanup could not restore exact staged bytes") from None
                     if observed is None:
                         raise AuditIntegrityError("ready output cleanup lost its recorded blob") from None

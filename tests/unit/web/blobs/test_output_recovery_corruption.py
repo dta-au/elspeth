@@ -13,6 +13,7 @@ from elspeth.web.blobs import service as blob_service_module
 from elspeth.web.blobs.service import BlobServiceImpl, content_hash
 from elspeth.web.sessions.models import blobs_table
 from tests.helpers.session_fences import seed_live_operation_context
+from tests.helpers.storage_queries import fail_stat_once
 from tests.unit.web.blobs import test_service as service_fixtures
 from tests.unit.web.blobs.test_service import _seed_active_run
 from tests.unit.web.blobs.test_service_fencing import _reserve_output_blob
@@ -71,6 +72,19 @@ async def test_post_snapshot_corruption_is_not_an_already_finalized_recovery(
     assert storage.read_bytes() == b"output bytes\n"
     with db_engine.connect() as connection:
         assert connection.execute(select(blobs_table.c.status).where(blobs_table.c.id == str(record.id))).scalar_one() == "corrupted"
+
+
+@pytest.mark.asyncio
+async def test_an_output_whose_query_fails_is_reported(
+    blob_service: BlobServiceImpl, db_engine: Engine, compose_context: SessionOperationContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id, execute, record = await _pending_output(blob_service, db_engine, compose_context)
+    with monkeypatch.context() as patch:
+        hits = fail_stat_once(patch, Path(record.storage_path))
+        result = await blob_service.finalize_run_output_blobs(run_id, success=True, session_operation_context=execute)
+    assert hits == [Path(record.storage_path)]
+    assert result.finalized == ()
+    assert [(error.blob_id, error.exc_type) for error in result.errors] == [(record.id, "OSError")]
 
 
 @pytest.mark.asyncio

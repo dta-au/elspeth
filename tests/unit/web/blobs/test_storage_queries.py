@@ -1,5 +1,6 @@
 """Blob operations keep their cleanup records when storage cannot be inspected."""
 
+import ast
 import asyncio
 import errno
 from pathlib import Path
@@ -282,3 +283,9 @@ def test_abandoned_upload_retirement_requires_storage_answer(tmp_path: Path, mon
         assert storage.read_bytes() == _DATA
     routes._upload_blob(client, sid, _DATA, filename="fresh.csv")
     assert _state(service, identity) == (None, None) and not storage.exists()
+
+
+def test_the_blob_service_never_takes_a_failed_query_for_an_absent_file() -> None:
+    tree = ast.parse(Path(svc.__file__).read_text(encoding="utf-8"))
+    asked = {"exists", "is_file", "lexists"}
+    assert [node.lineno for node in ast.walk(tree) if isinstance(node, ast.Attribute) and node.attr in asked] == []
