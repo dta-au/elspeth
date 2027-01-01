@@ -1,7 +1,7 @@
 # ELSPETH — Agent Guide
 
-ELSPETH (Extensible Layered Secure Pipeline Engine for Transformation and
-Handling) is a pipeline engine for building, validating, running, and auditing
+ELSPETH (Extensible Layered System for Processing, Evaluation, Transformation
+and Handling) is a pipeline engine for building, validating, running, and auditing
 LLM/data workflows whose outputs must be reviewed, explained, and reproduced.
 Two authoring surfaces — version-controlled YAML and the authenticated Web
 Composer (an LLM tool loop) — target one runtime model: the same plugin

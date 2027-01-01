@@ -17,11 +17,11 @@ ELSPETH's telemetry system provides operational visibility into pipeline executi
 |--------|-----------|-----------|
 | **Purpose** | Audit record, complete lineage | Operational visibility |
 | **Persistence** | Forever (audit requirement) | Ephemeral (observability retention) |
-| **Completeness** | 100% - every operation recorded | Configurable granularity |
+| **Completeness** | 100% - every operation recorded | Not guaranteed. Events can be lost |
 | **Source of truth** | Yes - for investigations | No - for monitoring |
 | **Query interface** | SQL / MCP / `explain` CLI | External platform (Datadog, Grafana, etc.) |
 
-**Key principle:** Landscape is the authoritative audit record. Use telemetry to investigate issues and verify the findings against Landscape.
+**Key principle:** Landscape is the authoritative audit record. Telemetry shows how a run is going and carries no guarantee of delivery. Anything that must be kept or proven belongs in Landscape and never only in telemetry. Use telemetry to investigate issues and verify the findings against Landscape.
 
 ### When to Use Which
 
@@ -76,14 +76,12 @@ When exporters can't keep up with event volume:
 | `block` | Wait up to 30 seconds for queue space | May slow the pipeline and drop an event on timeout |
 | `drop` | Drop oldest events when buffer full | Fast pipeline, may lose events |
 
-**Not yet met in 0.8.22:** [`block` promises complete telemetry](../reference/configuration.md#backpressure-modes), but an event can be dropped after 30 seconds.
-
 ```yaml
 telemetry:
-  backpressure_mode: block  # Default - completeness over speed
+  backpressure_mode: drop  # The default is block
 ```
 
-**Recommendation:** Use `block` (default) unless you have strict latency requirements and can tolerate missing events.
+**Recommendation:** Use `drop` in production, so that a run does not wait for monitoring. Use `block` while debugging, to lose fewer events. Neither mode guarantees delivery.
 
 ### Failure Handling
 
@@ -447,7 +445,7 @@ telemetry:
 **Solutions:**
 1. Reduce granularity: `full` -> `rows` -> `lifecycle`
 2. Check exporter endpoint latency
-3. Switch to `block` backpressure mode (if data completeness is critical)
+3. Switch to `block` backpressure mode to lose fewer events. For a complete record use Landscape
 
 The async export queue is a fixed internal buffer and has no settings surface;
 granularity and `backpressure_mode` are the only tunable levers.

@@ -487,7 +487,9 @@ is evidenced by [EV-320].
 
 ### 3.1 Audit primacy
 
-Landscape is the authoritative audit record. Telemetry helps operators monitor the service.
+Landscape is the authoritative audit record. Telemetry is an operational log that
+helps operators monitor the service. Its delivery is not guaranteed, so nothing
+that must be kept may exist only there. Look for the record of a run in Landscape.
 At every emission point the audit write happens first, synchronously; telemetry
 fires only after it succeeds and is dispatched asynchronously. Logging is
 used only when the audit or telemetry system itself is failing
