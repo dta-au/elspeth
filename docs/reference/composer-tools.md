@@ -684,6 +684,9 @@ Get metadata for a specific blob by ID.
 
 Read a ready blob's decoded text for inspection, with bounded continuation.
 
+Unmarked text must be UTF-8. A leading UTF-8, UTF-16 or UTF-32 encoding mark is
+consumed once; marked UTF-7 and invalid text are refused.
+
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `blob_id` | string | **Yes** | Blob ID to read |
@@ -768,14 +771,14 @@ The session owner can edit a bound prompt file in the graph node inspector; Save
 
 ### `read_attachment`
 
-Read the complete UTF-8 text of one session file in one call.
+Read the complete unmarked UTF-8 or supported marked text of one session file in one call.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `blob_id` | string | **Yes** | ID of the file to read |
 | `expected_content_hash` | string or null | No | Lowercase 64-hex SHA-256 of the original bytes. When given, it is checked. |
 
-**Returns:** `content` with `content_hash`, `size_bytes`, `total_chars`, filename, MIME type and recorded origin. A successful result always holds the whole text (`truncated: false`). When the serialized response would exceed 262,144 bytes, the call is refused.
+**Returns:** `content` with the closed `encoding` tag, `content_hash`, `size_bytes`, `total_chars`, filename, MIME type and recorded origin. One leading UTF-8, UTF-16 or UTF-32 encoding mark is consumed; marked UTF-7 and invalid text are refused. A successful result always holds the whole text (`truncated: false`). When the serialized response would exceed 262,144 bytes, the call is refused.
 
 **When to use:** For instructions, requirements and reference documents that the user supplied. Read selected pages of a file with `get_blob_content` and the structure of a table with `inspect_source`.
 

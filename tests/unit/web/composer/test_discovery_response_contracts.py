@@ -348,7 +348,7 @@ def test_named_discovery_wire(tool_name: str) -> None:
 
     content = _CONTENT["content"].encode("utf-8")
     attachment = CompleteAttachmentDataModel.model_validate(
-        {**_CONTENT, "size_bytes": len(content), "content_hash": hashlib.sha256(content).hexdigest()}
+        {**_CONTENT, "size_bytes": len(content), "content_hash": hashlib.sha256(content).hexdigest(), "encoding": "utf-8"}
     )
     (suggestion,) = get_args(BlobReadSuggestion.__value__)
     page = {**_CONTENT, "truncated": True, "total_chars": 7, "next_offset_chars": 6, "read_attachment_suggestion": suggestion}

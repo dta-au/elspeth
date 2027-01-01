@@ -293,6 +293,7 @@ def _get_blob_content_data_strategy(draw: st.DrawFn) -> GetBlobContentDataModel:
         next_offset_chars=end if remaining else None,
         created_by=draw(st.sampled_from(sorted(BLOB_CREATORS))),
         creation_modality=draw(st.sampled_from(tuple(modality.value for modality in CreationModality))),
+        encoding="utf-8",
     )
 
 

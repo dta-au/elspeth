@@ -44,6 +44,7 @@ from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
 from elspeth.core.config import RuntimeNodeName, validate_runtime_node_name
+from elspeth.web.blobs.sniff import DecodedTextEncoding
 from elspeth.web.composer.authority_hashing import composer_authority_hash
 from elspeth.web.composer.bounded_json import JSON_MAX_TOTAL_UTF8_BYTES
 from elspeth.web.composer.error_codes import REGISTERED_ERROR_CODES
@@ -174,6 +175,7 @@ _SAFE_PUBLIC_RESPONSE_TEXT_BY_FIELD: Mapping[str, frozenset[str]] = MappingProxy
         # from the columns it admits.
         "created_by": BLOB_CREATORS,
         "creation_modality": frozenset(modality.value for modality in CreationModality),
+        "encoding": frozenset(get_args(DecodedTextEncoding)),
         # A rejection's ``validation.errors[].error_code`` is a closed,
         # server-authored identifier. Only codes in the emitted-code registry
         # survive; any other value is summarized like free text.
@@ -3508,7 +3510,7 @@ class GetBlobContentArgumentsModel(BaseModel):
 
 type BlobReadSuggestion = Literal[
     "This is a partial page of a large attachment. If you need the whole file, use read_attachment "
-    "for complete guarded UTF-8 text in one call; it explicitly refuses if the full response cannot fit.",
+    "for complete guarded marked text in one call; it explicitly refuses if the full response cannot fit.",
 ]
 
 
@@ -3584,6 +3586,7 @@ class ReadAttachmentDataModel(BaseModel):
     next_offset_chars: int | None = Field(ge=0)
     created_by: BlobCreator
     creation_modality: str
+    encoding: DecodedTextEncoding
 
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True, revalidate_instances="always")
 

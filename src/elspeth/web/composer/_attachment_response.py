@@ -12,6 +12,7 @@ from pydantic import ValidationError, model_validator
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.prompt_guard import PromptGuardContentPart
+from elspeth.web.blobs.sniff import DecodedTextEncoding, encode_marked_text
 from elspeth.web.composer.redaction import ReadAttachmentDataModel
 from elspeth.web.composer.response_contracts import AdmittedResponse, ResponseContract
 
@@ -44,6 +45,10 @@ class AttachmentContentPayload(TypedDict):
     next_offset_chars: int | None
 
 
+class CompleteAttachmentPayload(AttachmentContentPayload):
+    encoding: DecodedTextEncoding
+
+
 class CompleteAttachmentDataModel(ReadAttachmentDataModel):
     """Exact producer facts, separate from the redacted audit shadow."""
 
@@ -55,11 +60,11 @@ class CompleteAttachmentDataModel(ReadAttachmentDataModel):
             raise ValueError("Attachment content must cover its complete original character range")
         if self.truncated or self.next_offset_chars is not None:
             raise ValueError("A complete attachment cannot be truncated or have a continuation")
-        encoded = self.content.encode("utf-8")
+        encoded = encode_marked_text(self.content, self.encoding)
         if len(encoded) != self.size_bytes:
-            raise ValueError("Attachment byte size must match its complete UTF-8 content")
+            raise ValueError("Attachment byte size must match its complete encoded content")
         if hashlib.sha256(encoded).hexdigest() != self.content_hash:
-            raise ValueError("Attachment identity must match its complete original UTF-8 bytes")
+            raise ValueError("Attachment identity must match its complete original bytes")
         return self
 
 
@@ -68,7 +73,7 @@ class AdmittedAttachmentResponse(AdmittedResponse):
     attachment: CompleteAttachmentDataModel
     contract: ReadAttachmentResponseContract
 
-    def to_wire(self) -> AttachmentContentPayload:
+    def to_wire(self) -> CompleteAttachmentPayload:
         value = self.attachment
         return {
             "blob_id": value.blob_id,
@@ -84,6 +89,7 @@ class AdmittedAttachmentResponse(AdmittedResponse):
             "next_offset_chars": value.next_offset_chars,
             "created_by": value.created_by,
             "creation_modality": value.creation_modality,
+            "encoding": value.encoding,
         }
 
     def readmit(self, contract: ResponseContract) -> AdmittedAttachmentResponse:

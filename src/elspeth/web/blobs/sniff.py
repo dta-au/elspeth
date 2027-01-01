@@ -53,6 +53,7 @@ _SAMPLE_BYTES = 8192
 # the 4-byte markers must be checked before the 2-byte ones or UTF-32
 # content would be misdecoded as UTF-16 and produce garbage text.
 MarkedTextEncoding = Literal["utf-8-sig", "utf-16-be", "utf-16-le", "utf-32-be", "utf-32-le", "utf-7"]
+DecodedTextEncoding = Literal["utf-8", "utf-8-sig", "utf-16-be", "utf-16-le", "utf-32-be", "utf-32-le"]
 _ENCODING_MARKS: tuple[tuple[bytes, MarkedTextEncoding], ...] = (
     (b"\x00\x00\xfe\xff", "utf-32-be"),
     (b"\xff\xfe\x00\x00", "utf-32-le"),
@@ -73,6 +74,25 @@ _JSON_LINES_COMPARED: Final = 100
 def encoding_mark(content: bytes) -> tuple[bytes, MarkedTextEncoding] | None:
     """Return the exact leading encoding mark and its closed codec tag."""
     return next(((mark, codec) for mark, codec in _ENCODING_MARKS if content.startswith(mark)), None)
+
+
+class UnsupportedMarkedTextEncodingError(UnicodeError):
+    """A recognised leading mark names an encoding that readers refuse."""
+
+
+def decode_marked_text(content: bytes) -> tuple[str, DecodedTextEncoding]:
+    marked = encoding_mark(content)
+    if marked is None:
+        return content.decode("utf-8"), "utf-8"
+    mark, encoding = marked
+    if encoding == "utf-7":
+        raise UnsupportedMarkedTextEncodingError
+    return content[len(mark) :].decode("utf-8" if encoding == "utf-8-sig" else encoding), encoding
+
+
+def encode_marked_text(content: str, encoding: DecodedTextEncoding) -> bytes:
+    mark = next((mark for mark, codec in _ENCODING_MARKS if codec == encoding), b"")
+    return mark + content.encode("utf-8" if encoding == "utf-8-sig" else encoding)
 
 
 def _why_no_object_at_start(line: str) -> str | None:

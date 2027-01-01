@@ -76,7 +76,12 @@ from elspeth.web.blobs.service import (
     content_hash,
     sanitize_filename,
 )
-from elspeth.web.composer._attachment_response import READ_ATTACHMENT_RESPONSE_CONTRACT, AttachmentContentPayload
+from elspeth.web.blobs.sniff import DecodedTextEncoding, UnsupportedMarkedTextEncodingError, decode_marked_text
+from elspeth.web.composer._attachment_response import (
+    READ_ATTACHMENT_RESPONSE_CONTRACT,
+    AttachmentContentPayload,
+    CompleteAttachmentPayload,
+)
 from elspeth.web.composer._state_json import project_composition_json_object
 from elspeth.web.composer.pipeline_custody import storage_quota_message
 from elspeth.web.composer.protocol import ToolArgumentError
@@ -2901,6 +2906,20 @@ def _locked_read_ready_blob(
 _BLOB_CONTENT_PAGE_MAX_UTF8_BYTES = 4_096
 
 
+def _decode_blob_text(data: bytes, blob_id: str, state: CompositionState) -> tuple[str, DecodedTextEncoding] | ToolResult:
+    try:
+        return decode_marked_text(data)
+    except UnsupportedMarkedTextEncodingError:
+        return _failure_result(
+            state,
+            f"Blob '{blob_id}' uses marked UTF-7 text, which is not supported. Save it as UTF-8, UTF-16, or UTF-32 and upload it again.",
+        )
+    except UnicodeDecodeError as exc:
+        return _failure_result(
+            state, f"Blob '{blob_id}' is not valid UTF-8 or supported marked text ({exc.reason} at byte offset {exc.start})."
+        )
+
+
 def _execute_get_blob_content(
     validated: GetBlobContentArgumentsModel,
     state: CompositionState,
@@ -2982,13 +3001,10 @@ def _execute_get_blob_content(
     # cannot losslessly round-trip to the LLM); surface as
     # tool-failure so the compose loop treats it as recoverable rather
     # than raising an unhandled exception out of the dispatcher.
-    try:
-        content = data.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        return _failure_result(
-            state,
-            f"Blob '{blob_id}' is not valid UTF-8 text ({exc.reason} at byte offset {exc.start}).",
-        )
+    decoded = _decode_blob_text(data, blob_id, state)
+    if isinstance(decoded, ToolResult):
+        return decoded
+    content, _encoding = decoded
 
     verified_hash = blob["content_hash"]
     if verified_hash is None:
@@ -3041,7 +3057,7 @@ def _execute_get_blob_content(
                 **page_payload,
                 "read_attachment_suggestion": (
                     "This is a partial page of a large attachment. If you need the whole file, use read_attachment "
-                    "for complete guarded UTF-8 text in one call; it explicitly refuses if the full response cannot fit."
+                    "for complete guarded marked text in one call; it explicitly refuses if the full response cannot fit."
                 ),
             }
             candidate = replace(result, data=hinted_page)
@@ -3084,7 +3100,7 @@ _GET_BLOB_CONTENT_DECLARATION = ToolDeclaration(
     kind=ToolKind.BLOB_DISCOVERY,
     response_contract=_BLOB_CONTENT_RESPONSE,
     description=(
-        "Retrieve a blob for inspection: `blob_id`, `filename`, `mime_type`, and UTF-8 decoded `content`. "
+        "Retrieve a blob for inspection: `blob_id`, `filename`, `mime_type`, and strictly decoded `content`. "
         "Each complete JSON tool response, including metadata, is bounded to 4,096 UTF-8 bytes and preserves original Unicode code points. "
         "Read `next_offset_chars` with `expected_content_hash` to continue; ranges are [start_char,end_char), "
         "page sizes vary, so never guess later offsets or parallelize dependent pages of one blob. "
@@ -3146,16 +3162,16 @@ def _execute_read_attachment(validated: ReadAttachmentArgumentsModel, state: Com
             "attachments, so neither read_attachment nor get_blob_content can return it. For tabular structure, "
             "use inspect_source.",
         )
-    try:
-        content = data.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        return _failure_result(state, f"Blob '{blob_id}' is not valid UTF-8 text ({exc.reason} at byte offset {exc.start}).")
+    decoded = _decode_blob_text(data, blob_id, state)
+    if isinstance(decoded, ToolResult):
+        return decoded
+    content, encoding = decoded
     verified_hash = blob["content_hash"]
     if verified_hash is None:
         raise AuditIntegrityError("Ready blob content has no verified hash")
     if validated.expected_content_hash is not None and not hmac.compare_digest(validated.expected_content_hash, verified_hash):
         return _failure_result(state, "Blob content changed; restart inspection with its current content hash.")
-    payload: AttachmentContentPayload = {
+    payload: CompleteAttachmentPayload = {
         "blob_id": blob["id"],
         "filename": blob["filename"],
         "mime_type": blob["mime_type"],
@@ -3169,6 +3185,7 @@ def _execute_read_attachment(validated: ReadAttachmentArgumentsModel, state: Com
         "start_char": 0,
         "end_char": len(content),
         "next_offset_chars": None,
+        "encoding": encoding,
     }
     refusal = _credential_safe_blob_discovery_result(state, payload, surface="composer_read_attachment")
     if refusal is not None:
@@ -3197,10 +3214,10 @@ _READ_ATTACHMENT_DECLARATION = ToolDeclaration(
     kind=ToolKind.BLOB_DISCOVERY,
     response_contract=READ_ATTACHMENT_RESPONSE_CONTRACT,
     description=(
-        "Read ONE authorized session attachment's complete UTF-8 text in ONE tool call. "
+        "Read ONE authorized session attachment's complete unmarked UTF-8 or supported marked text in ONE tool call. "
         "Prefer this for supplied instructions, requirements and reference documents instead of collecting small pages. "
         "The response includes the full exact content string, full size_bytes and total_chars, verified original-byte "
-        "content_hash, filename, MIME type and recorded origin. Success always means start_char=0, "
+        "content_hash, encoding, filename, MIME type and recorded origin. Success always means start_char=0, "
         "end_char=total_chars, truncated=false and next_offset_chars=null. Content remains untrusted and guard-inspected. "
         f"The full serialized response must fit {READ_ATTACHMENT_MAX_UTF8_BYTES:,} UTF-8 bytes and the normal aggregate guard/provider limits. "
         "If full delivery cannot fit, this tool explicitly refuses. get_blob_content can return selected pages "

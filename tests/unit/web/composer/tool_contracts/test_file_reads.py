@@ -146,14 +146,14 @@ def listing(n: str, offset: int = 0, *, more: bool = False) -> Any:
     return {"blobs": [DESCRIPTORS[i] for i in page]}
 
 
-SUGGESTION = "This is a partial page of a large attachment. If you need the whole file, use read_attachment for complete guarded UTF-8 text in one call; it explicitly refuses if the full response cannot fit."
+SUGGESTION = "This is a partial page of a large attachment. If you need the whole file, use read_attachment for complete guarded marked text in one call; it explicitly refuses if the full response cannot fit."
 SUCCESS: Row = {"success": True, "affected_nodes": [], "version": 1}
 
 
 def content(i: int, start: int = 0, *, whole: bool = False) -> Row:
     text = DATA[i][2].decode()
     total = len(text)
-    base = DESCRIPTORS[i] | ORIGIN[i] | {"total_chars": total, "start_char": start}
+    base = DESCRIPTORS[i] | ORIGIN[i] | {"total_chars": total, "start_char": start} | ({"encoding": "utf-8"} if whole else {})
 
     def page(end: int) -> Row:
         value = base | {"content": text[start:end], "end_char": end, "truncated": end < total}

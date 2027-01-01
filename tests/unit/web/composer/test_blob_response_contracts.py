@@ -296,7 +296,7 @@ def test_actual_content_producer_preserves_truncation_and_origin_pair(large: boo
             {
                 "read_attachment_suggestion": (
                     "This is a partial page of a large attachment. If you need the whole file, use read_attachment "
-                    "for complete guarded UTF-8 text in one call; it explicitly refuses if the full response cannot fit."
+                    "for complete guarded marked text in one call; it explicitly refuses if the full response cannot fit."
                 )
             }
             if large

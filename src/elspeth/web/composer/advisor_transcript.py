@@ -26,6 +26,7 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import is_lower_sha256_hex, stable_hash
 from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.prompt_guard import PromptGuardContentPart
+from elspeth.web.blobs.sniff import DecodedTextEncoding, UnsupportedMarkedTextEncodingError, decode_marked_text
 from elspeth.web.composer.context_budget import CONTEXT_BUDGET_FALLBACK_BYTES_PER_TOKEN, escaped_bytes
 from elspeth.web.composer.context_budget_history import is_public_call
 from elspeth.web.composer.control_messages import replay_composer_control_message
@@ -207,6 +208,7 @@ class _RecoveredRead(TypedDict):
     creation_modality: str
     origin_provenance: Literal["recorded_origin_verified", "current_blob_origin_historical_origin_unavailable"]
     primary_delivery: Literal["historical_provider_delivery_not_reconstructed"]
+    encoding: NotRequired[DecodedTextEncoding]
 
 
 class _ShortenedRequest(TypedDict):
@@ -931,21 +933,25 @@ def _recover_read_bodies(events: list[_StoredEvent], reader: TranscriptBlobReade
                 event["read_body_availability"] = "unavailable_stale_or_mismatched_blob"
                 continue
             try:
-                text = raw.decode("utf-8")
+                text, encoding = decode_marked_text(raw)
                 # Full-file inspection precedes slicing, exactly as the
                 # existing reader. No credential or traversal cap bypass.
                 require_no_credential_material({"content": text}, surface="advisor_historical_read_recovery")
-            except (UnicodeDecodeError, CredentialMaterialRefused):
+            except (UnicodeDecodeError, UnsupportedMarkedTextEncodingError, CredentialMaterialRefused):
                 event["read_body_availability"] = "unavailable_blob_disclosure_refused"
                 continue
-            if len(text) != total or any(key in data and data[key] != metadata.get(key) for key in ("created_by", "creation_modality")):
+            if (
+                len(text) != total
+                or (name == "read_attachment" and data.get("encoding") != encoding)
+                or any(key in data and data[key] != metadata.get(key) for key in ("created_by", "creation_modality"))
+            ):
                 event["read_body_availability"] = "unavailable_recorded_origin_or_extent"
                 continue
             event["read_body_availability"] = "recovered_exact_recorded_range_current_custody_verified"
             if data.get("content") == text[start:end]:
                 event["read_body_availability"] = "stored_body_matches_recorded_range_current_custody_verified"
                 continue
-            event["recovered_read"] = {
+            recovered: _RecoveredRead = {
                 "blob_id": blob_id,
                 "content_hash": digest,
                 "size_bytes": len(raw),
@@ -962,6 +968,9 @@ def _recover_read_bodies(events: list[_StoredEvent], reader: TranscriptBlobReade
                 ),
                 "primary_delivery": "historical_provider_delivery_not_reconstructed",
             }
+            if name == "read_attachment":
+                recovered["encoding"] = encoding
+            event["recovered_read"] = recovered
 
 
 # The availability gap a transcript reduced to fit the context budget carries.
