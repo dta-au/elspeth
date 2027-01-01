@@ -78,6 +78,12 @@ class AuditRunStatusProjection:
             raise AuditIntegrityError("count_rows_discarded_by_source returned no row for a COUNT aggregate")
         return int(row[0])
 
+    def sink_received_rows(self, run_id: str, node_id: str) -> bool:
+        """Include refusals, fallback deliveries and work before a resume."""
+        states = node_states_table.c
+        row = self._ops.execute_fetchone(select(states.node_id).where(states.run_id == run_id, states.node_id == node_id).limit(1))
+        return row is not None
+
     def sources_cut_short(self, run_id: str) -> tuple[SourceCutShort, ...]:
         """List the sources of this run that were not read to their end, each with its reason."""
         rows = self._ops.execute_fetchall(cut_short_sources((run_id,)))

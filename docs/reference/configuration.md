@@ -903,6 +903,9 @@ validation error that holds the reason. A pipeline that names such a run in
 
 A valid file with no rows gives an `empty` run, exit code 0. An empty JSON
 array (`[]`) is valid. A zero-byte `.json` document is invalid and the run fails.
+When a live run or resume finishes, the console names each CSV, JSON, JSONL or
+text output in write mode that received no rows and still has an earlier file
+at its path, excluding shared and automatically numbered files.
 
 If a CSV or text file is cut in the middle of its last value and the shorter
 value still forms a valid row, the source accepts it. It cannot detect the cut.

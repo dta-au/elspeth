@@ -8,6 +8,7 @@ from __future__ import annotations
 import inspect
 import json
 import os
+import stat
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -2275,6 +2276,29 @@ def _failure_fields(summary: CompletionSummary, graph: ExecutionGraph | None) ->
     return fields
 
 
+def _echo_unused_outputs(
+    db: LandscapeDB, result: RunResult, mode: RunMode, graph: ExecutionGraph, sinks: Mapping[str, SinkProtocol]
+) -> None:
+    """Name unused local write outputs only when the earlier file is still present."""
+    from elspeth.core.file_queries import stat_if_present
+    from elspeth.core.landscape.factory import RecorderFactory
+
+    if mode is not RunMode.LIVE or result.status not in (RunStatus.EMPTY, RunStatus.COMPLETED, RunStatus.COMPLETED_WITH_FAILURES):
+        return
+
+    audit = RecorderFactory.read_only(db).run_status_projection
+    for name, node_id in graph.get_sink_id_map().items():
+        try:
+            target = sinks[name].write_target()
+            if target is None or target.on_existing != "exclusive" or target.file_format not in ("csv", "json", "jsonl", "text"):
+                continue
+            info = stat_if_present(Path(target.display))
+        except OSError:
+            continue
+        if info is not None and stat.S_ISREG(info.st_mode) and not audit.sink_received_rows(result.run_id, node_id):
+            typer.echo(f"{name!r}: this output received no rows. The earlier file is still there.")
+
+
 def _echo_incomplete_rows(summary: CompletionSummary, graph: ExecutionGraph | None) -> None:
     if summary.error is not None:
         typer.echo(f"\nRows not completed: cannot be listed — {summary.error.message}")
@@ -2497,6 +2521,7 @@ def _execute_pipeline_with_instances(
             failures = _completion_failures(db, result.run_id, result.status)
             if output_format == "console":
                 _echo_incomplete_rows(failures, graph)
+                _echo_unused_outputs(db, result, config.run_mode, graph, ctx.pipeline_config.sinks)
             execution: ExecutionResult = {
                 "run_id": result.run_id,
                 "status": result.status,  # RunStatus enum (str subclass)
@@ -4352,6 +4377,7 @@ def resume(
             for cut in result.sources_cut_short:
                 typer.echo(f"  {cut.sentence}")
             _echo_incomplete_rows(failures, execution_graph)
+            _echo_unused_outputs(db, result, settings_config.run_mode, execution_graph, resume_sinks)
 
         if resume_exit_code != 0:
             raise typer.Exit(resume_exit_code)
