@@ -6570,7 +6570,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "DatabaseSink._inspect_target_contract",
         "<sessions-write-connection>",
         "write_connection",
-        "3e92055687329a54",
+        "bbbf5c44c4e34006",
         1,
         None,
         # p5-db-chroma (2026-11-15): 493 -> 487, POSITION ONLY. The fingerprint is

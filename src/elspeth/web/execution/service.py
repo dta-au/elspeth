@@ -1146,6 +1146,8 @@ def _sanitize_error_for_client(exc: BaseException) -> str:
     if isinstance(exc, SinkEffectUnknownError):
         return exc.web_message
     if isinstance(exc, AppendTargetError):
+        if exc.database:
+            return str(exc)
         return f"Output {exc.output!r} cannot append to its existing file. Repair the file or choose another output."
     if notes := output_notes(exc):
         return f"Pipeline execution failed ({type(exc).__name__}). {notes}"

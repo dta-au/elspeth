@@ -48,6 +48,7 @@ _LISTENER_APIS = {"sqlalchemy.event.listen", "sqlalchemy.event.listens_for"}
 _CAPTURE_LOCAL_AUTH = ("web/_aws_ecs_acceptance/capture.py", "verify_local_auth", "sqlite3.connect", 1)
 _LOCAL_AUTH_READ_ONLY = ("web/auth/local.py", "_connect_owner_only_database", "sqlite3.connect", 1)
 _LANDSCAPE_ADMISSION = ("core/landscape/database.py", "LandscapeDB.sqlite_inspection_engine", "create_engine", 1)
+_SINK_CHECK: SiteKey = ("plugins/sinks/database_sink.py", "DatabaseSink.check_fresh_target", "create_engine", 1)
 
 
 @dataclass(frozen=True)
@@ -205,6 +206,28 @@ def _landscape_read_only_url(database: ast.expr, helper: ast.FunctionDef | ast.A
     )
 
 
+def _sink_check_is_read_only(owner: ast.FunctionDef | ast.AsyncFunctionDef, helper: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """The check's only SQLite step installs the helper, and the helper opens each connection with one of two read-only modes."""
+    guarded = [
+        ast.unparse(statement)
+        for node in ast.walk(owner)
+        if isinstance(node, ast.If) and ast.unparse(node.test) == "engine.dialect.name == 'sqlite'" and not node.orelse
+        for statement in node.body
+    ]
+    assigned: dict[str, list[str]] = {}
+    for node in ast.walk(helper):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                assigned.setdefault(ast.unparse(target), []).append(ast.unparse(node.value))
+    return (
+        guarded == ["event.listen(engine, 'do_connect', partial(self._read_only_sqlite, locked))"]
+        and assigned.get("mode") == ["'mode=ro' if locked or Path(f'{path}-wal').exists() else 'mode=ro&immutable=1'"]
+        and assigned.get("params") == ["[part for part in parameters if unquote(part.partition('=')[0]) not in ('mode', 'immutable')]"]
+        and assigned.get("args[0]") == ["path.as_uri() + '?' + '&'.join([mode, *params])"]
+        and assigned.get("options['uri']") == ["True"]
+    )
+
+
 def _is_read_only(call: ast.Call, key: SiteKey, functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef]) -> bool:
     factory = key[2]
     if factory.endswith("(creator)"):
@@ -223,6 +246,8 @@ def _is_read_only(call: ast.Call, key: SiteKey, functions: dict[str, ast.Functio
         database = call.args[0] if call.args else _keyword(call, "url")
         if database is None or any(arg.arg in {None, "connect_args"} for arg in call.keywords):
             return False
+        if key == _SINK_CHECK:
+            return _sink_check_is_read_only(functions[key[1]], functions["DatabaseSink._read_only_sqlite"])
         if key == _LANDSCAPE_ADMISSION:
             helper = functions.get("LandscapeDB._sqlite_read_only_url")
             return (
@@ -367,6 +392,7 @@ _PINNED: dict[SiteKey, tuple[Access, str]] = {
     ),
     ("core/sqlite.py", "install_sqlite_full_sync", "FULL connect listener", 1): _BARE_FULL,
     ("plugins/sinks/database_sink.py", "DatabaseSink._ensure_engine_and_metadata_initialized", "create_engine", 1): _BARE_FULL,
+    _SINK_CHECK: ("READ-ONLY", "_read_only_sqlite sets mode=ro and uri=True on each connection of this engine"),
     _CAPTURE_LOCAL_AUTH: ("READ-ONLY", "verify_local_auth quotes the resolved path, sets mode=ro and passes uri=True"),
     _LOCAL_AUTH_READ_ONLY: ("READ-ONLY", "Descriptor-derived path with mode=ro and uri=True"),
     ("web/auth/local.py", "_connect_owner_only_database", "sqlite3.connect", 2): (
@@ -561,6 +587,28 @@ def test_local_auth_read_only_pin_requires_descriptor_path() -> None:
     for variant in variants:
         with pytest.raises(AssertionError, match="pinned READ-ONLY, scanner proved read-only=False"):
             _assert_census(scan_connections(path, ast.parse(variant)), pins)
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ('"mode=ro" if locked', '"mode=rw" if locked'),
+        ('not in ("mode", "immutable")', 'not in ("immutable",)'),
+        ('event.listen(engine, "do_connect", partial(self._read_only_sqlite, locked))', "pass"),
+        ('options["uri"] = True', 'options["uri"] = False'),
+        ("[mode, *params]", "[*params]"),
+    ],
+)
+def test_sink_check_pin_requires_the_read_only_listener(old: str, new: str) -> None:
+    path = "plugins/sinks/database_sink.py"
+    source = (_SRC / path).read_text(encoding="utf-8")
+    assert source.count(old) == 1
+
+    def read_only(text: str) -> bool:
+        return next(site.read_only for site in scan_connections(path, ast.parse(text)) if site.key == _SINK_CHECK)
+
+    assert read_only(source)
+    assert not read_only(source.replace(old, new))
 
 
 def test_landscape_read_only_pin_requires_quoted_path_in_both_returns() -> None:

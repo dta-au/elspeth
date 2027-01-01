@@ -161,6 +161,28 @@ def test_a_resume_finds_the_write_whose_answer_was_lost(tmp_path: Path, output: 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["ledger", "target table", "INSERT permission"])
+async def test_web_checks_the_database_after_secret_approval_before_processing(
+    tmp_path: Path, output: _Output, admin: Engine, monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    monkeypatch.setenv("OUTPUT_SECRET", output.url)
+    with admin.begin() as conn:
+        if missing == "ledger":
+            conn.exec_driver_sql(f"DROP TABLE {output.name}.{_LEDGER}")
+        elif missing == "target table":
+            output.table.drop(conn)
+        else:
+            conn.exec_driver_sql(f"REVOKE INSERT ON {output.name}.people FROM {output.name}")
+    async with session_with_output(tmp_path, "database", "url", _options({"secret_ref": "OUTPUT_SECRET"})) as session:
+        run = await approved_run(session)
+
+    assert run["status"] == "failed", run
+    assert "'out'" in run["error"] and missing in run["error"] and "before the run" in run["error"]
+    assert output.password not in run["error"] and output.url not in run["error"]
+    assert files_holding(tmp_path, output.password) == set()
+
+
+@pytest.mark.asyncio
 async def test_a_web_run_writes_through_a_secret_reference(tmp_path: Path, output: _Output, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OUTPUT_SECRET", output.url)
     async with session_with_output(tmp_path, "database", "url", _options({"secret_ref": "OUTPUT_SECRET"})) as session:

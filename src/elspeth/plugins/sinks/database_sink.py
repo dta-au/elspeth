@@ -12,14 +12,18 @@ import os
 import re
 import sqlite3
 from collections.abc import Mapping, Sequence
+from functools import partial
 from itertools import groupby
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, cast
+from urllib.parse import unquote
 
 from pydantic import BaseModel, Field, field_validator, model_validator
-from sqlalchemy import Boolean, Column, Integer, MetaData, String, Table, Text, create_engine, insert, inspect, select, text
+from sqlalchemy import Boolean, Column, Integer, MetaData, String, Table, Text, create_engine, event, insert, inspect, select, text
 from sqlalchemy.engine import URL, Connection
 from sqlalchemy.exc import (
+    DatabaseError,
     DataError,
     DBAPIError,
     IntegrityError,
@@ -67,6 +71,7 @@ from elspeth.contracts.wire_visible_identity import reject_operator_required_pla
 from elspeth.core.canonical import canonical_json
 from elspeth.core.secrets import SECRET_REF_VALIDATION_PLACEHOLDER, is_deferred_secret_value, is_secret_ref_marker
 from elspeth.core.sqlite import install_sqlite_full_sync
+from elspeth.core.sqlite_files import sqlite_file
 from elspeth.plugins.infrastructure.base import BaseSink
 from elspeth.plugins.infrastructure.config_base import DataPluginConfig, PluginConfigError
 from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
@@ -311,7 +316,7 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
     name = "database"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:08a0aeff62d042b9"
+    source_file_hash: str | None = "sha256:219167697b710830"
     config_model = DatabaseSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.SQL
@@ -481,13 +486,39 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
             raise DatabaseEffectLedgerError("Database sink requires an operator-provisioned target-side effect ledger")
         return self._effect_ledger
 
-    def _inspect_target_contract(self) -> tuple[str, tuple[str, ...], str]:
+    @staticmethod
+    def _read_only_sqlite(locked: bool, _dialect: object, _record: object, args: list[str], options: dict[str, str | float | None]) -> None:
+        filename, parameters = sqlite_file(args[0], uri=bool(options.get("uri")))
+        if filename in ("", ":memory:") or "mode=memory" in parameters:
+            raise DatabaseEffectLedgerError("An in-memory database has no provisioned ledger or target table")
+        path = Path(filename).resolve(strict=True)
+        mode = "mode=ro" if locked or Path(f"{path}-wal").exists() else "mode=ro&immutable=1"
+        params = [part for part in parameters if unquote(part.partition("=")[0]) not in ("mode", "immutable")]
+        args[0] = path.as_uri() + "?" + "&".join([mode, *params])
+        options["uri"] = True
+
+    def check_fresh_target(self, *, locked: bool = False) -> None:
+        engine = create_engine(parse_database_url(self._url))
+        try:
+            if engine.dialect.name == "sqlite":
+                event.listen(engine, "do_connect", partial(self._read_only_sqlite, locked))
+            self._inspect_target_contract(engine)
+        except DatabaseError:
+            if locked or engine.dialect.name != "sqlite":
+                raise
+            # Without a lock SQLite can meet a page that another process is writing.
+            self.check_fresh_target(locked=True)
+        finally:
+            engine.dispose()
+
+    def _inspect_target_contract(self, engine: Engine | None = None) -> tuple[str, tuple[str, ...], str]:
         """Verify target and ledger through read-only SQL/introspection only."""
         from sqlalchemy import inspect as sqlalchemy_inspect
 
         ledger_config = self._require_effect_ledger_config()
-        self._ensure_engine_and_metadata_initialized()
-        engine = self._engine
+        if engine is None:
+            self._ensure_engine_and_metadata_initialized()
+            engine = self._engine
         if engine is None:  # pragma: no cover - paired initializer invariant
             raise RuntimeError("Database sink effect inspection called before engine initialization")
         dialect = engine.dialect.name

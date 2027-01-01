@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING
@@ -33,11 +34,12 @@ if TYPE_CHECKING:
 
 
 class AppendTargetError(ValueError):
-    """A local file cannot accept the configured append."""
+    """An output cannot accept the configured append."""
 
-    def __init__(self, output: str, message: str) -> None:
+    def __init__(self, output: str, message: str, *, database: bool = False) -> None:
         super().__init__(message)
         self.output = output
+        self.database = database
 
 
 def bind_csv_routes(sinks: Mapping[str, SinkProtocol], graph: ExecutionGraph) -> None:
@@ -60,18 +62,39 @@ def check_fresh_append_targets(
     graph: ExecutionGraph,
     replaced: Callable[[], frozenset[Path]] = frozenset,
 ) -> None:
-    """Refuse unusable append files. ``replaced`` names files that a dependency writes anew first."""
+    """Refuse unusable outputs. ``replaced`` names files that a dependency writes anew first."""
     if mode is not RunMode.LIVE:
         return
+    from sqlalchemy.exc import DBAPIError, SQLAlchemyError
+
     from elspeth.plugins.infrastructure.base import BaseSink
     from elspeth.plugins.infrastructure.text_decoding import AppendBoundaryError
     from elspeth.plugins.sinks.csv_sink import CSVSink
+    from elspeth.plugins.sinks.database_sink import DatabaseEffectLedgerError, DatabaseSink
     from elspeth.plugins.sinks.json_sink import JSONSink
     from elspeth.plugins.sinks.text_sink import TextSink
 
     bind_csv_routes(sinks, graph)
     for name, sink in sinks.items():
         # BaseSink only narrows the protocol for the type checker.
+        if isinstance(sink, BaseSink) and isinstance(sink, DatabaseSink):
+            try:
+                sink.check_fresh_target()
+            except DatabaseEffectLedgerError as exc:
+                raise AppendTargetError(name, f"Output {name!r}: {exc}. Repair this before the run.", database=True) from None
+            except FileNotFoundError:
+                raise AppendTargetError(name, f"Output {name!r}: the database file is missing. Provision it.", database=True) from None
+            except ImportError:
+                raise AppendTargetError(name, f"Output {name!r}: the database driver isn't installed.", database=True) from None
+            except (SQLAlchemyError, OSError) as exc:
+                cause = exc.orig if isinstance(exc, DBAPIError) else exc
+                code = cause.sqlite_errorname if isinstance(cause, sqlite3.DatabaseError) else type(cause).__name__
+                raise AppendTargetError(
+                    name,
+                    f"Output {name!r}: the database can't be read ({code}). Check its address and your access to it, "
+                    "or try again when the database answers.",
+                    database=True,
+                ) from None
         if not isinstance(sink, BaseSink) or not isinstance(sink, (CSVSink, JSONSink, TextSink)):
             continue
         if (target := sink.write_target()).on_existing != "append":

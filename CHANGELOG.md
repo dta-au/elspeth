@@ -43,6 +43,9 @@ stays in the commit history.
 5. New audit, session and output databases can be read and changed only by the
    account that runs ELSPETH. To give another account access, change the mode
    of the database file, with its -wal and -shm files.
+6. Provision the target table and the effect ledger of every database output
+   before a live run, even if no row reaches it. A missing table stops the
+   pipeline before it processes a row.
 
 ### Fixed
 
