@@ -68,13 +68,22 @@ def _store(db: LandscapeDB, tmp_path: Path) -> LedgerStore:
     return ledger_store(db, tmp_path / "payload")
 
 
-def register(store: LedgerStore, content: bytes, *, deadline: float) -> None:
-    """Supply an exact operation clock to the real fenced settlement."""
+def write_file(store: LedgerStore, content: bytes) -> PayloadUse:
+    """Write the payload file. It is on the disk before the clock of the operation that records it starts."""
     digest = sha256(content).hexdigest()
     files.install(store.binding, digest, content, policy=store.policy.reopen_policy)
-    fact = PayloadUse(store.binding.namespace, "RUN", store.authority.run_id, "CONTENT", "", digest)
+    return PayloadUse(store.binding.namespace, "RUN", store.authority.run_id, "CONTENT", "", digest)
+
+
+def save(store: LedgerStore, fact: PayloadUse, *, deadline: float) -> None:
+    """Supply an exact operation clock to the real fenced settlement."""
     with patch.object(RunPayloadPolicy, "deadline", return_value=deadline):
         store.register((fact,))
+
+
+def register(store: LedgerStore, content: bytes, *, deadline: float) -> None:
+    """Write the file and record it. A clock of two seconds or less needs ``write_file`` and ``save``: a slow disk can use it up."""
+    save(store, write_file(store, content), deadline=deadline)
 
 
 def registered(store: LedgerStore) -> set[tuple[str, str, str, str, str, str]]:
@@ -236,13 +245,14 @@ class PhaseRetryCases:
         self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts
     ) -> None:
         store = _store(ledger_db, tmp_path)
+        fact = write_file(store, _DATA)
         # Long enough for several 80 ms lock waits on a busy host.
         budget = 2.0
         with hold_database(ledger_db, Event()):
             start = monotonic()
             # The last lock wait, or the deadline that a late attempt met with that wait as its cause.
             with pytest.raises((PayloadContentionError, PayloadDeadlineError)) as failure:
-                register(store, _DATA, deadline=start + budget)
+                save(store, fact, deadline=start + budget)
             elapsed = monotonic() - start
         assert isinstance(failure.value, PayloadContentionError) or isinstance(failure.value.__cause__, PayloadContentionError)
         # Not before the budget. A late attempt meets the deadline up to 1 ms early.
@@ -256,6 +266,7 @@ class PhaseRetryCases:
         self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts
     ) -> None:
         store = _store(ledger_db, tmp_path)
+        fact = write_file(store, _DATA)
         deadline = OperationDeadline(monotonic() + 1.0)
         release = Event()
         with (
@@ -264,7 +275,7 @@ class PhaseRetryCases:
             ThreadPoolExecutor(1) as pool,
         ):
             pool.submit(lambda: (sleep(2.5), release.set()))
-            register(store, _DATA, deadline=deadline)
+            save(store, fact, deadline=deadline)
         # The seal after the wait still had time of its own, and the wait was added to the budget once.
         assert read(store) == _DATA
         assert registered(store) == expected(store)
@@ -277,6 +288,7 @@ class PhaseRetryCases:
     def test_a_step_that_no_longer_waits_is_no_wait_of_the_run(self, ledger_db: LandscapeDB, tmp_path: Path, way: str) -> None:
         """However the wait ended, and while somebody still has its error."""
         store = _store(ledger_db, tmp_path)
+        fact = write_file(store, _DATA)
         release, stop = Event(), Event()
         waits = RunLockWaits(ledger_db.engine, run_id="a-run", stop=stop)
         with waits.at_work(), hold_database(ledger_db, release), ThreadPoolExecutor(1) as pool:
@@ -286,12 +298,13 @@ class PhaseRetryCases:
                 pool.submit(lambda: (sleep(1.5), (release if way == "saved" else stop).set()))
             expected = {"stop": LockWaitStopped, "limit": (PayloadContentionError, PayloadDeadlineError)}.get(way)
             with nullcontext() if expected is None else pytest.raises(expected):
-                register(store, _DATA, deadline=OperationDeadline(monotonic() + 0.5))
+                save(store, fact, deadline=OperationDeadline(monotonic() + 0.5))
             assert not waits.waiting
             assert waits.held_since is None
 
     def test_a_stop_ends_the_wait_for_a_held_lock(self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts) -> None:
         store = _store(ledger_db, tmp_path)
+        fact = write_file(store, _DATA)
         stop = Event()
         waits = RunLockWaits(ledger_db.engine, run_id="a-run", stop=stop)
         with waits.at_work():
@@ -299,7 +312,7 @@ class PhaseRetryCases:
                 pool.submit(lambda: (sleep(1.5), stop.set()))
                 start = monotonic()
                 with pytest.raises(LockWaitStopped):
-                    register(store, _DATA, deadline=OperationDeadline(start + 0.5))
+                    save(store, fact, deadline=OperationDeadline(start + 0.5))
                 assert 1.5 <= monotonic() - start < 4
             assert registered(store) == set()
             # A step that begins after the stop ends the same way. What records the end has its ordinary limit.
@@ -307,7 +320,7 @@ class PhaseRetryCases:
                 with hold_database(ledger_db, Event()):
                     start = monotonic()
                     with pytest.raises(ends_as):
-                        register(store, _DATA, deadline=OperationDeadline(start + 0.5))
+                        save(store, fact, deadline=OperationDeadline(start + 0.5))
                     assert monotonic() - start < 4
                 assert registered(store) == set()
                 waits.limit()
@@ -318,6 +331,7 @@ class PhaseRetryCases:
     ) -> None:
         """The first signal is the stop and raises nothing. Without a stop an interrupt goes on as it came."""
         store = _store(ledger_db, tmp_path)
+        fact = write_file(store, _DATA)
         stop = Event()
         waits = RunLockWaits(ledger_db.engine, run_id="a-run", stop=None)
 
@@ -330,7 +344,7 @@ class PhaseRetryCases:
             if signals == 1:
                 # No stop is in hand, so this is the first signal of all.
                 with pytest.raises(KeyboardInterrupt):
-                    register(store, _DATA, deadline=OperationDeadline(start + 0.5))
+                    save(store, fact, deadline=OperationDeadline(start + 0.5))
                 assert not waits.gave_up
                 return
             pause = arbitration.PhaseWaits(ledger_db, OperationDeadline(start + 0.5), "settle")
@@ -382,20 +396,22 @@ class PhaseRetryCases:
 
     def test_a_fixed_deadline_ends_the_wait_beside_a_run_at_work(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         store = _store(ledger_db, tmp_path)
+        fact = write_file(store, _DATA)
         with RunLockWaits(ledger_db.engine, run_id="a-run", stop=Event()).at_work(), hold_database(ledger_db, Event()):
             start = monotonic()
             with pytest.raises((PayloadContentionError, PayloadDeadlineError)):
-                register(store, _DATA, deadline=start + 0.5)
+                save(store, fact, deadline=start + 0.5)
             assert monotonic() - start < 4
 
     def test_a_wait_has_its_ordinary_limit_again_when_the_run_ends(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         store = _store(ledger_db, tmp_path)
+        fact = write_file(store, _DATA)
         waits = RunLockWaits(ledger_db.engine, run_id="a-run", stop=Event())
         with waits.at_work(), hold_database(ledger_db, Event()), ThreadPoolExecutor(1) as pool:
             pool.submit(lambda: (sleep(1.5), waits.limit()))
             start = monotonic()
             with pytest.raises((PayloadContentionError, PayloadDeadlineError)):
-                register(store, _DATA, deadline=OperationDeadline(start + 0.5))
+                save(store, fact, deadline=OperationDeadline(start + 0.5))
             assert 1.5 <= monotonic() - start < 6
 
     def test_lost_authority_ends_the_wait_before_a_stop_does(self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts) -> None:
@@ -421,6 +437,7 @@ class PhaseRetryCases:
         self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts, reason: str, at_work: bool
     ) -> None:
         store = _store(ledger_db, tmp_path)
+        fact = write_file(store, _DATA)
         deadline = OperationDeadline(monotonic() + 1.0)
 
         def always(conn: Connection, *args: Any, **kwargs: Any) -> Any:
@@ -432,7 +449,7 @@ class PhaseRetryCases:
             patch.object(module, "write_uses_on", side_effect=always),
             pytest.raises(DBAPIError),
         ):
-            register(store, _DATA, deadline=deadline)
+            save(store, fact, deadline=deadline)
         assert deadline.end == float(deadline)
         assert monotonic() >= deadline.end - 0.3
         assert counts.exhausted.added == [{"phase": "settle", "reason": reason}]
@@ -443,6 +460,7 @@ class PhaseRetryCases:
     ) -> None:
         monkeypatch.setattr(arbitration, "_BACKOFF_LONGEST_SECONDS", 0.05)
         store = _store(ledger_db, tmp_path)
+        fact = write_file(store, _DATA)
         original = module.write_uses_on
         claims: list[Connection] = []
         losses = 8
@@ -462,14 +480,15 @@ class PhaseRetryCases:
             patch.object(module, "write_uses_on", side_effect=loses),
         ):
             # Each attempt works for longer than the operation may wait, and the ninth one is saved.
-            register(store, _DATA, deadline=OperationDeadline(monotonic() + 0.27))
+            save(store, fact, deadline=OperationDeadline(monotonic() + 0.27))
             assert len(claims) == losses + 1
             assert registered(store) == expected(store)
             # Attempts that never succeed still end, with an error after which the run is resumed.
             claims.clear()
             losses = 100
+            fact = write_file(store, b"next")
             with pytest.raises(DBAPIError) as failure:
-                register(store, b"next", deadline=OperationDeadline(monotonic() + 1.0))
+                save(store, fact, deadline=OperationDeadline(monotonic() + 1.0))
         assert "elspeth resume" in failure.value.__notes__[0] and f"last wait was: {reason}" in failure.value.__notes__[0]
         assert 9 <= len(claims) <= 12
         assert counts.exhausted.added == [{"phase": "settle", "reason": reason}]
@@ -496,10 +515,11 @@ class PhaseRetryCases:
     @pytest.mark.parametrize("phase", ["settle", "confirmation"])
     def test_exhaustion_reports_only_known_work(self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts, phase: str) -> None:
         store = _store(ledger_db, tmp_path)
+        fact = write_file(store, _DATA)
         target = "write_uses_on" if phase == "settle" else "recorded_on"
         error = PayloadContentionError if phase == "settle" else PayloadCommitUnknown
         with patch.object(module, target, side_effect=PayloadContentionError("busy")), pytest.raises(error) as raised:
-            register(store, _DATA, deadline=monotonic() + 0.6)
+            save(store, fact, deadline=monotonic() + 0.6)
         cause = raised.value if phase == "settle" else raised.value.__cause__
         assert isinstance(cause, PayloadContentionError)
         assert (
