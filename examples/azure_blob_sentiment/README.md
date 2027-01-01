@@ -202,12 +202,9 @@ For production deployments, store the ELSPETH fingerprint key in Azure Key Vault
 # Create Key Vault (if needed)
 az keyvault create --name my-elspeth-vault --resource-group my-rg --location eastus
 
-# Add the fingerprint key secret
-az keyvault secret set \
-  --vault-name my-elspeth-vault \
-  --name elspeth-fingerprint-key \
-  --value "$(openssl rand -base64 32)"
 ```
+
+Use the fingerprint key instructions in [Step 3.1](../../docs/runbooks/configure-keyvault-secrets.md#31-common-secrets) with `VAULT_NAME=my-elspeth-vault`.
 
 2. Grant access to your workload identity:
 ```bash

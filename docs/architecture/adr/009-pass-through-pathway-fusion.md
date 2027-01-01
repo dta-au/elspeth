@@ -96,6 +96,7 @@ ADR-007 (pass-through contract propagation) and ADR-008 (runtime contract cross-
 
 1. **Duplicated walkers (ADR-007 §Negative Consequences #2).** `core/dag/graph.py::_walk_effective_guaranteed_fields` and `web/composer/state.py::_effective_producer_guarantees` encoded the same ADR-007 propagation semantics in two independent implementations. Drift was mitigated by one integration test — a Shifting-the-Burden mitigation that catches drift after it is introduced rather than preventing it structurally.
 2. **Single-path runtime cross-check (ADR-008 scope).** The runtime cross-check ran only on `TransformExecutor.execute_transform` (single-token). The batch-aware flush path (`processor._process_batch_aggregation_node` and `handle_timeout_flush`) trusted the static `passes_through_input=True` annotation without verifying it. A mis-annotated batch-aware transform (e.g., `BatchReplicate`) could silently drop fields from emitted rows, producing audit records that attested to pass-through preservation when in fact it had not occurred — evidence tampering under the Tier 1 trust model.
+   *Note (2027-01-01). “Evidence tampering” here means an inaccurate audit record. It implies no intent.*
 
 Two governance gaps were also present:
 

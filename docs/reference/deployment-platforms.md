@@ -154,10 +154,10 @@ The supported ACA operating configuration uses `Single` revision mode,
 `sticky` session affinity, 2 to 4 replicas, and one web process per replica.
 PostgreSQL holds both databases; shared NFS holds files, never SQLite.
 Membership and session fences protect concurrent operations and dead-owner
-recovery. Automatic handoff is implemented for the bounded transitions below;
-integrated verification is recorded in the
-[ACA plan](https://github.com/dta-au/elspeth/blob/58b25d524d9c5a2550b0f895ea8f70e1dea9ea51/docs/plans/2026-09-10-aca-pivot-and-replica-residuals.md#final-verification). This is not
-an unrestricted transparent run handoff claim.
+recovery. The contract covers only the transitions below. It does not guarantee
+unrestricted transparent run handoff.
+Local PostgreSQL tests cover run handoff in
+`tests/testcontainer/web/test_cross_process_engine_handoff_postgres.py`.
 
 External PostgreSQL now stores single-use WebSocket tickets and durable ordered
 run events, allowing an authorized peer to consume a ticket and replay progress

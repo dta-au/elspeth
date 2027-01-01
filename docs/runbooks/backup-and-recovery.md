@@ -1,7 +1,7 @@
 # Runbook: Backup And Recovery
 
 Back up and restore ELSPETH as a recovery set. Landscape audit data is the
-legal record, but a Web deployment also has independent Sessions metadata,
+authoritative audit record. A Web deployment also has independent Sessions metadata,
 managed blobs, payload objects and, for local authentication, `auth.db`.
 Restoring only one member can produce a structurally valid but semantically
 inconsistent service.

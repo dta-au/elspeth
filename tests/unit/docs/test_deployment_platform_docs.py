@@ -201,24 +201,25 @@ def test_native_linux_completion_checks_are_state_mode_specific() -> None:
     assert "/api/ready" in sqlite
 
 
-def test_native_linux_trust_gate_runs_after_checkout_with_dev_dependency_then_syncs_lean() -> None:
-    runbook = _read(UBUNTU_RUNBOOK)
-    text = " ".join(runbook.replace("\\\n", "").split())
-    install_section = " ".join(_section(runbook, "## Install the immutable release", "### SQLite single-host configuration").split())
-    gate = (
-        "uv run --frozen --extra dev elspeth-lints check --rules trust_tier.tier_model "
-        "--root src/elspeth --allowlist-dir config/cicd/enforce_tier_model"
-    )
-    lean_sync = "uv sync --frozen --extra webui --extra azure --extra llm --extra aws --extra postgres"
-
-    assert text.index('git -C /opt/elspeth checkout --detach "$ELSPETH_RELEASE_REF"') < text.index(gate)
-    assert text.index(gate) < text.index(lean_sync)
-    assert "ELSPETH_JUDGE_METADATA_HMAC_KEY" in install_section
-    assert "operator's protected secret store" in install_section
-    assert "never print or retain it in the deployment log" in install_section
-
+def test_maintainer_verifies_signed_allowlist_before_release_with_dev_dependency() -> None:
+    assert "The maintainer verifies the signed trust-tier allowlist before release." in _normalized(UBUNTU_RUNBOOK)
+    assert "check --rules trust_tier.tier_model --root src/elspeth" in _normalized(REPO_ROOT / "CONTRIBUTING.md")
     pyproject = tomllib.loads(_read(REPO_ROOT / "pyproject.toml"))
     assert "elspeth-lints" in pyproject["project"]["optional-dependencies"]["dev"]
+
+
+def test_native_linux_checks_pinned_checkout_then_syncs_runtime_without_signing_key() -> None:
+    runbook = _read(UBUNTU_RUNBOOK)
+    install = _section(runbook, "## Install the immutable release", "### SQLite single-host configuration")
+    checkout = 'git -C /opt/elspeth checkout --detach "$ELSPETH_RELEASE_REF"'
+    verify = 'test "$(sudo -u elspeth git -C /opt/elspeth rev-parse HEAD)" = "$ELSPETH_RELEASE_REF"'
+    lean_sync = "uv sync --frozen --extra webui --extra azure --extra llm --extra aws --extra postgres"
+
+    assert install.index(checkout) < install.index(verify) < install.index(lean_sync)
+    assert "Keep the signing key off the deployment host." in install
+    assert "ELSPETH_JUDGE_METADATA_HMAC_KEY" not in runbook
+    assert "elspeth-lints" not in install
+    assert "--extra dev" not in install
 
 
 def test_native_linux_rebuilds_frontend_after_upgrade_and_rollback_checkouts() -> None:

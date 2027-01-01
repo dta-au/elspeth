@@ -50,6 +50,7 @@ delete-the-old-DB (epoch bump, no Alembic); audit integrity is non-negotiable
 LLM-call-dominated (seconds per row), so DB write throughput is rarely the
 bottleneck; ELSPETH runs as CLI batch runs and behind a single-worker web
 service.
+**Superseded (2027-01-01).** Keep the database, payload store and matching application unchanged. Start with a [new, empty database](../../reference/configuration.md#landscape-settings-audit-trail).
 
 Three deployment shapes were considered. The shape decision drives every
 protocol choice downstream (topology, fencing-token storage, clock posture,

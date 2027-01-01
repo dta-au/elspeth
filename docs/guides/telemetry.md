@@ -15,13 +15,13 @@ ELSPETH's telemetry system provides operational visibility into pipeline executi
 
 | Aspect | Landscape | Telemetry |
 |--------|-----------|-----------|
-| **Purpose** | Legal record, complete lineage | Operational visibility |
+| **Purpose** | Audit record, complete lineage | Operational visibility |
 | **Persistence** | Forever (audit requirement) | Ephemeral (observability retention) |
 | **Completeness** | 100% - every operation recorded | Configurable granularity |
 | **Source of truth** | Yes - for investigations | No - for monitoring |
 | **Query interface** | SQL / MCP / `explain` CLI | External platform (Datadog, Grafana, etc.) |
 
-**Key principle:** Landscape is the legal record. Telemetry complements it with operational visibility but never replaces it. When investigating issues, always verify findings against Landscape.
+**Key principle:** Landscape is the authoritative audit record. Use telemetry to investigate issues and verify the findings against Landscape.
 
 ### When to Use Which
 
@@ -58,7 +58,9 @@ Granularity controls which events are emitted:
 |-------|----------------|----------------|----------|
 | `lifecycle` | `RunStarted`, `RunFinished`, `PhaseChanged`, `ResourceCleanupFailed`, `DataverseLoadStatistics`, `RAGRetrievalStatistics`, `EngineSpanCompleted` (`run` and `source` spans) | ~10-20 per run | Production (minimal overhead) |
 | `rows` | Above + `RowCreated`, `TransformCompleted`, `GateEvaluated`, `TokenCompleted`, `FieldResolutionApplied`, `EngineSpanCompleted` (`row`, `transform`, `gate`, `aggregation`, `sink` spans) | N x M (rows x transforms) | Production (standard) |
-| `full` | Above + `ExternalCallCompleted` with available call details | High | Debugging, development |
+| `full` | Above + `ExternalCallCompleted`, which can include LLM prompts, replies and HTTP bodies | High | Debugging, development |
+
+**Before enabling `full`**, get approval for each destination to receive the data in those calls, including personal information. Console JSON, Azure Monitor and Datadog can include the content. The OTLP exporter omits request and response payloads.
 
 **Performance guidance:**
 - `lifecycle`: < 1% overhead
@@ -74,7 +76,7 @@ When exporters can't keep up with event volume:
 | `block` | Wait up to 30 seconds for queue space | May slow the pipeline and drop an event on timeout |
 | `drop` | Drop oldest events when buffer full | Fast pipeline, may lose events |
 
-The 30-second limit of `block` is the state of 0.8.22. It falls short of the complete telemetry that [`block` promises](../reference/configuration.md#backpressure-modes).
+**Not yet met in 0.8.22:** [`block` promises complete telemetry](../reference/configuration.md#backpressure-modes), but an event can be dropped after 30 seconds.
 
 ```yaml
 telemetry:
@@ -470,7 +472,7 @@ its meaning.
 
 **Symptoms:**
 - Log message: "ALL telemetry exporters failing - events dropped"
-- With `fail_on_total_exporter_failure: true` (default), the next flush raises an error after `max_consecutive_failures` consecutive total failures. This is the state of 0.8.22 and falls short of the promise that the run then fails
+- With `fail_on_total_exporter_failure: true` (default), the next flush raises an error after `max_consecutive_failures` consecutive total failures. **Not yet met in 0.8.22:** The run should then fail.
 - With `fail_on_total_exporter_failure: false`, telemetry disables itself after repeated total failures
 
 **Solutions:**
@@ -519,7 +521,7 @@ They are values inside the process. The log names `events_dropped` when events a
 | Production (low volume) | `granularity: rows`, OTLP with batching |
 | Production (high volume) | `granularity: lifecycle`, tune `backpressure_mode` |
 | CI/CD pipelines | `enabled: false` or `granularity: lifecycle` |
-| Debugging production issue | Temporarily enable `granularity: full` |
+| Debugging production issue | Start with `rows`. Use `full` only where permitted and approved for the call content. |
 
 ## Event Reference
 

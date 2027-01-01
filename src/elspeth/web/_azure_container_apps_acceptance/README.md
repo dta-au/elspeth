@@ -87,10 +87,10 @@ and files. Automatic run handoff is implemented for durable admission,
 permit-bound PREPARED initialization and eligible checkpoint resume, with
 fresh web and Landscape authority. A run that the next server
 cannot continue ends with a message for its user; unsafe effects, unavailable
-inputs and identity failures remain `recovery_required`. Integrated
-verification is recorded in the
-[ACA plan](https://github.com/dta-au/elspeth/blob/58b25d524d9c5a2550b0f895ea8f70e1dea9ea51/docs/plans/2026-09-10-aca-pivot-and-replica-residuals.md#final-verification);
-neither P2/P3 nor desktop acceptance measures those
+inputs and identity failures remain `recovery_required`.
+Local PostgreSQL tests cover run handoff in
+`tests/testcontainer/web/test_cross_process_engine_handoff_postgres.py`.
+Neither P2/P3 nor desktop acceptance measures those
 new transitions or promotes them into the legacy receipt contract.
 Verification of the new mechanisms is limited to local PostgreSQL mechanism
 and integration evidence. There is no cloud receipt or no-affinity deployment

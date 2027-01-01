@@ -1218,60 +1218,11 @@ asserted directly against `modules/scenario/ecs.tf` by
 
 ### Upgrading an existing install
 
-Applying this module version to an existing install rotates all five Secrets
-Manager database URLs to the canonical immutable-trust query immediately,
-while `aws_ecs_service.web` ignores task-definition changes
-(`lifecycle.ignore_changes`). An old-image task that restarts inside that
-window injects the new canonical URL, lacks the baked bundle, and
-crash-loops. Apply and roll the service in one operation: run
-`terraform apply`, then immediately select the registered candidate task
-definition explicitly and deploy that revision:
-
-In a fresh shell, first define `resolve_target_ecr_digest` and
-`verify_candidate_service` exactly as shown in the source-free acceptance
-section.
-
-```sh
-INVENTORY=$(terraform -chdir=scenario-a output -json resolved_inventory)
-CANDIDATE_TASK_DEFINITION=$(printf '%s' "$INVENTORY" | jq -er '.values.CANDIDATE_TASK_DEFINITION')
-TARGET_PLATFORM=$(printf '%s' "$INVENTORY" | jq -er '.values.TARGET_PLATFORM')
-ECS_CLUSTER=$(terraform -chdir=scenario-a output -raw cluster_name)
-ECS_SERVICE=$(terraform -chdir=scenario-a output -raw service_name)
-CANDIDATE_IMAGE=$(aws ecs describe-task-definition \
-  --profile "$AWS_PROFILE" --region "$AWS_REGION" \
-  --task-definition "$CANDIDATE_TASK_DEFINITION" \
-  --query 'taskDefinition.containerDefinitions[?name==`elspeth-web`].image | [0]' \
-  --output text)
-CANDIDATE_PLATFORM_DIGEST=$(resolve_target_ecr_digest "$CANDIDATE_IMAGE" "$TARGET_PLATFORM")
-test -n "$CANDIDATE_TASK_DEFINITION"
-aws ecs update-service \
-  --profile "$AWS_PROFILE" \
-  --region "$AWS_REGION" \
-  --cluster "$ECS_CLUSTER" \
-  --service "$ECS_SERVICE" \
-  --task-definition "$CANDIDATE_TASK_DEFINITION" \
-  --force-new-deployment
-```
-
-`--force-new-deployment` by itself restarts the service's currently selected
-task definition; it does not select the revision Terraform just registered.
-Pinning `ca_cert_identifier` on an existing Aurora instance triggers
-a database modification with engine-dependent restart semantics — expect and
-schedule it. No pre-trust-root image digest is rollback-eligible after the
-upgrade — which is why the deployment circuit breaker halts a failed
-deployment but does not roll back automatically: restoring the previous
-image would restore a crash-loop while reading as recovery. Fix forward.
-
-Then prove the candidate is what actually runs; generic service stability
-also describes a healthy old deployment:
-
-```sh
-aws ecs wait services-stable \
-  --profile "$AWS_PROFILE" --region "$AWS_REGION" \
-  --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE"
-verify_candidate_service "$ECS_CLUSTER" "$ECS_SERVICE" \
-  "$CANDIDATE_TASK_DEFINITION" "$CANDIDATE_IMAGE" "$CANDIDATE_PLATFORM_DIGEST"
-```
+Leave the existing installation unchanged. Upgrading to 0.8.22 requires
+new Landscape and Sessions databases and an empty payload directory.
+Follow the [cold-install runbook](../../../docs/runbooks/aws-ecs-cold-install.md) with a new `run_id`.
+For an image change within the same release, follow the
+[existing-service redeploy runbook](../../../docs/runbooks/aws-ecs-existing-service-redeploy.md).
 
 ## Scenario B
 

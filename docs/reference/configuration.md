@@ -3996,7 +3996,7 @@ transforms:
 Configure operational telemetry exports (OTLP, Azure Monitor, Datadog, console). Telemetry provides **real-time operational visibility** alongside the Landscape audit trail.
 
 **Key distinction:**
-- **Landscape**: Legal record, complete lineage, persisted forever, source of truth
+- **Landscape**: Authoritative audit record with complete lineage, persisted forever
 - **Telemetry**: Operational visibility, real-time streaming, ephemeral, for dashboards/alerting
 
 ```yaml
@@ -4031,7 +4031,7 @@ telemetry is disabled.
 |-------|----------------|--------|----------|
 | `lifecycle` | Run start/complete, phase transitions | ~10-20/run | Production monitoring |
 | `rows` | Lifecycle + row creation, transform completion, gate routing, field-resolution mapping | N × M events | Debugging, progress tracking |
-| `full` | Rows + external call details (LLM prompts/responses, HTTP, SQL) | High | Deep debugging, call analysis |
+| `full` | Rows + external call details (LLM prompts/responses, HTTP, SQL) | High | Deep debugging with [approved destinations](../guides/telemetry.md#granularity-levels) |
 
 **Choosing a granularity:**
 

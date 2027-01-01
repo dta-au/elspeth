@@ -185,6 +185,7 @@ by code**. The singular `source` surface is deleted, not deprecated.
    the reviewers all converged on: *"silently validates rows under the
    wrong schema — Tier 1 evidence tampering, the exact failure mode the
    trust model exists to prevent."*
+   *Note (2027-01-01). “Evidence tampering” here means an inaccurate audit record. It implies no intent.*
 
    **Empty is not a representable state.** A run that failed before
    any row was committed has no `run_sources` records to reconstruct
@@ -321,6 +322,7 @@ by code**. The singular `source` surface is deleted, not deprecated.
   `docs/reference/configuration.md`. The runbook
   update (G19 / elspeth-559bce3459) must record the resume
   precondition explicitly.
+  **Superseded (2027-01-01).** Keep the database, payload store and matching application unchanged. Start with a [new, empty database](../../reference/configuration.md#landscape-settings-audit-trail).
 - **Every engine call site that reads `config.source.*` is touched
   in one commit.** Roughly 26 sites; the change is mechanical but
   large. The CICD allowlist will see a corresponding shift
@@ -626,6 +628,7 @@ true; each ticket is then a focused fix)
   Model — the Tier-1 audit-integrity rule that the arbitrary
   `schema_contract` pick violated.
 - `docs/reference/configuration.md` — pre-1.0 Landscape schema policy.
+  **Note (2027-01-01).** The deletion instruction above is superseded.
 - `CHANGELOG.md` — the 0.6.0 multi-source and scheduler release record.
 
 ## Notes

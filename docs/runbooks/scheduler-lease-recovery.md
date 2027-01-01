@@ -329,24 +329,29 @@ such a row back at the end of its input. Causes:
   in-memory state.
 - The in-memory state was carried across a database swap.
 
-**Do not** restart the worker and hope. Capture:
+**Do not** restart the worker and hope. Keep the worker's stderr in restricted
+storage. Set `EVIDENCE_DIR` to an approved private directory and capture work
+status and the latest transitions there. These queries omit row content.
+Share row data only through a channel approved for it.
 
 ```bash
-sqlite3 <DB> "
-  SELECT *
-  FROM token_work_items
-  WHERE run_id = '<RUN_ID>'
-  ORDER BY ingest_sequence, step_index;
-" > /tmp/scheduler-state-<RUN_ID>.txt
-```
-
-…the worker's stderr (the SCREAM message lists the `len(pending_items)` and
-the offending run_id), and the latest scheduler transitions:
-
-```bash
-sqlite3 <DB> "
-  SELECT * FROM scheduler_events WHERE run_id = '<RUN_ID>' ORDER BY seq DESC LIMIT 20;
-"
+(
+  set -eu
+  umask 077
+  evidence=$(mktemp -d "${EVIDENCE_DIR:?}/scheduler.XXXXXXXX")
+  sqlite3 -readonly -header -csv "<DB>" "
+    SELECT work_item_id, token_id, row_id, node_id, step_index, ingest_sequence,
+           status, attempt, lease_owner, lease_expires_at, available_at,
+           barrier_key, pending_sink_name, updated_at
+    FROM token_work_items WHERE run_id = '<RUN_ID>'
+    ORDER BY ingest_sequence, step_index;
+  " > "$evidence/work.csv"
+  sqlite3 -readonly -header -csv "<DB>" "
+    SELECT seq, work_item_id, event_type, from_status, to_status, recorded_at
+    FROM scheduler_events WHERE run_id = '<RUN_ID>' ORDER BY seq DESC LIMIT 20;
+  " > "$evidence/transitions.csv"
+  printf 'Evidence directory: %s\n' "$evidence"
+)
 ```
 
 Escalate per your team's Tier-1 incident process. The run is unsafe to

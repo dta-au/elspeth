@@ -1,7 +1,5 @@
 # Landscape MCP Analysis Server
 
-Current as of 2026-10-13 (0.8.4 SQL contract).
-
 `elspeth-mcp` is a read-only MCP server for querying an ELSPETH Landscape audit
 database. It is intended for debugging, audit investigation, and agent-assisted
 analysis. It is not a production write surface.
@@ -9,6 +7,10 @@ analysis. It is not a production write surface.
 The authoritative tool registry is `_TOOLS` in
 `src/elspeth/mcp/server.py`; analyzer behavior is implemented through
 `src/elspeth/mcp/analyzer.py` and `src/elspeth/mcp/analyzers/`.
+
+## Before you connect a client
+
+Tools such as `get_errors` can return rejected rows and error details. Your client may send these to its model provider. Use only a client and model service approved for the information in the database. Otherwise, inspect the run locally with `elspeth explain`.
 
 ## Quick Start
 

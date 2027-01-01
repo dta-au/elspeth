@@ -69,7 +69,7 @@ violation can leave an operator with a generic error, an unattributed graph
 failure, or audit data that validates on write but is trusted too loosely on
 read.
 
-This family comes from the audit primacy rule: Landscape is the legal record,
+This family comes from the audit primacy rule: Landscape is the authoritative audit record,
 and telemetry or logs cannot substitute for missing audit shape. These rules
 keep the code that emits or reloads audit evidence aligned with that policy.
 

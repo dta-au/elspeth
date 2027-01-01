@@ -3,6 +3,10 @@
 This example demonstrates the unified `llm` transform (with `provider: azure`), which
 evaluates multiple case studies against multiple criteria in a single pipeline step.
 
+This example sends case texts to Azure OpenAI, an external service.
+Use only invented cases. Do not send real health or personal information.
+The scores demonstrate the pipeline and provide no clinical advice.
+
 ## Configuration
 
 - **2 case studies** per row (cs1, cs2)
