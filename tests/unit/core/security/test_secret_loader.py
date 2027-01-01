@@ -21,6 +21,7 @@ from azure.core.pipeline.transport._requests_basic import RequestsTransportRespo
 from elspeth.core.security.secret_loader import (
     CachedSecretLoader,
     CompositeSecretLoader,
+    EmptySecretError,
     EnvSecretLoader,
     KeyVaultSecretLoader,
     SecretNotFoundError,
@@ -247,18 +248,37 @@ class TestKeyVaultSecretLoader:
         assert not hasattr(loader, "_cache")
         assert isinstance(loader._cache_loader, CachedSecretLoader)
 
-    def test_get_secret_none_value_raises_secret_not_found(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    @pytest.mark.parametrize("value", [None, ""])
+    def test_get_secret_empty_value_raises_secret_not_found(self, monkeypatch: pytest.MonkeyPatch, value: str | None) -> None:
         _install_fake_azure_modules(monkeypatch)
         loader = KeyVaultSecretLoader("https://empty-secret.vault.azure.net")
-        client = _KeyVaultClientDouble(secret=_KeyVaultSecretDouble(value=None))
+        client = _KeyVaultClientDouble(secret=_KeyVaultSecretDouble(value=value))
 
         def get_client() -> _KeyVaultClientDouble:
             return client
 
         loader._get_client = get_client  # type: ignore[method-assign]
 
-        with pytest.raises(SecretNotFoundError, match="has no value"):
+        with pytest.raises(EmptySecretError, match="is empty"):
             loader.get_secret("EMPTY_SECRET")
+
+    def test_get_secret_accepts_single_space(self) -> None:
+        loader = KeyVaultSecretLoader("https://space-secret.vault.azure.net")
+        loader._client = _KeyVaultClientDouble(secret=_KeyVaultSecretDouble(value=" "))
+
+        assert loader.get_secret("SPACE_SECRET")[0] == " "
+
+    def test_empty_secret_is_not_cached(self) -> None:
+        loader = KeyVaultSecretLoader("https://cache-repair.vault.azure.net")
+        client = _KeyVaultClientDouble(secret=_KeyVaultSecretDouble(value=""))
+        loader._client = client
+
+        with pytest.raises(SecretNotFoundError):
+            loader.get_secret("REPAIRED_SECRET")
+        client._secret = _KeyVaultSecretDouble(value="repaired")
+
+        assert loader.get_secret("REPAIRED_SECRET")[0] == "repaired"
+        assert client.calls == ["REPAIRED_SECRET", "REPAIRED_SECRET"]
 
     def test_get_secret_import_error_from_client_creation_propagates(self) -> None:
         loader = KeyVaultSecretLoader("https://imports.vault.azure.net")

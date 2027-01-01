@@ -177,6 +177,7 @@ def load_secrets_from_config(
         )
 
     from elspeth.core.security.secret_loader import (
+        EmptySecretError,
         KeyVaultSecretLoader,
         SecretNotFoundError,
     )
@@ -249,6 +250,11 @@ def load_secrets_from_config(
                         raise ValueError("fingerprint key is unavailable")
                     fingerprint_key = fingerprint_key_value.encode()
             fp = secret_fingerprint(str(secret_value), key=fingerprint_key)
+        except EmptySecretError as e:
+            attempt.failure("not_found", source="keyvault")
+            raise SecretLoadError(
+                f"Secret '{keyvault_secret_name}' in Key Vault ({config.vault_url}) is empty\nMapped from: {env_var_name}"
+            ) from e
         except SecretNotFoundError as e:
             attempt.failure("not_found", source="keyvault")
             # P0-2: Catch specific exception for missing secrets

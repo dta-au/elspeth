@@ -6185,7 +6185,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "load_secrets_from_config",
         "<sessions-write-connection>",
         "write_connection",
-        "df526d5c15df1bdd",
+        "17e09d46e5017366",
         1,
         None,
     ),

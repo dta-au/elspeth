@@ -34,9 +34,11 @@ if TYPE_CHECKING:
 
 
 class SecretNotFoundError(Exception):
-    """Raised when a secret cannot be found in any backend."""
+    """Raised when a secret cannot be resolved by a backend."""
 
-    pass
+
+class EmptySecretError(SecretNotFoundError):
+    """Raised when a secret store returns an empty value."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -270,8 +272,8 @@ class KeyVaultSecretLoader:
                 raise
 
             value: str | None = secret.value
-            if value is None:
-                raise SecretNotFoundError(f"Key Vault secret '{name}' has no value")
+            if value is None or value == "":
+                raise EmptySecretError(f"Key Vault secret '{name}' is empty")
 
             ref = SecretRef(name=name, fingerprint="", source="keyvault")
             return value, ref

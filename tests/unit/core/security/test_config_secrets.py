@@ -108,7 +108,7 @@ class _CallRecorder:
 
 
 class _KeyVaultSecretDouble:
-    def __init__(self, value: str) -> None:
+    def __init__(self, value: str | None) -> None:
         self.value = value
 
 
@@ -362,6 +362,61 @@ class TestKeyVaultSource:
 class TestErrorHandling:
     """Test error handling with clear, actionable messages."""
 
+    @pytest.mark.parametrize("empty_value", [None, ""])
+    def test_keyvault_empty_secret_fails_atomically(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        _record_config_secret_accesses: SecretAccessRecorder,
+        empty_value: str | None,
+    ) -> None:
+        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-fingerprint-key")
+        monkeypatch.setenv("EMPTY_TARGET", "unchanged")
+
+        def answer(name: str) -> _KeyVaultSecretDouble:
+            return _KeyVaultSecretDouble("good") if name == "good-secret" else _KeyVaultSecretDouble(empty_value)
+
+        config = SecretsConfig(
+            source="keyvault",
+            vault_url="https://test-vault.vault.azure.net",
+            mapping={"EARLIER_GOOD": "good-secret", "EMPTY_TARGET": "empty-secret"},
+        )
+        with (
+            patch("elspeth.core.security.secret_loader._get_keyvault_client", return_value=_KeyVaultClientDouble(side_effect=answer)),
+            pytest.raises(SecretLoadError) as caught,
+        ):
+            load_secrets_from_config(config)
+
+        assert str(caught.value) == (
+            "Secret 'empty-secret' in Key Vault (https://test-vault.vault.azure.net) is empty\nMapped from: EMPTY_TARGET"
+        )
+        assert "EARLIER_GOOD" not in os.environ
+        assert os.environ["EMPTY_TARGET"] == "unchanged"
+        rows = _record_config_secret_accesses.repository.get_for_occurrence(_record_config_secret_accesses.activity.occurrence_id)
+        assert [(row.env_var_name, row.outcome, row.failure_class) for row in rows[-2:]] == [
+            ("EARLIER_GOOD", "success", None),
+            ("EMPTY_TARGET", "failure", "not_found"),
+        ]
+
+    def test_empty_fingerprint_key_from_keyvault_is_named(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY", raising=False)
+        config = SecretsConfig(
+            source="keyvault",
+            vault_url="https://test-vault.vault.azure.net",
+            mapping={"ELSPETH_FINGERPRINT_KEY": "fingerprint-secret"},
+        )
+        client = _KeyVaultClientDouble(return_value=_KeyVaultSecretDouble(""))
+
+        with (
+            patch("elspeth.core.security.secret_loader._get_keyvault_client", return_value=client),
+            pytest.raises(SecretLoadError) as caught,
+        ):
+            load_secrets_from_config(config)
+
+        assert "fingerprint-secret" in str(caught.value)
+        assert "ELSPETH_FINGERPRINT_KEY" in str(caught.value)
+        assert "is empty" in str(caught.value)
+        assert "ELSPETH_FINGERPRINT_KEY" not in os.environ
+
     def test_keyvault_missing_secret_fails_fast(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """SecretNotFoundError is wrapped in SecretLoadError with clear message."""
         azure_errors = _install_fake_azure_exceptions(monkeypatch)
@@ -387,9 +442,11 @@ class TestErrorHandling:
             load_secrets_from_config(config)
 
         error_msg = str(exc_info.value)
-        assert "nonexistent-secret" in error_msg
-        assert "not found" in error_msg
-        assert "MY_KEY" in error_msg
+        assert error_msg == (
+            "Secret 'nonexistent-secret' not found in Key Vault (https://test-vault.vault.azure.net)\n"
+            "Mapped from: MY_KEY\n"
+            "Verify the secret exists: az keyvault secret show --vault-name <vault> --name nonexistent-secret"
+        )
 
     def test_keyvault_auth_failure_fails_fast(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Auth errors produce clear messages with remediation guidance."""

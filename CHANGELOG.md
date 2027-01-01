@@ -30,6 +30,7 @@ stays in the commit history.
 
 ### Fixed
 
+- An empty secret in Key Vault stops the command before the run and names the secret.
 - **Rows sent to a fallback output keep all their fields.** If a field already
   has the name of one of the three added details, the detail takes the next
   free name. This also holds with `headers: original`, and for rows that are
