@@ -21,6 +21,7 @@ from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.coordination import WorkerMembershipToken
 from elspeth.contracts.enums import CallEffect
+from elspeth.contracts.known_sent_values import NO_KNOWN_SENT_VALUES
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.schema_contract import PipelineRow
@@ -476,6 +477,7 @@ class TestAuditedClientRateLimiting:
 
             # Create audited client WITH limiter
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_item_audit_authority("test-run-001"),
                 execution=fake_recorder,

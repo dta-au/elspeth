@@ -24,6 +24,7 @@ import pytest
 
 from elspeth.contracts.coordination import WorkerMembershipToken
 from elspeth.contracts.enums import CallEffect
+from elspeth.contracts.known_sent_values import NO_KNOWN_SENT_VALUES
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
 from elspeth.core.security.web import SSRFBlockedError, SSRFSafeRequest, parse_http_origin
@@ -225,6 +226,7 @@ class TestRedirectAllowedRangesThreading:
         )
 
         client = AuditedHTTPClient(
+            known_sent_values=NO_KNOWN_SENT_VALUES,
             post_effect=CallEffect.CHANGES,
             **mock_item_audit_authority("test-run"),
             execution=fake_execution,
@@ -287,6 +289,7 @@ class TestRedirectAllowedRangesThreading:
             headers={"location": "https://other.gov.au/search"},
         )
         client = AuditedHTTPClient(
+            known_sent_values=NO_KNOWN_SENT_VALUES,
             post_effect=CallEffect.CHANGES,
             **mock_item_audit_authority("test-run"),
             execution=fake_execution,
@@ -341,6 +344,7 @@ class TestRedirectAllowedRangesThreading:
         )
 
         client = AuditedHTTPClient(
+            known_sent_values=NO_KNOWN_SENT_VALUES,
             post_effect=CallEffect.CHANGES,
             **mock_item_audit_authority("test-run"),
             execution=fake_execution,
@@ -398,6 +402,7 @@ class TestRedirectAllowedRangesThreading:
         )
 
         client = AuditedHTTPClient(
+            known_sent_values=NO_KNOWN_SENT_VALUES,
             post_effect=CallEffect.CHANGES,
             **mock_item_audit_authority("test-run"),
             execution=fake_execution,

@@ -17,6 +17,7 @@ from elspeth.contracts.call_mode import ReplayCallEvidence
 from elspeth.contracts.credential_material import REDACTED_CREDENTIAL_TEXT
 from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.http_policy import HTTPAuditPolicy
+from elspeth.contracts.known_sent_values import NO_KNOWN_SENT_VALUES, KnownSentValues
 from elspeth.contracts.malformed_response import MalformedResponseReason, ResponseRefusedReason
 from elspeth.plugins.infrastructure.clients.deadline import HTTPDeadline
 from elspeth.plugins.infrastructure.clients.http import (
@@ -38,6 +39,7 @@ def _make_client(
     recorder.begin_call.side_effect = partial(begin_recording, recorder)
     recorder.allocate_call_index.return_value = 0
     return AuditedHTTPClient(
+        known_sent_values=NO_KNOWN_SENT_VALUES,
         post_effect=CallEffect.CHANGES,
         execution=recorder,
         state_id="state-1",
@@ -77,7 +79,7 @@ def test_response_replaces_the_sensitive_header_value_before_delivery(status: in
     deadline = HTTPDeadline(5, lambda: 0) if policy is HTTPAuditPolicy.POWER_AUTOMATE_V1 else None
     marker = REDACTED_CREDENTIAL_TEXT.encode()
     with closing(_make_client(audit_policy=policy)) as client:
-        live = client._consume_response(response, deadline=deadline)
+        live = client._consume_response(response, deadline=deadline, known_sent_values=KnownSentValues((credential.decode(),)))
     expected = b"body:Bearer " + marker + b":" + marker
     assert live.status_code == status and live.content == expected
     assert live.headers["x-echo"].encode() == b"Bearer " + marker + b":" + marker
@@ -106,7 +108,7 @@ def test_response_replacement_uses_only_complete_values_of_at_least_sixteen_byte
         headers={"content-length": str(len(body)), "content-type": "text/plain; charset=unknown"},
     )
     with closing(_make_client()) as client:
-        live = client._consume_response(response)
+        live = client._consume_response(response, known_sent_values=KnownSentValues((credential.decode(),)))
     assert live.content == expected and live.headers["content-length"] == str(len(expected))
     assert live.request.url.params["cursor"] == "page-marker-123456"
 
@@ -121,7 +123,7 @@ def test_response_replacement_is_byte_based_for_unknown_charsets(charset: str) -
         headers={"content-type": f"text/plain; charset={charset}"},
     )
     with closing(_make_client()) as client:
-        live = client._consume_response(response)
+        live = client._consume_response(response, known_sent_values=KnownSentValues((credential.decode(),)))
     assert live.content == REDACTED_CREDENTIAL_TEXT.encode()
 
 
@@ -215,6 +217,7 @@ def test_encoded_byte_cap_and_ratio_are_audited_failures() -> None:
         (len(compressed) + 1, 2, ResponseRefusedReason.DECOMPRESSION_RATIO),
     ):
         client = AuditedHTTPClient(
+            known_sent_values=NO_KNOWN_SENT_VALUES,
             post_effect=CallEffect.CHANGES,
             execution=recorder,
             state_id="state-1",
@@ -342,6 +345,7 @@ def test_raw_deflate_stream_succeeds_with_encoded_and_decoded_limits() -> None:
     recorder.begin_call.side_effect = partial(begin_recording, recorder)
     recorder.allocate_call_index.return_value = 0
     client = AuditedHTTPClient(
+        known_sent_values=NO_KNOWN_SENT_VALUES,
         post_effect=CallEffect.CHANGES,
         execution=recorder,
         state_id="state-1",

@@ -16,8 +16,10 @@ import respx
 
 from elspeth.contracts.call_mode import ArchivedCallRequestEvidence, CallModeSession, ReplayCallEvidence, ReplaySSRFRequest
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
+from elspeth.contracts.credential_material import REDACTED_CREDENTIAL_TEXT
 from elspeth.contracts.enums import CallEffect, CallStatus, CallType, RunMode
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
+from elspeth.contracts.known_sent_values import KnownSentValues
 from elspeth.contracts.malformed_response import MalformedResponseError, MalformedResponseReason, ResponseRefusedReason
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.plugins.infrastructure.clients.fingerprinting import NOT_RETAINED_NON_ASCII_HEADER_VALUE
@@ -755,11 +757,12 @@ class TestExecuteSearchHTTP:
             telemetry_emit=telemetry_emit,
         )
 
-    def test_constructor_wires_audited_http_client_context(self) -> None:
+    @pytest.mark.parametrize("key", ["test-key", "search-fixture-value"])
+    def test_constructor_wires_audited_http_client_context(self, key: str) -> None:
         config = AzureSearchProviderConfig(
             endpoint="https://test.search.windows.net",
             index="test-index",
-            api_key="test-key",
+            api_key=key,
             request_timeout=12.5,
         )
         execution = _FakeExecutionRecorder()
@@ -775,6 +778,9 @@ class TestExecuteSearchHTTP:
                 limiter=limiter,
             )
 
+        sent = client_cls.call_args.kwargs["known_sent_values"]
+        assert isinstance(sent, KnownSentValues)
+        assert sent.replaced_text("search-fixture-value") == ("search-fixture-value" if key == "test-key" else REDACTED_CREDENTIAL_TEXT)
         client_cls.assert_called_once_with(
             post_effect=CallEffect.READS,
             execution=execution,
@@ -783,7 +789,8 @@ class TestExecuteSearchHTTP:
             telemetry_emit=telemetry_emit,
             timeout=12.5,
             limiter=limiter,
-            headers={"Content-Type": "application/json", "api-key": "test-key"},
+            headers={"Content-Type": "application/json", "api-key": key},
+            known_sent_values=sent,
             call_mode_session=None,
             archived_auth_for_replay=False,
             semantic_managed_identity_verify=False,
@@ -1219,7 +1226,9 @@ class TestManagedIdentityCredentialClass:
             patch("azure.identity.ManagedIdentityCredential", return_value=credential) as mi_cls,
             patch("azure.identity.DefaultAzureCredential") as default_cls,
         ):
-            assert provider._auth_headers() == {"Authorization": "Bearer managed-identity-token-123"}
+            headers, known = provider._auth_headers()
+            assert headers == {"Authorization": "Bearer managed-identity-token-123"}
+            assert known.replaced_text("managed-identity-token-123") == "<redacted-secret>"
         mi_cls.assert_called_once_with(client_id="11111111-2222-3333-4444-555555555555")
         default_cls.assert_not_called()
 
@@ -1401,7 +1410,7 @@ def test_replay_search_uses_archived_dns_pin_without_live_dns() -> None:
             call_mode_session=session,
         )
         safe_request = provider._safe_request(url, state_id="state-1")
-        headers = provider._auth_headers()
+        headers, _known = provider._auth_headers()
     assert safe_request.resolved_ip == "93.184.216.34"
     assert headers == {"api-key": "test-key"}
     session.replay_ssrf_request.assert_called_once_with(
@@ -1431,7 +1440,7 @@ def test_replay_managed_identity_defers_credential_to_archived_http_identity() -
             telemetry_emit=_TelemetrySink(),
             call_mode_session=session,
         )
-        assert provider._auth_headers() == {}
+        assert provider._auth_headers()[0] == {}
     assert client.call_args.kwargs["archived_auth_for_replay"] is True
     credential.assert_not_called()
 

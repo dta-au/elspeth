@@ -11,7 +11,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from types import TracebackType
 from typing import TYPE_CHECKING, Literal, Self
-from urllib.parse import urlsplit
+from urllib.parse import unquote_plus, urlsplit
 
 import httpx
 
@@ -28,6 +28,7 @@ from elspeth.contracts.events import TelemetryEvent
 from elspeth.contracts.freeze import deep_freeze, deep_thaw
 from elspeth.contracts.http_header_values import is_admissible_http_header_value, require_http_headers
 from elspeth.contracts.http_policy import HTTPAuditPolicy
+from elspeth.contracts.known_sent_values import NO_KNOWN_SENT_VALUES, KnownSentValues
 from elspeth.contracts.malformed_response import (
     MalformedResponseError,
     MalformedResponseReason,
@@ -295,10 +296,11 @@ class PowerAutomateOperationClient:
         )
         return evidence.source_call_id
 
-    def _bearer(self) -> str:
+    def _bearer(self) -> tuple[str, str]:
         """Constrain the SDK exception boundary before diagnostics can emit."""
         with power_automate_auth_diagnostics():
-            return self._acquire_bearer()
+            value = self._acquire_bearer()
+        return f"Bearer {value}", value
 
     def _acquire_bearer(self) -> str:
         self._require_fingerprint_key()
@@ -338,7 +340,7 @@ class PowerAutomateOperationClient:
         if failed:
             raise PowerAutomateClientError("authentication_failed")
         assert token is not None
-        return f"Bearer {token.value}"
+        return token.value
 
     def post_json(self, body: Mapping[str, object], *, parse_response: Callable[[bytes], object]) -> SinkEffectHTTPPostResponse:
         if not callable(parse_response):
@@ -373,9 +375,16 @@ class PowerAutomateOperationClient:
         if refused:
             raise PowerAutomateClientError("authority_refused")
         headers = {"Content-Type": "application/json"}
-        if not sas:
+        if sas:
+            # The signature as the address carries it, and as it reads: both are the secret of this flow.
+            query_fields = (field.partition("=") for field in urlsplit(endpoint).query.split("&"))
+            sent = tuple(value for name, _, value in query_fields if name.casefold() == "sig")
+            known_forms = (*sent, *(unquote_plus(value) for value in sent))
+        else:
             self._guard()
-            headers["Authorization"] = self._bearer()
+            headers["Authorization"], bearer = self._bearer()
+            known_forms = (bearer,)
+        known_sent_values = KnownSentValues(known_forms)
         require_http_headers(headers)
         if self._http is None:
             limiter = self._rate_limit_registry.get_limiter("power_automate") if self._rate_limit_registry is not None else None
@@ -388,6 +397,8 @@ class PowerAutomateOperationClient:
                 operation_id=self._operation_id,
                 coordination_token=self._coordination_token,
                 timeout=self._config.timeout_seconds,
+                # Each request hands over its own.
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 max_response_body_bytes=self._config.max_response_body_bytes,
                 limiter=limiter,
                 call_mode_session=self._session,
@@ -424,6 +435,7 @@ class PowerAutomateOperationClient:
                 follow_redirects=False,
                 verify_source_call_id=admitted_call,
                 before_send=self._guard,
+                known_sent_values=known_sent_values,
             )
             status = response.status_code
         except InvalidCallRequest:

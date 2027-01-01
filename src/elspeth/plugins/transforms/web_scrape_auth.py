@@ -81,8 +81,8 @@ class WebScrapeAuthConfig(BaseModel):
     def parsed_origin(self) -> HTTPOrigin:
         return parse_http_origin(self.origin)
 
-    def header(self) -> tuple[str, str]:
-        """Build one wire header without exposing secret bytes in exceptions."""
+    def header(self) -> tuple[str, str, tuple[str, ...]]:
+        """Build one wire header and the exact credential forms it represents."""
         credential = self.credential.get_secret_value()
         if self.scheme == "api_key":
             require_http_header_value(credential, self.header_name or "X-API-Key", config_field="auth.credential")
@@ -94,7 +94,7 @@ class WebScrapeAuthConfig(BaseModel):
             if ":" not in credential:
                 raise ValueError("auth basic credential must be user-id:password (RFC 7617)")
             encoded = base64.b64encode(credential.encode("ascii")).decode("ascii")
-            return "Authorization", f"Basic {encoded}"
+            return "Authorization", f"Basic {encoded}", (encoded, credential)
         if self.scheme == "bearer":
-            return "Authorization", f"Bearer {credential}"
-        return self.header_name or "X-API-Key", credential
+            return "Authorization", f"Bearer {credential}", (credential,)
+        return self.header_name or "X-API-Key", credential, (credential,)

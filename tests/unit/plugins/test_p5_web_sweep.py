@@ -41,6 +41,7 @@ from elspeth.contracts.audit import Call
 from elspeth.contracts.call_mode import ReplaySSRFRequest
 from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.http_policy import HTTPAuditPolicy
+from elspeth.contracts.known_sent_values import NO_KNOWN_SENT_VALUES
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.core.security import web as security_web
 from elspeth.plugins.transforms import web_scrape_fingerprint
@@ -445,6 +446,7 @@ def test_no_follow_admits_only_httpx_redirect_targets(status: int) -> None:
     context = _plugin_context()
     recorder = cast(_Recorder, context.landscape)
     client = AuditedHTTPClient(
+        known_sent_values=NO_KNOWN_SENT_VALUES,
         post_effect=CallEffect.CHANGES,
         member_token=context.require_member_token(),
         work_item=context.require_work_item(),

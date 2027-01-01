@@ -54,6 +54,7 @@ from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import LimiterWaitExceeded, LimiterWaitInterrupted
 from elspeth.contracts.generation import model_refusal
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, require_bearer_token
+from elspeth.contracts.known_sent_values import KnownSentValues
 from elspeth.contracts.malformed_response import (
     MalformedResponseError,
     MalformedResponseReason,
@@ -633,6 +634,7 @@ class GatewayLLMProvider:
             "Authorization": f"Bearer {api_key}",
             _GATEWAY_CONTRACT_HEADER: str(contract_major),
         }
+        self._known_sent_values = KnownSentValues((api_key,))
         self._timeout = timeout_seconds
         self._recorder = recorder
         self._run_id = run_id
@@ -852,6 +854,7 @@ class GatewayLLMProvider:
             max_encoded_response_bytes=_MAX_ENCODED_RESPONSE_BYTES,
             limiter=self._limiter,
             call_mode_session=self._call_mode_session,
+            known_sent_values=self._known_sent_values,
         )
 
         def admit(candidate: httpx.Response) -> dict[str, str | int]:
@@ -924,6 +927,7 @@ class GatewayLLMProvider:
                     max_encoded_response_bytes=_MAX_ENCODED_RESPONSE_BYTES,
                     limiter=self._limiter,
                     call_mode_session=self._call_mode_session,
+                    known_sent_values=self._known_sent_values,
                     **audit_parent.client_kwargs(),
                 )
                 self._http_client_refs[cache_key] = 0

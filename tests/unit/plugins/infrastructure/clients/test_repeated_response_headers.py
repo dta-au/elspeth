@@ -12,6 +12,7 @@ import pytest
 from elspeth.contracts.call_data import HTTPCallError, HTTPCallRequest, HTTPCallResponse
 from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.http_policy import HTTPAuditPolicy
+from elspeth.contracts.known_sent_values import NO_KNOWN_SENT_VALUES
 from elspeth.contracts.token_usage import TokenUsage
 from elspeth.core.security.web import SSRFBlockedError
 from elspeth.plugins.infrastructure.clients.fingerprinting import audited_response_headers
@@ -98,6 +99,7 @@ def _client(surface: str, fields: list[tuple[bytes, bytes]]) -> Iterator[tuple[A
         patch("elspeth.plugins.infrastructure.clients.http.DeadlineHTTPTransport", return_value=transport),
         closing(
             AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 execution=seen.recorder,
                 state_id=ctx.state_id,

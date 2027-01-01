@@ -22,6 +22,7 @@ from elspeth.contracts.errors import LimiterWaitExceeded
 from elspeth.contracts.generation import LLMClientError
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.http_policy import HTTPAuditPolicy
+from elspeth.contracts.known_sent_values import NO_KNOWN_SENT_VALUES
 from elspeth.contracts.limiter_wait import LimiterWaitClock
 from elspeth.core.security.web import SSRFSafeRequest
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
@@ -152,7 +153,13 @@ def test_call_at_dispatch(route: str, effects: list[str], dispatch: _Dispatch, m
     else:
         policy = HTTPAuditPolicy.POWER_AUTOMATE_V1 if route in ("write", "status") else HTTPAuditPolicy.GENERIC
         with closing(
-            AuditedHTTPClient(post_effect=CallEffect.CHANGES, **dispatch.options, audit_policy=policy, max_response_body_bytes=4096)
+            AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
+                post_effect=CallEffect.CHANGES,
+                **dispatch.options,
+                audit_policy=policy,
+                max_response_body_bytes=4096,
+            )
         ) as client:
             if route == "get":
                 client.get("https://example.com/", response_classifier=accept_http_response)
@@ -195,7 +202,9 @@ def test_refusal_settled_locally(route: str, dispatch: _Dispatch, monkeypatch: p
         limiter = Mock(spec=LimiterProtocol)
         if route == "limiter":
             limiter.acquire.side_effect = LimiterWaitExceeded("example", 2.0)
-        with closing(AuditedHTTPClient(post_effect=CallEffect.CHANGES, **dispatch.options, limiter=limiter)) as client:
+        with closing(
+            AuditedHTTPClient(known_sent_values=NO_KNOWN_SENT_VALUES, post_effect=CallEffect.CHANGES, **dispatch.options, limiter=limiter)
+        ) as client:
             if route == "serialization":
                 with pytest.raises(InvalidCallRequest):
                     client.post("https://example.com/", json=invalid, response_classifier=accept_http_response)
@@ -317,7 +326,9 @@ def test_pinned_request_publication_precedes_provider_budget(dispatch: _Dispatch
         "elspeth.plugins.infrastructure.clients.http.validate_url_for_ssrf",
         lambda url, **kw: replace(_REQUEST, original_url=url, path="/target"),
     )
-    with closing(AuditedHTTPClient(post_effect=CallEffect.CHANGES, **dispatch.options, timeout=2.0)) as client:
+    with closing(
+        AuditedHTTPClient(known_sent_values=NO_KNOWN_SENT_VALUES, post_effect=CallEffect.CHANGES, **dispatch.options, timeout=2.0)
+    ) as client:
         client.request_ssrf_safe("GET", _REQUEST, response_classifier=accept_http_response, follow_redirects=redirect)
     assert [call.status for call in dispatch.calls] == [CallStatus.SUCCESS] * (2 if redirect else 1)
 
@@ -341,7 +352,10 @@ def test_publication_failure_has_no_transport_outcome(dispatch: _Dispatch, monke
         "elspeth.plugins.infrastructure.clients.http.validate_url_for_ssrf",
         lambda url, **kw: replace(_REQUEST, original_url=url, path="/target"),
     )
-    with closing(AuditedHTTPClient(post_effect=CallEffect.CHANGES, **dispatch.options)) as client, pytest.raises(OSError) as caught:
+    with (
+        closing(AuditedHTTPClient(known_sent_values=NO_KNOWN_SENT_VALUES, post_effect=CallEffect.CHANGES, **dispatch.options)) as client,
+        pytest.raises(OSError) as caught,
+    ):
         client.request_ssrf_safe("GET", _REQUEST, response_classifier=accept_http_response, follow_redirects=bool(hop))
     assert caught.value is failure
     assert not any(c.call_index == hop for c in dispatch.calls)

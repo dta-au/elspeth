@@ -24,6 +24,7 @@ import pytest
 from elspeth.contracts import json_parser
 from elspeth.contracts.audit_protocols import CallRecorder
 from elspeth.contracts.enums import CallEffect
+from elspeth.contracts.known_sent_values import NO_KNOWN_SENT_VALUES
 from elspeth.core.canonical import stable_hash
 from elspeth.core.security.web import SSRFSafeRequest
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
@@ -70,6 +71,7 @@ def _json_response(body: bytes) -> httpx.Response:
 
 def _make_client(recorder: _HashingRecorder) -> AuditedHTTPClient:
     return AuditedHTTPClient(
+        known_sent_values=NO_KNOWN_SENT_VALUES,
         post_effect=CallEffect.CHANGES,
         **mock_item_audit_authority("run-1"),
         execution=cast(CallRecorder, recorder),

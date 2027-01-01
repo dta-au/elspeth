@@ -29,6 +29,7 @@ from elspeth.contracts.enums import CallEffect, RunMode
 from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, LimiterWaitInterrupted
 from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
+from elspeth.contracts.known_sent_values import NO_KNOWN_SENT_VALUES
 from elspeth.contracts.malformed_response import MalformedResponseReason, ResponseRefusedReason
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.core.security import web as web_security
@@ -162,6 +163,7 @@ def http_client(monkeypatch):
     monkeypatch.setattr("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", client_factory)
 
     client = AuditedHTTPClient(
+        known_sent_values=NO_KNOWN_SENT_VALUES,
         post_effect=CallEffect.CHANGES,
         **mock_audit_authority(),
         execution=FakeCallRecorder(),
@@ -801,6 +803,7 @@ def test_chain_replays_archived_waits_and_verifies_fresh_calls(ssrf_validator, m
                     transport.queue_get(httpx.Response(terminal, content=b"terminal", request=httpx.Request("GET", end.connection_url)))
             with closing(
                 AuditedHTTPClient(
+                    known_sent_values=NO_KNOWN_SENT_VALUES,
                     post_effect=CallEffect.CHANGES,
                     execution=execution,
                     state_id=None,
@@ -958,6 +961,7 @@ class TestRelativeRedirectResolution:
             timeout=10.0,
             original_headers={"User-Agent": "test"},
             original_url="https://example.com/old-path",
+            known_sent_values=NO_KNOWN_SENT_VALUES,
         )
 
         # validate_url_for_ssrf should receive hostname-based URL
@@ -979,6 +983,7 @@ class TestRelativeRedirectResolution:
             timeout=10.0,
             original_headers={},
             original_url="https://api.example.com/api/v1/resource",
+            known_sent_values=NO_KNOWN_SENT_VALUES,
         )
 
         assert ssrf_validator.calls == [ValidationCall("https://api.example.com/api/v2/resource", ())]
@@ -1001,6 +1006,7 @@ class TestAbsoluteRedirectResolution:
             timeout=10.0,
             original_headers={},
             original_url="https://example.com/start",
+            known_sent_values=NO_KNOWN_SENT_VALUES,
         )
 
         assert ssrf_validator.calls == [ValidationCall("https://other.com/page", ())]
@@ -1027,6 +1033,7 @@ class TestChainedRedirects:
             timeout=10.0,
             original_headers={},
             original_url="https://example.com/step1",
+            known_sent_values=NO_KNOWN_SENT_VALUES,
         )
 
         assert ssrf_validator.calls == [
@@ -1054,6 +1061,7 @@ class TestChainedRedirects:
             timeout=10.0,
             original_headers={},
             original_url="https://example.com/start",
+            known_sent_values=NO_KNOWN_SENT_VALUES,
         )
 
         assert ssrf_validator.calls == [
@@ -1082,6 +1090,7 @@ class TestHostHeaderAndSNI:
             timeout=10.0,
             original_headers={"User-Agent": "test", "Host": "should-be-overwritten"},
             original_url="https://example.com/old-path",
+            known_sent_values=NO_KNOWN_SENT_VALUES,
         )
 
         # Check the headers passed to client.get()
@@ -1103,6 +1112,7 @@ class TestHostHeaderAndSNI:
             timeout=10.0,
             original_headers={},
             original_url="https://secure.example.com/old-path",
+            known_sent_values=NO_KNOWN_SENT_VALUES,
         )
 
         extensions = http_client._test_ephemeral_client.get_calls[-1].kwargs["extensions"]
@@ -1122,6 +1132,7 @@ class TestNonRedirectPassthrough:
             timeout=10.0,
             original_headers={},
             original_url="https://example.com/page",
+            known_sent_values=NO_KNOWN_SENT_VALUES,
         )
 
         assert result is response
@@ -1146,6 +1157,7 @@ class TestRedirectAuditRecording:
             timeout=10.0,
             original_headers={"User-Agent": "test"},
             original_url="https://example.com/old-path",
+            known_sent_values=NO_KNOWN_SENT_VALUES,
         )
 
         recorder = http_client._execution
@@ -1176,6 +1188,7 @@ class TestRedirectAuditRecording:
             timeout=10.0,
             original_headers={},
             original_url="https://example.com/step1",
+            known_sent_values=NO_KNOWN_SENT_VALUES,
         )
 
         recorder = http_client._execution
@@ -1207,6 +1220,7 @@ class TestRedirectAuditRecording:
             timeout=10.0,
             original_headers={},
             original_url="https://example.com/start",
+            known_sent_values=NO_KNOWN_SENT_VALUES,
         )
 
         kw = http_client._execution.calls[0]
@@ -1227,6 +1241,7 @@ class TestRedirectAuditRecording:
             timeout=10.0,
             original_headers={},
             original_url="https://example.com/old-path",
+            known_sent_values=NO_KNOWN_SENT_VALUES,
         )
 
         kw = http_client._execution.calls[0]
@@ -1246,6 +1261,7 @@ class TestRedirectAuditRecording:
             timeout=10.0,
             original_headers={},
             original_url="https://example.com/old-path",
+            known_sent_values=NO_KNOWN_SENT_VALUES,
         )
 
         kw = http_client._execution.calls[0]
@@ -1263,6 +1279,7 @@ class TestRedirectAuditRecording:
             timeout=10.0,
             original_headers={},
             original_url="https://example.com/page",
+            known_sent_values=NO_KNOWN_SENT_VALUES,
         )
 
         assert http_client._execution.calls == []
@@ -1292,6 +1309,7 @@ class TestBug4_7_FailedHopRecordsAuditTrail:
                 timeout=10.0,
                 original_headers={},
                 original_url="https://example.com/old-path",
+                known_sent_values=NO_KNOWN_SENT_VALUES,
             )
 
         # The failed hop MUST still be recorded in the audit trail
@@ -1346,6 +1364,7 @@ class TestBug4_7_FailedHopRecordsAuditTrail:
                 timeout=10.0,
                 original_headers={},
                 original_url="https://example.com/start",
+                known_sent_values=NO_KNOWN_SENT_VALUES,
             )
 
         assert exc_info.value is failure

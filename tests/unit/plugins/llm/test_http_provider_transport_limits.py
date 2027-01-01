@@ -41,6 +41,7 @@ from elspeth.contracts.errors import (
 from elspeth.contracts.events import ExternalCallCompleted, TelemetryEvent
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
+from elspeth.contracts.known_sent_values import NO_KNOWN_SENT_VALUES
 from elspeth.core.canonical import stable_hash
 from elspeth.core.landscape.schema import calls_table, metadata
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
@@ -1408,6 +1409,7 @@ def test_admission_programming_error_propagates_without_audit_or_telemetry(outco
     recorder.allocate_operation_call_index.return_value = 0
     events: list[TelemetryEvent] = []
     client = AuditedHTTPClient(
+        known_sent_values=NO_KNOWN_SENT_VALUES,
         post_effect=CallEffect.CHANGES,
         execution=recorder,
         state_id=None,
@@ -1640,6 +1642,7 @@ def test_http_audit_projection_also_binds_replay_verify_and_telemetry(
         network_guard,
         closing(
             AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 execution=recorder,
                 state_id=None,

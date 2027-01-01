@@ -821,7 +821,7 @@ def test_real_sdk_close_diagnostics_and_failure_are_value_free(monkeypatch, capl
     monkeypatch.setattr(MsalClient, "__exit__", close_error)
     transport = client(PowerAutomateSourceConfig.from_dict(options("service_principal")))
     with caplog.at_level(logging.WARNING):
-        assert transport._bearer() == "Bearer fake-token"
+        assert transport._bearer() == ("Bearer fake-token", "fake-token")
         with pytest.raises(PowerAutomateClientError, match="authentication_failed") as raised:
             transport.close()
     assert raised.value.__context__ is None

@@ -15,6 +15,7 @@ from elspeth.contracts import CallStatus
 from elspeth.contracts.call_data import HTTPCallError, HTTPCallResponse
 from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.http_policy import HTTPAuditPolicy, HTTPFailureCode
+from elspeth.contracts.known_sent_values import NO_KNOWN_SENT_VALUES
 from elspeth.contracts.malformed_response import HTTP_BODY_POLICY_CODES, HTTPBodyReason, MalformedResponseReason, ResponseRefusedReason
 from elspeth.core.security.web import SSRFSafeRequest
 from elspeth.plugins.infrastructure.clients import http as client_http
@@ -115,6 +116,7 @@ def test_body_failure_records_ownership(
             patch.object(client_http, "DeadlineHTTPTransport", return_value=transport),
             closing(
                 AuditedHTTPClient(
+                    known_sent_values=NO_KNOWN_SENT_VALUES,
                     post_effect=CallEffect.CHANGES,
                     execution=source.execution,
                     state_id=None,

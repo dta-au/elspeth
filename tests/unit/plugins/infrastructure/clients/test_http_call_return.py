@@ -3,6 +3,7 @@
 from elspeth.contracts import CallStatus
 from elspeth.contracts.audit import Call
 from elspeth.contracts.enums import CallEffect
+from elspeth.contracts.known_sent_values import NO_KNOWN_SENT_VALUES
 from elspeth.core.security.web import SSRFSafeRequest
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
 from tests.fixtures.call_dispatch import begin_recording
@@ -75,6 +76,7 @@ class TestGetSsrfSafeCallReturn:
         recorder = _ExecutionRecorderDouble(mock_call)
 
         client = AuditedHTTPClient(
+            known_sent_values=NO_KNOWN_SENT_VALUES,
             post_effect=CallEffect.CHANGES,
             **mock_item_audit_authority("run-1"),
             execution=recorder,

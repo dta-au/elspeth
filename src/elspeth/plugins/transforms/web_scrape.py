@@ -50,6 +50,7 @@ from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded, Tra
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, require_http_header_value
 from elspeth.contracts.http_policy import HTTPAuditPolicy
+from elspeth.contracts.known_sent_values import NO_KNOWN_SENT_VALUES, KnownSentValues
 from elspeth.contracts.limiter_wait import LimiterWaitClock, exclude_limiter_waits
 from elspeth.contracts.malformed_response import MalformedResponseError, ResponseRefusedError, ResponseRefusedReason
 from elspeth.contracts.payload_store import PayloadNotFoundError
@@ -910,7 +911,7 @@ class WebScrapeTransform(BaseTransform, TimeBoundedCall):
     declares_all_new_fields = True
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:3112f2cdd595f9dd"
+    source_file_hash: str | None = "sha256:e1654dbf73a582b5"
     config_model = WebScrapeConfig
     passes_through_input = True
     fetches_http = True
@@ -1031,7 +1032,9 @@ class WebScrapeTransform(BaseTransform, TimeBoundedCall):
         self._accepted_mime_types = cfg.accepted_mime_types
         self._charset_policy = cfg.charset_policy
         self._allowed_origins: tuple[HTTPOrigin, ...] = tuple(parse_http_origin(value) for value in cfg.http.allowed_origins)
-        self._auth_header = cfg.auth.header() if cfg.auth is not None else None
+        auth = cfg.auth.header() if cfg.auth is not None else None
+        self._auth_header = None if auth is None else auth[:2]
+        self._known_sent_values = NO_KNOWN_SENT_VALUES if auth is None else KnownSentValues(auth[2])
         self._request_allowed_origins: tuple[HTTPOrigin, ...] = (cfg.auth.parsed_origin,) if cfg.auth is not None else self._allowed_origins
 
         # Compute allowed_ranges from allowed_hosts config
@@ -1115,7 +1118,7 @@ class WebScrapeTransform(BaseTransform, TimeBoundedCall):
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(
-                        "POST bodies are retained in HTTP audit evidence; do not put credentials in them. POST redirects are rejected and POST failures are not automatically retried.",
+                        "POST bodies are retained in HTTP audit evidence; do not put credentials in them. POST redirects are rejected; a failed POST is retried only after HTTP 429.",
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(
@@ -1376,6 +1379,9 @@ class WebScrapeTransform(BaseTransform, TimeBoundedCall):
         with exclude_limiter_waits() as clock:
             return self._process_url(row, ctx, target, clock, pagination_started)
 
+    def _can_retry(self, error: WebScrapeError) -> bool:
+        return error.retryable and (self._method == "GET" or isinstance(error, RateLimitError))
+
     def _process_url(
         self, row: PipelineRow, ctx: TransformContext, target: HttpTarget, clock: LimiterWaitClock, pagination_started: float
     ) -> TransformResult:
@@ -1607,7 +1613,7 @@ class WebScrapeTransform(BaseTransform, TimeBoundedCall):
         except (HTTPResponseBodyRefused, HTTPRedirectFingerprintRefused) as e:
             return TransformResult.error(e.as_transform_reason())
         except WebScrapeError as e:
-            if e.retryable and self._method == "GET":
+            if self._can_retry(e):
                 # Re-raise retryable errors for engine RetryManager
                 raise
             # Non-retryable errors return error result
@@ -1663,7 +1669,7 @@ class WebScrapeTransform(BaseTransform, TimeBoundedCall):
                     pagination_pages[-1] = replace(pagination_pages[-1], stop="unaccepted_status")
                 if time_limit is not None and len(pagination_pages) > 1 and time_limit.reached(pagination_pages):
                     return _page_error(page_time_limit_reason(), pagination_pages, stop="unaccepted_status")
-                if status_error.retryable and self._method == "GET":
+                if self._can_retry(status_error):
                     if pagination_pages:
                         status_error.pagination_pages = tuple(pagination_pages)
                     raise status_error
@@ -2107,6 +2113,7 @@ class WebScrapeTransform(BaseTransform, TimeBoundedCall):
             max_encoded_response_bytes=self._max_encoded_body_bytes,
             max_decompression_ratio=self._max_decompression_ratio,
             call_mode_session=ctx.call_mode_session,
+            known_sent_values=self._known_sent_values,
         )
 
         # Add responsible scraping headers
@@ -2169,6 +2176,10 @@ class WebScrapeTransform(BaseTransform, TimeBoundedCall):
 
         except InvalidCallRequest:
             raise ClientError("HTTP request cannot be serialized") from None
+        except HTTPResponseBodyRefused as exc:
+            if exc.response_payload.status_code == 429:
+                raise RateLimitError("HTTP 429") from exc
+            raise
         except httpx.TimeoutException as e:
             raise NetworkError("Timeout fetching the row's URL") from e
         except httpx.ConnectError as e:

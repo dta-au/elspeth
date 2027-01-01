@@ -52,6 +52,7 @@ from elspeth.contracts.events import TelemetryEvent
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.http_header_values import require_http_header_value
 from elspeth.contracts.json_parser import parse_json_strict
+from elspeth.contracts.known_sent_values import KnownSentValues
 from elspeth.contracts.limiter_wait import exclude_limiter_waits
 from elspeth.contracts.malformed_response import (
     MalformedResponseError,
@@ -278,6 +279,7 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
         """Bind the shared options. Called by the subclass ``__init__`` after config parse."""
         self._endpoint = endpoint.rstrip("/")
         self._api_key = cfg.api_key
+        self._known_sent_values = KnownSentValues((cfg.api_key,))
         self._source_mode = cfg.source_mode
         self._source_field = cfg.source_field
         # The document reference must arrive as a non-empty string or the row
@@ -400,6 +402,7 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
                     telemetry_emit=self._telemetry_emit,
                     timeout=self._request_timeout_seconds,
                     headers=self._default_request_headers(),
+                    known_sent_values=self._known_sent_values,
                     limiter=self._limiter,
                     token_id=token_id,
                     max_response_body_bytes=self._max_response_body_bytes,
@@ -578,17 +581,18 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
                 return response
             except InvalidCallRequest:
                 raise self._row_failure({"reason": "api_error", "error_type": "invalid_request"}) from None
-            except HTTPResponseBodyRefused as e:
-                # A refused body ends this row. Retrying a poll or resubmitting
-                # the document cannot change our response policy.
-                raise self._row_failure(e.as_transform_reason()) from e
-            except httpx.HTTPStatusError as e:
-                status_code = e.response.status_code
-                if not is_capacity_error(status_code):
-                    raise _RowFailed(self._api_error_result(error_type=error_type, response=e.response)) from e
+            except (HTTPResponseBodyRefused, httpx.HTTPStatusError) as e:
+                if isinstance(e, HTTPResponseBodyRefused):
+                    if e.response_payload.status_code != 429:
+                        raise self._row_failure(e.as_transform_reason()) from e
+                    status_code, headers = e.response_payload.status_code, e.response_payload.headers
+                else:
+                    if not is_capacity_error(e.response.status_code):
+                        raise _RowFailed(self._api_error_result(error_type=error_type, response=e.response)) from e
+                    status_code, headers = e.response.status_code, e.response.headers
                 if limit.reached(deadline):
                     raise _RowFailed(self._retry_timeout_result(status_code, limit)) from e
-                retry_after = self._parse_retry_after(e.response.headers["retry-after"] if "retry-after" in e.response.headers else None)
+                retry_after = self._parse_retry_after(headers["retry-after"] if "retry-after" in headers else None)
                 wait = delay if retry_after is None else max(delay, retry_after)
                 if retry_after is not None and limit.exceeded_by(retry_after, deadline):
                     raise _RowFailed(self._retry_timeout_result(status_code, limit)) from e

@@ -10,6 +10,7 @@ from elspeth.contracts import CallStatus, CallType, FrameworkBugError
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.known_sent_values import NO_KNOWN_SENT_VALUES
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.core.landscape.scheduler import serialize_row_payload
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
@@ -122,6 +123,7 @@ def test_row_client_checks_state_against_actual_claim(parent: str) -> None:
             )
             state_id = state.state_id
         client = AuditedHTTPClient(
+            known_sent_values=NO_KNOWN_SENT_VALUES,
             post_effect=CallEffect.CHANGES,
             execution=setup.execution,
             state_id=state_id,

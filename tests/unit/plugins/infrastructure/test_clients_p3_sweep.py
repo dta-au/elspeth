@@ -19,6 +19,7 @@ from elspeth.contracts import CallStatus
 from elspeth.contracts.call_mode import ReplayCallEvidence
 from elspeth.contracts.enums import CallEffect, RunMode
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.known_sent_values import NO_KNOWN_SENT_VALUES
 from elspeth.core.security.web import SSRFSafeRequest
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
 from elspeth.plugins.infrastructure.clients.retrieval.azure_search import AzureSearchProvider, AzureSearchProviderConfig
@@ -94,6 +95,7 @@ def _admission_outcome(method: str, **kwargs: Any) -> str:
     """Return 'refused: <msg>' when admission refuses, 'network' when it dispatches."""
     execution: Any = _ExecutionRepositoryFake()
     client = AuditedHTTPClient(
+        known_sent_values=NO_KNOWN_SENT_VALUES,
         post_effect=CallEffect.CHANGES,
         **mock_audit_authority(),
         execution=execution,
@@ -162,6 +164,7 @@ def _replay_client(error_data: dict[str, Any]) -> tuple[AuditedHTTPClient, Any]:
     execution: Any = _ExecutionRepositoryFake()
     session: Any = _ErrorReplaySession(error_data)
     client = AuditedHTTPClient(
+        known_sent_values=NO_KNOWN_SENT_VALUES,
         post_effect=CallEffect.CHANGES,
         **mock_audit_authority(),
         execution=execution,

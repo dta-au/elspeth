@@ -22,6 +22,7 @@ from elspeth.contracts.composer_messages import UserMessage
 from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.events import ExternalCallCompleted, TelemetryEvent
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
+from elspeth.contracts.known_sent_values import NO_KNOWN_SENT_VALUES
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
@@ -78,6 +79,7 @@ def test_audited_header_refusal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         execution = factory.execution
         operation = execution.begin_operation(source, "source_load", coordination_token=leader)
         client = AuditedHTTPClient(
+            known_sent_values=NO_KNOWN_SENT_VALUES,
             post_effect=CallEffect.CHANGES,
             execution=execution,
             state_id=None,

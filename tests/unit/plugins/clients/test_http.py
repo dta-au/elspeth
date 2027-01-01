@@ -34,6 +34,7 @@ from elspeth.contracts.enums import CallEffect, RunMode, RunStatus
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError, VerificationMismatchError
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.http_policy import HTTPAuditPolicy
+from elspeth.contracts.known_sent_values import NO_KNOWN_SENT_VALUES, KnownSentValues
 from elspeth.contracts.malformed_response import (
     MalformedResponseError,
     MalformedResponseReason,
@@ -96,6 +97,7 @@ def test_response_rejection_persists_closed_evidence(family, reason, cause) -> N
         respx.get("https://api.example.com/data").respond(200, content=b"data")
         with closing(
             AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 execution=source.execution,
                 state_id=None,
@@ -290,6 +292,7 @@ def mock_telemetry_emit():
 def http_client(mock_execution, mock_telemetry_emit):
     """Create AuditedHTTPClient with mocked dependencies."""
     return AuditedHTTPClient(
+        known_sent_values=NO_KNOWN_SENT_VALUES,
         post_effect=CallEffect.CHANGES,
         **mock_audit_authority(),
         execution=mock_execution,
@@ -329,6 +332,7 @@ def test_response_replaces_sent_credentials_before_status_policy_or_audit(
         telemetry_emit=mock_telemetry_emit,
         audit_policy=policy,
         max_response_body_bytes=1024 if policy is HTTPAuditPolicy.POWER_AUTOMATE_V1 else None,
+        known_sent_values=KnownSentValues((credential,)),
     )
     with closing(client):
         if pinned:
@@ -345,20 +349,35 @@ def test_response_replaces_sent_credentials_before_status_policy_or_audit(
 
 
 @pytest.mark.parametrize(
-    ("header", "sent", "answered", "kept"),
+    ("header", "sent", "known", "answered", "kept"),
     [
-        ("Authorization", "Bearer 123456789", "Bearer 123456789", "<redacted-secret>"),
-        ("Authorization", "Shared-Key 1234567890123456", "1234567890123456", "<redacted-secret>"),
-        ("X-API-Key", "correct horse battery staple", "horse battery staple", "horse battery staple"),
-        ("X-API-Key", "correct horse battery staple", "a correct horse battery staple", "a <redacted-secret>"),
-        ("X-API-Key", "short", "a short answer", "a short answer"),
+        ("Authorization", "Bearer 1234567890123456", "1234567890123456", "Bearer 1234567890123456", "Bearer <redacted-secret>"),
+        ("Authorization", "Bearer 123456789", "123456789", "Bearer 123456789", "Bearer 123456789"),
+        ("Authorization", "Shared-Key 1234567890123456", "1234567890123456", "1234567890123456", "<redacted-secret>"),
+        ("X-API-Key", "correct horse battery staple", "correct horse battery staple", "horse battery staple", "horse battery staple"),
+        (
+            "X-API-Key",
+            "correct horse battery staple",
+            "correct horse battery staple",
+            "a correct horse battery staple",
+            "a <redacted-secret>",
+        ),
+        ("X-API-Key", "short", "short", "a short answer", "a short answer"),
     ],
-    ids=["short-bearer", "named-scheme", "part-of-a-key", "whole-key", "short-key"],
+    ids=["sixteen-byte-bearer-token", "nine-byte-bearer-token", "named-scheme", "part-of-a-key", "whole-key", "short-key"],
 )
 @pytest.mark.parametrize("answer", ["text", "no-content", "refused-coding"])
 @respx.mock
 def test_only_a_whole_sent_credential_is_replaced_in_each_kind_of_answer(
-    header: str, sent: str, answered: str, kept: str, answer: str, http_client, mock_execution, monkeypatch: pytest.MonkeyPatch
+    header: str,
+    sent: str,
+    known: str,
+    answered: str,
+    kept: str,
+    answer: str,
+    http_client,
+    mock_execution,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "whole-credential-test-key")
     respx.get("https://api.example.com/whole").mock(
@@ -369,7 +388,13 @@ def test_only_a_whole_sent_credential_is_replaced_in_each_kind_of_answer(
             extensions={"reason_phrase": answered.encode()},
         )
     )
-    request = partial(http_client.get, "https://api.example.com/whole", headers={header: sent}, response_classifier=accept_http_response)
+    request = partial(
+        http_client.get,
+        "https://api.example.com/whole",
+        headers={header: sent},
+        known_sent_values=KnownSentValues((known,)),
+        response_classifier=accept_http_response,
+    )
     if answer == "refused-coding":
         with pytest.raises(HTTPResponseBodyRefused):
             request()
@@ -414,6 +439,7 @@ def test_final_response_is_classified_before_audit(pinned, replay, outcome, mock
             return ReplayCallEvidence("source-call", CallStatus.SUCCESS, payload, None, 1.0)
 
     client: AuditedHTTPClient = AuditedHTTPClient(
+        known_sent_values=NO_KNOWN_SENT_VALUES,
         post_effect=CallEffect.CHANGES,
         **mock_audit_authority(),
         execution=mock_execution,
@@ -496,6 +522,7 @@ def test_secondary_failure_keeps_the_classifier_own_cause(pinned, mock_execution
         raise failure from root
 
     client = AuditedHTTPClient(
+        known_sent_values=NO_KNOWN_SENT_VALUES,
         post_effect=CallEffect.CHANGES,
         **mock_audit_authority(),
         execution=mock_execution,
@@ -613,6 +640,7 @@ def test_recorded_credential_replacement_is_the_live_replay_and_verify_answer(mo
         "state_id": "state",
         "run_id": "run",
         "telemetry_emit": mock_telemetry_emit,
+        "known_sent_values": KnownSentValues((credential,)),
     }
     with closing(AuditedHTTPClient(post_effect=CallEffect.CHANGES, **kwargs)) as live_client:
         live = live_client.get(
@@ -697,7 +725,7 @@ def test_decoded_replay_preserves_observable_and_received_headers(
             "elspeth.plugins.infrastructure.clients.http.deadline_bound_client",
             side_effect=lambda **options: httpx.Client(transport=httpx.MockTransport(respond), **options),
         ),
-        closing(AuditedHTTPClient(post_effect=CallEffect.CHANGES, **kwargs)) as client,
+        closing(AuditedHTTPClient(known_sent_values=NO_KNOWN_SENT_VALUES, post_effect=CallEffect.CHANGES, **kwargs)) as client,
     ):
         live = dispatch(client)
     [source] = mock_execution.record_call.call_args_list
@@ -717,7 +745,11 @@ def test_decoded_replay_preserves_observable_and_received_headers(
 
     with (
         patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("network client constructed")),
-        closing(AuditedHTTPClient(post_effect=CallEffect.CHANGES, **kwargs, call_mode_session=ReplaySession())) as replay,
+        closing(
+            AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES, post_effect=CallEffect.CHANGES, **kwargs, call_mode_session=ReplaySession()
+            )
+        ) as replay,
     ):
         restored = dispatch(replay)
     assert restored.status_code == live.status_code == status
@@ -770,6 +802,7 @@ def test_replay_header_refusal(mock_execution, mock_telemetry_emit, sent):
 
     with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("unexpected HTTP")):
         client = AuditedHTTPClient(
+            known_sent_values=NO_KNOWN_SENT_VALUES,
             post_effect=CallEffect.CHANGES,
             **mock_audit_authority(),
             execution=mock_execution,
@@ -839,6 +872,7 @@ def test_header_refusal_keeps_wait_without_dispatch(path, tmp_path, monkeypatch)
             with (
                 closing(
                     AuditedHTTPClient(
+                        known_sent_values=NO_KNOWN_SENT_VALUES,
                         post_effect=CallEffect.CHANGES,
                         execution=execution,
                         state_id=None,
@@ -924,6 +958,7 @@ def test_ssrf_replay_header_evidence(mock_execution, mock_telemetry_emit, change
 
     with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("unexpected HTTP")):
         client = AuditedHTTPClient(
+            known_sent_values=NO_KNOWN_SENT_VALUES,
             post_effect=CallEffect.CHANGES,
             **mock_audit_authority(),
             execution=mock_execution,
@@ -972,6 +1007,7 @@ def test_replay_admits_live_sensitive_headers(mock_execution, mock_telemetry_emi
             return ReplayCallEvidence("source-call", CallStatus.SUCCESS, payload, None, 1.0, limiter_wait_ms=2.0)
 
     client = AuditedHTTPClient(
+        known_sent_values=NO_KNOWN_SENT_VALUES,
         post_effect=CallEffect.CHANGES,
         **mock_audit_authority(),
         execution=mock_execution,
@@ -1035,6 +1071,7 @@ def test_ssrf_redirect_uses_admitted_headers_and_fresh_client(
         state_id="state",
         run_id="live",
         telemetry_emit=mock_telemetry_emit,
+        known_sent_values=KnownSentValues((credential,)),
     )
     with closing(live):
         if host_header is None:
@@ -1074,6 +1111,7 @@ def test_http_replay_rejects_legacy_payload_without_constructing_httpx_client(mo
 
     with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("network client constructed")):
         client = AuditedHTTPClient(
+            known_sent_values=NO_KNOWN_SENT_VALUES,
             post_effect=CallEffect.CHANGES,
             **mock_audit_authority(),
             execution=mock_execution,
@@ -1118,6 +1156,7 @@ def test_http_replay_refuses_corrupt_transport_without_client(mock_execution, mo
         pytest.raises(AuditIntegrityError, match=message),
     ):
         client = AuditedHTTPClient(
+            known_sent_values=NO_KNOWN_SENT_VALUES,
             post_effect=CallEffect.CHANGES,
             **mock_audit_authority(),
             execution=mock_execution,
@@ -1154,6 +1193,7 @@ def test_http_replay_restores_exact_response_without_network_client(mock_executi
 
     with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("network client constructed")):
         client = AuditedHTTPClient(
+            known_sent_values=NO_KNOWN_SENT_VALUES,
             post_effect=CallEffect.CHANGES,
             **mock_audit_authority(),
             execution=mock_execution,
@@ -1189,6 +1229,7 @@ def test_http_replay_accepts_unfollowed_redirect_recorded_as_parent_error(mock_e
 
     with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("network client constructed")):
         client = AuditedHTTPClient(
+            known_sent_values=NO_KNOWN_SENT_VALUES,
             post_effect=CallEffect.CHANGES,
             **mock_audit_authority(),
             execution=mock_execution,
@@ -1229,6 +1270,7 @@ def test_non_2xx_replay_compares_complete_error_evidence(changes, matches, mock_
 
     with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("network client constructed")):
         client = AuditedHTTPClient(
+            known_sent_values=NO_KNOWN_SENT_VALUES,
             post_effect=CallEffect.CHANGES,
             **mock_audit_authority(),
             execution=mock_execution,
@@ -1266,6 +1308,7 @@ def test_replay_checks_service_cause(cause, mock_execution, mock_telemetry_emit)
 
     with closing(
         AuditedHTTPClient(
+            known_sent_values=NO_KNOWN_SENT_VALUES,
             post_effect=CallEffect.CHANGES,
             **mock_audit_authority(),
             execution=mock_execution,
@@ -1330,6 +1373,7 @@ def test_ssrf_http_replay_uses_archived_pin_without_network_client(
     )
     with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("network client constructed")):
         client = AuditedHTTPClient(
+            known_sent_values=NO_KNOWN_SENT_VALUES,
             post_effect=CallEffect.CHANGES,
             **mock_audit_authority(),
             execution=mock_execution,
@@ -1422,6 +1466,7 @@ def test_replay_refuses_a_recorded_address_with_a_hidden_part(mock_execution, mo
             return ReplayCallEvidence("source-call", CallStatus.SUCCESS, payload, None, 1.0)
 
     client = AuditedHTTPClient(
+        known_sent_values=NO_KNOWN_SENT_VALUES,
         post_effect=CallEffect.CHANGES,
         **mock_audit_authority(),
         execution=mock_execution,
@@ -1531,6 +1576,7 @@ def test_ssrf_http_replay_records_redirect_hop_before_parent_without_network(
 
     with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("network client constructed")):
         client = AuditedHTTPClient(
+            known_sent_values=NO_KNOWN_SENT_VALUES,
             post_effect=CallEffect.CHANGES,
             **mock_audit_authority(),
             execution=mock_execution,
@@ -1588,6 +1634,7 @@ def test_ssrf_forced_header_without_key_refuses_before_transport_or_audit_record
         bare_hostname="example.com",
     )
     client = AuditedHTTPClient(
+        known_sent_values=NO_KNOWN_SENT_VALUES,
         post_effect=CallEffect.CHANGES,
         **mock_audit_authority(),
         execution=mock_execution,
@@ -1647,6 +1694,7 @@ def test_ssrf_http_replay_refuses_archived_cross_origin_bound_header(mock_execut
     )
     with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("network client constructed")):
         client = AuditedHTTPClient(
+            known_sent_values=NO_KNOWN_SENT_VALUES,
             post_effect=CallEffect.CHANGES,
             **mock_audit_authority(),
             execution=mock_execution,
@@ -1687,6 +1735,7 @@ def test_http_verify_submits_live_transport_and_call_identity(mock_execution, mo
     )
     with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", wraps=GuardedClient) as client_factory:
         client = AuditedHTTPClient(
+            known_sent_values=NO_KNOWN_SENT_VALUES,
             post_effect=CallEffect.CHANGES,
             **mock_audit_authority(),
             execution=mock_execution,
@@ -1729,6 +1778,7 @@ def test_classified_http_verify_persists_decision(tmp_path: Path, pinned: bool, 
         source_op = source.execution.begin_operation(source.source_node_id, "source_load", coordination_token=source.coordination_token)
         with closing(
             AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 execution=source.execution,
                 state_id=None,
@@ -1757,6 +1807,7 @@ def test_classified_http_verify_persists_decision(tmp_path: Path, pinned: bool, 
         )
         with closing(
             AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 execution=current.execution,
                 state_id=None,
@@ -1805,6 +1856,7 @@ def test_http_verify_refuses_unmatched_request_before_network(mock_execution, mo
         pytest.raises(AuditIntegrityError, match="No source call"),
     ):
         client = AuditedHTTPClient(
+            known_sent_values=NO_KNOWN_SENT_VALUES,
             post_effect=CallEffect.CHANGES,
             **mock_audit_authority(),
             execution=mock_execution,
@@ -1840,6 +1892,7 @@ def test_ssrf_http_verify_refuses_unmatched_request_before_network(mock_executio
         pytest.raises(AuditIntegrityError, match="No source call"),
     ):
         client = AuditedHTTPClient(
+            known_sent_values=NO_KNOWN_SENT_VALUES,
             post_effect=CallEffect.CHANGES,
             **mock_audit_authority(),
             execution=mock_execution,
@@ -1881,6 +1934,7 @@ def test_ssrf_managed_identity_verify_admits_current_fingerprint_before_dispatch
         bare_hostname="api.example.com",
     )
     client = AuditedHTTPClient(
+        known_sent_values=NO_KNOWN_SENT_VALUES,
         post_effect=CallEffect.CHANGES,
         **mock_audit_authority(),
         execution=mock_execution,
@@ -1930,6 +1984,7 @@ def test_ssrf_managed_identity_verify_rejects_missing_or_divergent_preflight_bef
         bare_hostname="api.example.com",
     )
     client = AuditedHTTPClient(
+        known_sent_values=NO_KNOWN_SENT_VALUES,
         post_effect=CallEffect.CHANGES,
         **mock_audit_authority(),
         execution=mock_execution,
@@ -2006,6 +2061,7 @@ def test_ssrf_replay_uses_archived_managed_identity_fingerprint_with_explicit_or
     )
     with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("network client constructed")):
         client = AuditedHTTPClient(
+            known_sent_values=NO_KNOWN_SENT_VALUES,
             post_effect=CallEffect.CHANGES,
             **mock_audit_authority(),
             execution=mock_execution,
@@ -2059,6 +2115,7 @@ def test_ssrf_replay_refuses_archived_auth_when_non_auth_fields_differ(mock_exec
     )
     with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("network client constructed")):
         client = AuditedHTTPClient(
+            known_sent_values=NO_KNOWN_SENT_VALUES,
             post_effect=CallEffect.CHANGES,
             **mock_audit_authority(),
             execution=mock_execution,
@@ -2214,6 +2271,7 @@ def test_post_telemetry_failure_doesnt_corrupt_audit(http_client, mock_execution
 def test_post_telemetry_emits_token_id_when_configured(mock_execution, mock_telemetry_emit):
     """Telemetry event should include token_id when client has token context."""
     client = AuditedHTTPClient(
+        known_sent_values=NO_KNOWN_SENT_VALUES,
         post_effect=CallEffect.CHANGES,
         **mock_audit_authority(),
         execution=mock_execution,
@@ -2288,6 +2346,7 @@ def test_post_with_network_error(http_client, mock_execution):
 def test_post_with_base_url(mock_execution, mock_telemetry_emit):
     """POST should properly join base_url with path."""
     client = AuditedHTTPClient(
+        known_sent_values=NO_KNOWN_SENT_VALUES,
         post_effect=CallEffect.CHANGES,
         **mock_audit_authority(),
         execution=mock_execution,
@@ -2408,6 +2467,7 @@ def test_get_body_cap_streams_and_aborts_without_trusting_response_headers(
     headers = {"content-type": "text/plain", **response_headers}
     respx.get("https://api.example.com/huge").mock(return_value=httpx.Response(200, headers=headers, stream=stream))
     client = AuditedHTTPClient(
+        known_sent_values=NO_KNOWN_SENT_VALUES,
         post_effect=CallEffect.CHANGES,
         **mock_audit_authority(),
         execution=mock_execution,
@@ -2704,6 +2764,7 @@ def test_rate_limiting_integration(mock_execution, mock_telemetry_emit):
     mock_limiter = _LimiterFake()
 
     client = AuditedHTTPClient(
+        known_sent_values=NO_KNOWN_SENT_VALUES,
         post_effect=CallEffect.CHANGES,
         **mock_audit_authority(),
         execution=mock_execution,

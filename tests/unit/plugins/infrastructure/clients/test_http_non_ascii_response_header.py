@@ -14,6 +14,7 @@ from elspeth.contracts.call_mode import ReplayCallEvidence
 from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.http_policy import HTTPAuditPolicy
+from elspeth.contracts.known_sent_values import NO_KNOWN_SENT_VALUES
 from elspeth.core.security.web import SSRFBlockedError
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient, HTTPPolicyError, HTTPResponseBodyRefused
 from tests.fixtures.factories import make_context
@@ -39,6 +40,7 @@ def test_non_ascii_response_header_name_is_framework_bug() -> None:
     assert ctx.landscape is not None
     with closing(
         AuditedHTTPClient(
+            known_sent_values=NO_KNOWN_SENT_VALUES,
             post_effect=CallEffect.CHANGES,
             execution=ctx.landscape,
             state_id=ctx.state_id,
@@ -63,6 +65,7 @@ def test_archived_header_name(name: str) -> None:
     evidence = ReplayCallEvidence("source", CallStatus.SUCCESS, {"status_code": 200, "transport": transport}, None, 0.0)
     with closing(
         AuditedHTTPClient(
+            known_sent_values=NO_KNOWN_SENT_VALUES,
             post_effect=CallEffect.CHANGES,
             execution=ctx.landscape,
             state_id=ctx.state_id,
@@ -106,6 +109,7 @@ def test_client_header_policy(cap: int | None, ascii_value: bool, name: str) -> 
         patch.object(httpx.HTTPTransport, "handle_request", new=httpx.MockTransport(respond).handle_request),
         closing(
             AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 execution=recorder,
                 state_id=ctx.state_id,
@@ -165,6 +169,7 @@ def test_capped_response_header(method: str, value: bytes) -> None:
         patch("elspeth.plugins.infrastructure.clients.http.DeadlineHTTPTransport", return_value=transport),
         closing(
             AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 execution=recorder,
                 state_id=ctx.state_id,
@@ -226,6 +231,7 @@ def test_parsed_response_headers(name: str, policy: HTTPAuditPolicy, suffix: byt
         patch("elspeth.plugins.infrastructure.clients.http.DeadlineHTTPTransport", return_value=transport),
         closing(
             AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 execution=recorder,
                 state_id=ctx.state_id,
@@ -272,6 +278,7 @@ def test_redirect_location(location: bytes) -> None:
         patch.object(httpx.HTTPTransport, "handle_request", new=httpx.MockTransport(respond).handle_request),
         closing(
             AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 execution=recorder,
                 state_id=ctx.state_id,

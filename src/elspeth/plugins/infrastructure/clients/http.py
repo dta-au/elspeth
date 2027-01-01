@@ -45,7 +45,6 @@ from elspeth.contracts.call_data import (
 )
 from elspeth.contracts.call_dispatch import InvalidCallRequest, PendingCall
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
-from elspeth.contracts.credential_material import REDACTED_CREDENTIAL_TEXT
 from elspeth.contracts.enums import CallEffect, RunMode
 from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, LimiterWaitInterrupted, TransformErrorReason
 from elspeth.contracts.events import ExternalCallCompleted
@@ -53,6 +52,7 @@ from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, reject_http_header, require_http_headers
 from elspeth.contracts.http_policy import HTTP_FAILURE_CODES, HTTPAuditPolicy, HTTPFailureCode
 from elspeth.contracts.json_parser import _reject_duplicate_keys, _reject_non_finite, check_json_depth, parse_json_bounded
+from elspeth.contracts.known_sent_values import NO_KNOWN_SENT_VALUES, KnownSentValues
 from elspeth.contracts.malformed_response import (
     HTTP_BODY_POLICY_CODES,
     HTTPBodyReason,
@@ -437,6 +437,7 @@ class _ResponseBodyReader:
     decoded_cap: int | None
     encoded_cap: int | None
     ratio: int | None
+    known_sent_values: KnownSentValues
     captured: bytearray = field(default_factory=bytearray, init=False)
     encoded_size: int = field(default=0, init=False)
 
@@ -447,35 +448,15 @@ class _ResponseBodyReader:
     def evidence(self, failure: HTTPFailureCode | None = None) -> HTTPDecodedBodyEvidence:
         return HTTPDecodedBodyEvidence(base64.b64encode(self.captured).decode("ascii"), len(self.captured), failure is None, failure)
 
-    def _sent_credentials(self) -> Iterator[bytes]:
-        """The whole credentials of this request, without the scheme word of an authorization header."""
-        request = self.response.request
-        for name, value in request.headers.raw:
-            if _is_sensitive_header_fn(name.decode("ascii")):
-                bare = value.partition(b" ")[2] if name.lower() in (b"authorization", b"proxy-authorization") else b""
-                yield bare if len(bare) >= 16 else value
-        if self.policy is HTTPAuditPolicy.POWER_AUTOMATE_V1:
-            # The signature in the address of a flow is its credential, as sent and as read.
-            yield from (value.encode() for name, value in request.url.params.multi_items() if name.casefold() == "sig")
-            yield from (field[4:] for field in request.url.query.split(b"&") if field[:4].lower() == b"sig=")
-
-    def _redact_sent_credentials(self) -> None:
-        """Put the marker in place of a whole credential that this request sent."""
-        marker = REDACTED_CREDENTIAL_TEXT.encode()
+    def _replace_known_sent_values(self) -> None:
         extensions = self.response.extensions
-        for credential in self._sent_credentials():
-            if len(credential) < 16:
-                continue
-            if credential in self.captured:
-                self.captured = self.captured.replace(credential, marker)
-            if "reason_phrase" in extensions:
-                extensions["reason_phrase"] = extensions["reason_phrase"].replace(credential, marker)
-            headers = self.response.headers.raw
-            if any(credential in answer for _, answer in headers):
-                self.response.headers = httpx.Headers([(key, answer.replace(credential, marker)) for key, answer in headers])
+        self.captured = bytearray(self.known_sent_values.replaced(bytes(self.captured)))
+        if "reason_phrase" in extensions:
+            extensions["reason_phrase"] = self.known_sent_values.replaced(extensions["reason_phrase"])
+        self.response.headers = httpx.Headers([(name, self.known_sent_values.replaced(value)) for name, value in self.response.headers.raw])
 
     def incomplete_payload(self, failure: HTTPFailureCode) -> HTTPCallResponse:
-        self._redact_sent_credentials()
+        self._replace_known_sent_values()
         return HTTPCallResponse(
             status_code=self.response.status_code,
             headers=self.audit_headers(self.response),
@@ -485,7 +466,7 @@ class _ResponseBodyReader:
         )
 
     def _refuse(self, reason: HTTPBodyReason, *, size: int | None = None, limit: int | None = None) -> Never:
-        self._redact_sent_credentials()
+        self._replace_known_sent_values()
         if self.policy is HTTPAuditPolicy.POWER_AUTOMATE_V1:
             payload = self.incomplete_payload(HTTP_BODY_POLICY_CODES[reason])
         else:
@@ -618,7 +599,7 @@ class _ResponseBodyReader:
     def read(self) -> None:
         self._check_deadline()
         if has_no_content(self.response):
-            self._redact_sent_credentials()
+            self._replace_known_sent_values()
             return
         codings = self._codings()
         chunks = self._encoded_chunks()
@@ -634,7 +615,7 @@ class _ResponseBodyReader:
         self._check_deadline()
         if codings and self.ratio is not None and len(self.captured) > self.encoded_size * self.ratio:
             self._refuse(ResponseRefusedReason.DECOMPRESSION_RATIO)
-        self._redact_sent_credentials()
+        self._replace_known_sent_values()
 
 
 class HTTPResponseAuditRejectedError(httpx.HTTPError):
@@ -938,6 +919,7 @@ class AuditedHTTPClient(AuditedClientBase):
             base_url="https://api.example.com",
             post_effect=CallEffect.CHANGES,
             headers={"Authorization": "Bearer ..."},
+            known_sent_values=KnownSentValues((token,)),
             limiter=registry.get_limiter("api.example.com"),
         )
 
@@ -955,6 +937,7 @@ class AuditedHTTPClient(AuditedClientBase):
         timeout: float = 30.0,
         base_url: str | None = None,
         headers: dict[str, str] | None = None,
+        known_sent_values: KnownSentValues,
         limiter: LimiterProtocol | None = None,
         token_id: str | None = None,
         operation_id: str | None = None,
@@ -1023,6 +1006,7 @@ class AuditedHTTPClient(AuditedClientBase):
         self._post_effect = post_effect
         self._base_url = base_url
         self._default_headers = headers or {}
+        self._known_sent_values = known_sent_values
         self._max_response_body_bytes = max_response_body_bytes
         self._max_encoded_response_bytes = max_encoded_response_bytes
         self._max_decompression_ratio = max_decompression_ratio
@@ -2009,7 +1993,9 @@ class AuditedHTTPClient(AuditedClientBase):
             redirect_hops=redirect_hops,
         )
 
-    def _consume_response(self, response: httpx.Response, *, deadline: HTTPDeadline | None = None) -> httpx.Response:
+    def _consume_response(
+        self, response: httpx.Response, *, known_sent_values: KnownSentValues = NO_KNOWN_SENT_VALUES, deadline: HTTPDeadline | None = None
+    ) -> httpx.Response:
         """Apply the same representation checks to both audit policies."""
         policy_capture = self._audit_policy is HTTPAuditPolicy.POWER_AUTOMATE_V1
         if policy_capture and (deadline is None or self._max_response_body_bytes is None):
@@ -2022,6 +2008,7 @@ class AuditedHTTPClient(AuditedClientBase):
             decoded_cap=self._max_response_body_bytes,
             encoded_cap=self._max_encoded_response_bytes,
             ratio=self._max_decompression_ratio,
+            known_sent_values=self._known_sent_values.combined(known_sent_values),
         )
         failure: HTTPFailureCode | None = None
         try:
@@ -2067,6 +2054,7 @@ class AuditedHTTPClient(AuditedClientBase):
         params: dict[str, str | int | float] | None = None,
         extensions: dict[str, str] | None = None,
         deadline: HTTPDeadline | None = None,
+        known_sent_values: KnownSentValues = NO_KNOWN_SENT_VALUES,
     ) -> httpx.Response:
         """Stream both capped and uncapped responses through the same completeness checks."""
         request_kwargs: dict[str, Any] = {"headers": headers}
@@ -2083,8 +2071,13 @@ class AuditedHTTPClient(AuditedClientBase):
         if extensions is not None:
             request_kwargs["extensions"] = extensions
 
-        with client.stream(method, full_url, **request_kwargs) as stream:
-            return self._consume_response(stream, deadline=deadline)
+        try:
+            with client.stream(method, full_url, **request_kwargs) as stream:
+                return self._consume_response(stream, deadline=deadline, known_sent_values=known_sent_values)
+        except httpx.RequestError as caught:
+            known = self._known_sent_values.combined(known_sent_values)
+            caught.args = (known.replaced_text(safe_http_error_text(str(caught))),)
+            raise
 
     def _execute_request(
         self,
@@ -2102,6 +2095,7 @@ class AuditedHTTPClient(AuditedClientBase):
         audit_json: Mapping[str, Any] | None = None,
         response_admission: Callable[[CallPayload, bytes], bool] | None = None,
         token_id: str | None = None,
+        known_sent_values: KnownSentValues = NO_KNOWN_SENT_VALUES,
     ) -> httpx.Response:
         """Execute an HTTP request with audit recording and telemetry.
 
@@ -2201,6 +2195,7 @@ class AuditedHTTPClient(AuditedClientBase):
                     headers=merged_headers,
                     timeout=effective_timeout,
                     deadline=deadline,
+                    known_sent_values=known_sent_values,
                 )
         except InvalidHTTPHeaderValue:
             self._record_header_refusal(call_index, request_dto, timing, token_id=token_id, pending=dispatch.pending)
@@ -2294,6 +2289,7 @@ class AuditedHTTPClient(AuditedClientBase):
         audit_json: Mapping[str, Any] | None = None,
         response_admission: Callable[[CallPayload, bytes], bool] | None = None,
         token_id: str | None = None,
+        known_sent_values: KnownSentValues = NO_KNOWN_SENT_VALUES,
     ) -> httpx.Response:
         """Make POST request with automatic audit recording.
 
@@ -2332,6 +2328,7 @@ class AuditedHTTPClient(AuditedClientBase):
             audit_json=audit_json,
             response_admission=response_admission,
             token_id=token_id,
+            known_sent_values=known_sent_values,
         )
 
     def get(
@@ -2344,6 +2341,7 @@ class AuditedHTTPClient(AuditedClientBase):
         params: dict[str, str | int | float] | None = None,
         timeout: float | None = None,
         token_id: str | None = None,
+        known_sent_values: KnownSentValues = NO_KNOWN_SENT_VALUES,
     ) -> httpx.Response:
         """Make GET request with automatic audit recording.
 
@@ -2371,6 +2369,7 @@ class AuditedHTTPClient(AuditedClientBase):
             timeout=timeout,
             params=params,
             token_id=token_id,
+            known_sent_values=known_sent_values,
         )
 
     def _run_before_send(self, before_send: Callable[[], None] | None) -> None:
@@ -2408,6 +2407,7 @@ class AuditedHTTPClient(AuditedClientBase):
         timing: CallTiming,
         before_send: Callable[[], None] | None,
         begin_dispatch: Callable[[], None],
+        known_sent_values: KnownSentValues,
     ) -> httpx.Response:
         """Send one IP-pinned request with method-specific httpx handling.
 
@@ -2431,6 +2431,7 @@ class AuditedHTTPClient(AuditedClientBase):
                     headers=headers,
                     extensions=extensions,
                     deadline=deadline,
+                    known_sent_values=known_sent_values,
                 )
 
         if self._audit_policy is HTTPAuditPolicy.POWER_AUTOMATE_V1:
@@ -2464,6 +2465,7 @@ class AuditedHTTPClient(AuditedClientBase):
         allowed_origins: Sequence[HTTPOrigin] = (),
         verify_source_call_id: str | None = None,
         before_send: Callable[[], None] | None = None,
+        known_sent_values: KnownSentValues = NO_KNOWN_SENT_VALUES,
     ) -> tuple[httpx.Response, str, Call]:
         """HTTP request with SSRF-safe IP pinning and redirect validation.
 
@@ -2652,6 +2654,7 @@ class AuditedHTTPClient(AuditedClientBase):
                         before_send=before_send,
                         begin_dispatch=lambda: dispatch.begin(self, call_index, request_dto, merged_headers),
                         timing=timing,
+                        known_sent_values=known_sent_values,
                     )
 
                 # Handle redirects with SSRF validation at each hop
@@ -2671,6 +2674,7 @@ class AuditedHTTPClient(AuditedClientBase):
                         fingerprinted_header_names=fingerprinted_header_names,
                         replay_hops=replay_hops,
                         parent_timing=timing,
+                        known_sent_values=known_sent_values,
                     )
 
             response_dto, response_data = self._build_response_payload(
@@ -2818,6 +2822,7 @@ class AuditedHTTPClient(AuditedClientBase):
         allowed_ranges: Sequence[IPv4Network | IPv6Network] = (),
         allowed_origins: Sequence[HTTPOrigin] = (),
         verify_source_call_id: str | None = None,
+        known_sent_values: KnownSentValues = NO_KNOWN_SENT_VALUES,
     ) -> tuple[httpx.Response, str, Call]:
         """GET with SSRF-safe IP pinning and redirect validation.
 
@@ -2836,6 +2841,7 @@ class AuditedHTTPClient(AuditedClientBase):
             allowed_ranges=allowed_ranges,
             allowed_origins=allowed_origins,
             verify_source_call_id=verify_source_call_id,
+            known_sent_values=known_sent_values,
         )
 
     def _follow_redirects_safe(
@@ -2853,6 +2859,7 @@ class AuditedHTTPClient(AuditedClientBase):
         bound_header_origin: HTTPOrigin | None = None,
         replay_hops: list[HTTPRedirectReplayHop] | None = None,
         parent_timing: CallTiming | None = None,
+        known_sent_values: KnownSentValues,
     ) -> tuple[httpx.Response, int, str]:
         """Follow HTTP redirects with SSRF validation at each hop.
 
@@ -3035,6 +3042,7 @@ class AuditedHTTPClient(AuditedClientBase):
                             headers=hop_headers,
                             extensions=extensions if extensions else None,
                             deadline=deadline,
+                            known_sent_values=known_sent_values,
                         )
             except InvalidHTTPHeaderValue:
                 self._record_header_refusal(hop_call_index, hop_request_dto, hop_timing, redirect=True, pending=dispatch.pending)

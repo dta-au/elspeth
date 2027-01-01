@@ -11,6 +11,7 @@ import pytest
 from elspeth.contracts import CallStatus, CallType
 from elspeth.contracts.audit_protocols import CallRecorder
 from elspeth.contracts.enums import CallEffect
+from elspeth.contracts.known_sent_values import NO_KNOWN_SENT_VALUES
 from elspeth.plugins.infrastructure.clients.deadline import DeadlineBoundTransport, GuardedClient
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
 from tests.fixtures.call_dispatch import begin_recording
@@ -39,6 +40,7 @@ class TestAuditedHTTPClient:
 
         with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -79,6 +81,7 @@ class TestAuditedHTTPClient:
 
         with mock_http_stream(mock_response, make_streaming_response()):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -103,6 +106,7 @@ class TestAuditedHTTPClient:
 
         with mock_http_stream(httpx.ConnectError("Connection refused")):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -129,6 +133,7 @@ class TestAuditedHTTPClient:
 
         with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -162,6 +167,7 @@ class TestAuditedHTTPClient:
 
         with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -221,6 +227,7 @@ class TestAuditedHTTPClient:
         with mock_http_stream(mock_response, make_streaming_response()):
             # Client 1 with credential A
             client1 = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution1,
@@ -232,6 +239,7 @@ class TestAuditedHTTPClient:
 
             # Client 2 with credential B (different)
             client2 = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution2,
@@ -273,6 +281,7 @@ class TestAuditedHTTPClient:
 
         with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -313,6 +322,7 @@ class TestAuditedHTTPClient:
 
         with mock_http_stream():
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -336,6 +346,7 @@ class TestAuditedHTTPClient:
 
         with mock_http_stream(mock_response) as requests:
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -366,6 +377,7 @@ class TestAuditedHTTPClient:
         with mock_http_stream(mock_response) as requests:
             # Both have slashes - would cause double slash with naive concat
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -395,6 +407,7 @@ class TestAuditedHTTPClient:
         with mock_http_stream(mock_response) as requests:
             # Neither has slashes - would cause missing slash with naive concat
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -435,6 +448,7 @@ class TestAuditedHTTPClient:
         wire = httpx.Response(200, headers={"content-length": str(len(body))}, stream=stream)
         with mock_http_stream(wire):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -461,6 +475,7 @@ class TestAuditedHTTPClient:
 
         with mock_http_stream(mock_response) as requests:
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -494,6 +509,7 @@ class TestAuditedHTTPClient:
             mock_http_stream(mock_response) as requests,
         ):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -527,6 +543,7 @@ class TestAuditedHTTPClient:
 
         with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -550,6 +567,7 @@ class TestAuditedHTTPClient:
 
         with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -572,6 +590,7 @@ class TestAuditedHTTPClient:
 
         with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -605,6 +624,7 @@ class TestAuditedHTTPClient:
 
         with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -636,6 +656,7 @@ class TestAuditedHTTPClient:
         with mock_http_stream(mock_response) as requests:
             # Client has default timeout of 30s
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -661,6 +682,7 @@ class TestAuditedHTTPClient:
 
         with mock_http_stream(mock_response) as requests:
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -686,6 +708,7 @@ class TestAuditedHTTPClient:
 
         with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -709,6 +732,7 @@ class TestAuditedHTTPClient:
 
         with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -730,6 +754,7 @@ class TestAuditedHTTPClient:
 
         with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -759,6 +784,7 @@ class TestAuditedHTTPClient:
 
         with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -788,6 +814,7 @@ class TestAuditedHTTPClient:
 
         with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -816,6 +843,7 @@ class TestAuditedHTTPClient:
 
         with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -849,6 +877,7 @@ class TestAuditedHTTPClient:
 
         with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -885,6 +914,7 @@ class TestAuditedHTTPClient:
 
         with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -921,6 +951,7 @@ class TestAuditedHTTPClient:
 
         with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -959,6 +990,7 @@ class TestAuditedHTTPClient:
 
         with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -999,6 +1031,7 @@ class TestAuditedHTTPClient:
 
         with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1029,6 +1062,7 @@ class TestAuditedHTTPClient:
 
         with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1059,6 +1093,7 @@ class TestAuditedHTTPClient:
 
         with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1090,6 +1125,7 @@ class TestAuditedHTTPClient:
 
         with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1135,6 +1171,7 @@ class TestAuditedHTTPClientGet:
 
         with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1172,6 +1209,7 @@ class TestAuditedHTTPClientGet:
 
         with mock_http_stream(mock_response) as requests:
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1204,6 +1242,7 @@ class TestAuditedHTTPClientGet:
 
         with mock_http_stream(mock_response) as requests:
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1231,6 +1270,7 @@ class TestAuditedHTTPClientGet:
 
         with mock_http_stream(httpx.ConnectError("Connection refused")):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1260,6 +1300,7 @@ class TestAuditedHTTPClientGet:
 
         with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1287,6 +1328,7 @@ class TestAuditedHTTPClientGet:
 
         with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1308,6 +1350,7 @@ class TestAuditedHTTPClientGet:
 
         with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1341,6 +1384,7 @@ class TestAuditedHTTPClientGet:
 
         with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1371,6 +1415,7 @@ class TestAuditedHTTPClientGet:
 
         with mock_http_stream(mock_response) as requests:
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1407,6 +1452,7 @@ class TestAuditedHTTPClientGet:
 
         with mock_http_stream(mock_response) as requests:
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1438,6 +1484,7 @@ class TestAuditedHTTPClientGet:
 
         with mock_http_stream() as requests:
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1467,6 +1514,7 @@ class TestAuditedHTTPClientGet:
 
         with mock_http_stream(mock_response) as requests:
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1513,6 +1561,7 @@ class TestAuditedHTTPClientGet:
             patch.object(httpx.Client, "stream", autospec=True, side_effect=httpx.Client.stream) as stream,
         ):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1582,6 +1631,7 @@ class TestAuditedHTTPClientGet:
 
         with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1620,6 +1670,7 @@ class TestAuditedHTTPClientGet:
 
         with mock_http_stream(mock_response) as requests:
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1674,6 +1725,7 @@ class TestAuditedHTTPClientGet:
             patch("elspeth.plugins.infrastructure.clients.http.validate_url_for_ssrf", return_value=redirect_request),
         ):
             client = AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1688,6 +1740,7 @@ class TestAuditedHTTPClientGet:
                 timeout=30.0,
                 original_headers={"Host": "api.example.com"},
                 original_url="https://api.example.com/start?api_key=FROM_SECRET",
+                known_sent_values=NO_KNOWN_SENT_VALUES,
             )
 
         assert response.request is final_response.request

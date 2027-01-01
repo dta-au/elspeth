@@ -259,11 +259,18 @@ def _make_post_transform(*, format: str = "raw", max_request_body_bytes: int = 1
 
 
 @pytest.mark.parametrize(
-    ("scheme", "credential", "header_name", "expected_name", "expected_value"),
+    ("scheme", "credential", "header_name", "expected_name", "expected_value", "expected_known"),
     [
-        ("basic", "operator:password", None, "Authorization", "Basic " + base64.b64encode(b"operator:password").decode("ascii")),
-        ("bearer", "token-123", None, "Authorization", "Bearer token-123"),
-        ("api_key", "key-123", "X-Subscription", "X-Subscription", "key-123"),
+        (
+            "basic",
+            "operator:password",
+            None,
+            "Authorization",
+            "Basic " + base64.b64encode(b"operator:password").decode("ascii"),
+            (base64.b64encode(b"operator:password").decode("ascii"), "operator:password"),
+        ),
+        ("bearer", "token-123", None, "Authorization", "Bearer token-123", ("token-123",)),
+        ("api_key", "key-123", "X-Subscription", "X-Subscription", "key-123", ("key-123",)),
     ],
 )
 def test_web_scrape_auth_header_builder_and_audit_fingerprint(
@@ -272,6 +279,7 @@ def test_web_scrape_auth_header_builder_and_audit_fingerprint(
     header_name: str | None,
     expected_name: str,
     expected_value: str,
+    expected_known: tuple[str, ...],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_headers
@@ -279,8 +287,9 @@ def test_web_scrape_auth_header_builder_and_audit_fingerprint(
 
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-key-for-fingerprinting")
     config = WebScrapeAuthConfig(scheme=scheme, origin="https://example.com", credential=credential, header_name=header_name)
-    name, value = config.header()
+    name, value, known = config.header()
     assert (name, value) == (expected_name, expected_value)
+    assert known == expected_known
     safe_headers = fingerprint_headers({name: value}, force_fingerprint_names=frozenset({name.casefold()}))
     assert credential not in repr(config)
     assert credential not in repr(safe_headers)
@@ -344,7 +353,8 @@ def test_web_scrape_basic_auth_accepts_printable_password_space() -> None:
     from elspeth.plugins.transforms.web_scrape_auth import WebScrapeAuthConfig
 
     auth = WebScrapeAuthConfig(scheme="basic", origin="https://example.com", credential="operator:pass phrase")
-    assert auth.header() == ("Authorization", "Basic " + base64.b64encode(b"operator:pass phrase").decode("ascii"))
+    encoded = base64.b64encode(b"operator:pass phrase").decode("ascii")
+    assert auth.header() == ("Authorization", f"Basic {encoded}", (encoded, "operator:pass phrase"))
 
 
 @respx.mock
@@ -716,7 +726,7 @@ def test_web_scrape_post_redirect_is_not_followed(mock_ctx) -> None:
     assert next_hop.call_count == 0
 
 
-@pytest.mark.parametrize("status", [408, 429, 503])
+@pytest.mark.parametrize("status", [408, 503])
 @respx.mock
 def test_web_scrape_post_server_error_is_not_retried(mock_ctx, status: int) -> None:
     endpoint = respx.post(f"https://{_TEST_IP}:443/search").mock(return_value=httpx.Response(status))

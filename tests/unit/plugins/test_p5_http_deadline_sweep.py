@@ -33,6 +33,7 @@ from elspeth.contracts.call_data import HTTPCallError
 from elspeth.contracts.call_mode import ReplayCallEvidence
 from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import LimiterWaitExceeded
+from elspeth.contracts.known_sent_values import NO_KNOWN_SENT_VALUES
 from elspeth.contracts.limiter_wait import measuring_limiter_wait
 from elspeth.core.rate_limit import RateLimiter
 from elspeth.core.security.web import SSRFSafeRequest
@@ -124,6 +125,7 @@ def _assert_cut_off(elapsed: float, error: BaseException | None, expected: type[
 
 def _client(*, cap: int | None = None) -> AuditedHTTPClient:
     return AuditedHTTPClient(
+        known_sent_values=NO_KNOWN_SENT_VALUES,
         post_effect=CallEffect.CHANGES,
         **mock_audit_authority(),
         execution=_ExecutionRepositoryFake(),
@@ -413,6 +415,7 @@ def test_nested_deadlines_pause_during_acquire_but_still_bound_provider_time(mon
 def test_initial_limiter_timeout_is_audited_before_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     execution = _ExecutionRepositoryFake()
     client = AuditedHTTPClient(
+        known_sent_values=NO_KNOWN_SENT_VALUES,
         post_effect=CallEffect.CHANGES,
         **mock_audit_authority(),
         execution=execution,
@@ -449,6 +452,7 @@ def test_sqlite_limiter_contention_refuses_before_http_send(tmp_path: Path, monk
         RateLimiter("http_sqlite", requests_per_minute=60, persistence_path=str(db_path), limiter_wait_seconds=0.05) as limiter,
     ):
         client = AuditedHTTPClient(
+            known_sent_values=NO_KNOWN_SENT_VALUES,
             post_effect=CallEffect.CHANGES,
             **mock_audit_authority(),
             execution=_ExecutionRepositoryFake(),
@@ -578,6 +582,7 @@ def test_outer_scope_bounds_a_longer_client_timeout() -> None:
     """A caller budget (web_scrape pagination) cuts off a request whose own timeout is longer."""
     with _server([_drip_body]) as port:
         client = AuditedHTTPClient(
+            known_sent_values=NO_KNOWN_SENT_VALUES,
             post_effect=CallEffect.CHANGES,
             **mock_audit_authority(),
             execution=_ExecutionRepositoryFake(),

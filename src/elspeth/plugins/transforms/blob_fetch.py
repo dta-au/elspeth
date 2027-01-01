@@ -20,6 +20,7 @@ from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.enums import CallEffect, RunMode
 from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded
 from elspeth.contracts.http_header_values import require_http_header_value
+from elspeth.contracts.known_sent_values import NO_KNOWN_SENT_VALUES
 from elspeth.contracts.malformed_response import (
     MalformedResponseError,
     ResponseRefusedError,
@@ -328,7 +329,7 @@ class BlobFetch(BaseTransform, TimeBoundedCall):
     declares_all_new_fields = True
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:19f0b164c4d10ae0"
+    source_file_hash: str | None = "sha256:9780aeb1ebe4cb13"
     config_model = BlobFetchConfig
     passes_through_input = True
     fetches_http = True
@@ -714,6 +715,7 @@ class BlobFetch(BaseTransform, TimeBoundedCall):
             run_id=ctx.run_id,
             telemetry_emit=self._telemetry_emit,
             timeout=self._timeout,
+            known_sent_values=NO_KNOWN_SENT_VALUES,
             limiter=limiter,
             token_id=ctx.token.token_id if ctx.token is not None else None,
             max_response_body_bytes=self._max_body_bytes,
@@ -747,9 +749,15 @@ class BlobFetch(BaseTransform, TimeBoundedCall):
                 raise InvalidURLError(f"Unresolved redirect HTTP {response.status_code} (missing or empty Location header)")
             if 400 <= response.status_code < 500:
                 raise ClientError(f"HTTP {response.status_code}", retryable=response.status_code == 408)
-            if not response.is_success or has_no_content(response):
+            if not response.is_success or response.status_code == 206 or has_no_content(response):
                 raise ClientError(f"HTTP {response.status_code} cannot supply a blob", retryable=False)
             return response, final_hostname_url, call
+        except HTTPResponseBodyRefused as exc:
+            if exc.response_payload.status_code == 429:
+                raise RateLimitError("HTTP 429") from exc
+            if exc.response_payload.status_code == 206:
+                raise ClientError("HTTP 206 cannot supply a blob", retryable=False) from exc
+            raise
         except httpx.TimeoutException as exc:
             raise NetworkError("Timeout fetching the row's URL") from exc
         except httpx.ConnectError as exc:

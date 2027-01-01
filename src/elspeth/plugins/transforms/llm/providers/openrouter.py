@@ -34,6 +34,7 @@ from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import LimiterWaitExceeded, LimiterWaitInterrupted
 from elspeth.contracts.generation import model_refusal
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, require_bearer_token
+from elspeth.contracts.known_sent_values import KnownSentValues
 from elspeth.contracts.malformed_response import MalformedResponseError, MalformedResponseReason, ResponseRefusedError
 from elspeth.contracts.token_usage import TokenUsage
 from elspeth.contracts.trust_boundary import trust_boundary
@@ -316,6 +317,7 @@ class OpenRouterLLMProvider:
             "HTTP-Referer": OPENROUTER_APP_REFERER,
             "X-OpenRouter-Title": OPENROUTER_APP_TITLE,
         }
+        self._known_sent_values = KnownSentValues((api_key,))
         # allow_http_loopback=True: mirror the config field-validator — local
         # loopback dev servers (ChaosLLM at http://127.0.0.1:8199/v1) are
         # permitted; the bearer token stays on the local machine. Remote hosts
@@ -574,6 +576,7 @@ class OpenRouterLLMProvider:
                     max_encoded_response_bytes=_MAX_ENCODED_RESPONSE_BYTES,
                     limiter=self._limiter,
                     call_mode_session=self._call_mode_session,
+                    known_sent_values=self._known_sent_values,
                     **audit_parent.client_kwargs(),
                 )
                 self._http_client_refs[cache_key] = 0

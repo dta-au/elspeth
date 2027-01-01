@@ -19,6 +19,7 @@ from elspeth.contracts.credential_material import REDACTED_CREDENTIAL_TEXT
 from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded
 from elspeth.contracts.http_policy import HTTPAuditPolicy
+from elspeth.contracts.known_sent_values import NO_KNOWN_SENT_VALUES, KnownSentValues
 from elspeth.contracts.malformed_response import MalformedResponseReason, ResponseRefusedReason
 from elspeth.core.canonical import canonical_json
 from elspeth.core.security.web import SSRFSafeRequest
@@ -41,6 +42,7 @@ def client(policy=HTTPAuditPolicy.POWER_AUTOMATE_V1, *, cap=20000, limiter=None)
     execution = _ExecutionRepositoryFake()
     telemetry = _CallRecorder()
     result = AuditedHTTPClient(
+        known_sent_values=NO_KNOWN_SENT_VALUES,
         post_effect=CallEffect.CHANGES,
         **mock_audit_authority(),
         execution=execution,
@@ -74,7 +76,12 @@ def test_an_answer_that_repeats_the_signature_of_the_address_holds_the_marker(fo
     target = f"/flow?api-version=1&{name}=ab%2Fcd%2Bef0123456789"
     signed = replace(request(), original_url=f"https://example.com{target}", path=target)
     respx.get(signed.connection_url).respond(400, json={"error": f"refused for {form}"}, headers={"x-echo": f"/flow?sig={form}"})
-    response, _, _ = instance.request_ssrf_safe("GET", signed, response_classifier=accept_http_response)
+    response, _, _ = instance.request_ssrf_safe(
+        "GET",
+        signed,
+        known_sent_values=KnownSentValues(("ab%2Fcd%2Bef0123456789", "ab/cd+ef0123456789")),
+        response_classifier=accept_http_response,
+    )
     assert response.json() == {"error": f"refused for {REDACTED_CREDENTIAL_TEXT}"}
     assert response.headers["x-echo"] == f"/flow?sig={REDACTED_CREDENTIAL_TEXT}"
     assert form not in repr(execution.record_call.call_args)
@@ -334,7 +341,11 @@ def test_invalid_encoding_and_partial_read_keep_safe_evidence():
     respx.get(request().connection_url).mock(return_value=httpx.Response(200, stream=Broken()))
     with pytest.raises(HTTPPolicyError, match="transport_failed") as raised:
         instance.request_ssrf_safe(
-            "GET", request(), headers={"Authorization": credential.decode()}, response_classifier=accept_http_response
+            "GET",
+            request(),
+            headers={"Authorization": credential.decode()},
+            known_sent_values=KnownSentValues((credential.decode(),)),
+            response_classifier=accept_http_response,
         )
     assert raised.value.__context__ is None
     evidence = captured(execution)["decoded_body"]
@@ -358,23 +369,18 @@ def test_json_diagnostics_are_closed(body, code):
 
 @respx.mock
 def test_configured_debug_logging_keeps_http_library_urls_quiet(caplog):
-    from elspeth.core.logging import _NOISY_LOGGERS, configure_logging
+    from elspeth.core.logging import configure_logging
 
-    levels = {name: logging.getLogger(name).level for name in _NOISY_LOGGERS}
-    try:
-        configure_logging(level="DEBUG")
-        assert logging.getLogger("httpx").isEnabledFor(logging.INFO) is False
-        assert logging.getLogger("httpcore").isEnabledFor(logging.DEBUG) is False
-        caplog.clear()
-        instance, _, _ = client()
-        respx.get(request().connection_url).mock(return_value=httpx.Response(200, content=b"{}"))
-        instance.request_ssrf_safe("GET", request(), response_classifier=accept_http_response)
-        logging.getLogger("elspeth.http-policy-control").warning("capture_positive_control")
-        assert "capture_positive_control" in caplog.text
-        assert "fake-SAS-secret" not in caplog.text
-    finally:
-        for name, level in levels.items():
-            logging.getLogger(name).setLevel(level)
+    configure_logging(level="DEBUG")
+    assert logging.getLogger("httpx").isEnabledFor(logging.INFO) is False
+    assert logging.getLogger("httpcore").isEnabledFor(logging.DEBUG) is False
+    caplog.clear()
+    instance, _, _ = client()
+    respx.get(request().connection_url).mock(return_value=httpx.Response(200, content=b"{}"))
+    instance.request_ssrf_safe("GET", request(), response_classifier=accept_http_response)
+    logging.getLogger("elspeth.http-policy-control").warning("capture_positive_control")
+    assert "capture_positive_control" in caplog.text
+    assert "fake-SAS-secret" not in caplog.text
 
 
 @respx.mock

@@ -19,6 +19,7 @@ from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipTo
 from elspeth.contracts.enums import CallEffect, CallType, RunMode
 from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, require_bearer_token, require_http_header_value
+from elspeth.contracts.known_sent_values import NO_KNOWN_SENT_VALUES, KnownSentValues
 from elspeth.contracts.malformed_response import MalformedResponseError, MalformedResponseReason, ResponseRefusedError
 from elspeth.contracts.probes import CollectionReadinessResult
 from elspeth.contracts.scheduler import TokenWorkItem
@@ -338,6 +339,7 @@ class AzureSearchProvider:
             timeout=self._config.request_timeout,
             limiter=self._limiter,
             headers=headers,
+            known_sent_values=KnownSentValues((self._config.api_key,)) if self._config.api_key else NO_KNOWN_SENT_VALUES,
             call_mode_session=call_mode_session,
             archived_auth_for_replay=(
                 call_mode_session is not None and call_mode_session.mode is RunMode.REPLAY and config.use_managed_identity
@@ -347,14 +349,14 @@ class AzureSearchProvider:
             ),
         )
 
-    def _auth_headers(self) -> dict[str, str]:
+    def _auth_headers(self) -> tuple[dict[str, str], KnownSentValues]:
         if self._config.api_key:
-            return {"api-key": self._config.api_key}
+            return {"api-key": self._config.api_key}, KnownSentValues((self._config.api_key,))
         if self._config.use_managed_identity:
             if self._call_mode_session is not None and self._call_mode_session.mode is RunMode.REPLAY:
                 # HTTP replay binds the exact archived credential fingerprint
                 # to the source call without constructing an Azure credential.
-                return {}
+                return {}, NO_KNOWN_SENT_VALUES
             credential = self._get_managed_identity_credential()
             try:
                 from azure.core.exceptions import AzureError
@@ -373,8 +375,8 @@ class AzureSearchProvider:
                 require_bearer_token(bearer)
             except InvalidHTTPHeaderValue:
                 raise RetrievalNotSentError(InvalidHTTPHeaderValue.message, cause="token_unavailable", retryable=False) from None
-            return {"Authorization": f"Bearer {bearer}"}
-        return {}
+            return {"Authorization": f"Bearer {bearer}"}, KnownSentValues((bearer,))
+        return {}, NO_KNOWN_SENT_VALUES
 
     def _get_managed_identity_credential(self) -> _ManagedIdentityCredential:
         if self._managed_identity_credential is None:
@@ -544,13 +546,15 @@ class AzureSearchProvider:
                     raise recorded from unsent
                 raise self._verify_not_sent(recorded, session=session, state_id=state_id) from unsent
 
+            auth_headers, known_sent_values = self._auth_headers()
             response, _final_hostname_url, _call = self._http_client.request_ssrf_safe(
                 "POST",
                 safe_request,
                 response_classifier=parse.classify,
-                headers=self._auth_headers(),
+                headers=auth_headers,
                 json=body,
                 verify_source_call_id=verify_source_call_id if self._config.use_managed_identity else None,
+                known_sent_values=known_sent_values,
             )
 
             status_code = response.status_code
@@ -573,6 +577,8 @@ class AzureSearchProvider:
         except InvalidCallRequest:
             raise RetrievalError("Search request cannot be serialized", retryable=False) from None
         except HTTPResponseBodyRefused as exc:
+            if exc.response_payload.status_code == 429:
+                raise RetrievalError("HTTP 429", retryable=True, status_code=429) from exc
             raise RetrievalError(str(exc), retryable=False, status_code=exc.response_payload.status_code) from exc
         except (MalformedResponseError, ResponseRefusedError, ResponseAdmissionError) as exc:
             raise RetrievalError(str(exc), retryable=False) from exc
@@ -758,6 +764,8 @@ class AzureSearchProvider:
             run_id=self._run_id,
             telemetry_emit=self._telemetry_emit,
             timeout=10.0,
+            # Each request hands over its own.
+            known_sent_values=NO_KNOWN_SENT_VALUES,
             limiter=self._limiter,
             operation_id=operation_id,
             coordination_token=coordination_token,
@@ -786,13 +794,17 @@ class AzureSearchProvider:
 
         parse = ResponseParse(admit)
         try:
+            auth_headers, known_sent_values = self._auth_headers()
             response, _final_url, _call = client.get_ssrf_safe(
                 safe_request,
                 response_classifier=parse.classify,
-                headers=self._auth_headers(),
+                headers=auth_headers,
                 verify_source_call_id=verify_source_call_id if self._config.use_managed_identity else None,
+                known_sent_values=known_sent_values,
             )
         except HTTPResponseBodyRefused as exc:
+            if exc.response_payload.status_code == 429:
+                raise RetrievalError("HTTP 429", retryable=True, status_code=429) from exc
             raise RetrievalError(str(exc), retryable=False, status_code=exc.response_payload.status_code) from exc
         except SSRFBlockedError as exc:
             raise RetrievalError(f"Azure AI Search readiness answer refused: {exc}", retryable=False) from exc

@@ -20,6 +20,7 @@ from elspeth.contracts.enums import CallEffect, CallStatus, CallType, RunMode
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError, LimiterWaitExceeded, LimiterWaitInterrupted
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.known_sent_values import NO_KNOWN_SENT_VALUES
 from elspeth.contracts.limiter_wait import bind_limiter_waits, limiter_cancellations, measuring_limiter_wait
 from elspeth.contracts.sink_effect_http import (
     HTTPSinkEffectCapability,
@@ -768,6 +769,7 @@ class _AuditedPost(SinkEffectHTTPPost):
         )
         with closing(
             AuditedHTTPClient(
+                known_sent_values=NO_KNOWN_SENT_VALUES,
                 post_effect=CallEffect.CHANGES,
                 execution=self.context.recorder,
                 state_id=None,
