@@ -976,15 +976,19 @@ Use `inspect_source` for existing blobs before declaring fixed fields. Field
 names come from source inspection or user-provided inline content, not guesses.
 
 Do not turn persona prose such as "approval status indicator" into a column name
-like `approval_status`. If the source is bound, inspect its raw headers and
-declare the name rows carry (header `Approved` becomes `approved` unless a
-mapping renames it); if no source facts are available,
+like `approval_status`. If a bound source names its columns, use those names;
+otherwise inspect its raw headers and declare the name rows carry (header
+`Approved` becomes `approved` unless a mapping renames it). If no source facts are available,
 ask a narrow column-identification question instead of fabricating a field.
 
 Declare fields as rows carry them. Headers become lowercase identifiers.
 Spaces and punctuation become `_`, leading digits gain a prefix `_` and Python
 keywords a suffix `_`. In `observed_headers`, `inspect_source` reports the first
 CSV record (even without headers) or the union of sampled JSON/JSONL keys.
+CSV labels are the first record and can be values when no bound source names
+the columns. When a bound source names its columns, inspection reports their
+count, keeps file labels and URL text null, and keys type hints only by the
+configured names. `url_candidate_count` reports how many distinct URLs were seen.
 For headered CSV, `runtime_headers` gives keys before `field_mapping`.
 `field_name_mapping` pairs raw labels with runtime names. Declare mapped names.
 `inferred_types` uses raw labels and can conflate numbers with numeric strings.

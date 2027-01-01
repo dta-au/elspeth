@@ -818,7 +818,12 @@ def test_semantic_repair_key_retains_saved_revision_scope_and_current_content_id
 
 
 def _source_inspection_receipt(*, byte_size=234567):
-    from elspeth.web.composer.source_inspection import SourceInspectionFacts, facts_to_dict
+    from elspeth.web.composer.source_inspection import (
+        SOURCE_INSPECTION_RESPONSE_CONTRACT,
+        UNBOUND_CSV_LABEL_WARNING,
+        SourceInspectionAnswer,
+        SourceInspectionFacts,
+    )
 
     facts = SourceInspectionFacts(
         source_kind="csv",
@@ -834,14 +839,14 @@ def _source_inspection_receipt(*, byte_size=234567):
         observed_headers=("record",),
         inferred_types={"record": "str"},
         url_candidates=(),
-        warnings=(),
+        warnings=(UNBOUND_CSV_LABEL_WARNING,),
     )
     result = ToolResult(
         success=True,
         updated_state=_state(),
         validation=ValidationSummary(is_valid=True, errors=()),
         affected_nodes=[],
-        data=facts_to_dict(facts),
+        data=SOURCE_INSPECTION_RESPONSE_CONTRACT.encode(SourceInspectionAnswer(facts, 1, 0)),
     )
     admitted = admit_discovery_result("inspect_source", result)
     return admitted, serialize_admitted_discovery_result(admitted)

@@ -793,17 +793,13 @@ Get structural facts about a blob that is to become a source.
 | `blob_id` | string | **Yes** | ID of the blob to inspect |
 | `encoding` | string or null | No | Text encoding of a CSV/TSV file, for this inspection only (1–128 characters). Configure the same encoding on the source. |
 
-**Returns:** `source_kind`, `observed_headers`, `runtime_headers`, `field_name_mapping`, `sample_row_count`, `inferred_types`, `url_candidates`, `warnings`, `byte_range_inspected` and `redacted_identity`. Inspection parses at most 100 rows within the first 8 KiB and streams the whole file for integrity verification. `observed_headers` gives the first CSV record, even without headers, or the union of sampled JSON keys.
+**Returns:** `source_kind`, `observed_headers`, `runtime_headers`, `field_name_mapping`, `observed_column_count`, `sample_row_count`, `inferred_types`, `url_candidate_count`, null `url_candidates`, `warnings`, `byte_range_inspected` and `redacted_identity`. Inspection parses at most 100 rows within the first 8 KiB and streams the whole file for integrity verification. JSON object keys remain names. CSV labels are the first record and can be values when no bound source names the columns. When a bound source names columns, the answer gives their count, withholds file labels, and keys type hints only by configured names. Conflicting bound column counts produce a null count and a reason.
 
-Inspection describes the structure of the file and returns no row values.
-
-**Not yet met in 0.8.22:** the sample stops at 100 rows, but inspection can parse more. `url_candidates` lists links from the sampled text. For a CSV without a header row, `observed_headers` shows the first record until the source settings say so.
+Inspection exposes labels under the unbound rule above. A bound projection exposes counts and configured names, not row values.
 
 For a JSON document longer than 8 KiB, inspection reads at most 100 entries from the selected array and reports fields and types from complete objects. In a wrapped document it uses the first top-level array that starts with an object. Check `warnings` before using these fields. A single visible line can leave `source_kind` unknown, and zero sampled rows can mean the first record extends beyond the sample.
 
 **When to use:** Before fixing a schema. Use `runtime_headers` for headered CSV before mapping. Null is normal outside CSV/TSV. Inferred types are lexical observations that tell you what numeric coercion is needed before any gate or value_transform numeric op. They convert nothing.
-
-**Not yet met in 0.8.22:** numbers and numeric strings can look alike. Check actual types before converting.
 
 ---
 

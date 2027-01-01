@@ -42,7 +42,11 @@ from elspeth.web.composer.redaction import (
     SetSourceFromBlobsArgumentsModel,
 )
 from elspeth.web.composer.source_inspection import (
+    BOUND_CSV_SETTINGS_CONFLICT_WARNING,
+    BOUND_CSV_SETTINGS_INVALID_WARNING,
     SOURCE_INSPECTION_RESPONSE_CONTRACT,
+    UNBOUND_CSV_LABEL_WARNING,
+    SourceInspectionFacts,
     delimiter_for_filename,
     facts_to_dict,
     inspect_blob_content,
@@ -117,6 +121,12 @@ from elspeth.web.composer.tools.blobs import (
 from elspeth.web.composer.tools.declarations import (
     ToolDeclaration,
     ToolKind,
+)
+from elspeth.web.composer.tools.generation import (
+    _csv_source_columns,
+    _csv_source_delimiter,
+    _csv_source_encoding,
+    _csv_source_skip_rows,
 )
 from elspeth.web.composer.tools.graph_mutation_responses import CLEAR_SOURCE_RESPONSE, PATCH_SOURCE_OPTIONS_RESPONSE, SET_SOURCE_RESPONSE
 from elspeth.web.credential_guard import CredentialMaterialRefused, require_no_credential_material
@@ -2222,6 +2232,59 @@ def _inspect_source_precondition(state: CompositionState, context: ToolContext) 
     return None
 
 
+def _bound_csv_inspection_answer(
+    state: CompositionState,
+    blob_id: str,
+    blob: BlobToolRecord,
+    data: bytes,
+    generic_facts: SourceInspectionFacts,
+) -> tuple[SourceInspectionFacts, int | None, str | None] | None:
+    bound = [
+        source
+        for source in state.sources.values()
+        if source.plugin == "csv"
+        and source.options.get(_SOURCE_BLOB_REF_OPTION_KEY) == blob_id
+        and source.options.get("columns") is not None
+    ]
+    if not bound:
+        return None
+    inspections: dict[tuple[tuple[str, ...], str, int, str], SourceInspectionFacts] = {}
+    invalid = False
+    for source in bound:
+        try:
+            columns = _csv_source_columns(source.options)
+            if columns is None:
+                raise ValueError("explicit CSV columns are absent")
+            settings = (
+                columns,
+                _csv_source_delimiter(source.options),
+                _csv_source_skip_rows(source.options),
+                codecs.lookup(_csv_source_encoding(source)).name,
+            )
+            if settings not in inspections:
+                inspections[settings] = inspect_csv_source_content(
+                    content=data,
+                    filename=blob["filename"],
+                    mime_type=blob["mime_type"],
+                    columns=settings[0],
+                    delimiter=settings[1],
+                    skip_rows=settings[2],
+                    blob_id=UUID(blob_id),
+                    content_hash=blob["content_hash"],
+                    total_size_bytes=blob["size_bytes"],
+                    encoding=settings[3],
+                )
+        except (LookupError, ValueError):
+            invalid = True
+    if invalid or len(inspections) != 1:
+        counts = {len(settings[0]) for settings in inspections} or {len(generic_facts.observed_headers or ())}
+        count = next(iter(counts)) if len(counts) == 1 else None
+        warning = BOUND_CSV_SETTINGS_CONFLICT_WARNING if len(inspections) > 1 else BOUND_CSV_SETTINGS_INVALID_WARNING
+        return generic_facts, count, warning
+    settings, configured = next(iter(inspections.items()))
+    return configured, len(settings[0]), None
+
+
 def _execute_inspect_source(
     validated: InspectSourceArgumentsModel,
     state: CompositionState,
@@ -2271,7 +2334,8 @@ def _execute_inspect_source(
         content_hash=blob["content_hash"],
         total_size_bytes=blob["size_bytes"],
     )
-    if validated.encoding is not None:
+    bound_answer = _bound_csv_inspection_answer(state, blob_id, blob, data, facts)
+    if bound_answer is None and validated.encoding is not None:
         if facts.source_kind != "csv":
             return _failure_result(state, "Explicit encoding is supported only for CSV or TSV source inspection.")
         try:
@@ -2301,7 +2365,18 @@ def _execute_inspect_source(
                 f"csv_explicit_encoding: {encoding}; applies only to this bounded inspection and does not configure the pipeline source",
             ),
         )
-    facts_payload = facts_to_dict(facts)
+    if bound_answer is not None:
+        facts, column_count, warning = bound_answer
+    else:
+        column_count = len(facts.observed_headers or ()) if facts.source_kind == "csv" else None
+        warning = UNBOUND_CSV_LABEL_WARNING if facts.source_kind == "csv" else None
+    facts_payload = dict(facts_to_dict(facts))
+    facts_payload.update(observed_column_count=column_count, url_candidate_count=len(facts.url_candidates), url_candidates=None)
+    if bound_answer is not None:
+        facts_payload.update(observed_headers=None, runtime_headers=None, field_name_mapping=None)
+        if warning is not None:
+            facts_payload.update(inferred_types=None, url_candidate_count=None)
+    facts_payload["warnings"] = [*facts.warnings, *((warning,) if warning is not None else ())]
     try:
         require_no_credential_material(facts_payload, surface="composer_source_inspection")
     except CredentialMaterialRefused as exc:
@@ -2324,11 +2399,12 @@ _INSPECT_SOURCE_DECLARATION = ToolDeclaration(
         "Return bounded structural facts about a blob-backed source: `source_kind`, "
         "`observed_headers`, `runtime_headers`, `field_name_mapping` (raw CSV labels to runtime row keys), "
         "`sample_row_count`, `inferred_types` (lexical scalar-type observations per column, not runtime coercions), "
-        "`url_candidates`, and `warnings`, plus `byte_range_inspected` (the byte window "
+        "`observed_column_count`, `url_candidate_count`, and `warnings`, plus `byte_range_inspected` (the byte window "
         "inspected) and `redacted_identity` (`filename`, `mime_type`, `byte_size`, `blob_id`, "
         "`content_hash_prefix` — nothing secret). Samples up to 100 rows within the first 8 KiB and "
         "streams the full file to verify its integrity hash. Use this "
-        "before declaring a fixed CSV/JSON schema — observed_headers gives the first CSV record (even headerless) or the union of sampled JSON/JSONL keys. "
+        "before declaring a fixed CSV/JSON schema. CSV labels are the first record and can be values when no bound source names the columns. "
+        "When a bound source names columns, file labels and URL text are withheld while their counts and configured-name type hints remain. "
         "For headered CSV, declare runtime_headers exactly (case_study_ becomes case_study), or the source field_mapping target; "
         "field_name_mapping preserves the raw-label provenance and headerless columns are carried as written. "
         "Expect null runtime_headers outside CSV/TSV. If null for CSV/TSV, check warnings about names, parsing, "

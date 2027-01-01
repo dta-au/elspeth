@@ -33,6 +33,8 @@ from typing import Any, Final, Literal, NotRequired, TypedDict, cast
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
 
+from pydantic import JsonValue
+
 from elspeth.contracts.blobs import BlobContentMissingError, BlobIntegrityError
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.json_parser import DuplicateJSONKeyError, _reject_duplicate_keys, load_source_json, parse_json_strict
@@ -818,12 +820,6 @@ def _inspect_csv(
             "row was misclassified as headers, declare explicit unique columns instead"
         )
 
-    # If the first row looks like data (every cell parseable as int/float/bool),
-    # the file probably has no headers.
-    headerless = columns is None and all(_infer_scalar_type(cell) in {"int", "float", "bool"} for cell in rows[0] if cell.strip())
-    if headerless and rows[0]:
-        warnings.append("first row looks like data, not headers — consider explicit columns or field_mapping")
-
     # CSV jagged rows: a row whose cell count differs from the header count
     # silently fabricates `""` for missing trailing cells (or drops trailing
     # cells when there are too many). The shape mismatch is operator-
@@ -1205,6 +1201,18 @@ class SourceInspectionWire(TypedDict):
     field_name_mapping: dict[str, str] | None
 
 
+@dataclass(frozen=True, slots=True)
+class SourceInspectionAnswer:
+    facts: SourceInspectionFacts
+    observed_column_count: int | None
+    url_candidate_count: int | None
+
+
+UNBOUND_CSV_LABEL_WARNING: Final = "CSV labels are the first record and can be values when no bound source names the columns."
+BOUND_CSV_SETTINGS_CONFLICT_WARNING: Final = "Bound CSV source settings conflict; only established column-count facts are shown."
+BOUND_CSV_SETTINGS_INVALID_WARNING: Final = "Bound CSV source settings are invalid; only established column-count facts are shown."
+
+
 def _identity_to_dict(identity: Mapping[str, str]) -> SourceIdentityWire:
     wire: SourceIdentityWire = {
         "filename": identity["filename"],
@@ -1234,7 +1242,7 @@ def facts_to_dict(facts: SourceInspectionFacts) -> SourceInspectionWire:
     }
 
 
-def _parse_inspection_response(value: object) -> SourceInspectionFacts:
+def _parse_inspection_response(value: object) -> SourceInspectionAnswer:
     """Recheck the exact inspection wire, including immutable cached facts."""
     from types import MappingProxyType
 
@@ -1243,30 +1251,8 @@ def _parse_inspection_response(value: object) -> SourceInspectionFacts:
 
     message = "Source inspection producer returned malformed data"
     try:
-        if type(value) is SourceInspectionFacts:
-            if (
-                type(value.redacted_identity) is not MappingProxyType
-                or (value.inferred_types is not None and type(value.inferred_types) is not MappingProxyType)
-                or (value.observed_headers is not None and type(value.observed_headers) is not tuple)
-                or type(value.byte_range_inspected) is not tuple
-                or type(value.url_candidates) is not tuple
-                or type(value.warnings) is not tuple
-                or (value.runtime_headers is not None and type(value.runtime_headers) is not tuple)
-                or (value.field_name_mapping is not None and type(value.field_name_mapping) is not MappingProxyType)
-            ):
-                raise FrameworkBugError(message)
-            value = {
-                "source_kind": value.source_kind,
-                "redacted_identity": value.redacted_identity,
-                "byte_range_inspected": value.byte_range_inspected,
-                "sample_row_count": value.sample_row_count,
-                "observed_headers": value.observed_headers,
-                "inferred_types": value.inferred_types,
-                "url_candidates": value.url_candidates,
-                "warnings": value.warnings,
-                "runtime_headers": value.runtime_headers,
-                "field_name_mapping": value.field_name_mapping,
-            }
+        if type(value) is SourceInspectionAnswer:
+            value = _encode_inspection_response(value)
         if type(value) is not dict and type(value) is not MappingProxyType:
             raise FrameworkBugError(message)
         if set(value) != {
@@ -1280,7 +1266,11 @@ def _parse_inspection_response(value: object) -> SourceInspectionFacts:
             "warnings",
             "runtime_headers",
             "field_name_mapping",
+            "observed_column_count",
+            "url_candidate_count",
         }:
+            raise FrameworkBugError(message)
+        if value["url_candidates"] is not None:
             raise FrameworkBugError(message)
         if type(value["source_kind"]) is not str:
             raise FrameworkBugError(message)
@@ -1295,13 +1285,29 @@ def _parse_inspection_response(value: object) -> SourceInspectionFacts:
             "content_hash_prefix",
         }:
             raise FrameworkBugError(message)
-        return facts_from_dict(deep_thaw(value))
+        thawed = deep_thaw(value)
+        observed_column_count = thawed.pop("observed_column_count")
+        url_candidate_count = thawed.pop("url_candidate_count")
+        if (observed_column_count is not None and (type(observed_column_count) is not int or observed_column_count < 0)) or (
+            url_candidate_count is not None and (type(url_candidate_count) is not int or url_candidate_count < 0)
+        ):
+            raise FrameworkBugError(message)
+        thawed["url_candidates"] = []
+        return SourceInspectionAnswer(facts_from_dict(thawed), observed_column_count, url_candidate_count)
     except (InvariantError, TypeError, ValueError, KeyError):
         raise FrameworkBugError(message) from None
 
 
-def _encode_inspection_response(value: SourceInspectionFacts) -> SourceInspectionWire:
-    return facts_to_dict(value)
+def _encode_inspection_response(value: SourceInspectionAnswer) -> dict[str, JsonValue]:
+    return cast(
+        dict[str, JsonValue],
+        facts_to_dict(value.facts)
+        | {
+            "observed_column_count": value.observed_column_count,
+            "url_candidates": None,
+            "url_candidate_count": value.url_candidate_count,
+        },
+    )
 
 
 SOURCE_INSPECTION_RESPONSE_CONTRACT = SelectedResponseContract(_parse_inspection_response, _encode_inspection_response)

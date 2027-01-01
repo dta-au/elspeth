@@ -13,7 +13,6 @@ from elspeth.web.composer._attachment_response import AttachmentContentPayload
 from elspeth.web.composer._producer_resolver import source_producer_id
 from elspeth.web.composer.inventory_response_contracts import PLUGIN_INVENTORY_RESPONSE_CONTRACT, PluginIndexWire, PluginInventoryWire
 from elspeth.web.composer.response_contracts import AdmittedResponse, ResponseContract
-from elspeth.web.composer.source_inspection import SourceInspectionWire
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools._common import ToolResult, ToolResultAugmentations, ToolValidationPayload
 from elspeth.web.composer.tools._generation_responses import (
@@ -32,7 +31,6 @@ type NamedDiscoveryWire = (
     PluginIndexWire
     | PluginInventoryWire
     | PluginSchemaWire
-    | SourceInspectionWire
     | AttachmentContentPayload
     | BlobMetadataPayload
     | BlobContentPayload

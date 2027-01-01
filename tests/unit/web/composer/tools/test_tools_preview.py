@@ -15,6 +15,7 @@ from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.web.blobs.service import LockedBlobContent
 from elspeth.web.catalog.schemas import PluginSummary
+from elspeth.web.composer.source_inspection import UNBOUND_CSV_LABEL_WARNING
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, SourceSpec
 from elspeth.web.composer.tools import _prevalidate_plugin_options
 from elspeth.web.composer.tools.generation import ComposerProofContext, ProofEvaluated, ProofUnavailable
@@ -2196,9 +2197,10 @@ class TestInspectSourceTool:
         assert result.success, result.data
         assert result.data["observed_headers"] is None and result.data["runtime_headers"] is None
         assert result.data["sample_row_count"] == 0
-        warning, scope = result.data["warnings"]
+        warning, scope, label_warning = result.data["warnings"]
         assert warning == "CSV header decoding failed."
         assert scope.startswith(f"csv_explicit_encoding: {encoding};")
+        assert label_warning == UNBOUND_CSV_LABEL_WARNING
 
     @pytest.mark.parametrize(("filename", "delimiter"), [("orders.csv", ","), ("orders.tsv", "\t")])
     def test_explicit_encoding_resolves_bom_runtime_headers(self, filename: str, delimiter: str) -> None:
@@ -2424,9 +2426,10 @@ class TestInspectSourceTool:
             )
         assert result.success is True
         assert result.data["source_kind"] == "text"
-        # url_candidates are redacted to scheme + host (+ port): userinfo and path
-        # are dropped because they can carry credentials / reset tokens / PII.
-        assert tuple(result.data["url_candidates"]) == ("https://example.com",)
+        # The raw inspector still proves candidate detection; the model answer
+        # exposes only the count and never the candidate text.
+        assert result.data["url_candidates"] is None
+        assert result.data["url_candidate_count"] == 1
         assert any("compatible HTTP fetch transform" in w for w in result.data["warnings"])
         assert all("web_scrape" not in w for w in result.data["warnings"])
 

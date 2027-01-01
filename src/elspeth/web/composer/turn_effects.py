@@ -30,7 +30,7 @@ from elspeth.web.composer.discovery_response import AdmittedDiscoveryResult, ser
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.composer.protocol import RetainedOperationContext
 from elspeth.web.composer.redaction import GetBlobContentDataModel
-from elspeth.web.composer.source_inspection import SourceKind, facts_from_dict
+from elspeth.web.composer.source_inspection import SOURCE_INSPECTION_RESPONSE_CONTRACT, SourceKind
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.state_comparison import is_reordered, reordered_branches, same_value
 from elspeth.web.composer.tools._registry import response_contract_for
@@ -534,7 +534,7 @@ class TurnEvidence:
             raw_facts = admitted.response.to_wire()
             if type(raw_facts) is not dict:
                 raise AuditIntegrityError("Source inspection changed its owned object shape")
-            facts = facts_from_dict(raw_facts)
+            facts = SOURCE_INSPECTION_RESPONSE_CONTRACT.parse(raw_facts).facts
             identity = facts.redacted_identity
             if "blob_id" not in identity:
                 raise AuditIntegrityError("Source inspection lost its actual blob identity")

@@ -3149,8 +3149,8 @@ _CLEAR_SOURCE_REASON = HandlesNoSensitiveDataReason(
 # Declarative manifest entries — _BLOB_DISCOVERY_TOOLS, 5 tools.
 #
 # ``list_blobs``, ``list_composer_blobs``, ``get_blob_metadata``, and
-# ``inspect_source`` return only structural blob facts (id, filename,
-# mime_type, size, observed headers, inferred types) and never return raw blob
+# ``inspect_source`` return structural blob facts; unbound CSV labels can be
+# first-record values. It does not return other raw blob
 # content.  ``get_blob_content`` IS the content-returning tool and is the
 # singular type-driven entry in this group with a response_model: declarative
 # entries have no response_summarizers field, so the per-key byte-count
@@ -3668,7 +3668,7 @@ class _ToolResultResponseModel(BaseModel):
 
 
 _INSPECT_SOURCE_REASON = HandlesNoSensitiveDataReason(
-    sensitive_data_locations=("source inspection facts — headers / types / URL candidates",),
+    sensitive_data_locations=("source inspection facts — unbound CSV labels, JSON keys and configured-name types",),
     why_arguments_safe=(
         "inspect_source accepts a blob_id scalar string selecting one inventory row "
         "and an optional bounded encoding scalar selecting CSV/TSV decoding. "
@@ -3676,8 +3676,8 @@ _INSPECT_SOURCE_REASON = HandlesNoSensitiveDataReason(
         "structural facts; the schema and redaction allowlist reject or strip any other keys."
     ),
     why_responses_safe=(
-        "SourceInspectionFacts reports structural facts: the column names that the file states, "
-        "inferred types, URL candidates and warnings."
+        "The model projection reports configured names or honestly marked unbound labels, inferred types, "
+        "column and URL counts, positional warnings and no URL text."
     ),
 )
 

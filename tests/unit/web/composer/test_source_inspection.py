@@ -3,8 +3,7 @@
 Covers:
 
   * Source-kind detection from MIME / filename / content shape.
-  * CSV inspection — headers, sample rows, type inference, URL hints,
-    headerless detection.
+  * CSV inspection — headers, sample rows, type inference, and URL hints.
   * JSON inspection — array, single object, wrapped data_key, JSONL
     auto-detection from .json content shape.
   * JSONL inspection — multi-line objects, partial parse failures.
@@ -409,14 +408,6 @@ class TestCsvInspection:
         serialized = facts_to_dict(f)
         # No crash; out-of-range / non-numeric ports dropped, hosts kept, paths gone.
         assert serialized["url_candidates"] == ["http://host.example", "http://other.example"]
-
-    def test_headerless_warning(self) -> None:
-        f = inspect_blob_content(
-            content=b"1,2,3\n4,5,6\n",
-            filename="x.csv",
-            mime_type="text/csv",
-        )
-        assert any("first row looks like data" in w for w in f.warnings)
 
     def test_empty_csv(self) -> None:
         f = inspect_blob_content(content=b"", filename="x.csv", mime_type="text/csv")
