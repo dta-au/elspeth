@@ -33,8 +33,6 @@ from typing import Any, Final, Literal, NotRequired, TypedDict, cast
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
 
-from pydantic import JsonValue
-
 from elspeth.contracts.blobs import BlobContentMissingError, BlobIntegrityError
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.json_parser import DuplicateJSONKeyError, _reject_duplicate_keys, load_source_json, parse_json_strict
@@ -1188,17 +1186,36 @@ class SourceIdentityWire(TypedDict):
     content_hash_prefix: NotRequired[str]
 
 
+type InferredTypesWire = dict[str, InferredType] | None
+type FieldNameMappingWire = dict[str, str] | None
+
+
+class SourceInspectionFactsWire(TypedDict):
+    source_kind: SourceKind
+    redacted_identity: SourceIdentityWire
+    byte_range_inspected: list[int]
+    sample_row_count: int
+    observed_headers: list[str] | None
+    inferred_types: InferredTypesWire
+    url_candidates: list[str]
+    warnings: list[str]
+    runtime_headers: list[str] | None
+    field_name_mapping: FieldNameMappingWire
+
+
 class SourceInspectionWire(TypedDict):
     source_kind: SourceKind
     redacted_identity: SourceIdentityWire
     byte_range_inspected: list[int]
     sample_row_count: int
     observed_headers: list[str] | None
-    inferred_types: dict[str, InferredType] | None
-    url_candidates: list[str]
+    inferred_types: InferredTypesWire
+    url_candidates: None
     warnings: list[str]
     runtime_headers: list[str] | None
-    field_name_mapping: dict[str, str] | None
+    field_name_mapping: FieldNameMappingWire
+    observed_column_count: int | None
+    url_candidate_count: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1226,7 +1243,7 @@ def _identity_to_dict(identity: Mapping[str, str]) -> SourceIdentityWire:
     return wire
 
 
-def facts_to_dict(facts: SourceInspectionFacts) -> SourceInspectionWire:
+def facts_to_dict(facts: SourceInspectionFacts) -> SourceInspectionFactsWire:
     """Write the facts out as fresh JSON containers, for the ``inspect_source`` answer."""
     return {
         "source_kind": facts.source_kind,
@@ -1298,9 +1315,9 @@ def _parse_inspection_response(value: object) -> SourceInspectionAnswer:
         raise FrameworkBugError(message) from None
 
 
-def _encode_inspection_response(value: SourceInspectionAnswer) -> JsonValue:
+def _encode_inspection_response(value: SourceInspectionAnswer) -> SourceInspectionWire:
     return cast(
-        JsonValue,
+        SourceInspectionWire,
         facts_to_dict(value.facts)
         | {
             "observed_column_count": value.observed_column_count,

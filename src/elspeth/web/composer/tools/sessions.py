@@ -691,15 +691,17 @@ def build_set_pipeline_candidate(
 
 
 # Only these editor reasons have the same public validation meaning.
+_OUTPUT_NAME_INVALID_CODE: Final = "output_name_invalid"
 _CHECKPOINT_VALIDATION_CODES: Final = frozenset(
     {
         "duplicate_node_id",
         "duplicate_output_name",
         "duplicate_edge_id",
         "edge_unknown_node",
+        "connection_label_invalid",
         "node_id_invalid",
         "reserved_node_id",
-        "output_name_invalid",
+        _OUTPUT_NAME_INVALID_CODE,
         "source_name_invalid",
         "structural_node_plugin_forbidden",
     }
@@ -2317,6 +2319,9 @@ def _build_set_pipeline_candidate(
             # Lead with a reason that has its own code: its guidance names the repair.
             coded = [code for code in unnamed_reasons if code in _CHECKPOINT_VALIDATION_CODES]
             reason = coded[0] if coded else "checkpoint_ineligible"
+            if _OUTPUT_NAME_INVALID_CODE in coded:
+                # The invalid component identity is primary; routes that name it are dependent findings.
+                reason = _OUTPUT_NAME_INVALID_CODE
             _record_component_rejection(
                 _failure_result(
                     state,

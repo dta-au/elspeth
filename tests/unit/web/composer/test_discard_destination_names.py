@@ -147,6 +147,19 @@ def test_upsert_node_refuses_a_discard_rewire(slot: str) -> None:
     _assert_refused(execute_tool("upsert_node", arguments, prior, catalog), prior, "connection_label_invalid")
 
 
+def test_upsert_node_refuses_a_discard_queue_name() -> None:
+    catalog = _mock_catalog()
+    prior = _empty_state()
+    control = execute_tool("upsert_node", {"id": "retained", "node_type": "queue", "input": "retained"}, prior, catalog)
+    assert control.success
+
+    _assert_refused(
+        execute_tool("upsert_node", {"id": "discard", "node_type": "queue", "input": "discard"}, prior, catalog),
+        prior,
+        "node_id_invalid",
+    )
+
+
 @pytest.mark.parametrize("kind", ["output", "connection"])
 def test_saved_draft_with_a_discard_destination_is_not_opened(tmp_path: Path, kind: str) -> None:
     control = composition_state_from_runtime_yaml(_dump(_settings_document(tmp_path, kind, "retained")))
@@ -183,3 +196,14 @@ def test_discard_remains_a_gate_label_and_virtual_destination(tmp_path: Path) ->
     ElspethSettings.model_validate(document)
     state = composition_state_from_runtime_yaml(_dump(document))
     assert state.validate().is_valid
+
+
+@pytest.mark.parametrize(("connection", "refused"), [("arm_a", False), ("discard", True)])
+def test_row_union_allows_discard_as_a_branch_name_but_not_as_its_connection(tmp_path: Path, connection: str, refused: bool) -> None:
+    document = _settings_document(tmp_path, "publisher", "rows")
+    document["row_unions"] = [{"name": "joined", "branches": {"discard": connection, "other": "arm_b"}, "on_success": "main"}]
+
+    errors = composition_state_from_runtime_yaml(_dump(document)).validate().errors
+
+    lines = [entry.message for entry in errors if entry.component == "node:joined" and entry.error_code == "row_union_branch_invalid"]
+    assert lines == (["Choose another name. An output or connection cannot be called 'discard'."] if refused else [])

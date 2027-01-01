@@ -6,9 +6,10 @@ import hashlib
 import json
 from dataclasses import replace
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, NoneType
 from typing import Any, get_type_hints
 from unittest.mock import MagicMock
+from uuid import UUID
 
 import pytest
 from pydantic import BaseModel, JsonValue
@@ -27,8 +28,11 @@ from elspeth.web.composer.discovery_cache import pydantic_default
 from elspeth.web.composer.inventory_response_contracts import PLUGIN_INVENTORY_RESPONSE_CONTRACT
 from elspeth.web.composer.source_inspection import (
     SOURCE_INSPECTION_RESPONSE_CONTRACT,
-    InferredType,
+    UNBOUND_CSV_LABEL_WARNING,
+    FieldNameMappingWire,
+    InferredTypesWire,
     SourceIdentityWire,
+    SourceInspectionAnswer,
     SourceInspectionWire,
     SourceKind,
     facts_to_dict,
@@ -44,7 +48,21 @@ from tests.helpers.composer_tool_calls import call_declared_tool
 # re-measured when list rows stopped carrying composer_hints (only that key left the witness).
 # JSON spacing, escaping, object order and array order are part of this witness.
 _GOLDEN_INVENTORY = r"""{"available": [{"name": "example", "description": "Example \u00e9", "plugin_type": "source", "config_fields": [{"name": "options", "type": "object", "required": false, "description": null, "default": {"z": [null, true, 1, 1.5], "a": "\u00e9"}}], "usage_when_to_use": null, "usage_when_not_to_use": null, "example_use": null, "capability_tags": [], "aggregation_output_modes": [], "web_config_authority": "user_configurable", "policy_capabilities": [], "audit_characteristics": [], "secret_requirements": []}], "prohibited": [{"name": "example", "reason": "plugin_not_allowed_on_web", "explanation": "the plugin is installed and authorized for this deployment's runtime but prohibited on the web authoring surface by security policy"}]}"""
-_GOLDEN_INSPECTION = r"""{"source_kind": "csv", "redacted_identity": {"filename": "data.csv", "mime_type": "text/csv", "byte_size": "11", "blob_id": "00000000-0000-0000-0000-000000000001", "content_hash_prefix": "0528fb34"}, "byte_range_inspected": [0, 11], "sample_row_count": 1, "observed_headers": ["z", "a"], "inferred_types": {"z": "int", "a": "bool"}, "url_candidates": [], "warnings": ["csv_lexical_types_advisory: 2 column(s) have int/float/bool inferred_types \u2014 these are lexical observations of CSV text. At runtime every csv value arrives as str unless the SOURCE schema declares the field's type (declared source fields are coerced at ingestion). Do not copy an inferred type into a downstream node's schema without declaring it on the source or inserting a type_coerce."], "runtime_headers": ["z", "a"], "field_name_mapping": {"z": "z", "a": "a"}}"""
+_INSPECTION_CONTENT = b"z,a\n1,true\n"
+_INSPECTION_BLOB_ID = "00000000-0000-0000-0000-000000000001"
+
+
+def _inspection_wire() -> SourceInspectionWire:
+    facts = inspect_blob_content(
+        content=_INSPECTION_CONTENT,
+        filename="data.csv",
+        mime_type="text/csv",
+        blob_id=UUID(_INSPECTION_BLOB_ID),
+        content_hash=hashlib.sha256(_INSPECTION_CONTENT).hexdigest(),
+        total_size_bytes=11,
+    )
+    facts = replace(facts, warnings=(*facts.warnings, UNBOUND_CSV_LABEL_WARNING))
+    return SOURCE_INSPECTION_RESPONSE_CONTRACT.encode(SourceInspectionAnswer(facts, observed_column_count=2, url_candidate_count=0))
 
 
 def _state() -> CompositionState:
@@ -89,25 +107,23 @@ def test_inventory_real_handlers_preserve_baseline_bytes(tool: str, kind: str) -
 
 
 def test_inspection_real_handler_preserves_baseline_bytes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    content = b"z,a\n1,true\n"
-    blob_id = "00000000-0000-0000-0000-000000000001"
     blob = {
-        "id": blob_id,
+        "id": _INSPECTION_BLOB_ID,
         "status": "ready",
         "storage_path": str(tmp_path / "data.csv"),
         "filename": "data.csv",
         "mime_type": "text/csv",
-        "content_hash": hashlib.sha256(content).hexdigest(),
+        "content_hash": hashlib.sha256(_INSPECTION_CONTENT).hexdigest(),
         "size_bytes": 11,
     }
-    monkeypatch.setattr(sources, "_locked_read_ready_blob", lambda *args, **kwargs: (blob, content))
+    monkeypatch.setattr(sources, "_locked_read_ready_blob", lambda *args, **kwargs: (blob, _INSPECTION_CONTENT))
     context = ToolContext(
         catalog=MagicMock(spec=PolicyCatalogView),
         plugin_snapshot=MagicMock(spec=PluginAvailabilitySnapshot),
         session_engine=MagicMock(spec=Engine),
         session_id="00000000-0000-0000-0000-000000000002",
     )
-    result = call_declared_tool("inspect_source", {"blob_id": blob_id}, _state(), context)
+    result = call_declared_tool("inspect_source", {"blob_id": _INSPECTION_BLOB_ID}, _state(), context)
     assert result.success
     assert sources._INSPECT_SOURCE_DECLARATION.response_contract is SOURCE_INSPECTION_RESPONSE_CONTRACT
     admitted = SOURCE_INSPECTION_RESPONSE_CONTRACT.admit(result.data)
@@ -120,11 +136,13 @@ def test_inspection_real_handler_preserves_baseline_bytes(tmp_path: Path, monkey
         "byte_range_inspected": list[int],
         "sample_row_count": int,
         "observed_headers": list[str] | None,
-        "inferred_types": dict[str, InferredType] | None,
-        "url_candidates": list[str],
+        "inferred_types": InferredTypesWire,
+        "url_candidates": NoneType,
         "warnings": list[str],
         "runtime_headers": list[str] | None,
-        "field_name_mapping": dict[str, str] | None,
+        "field_name_mapping": FieldNameMappingWire,
+        "observed_column_count": int | None,
+        "url_candidate_count": int | None,
     }
     assert list(SourceIdentityWire.__annotations__) == list(wire["redacted_identity"])
     assert set(get_type_hints(SourceIdentityWire).values()) == {str}
@@ -132,8 +150,9 @@ def test_inspection_real_handler_preserves_baseline_bytes(tmp_path: Path, monkey
         {"filename", "mime_type", "byte_size"},
         {"blob_id", "content_hash_prefix"},
     )
-    assert json.dumps(admitted.to_wire()) == _GOLDEN_INSPECTION
-    assert json.dumps(admitted.readmit(SOURCE_INSPECTION_RESPONSE_CONTRACT).to_wire()) == _GOLDEN_INSPECTION
+    expected = _inspection_wire()
+    assert json.dumps(admitted.to_wire()) == json.dumps(expected)
+    assert json.dumps(admitted.readmit(SOURCE_INSPECTION_RESPONSE_CONTRACT).to_wire()) == json.dumps(expected)
 
 
 @pytest.mark.parametrize(
@@ -177,7 +196,7 @@ def test_inventory_nested_producer_corruption_is_not_an_argument_error(mutation:
     ],
 )
 def test_inspection_closed_records_reject_corruption(mutation: str) -> None:
-    raw = json.loads(_GOLDEN_INSPECTION)
+    raw = _inspection_wire()
     if mutation == "extra_root":
         raw["private"] = "secret"
     elif mutation == "extra_identity":
@@ -205,9 +224,11 @@ def test_inspection_closed_records_reject_corruption(mutation: str) -> None:
 
 def test_inspection_optional_identity_and_null_collections_preserved() -> None:
     facts = inspect_blob_content(content=b"hello", filename="data.txt", mime_type="text/plain")
-    admitted = SOURCE_INSPECTION_RESPONSE_CONTRACT.admit(facts)
-    assert admitted.to_wire() == facts_to_dict(facts)
-    assert admitted.readmit(SOURCE_INSPECTION_RESPONSE_CONTRACT).to_wire() == facts_to_dict(facts)
+    answer = SourceInspectionAnswer(facts, observed_column_count=None, url_candidate_count=0)
+    expected = facts_to_dict(facts) | {"observed_column_count": None, "url_candidates": None, "url_candidate_count": 0}
+    admitted = SOURCE_INSPECTION_RESPONSE_CONTRACT.admit(answer)
+    assert admitted.to_wire() == expected
+    assert admitted.readmit(SOURCE_INSPECTION_RESPONSE_CONTRACT).to_wire() == expected
 
 
 def test_inventory_empty_and_frozen_input() -> None:

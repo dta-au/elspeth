@@ -439,7 +439,7 @@ def _routing_label_errors(
     def label(component: str, value: str, field_label: str, *, allow_discard: bool = False) -> None:
         message = _label_message(value, field_label=field_label, allow_discard=allow_discard)
         if message is not None:
-            add(component, message)
+            found.append(ValidationEntry(component, message, "high", "connection_label_invalid", rejected_name=value))
 
     for source_name, source in sources.items():
         component = "source" if source_name == "source" else f"source:{source_name}"
@@ -570,6 +570,7 @@ def _routing_label_errors(
                     message=str(exc),
                     severity="high",
                     error_code="output_name_invalid",
+                    rejected_name=output.name,
                 )
             )
         if not output.on_write_failure or not output.on_write_failure.strip():
@@ -1880,6 +1881,9 @@ class ValidationEntry:
     # projection moves. Keep it that way unless a wire consumer genuinely
     # needs it.
     plugin_identity: tuple[str, str] | None = None
+    # The name or connection label that a naming rule refused. In-memory only,
+    # for the same reason: the consumer must not read it out of ``message``.
+    rejected_name: str | None = None
     # The validation-component ref (``source`` / ``source:<name>`` /
     # ``node:<id>`` / ``output:<name>``) a ``rejected_mutation`` entry is
     # ABOUT. ``component`` stays the literal discriminator
@@ -9451,7 +9455,7 @@ class CompositionState:
                 )
             node_id_message = _composer_node_id_validation_message(node.id, node.node_type)
             if node_id_message is not None:
-                errors.append(_err(f"node:{node.id}", node_id_message, "high", "node_id_invalid"))
+                errors.append(ValidationEntry(f"node:{node.id}", node_id_message, "high", "node_id_invalid", rejected_name=node.id))
             if node.id == "source" or node.id.startswith("source:"):
                 errors.append(
                     _err(
@@ -9947,9 +9951,9 @@ class CompositionState:
                     )
 
                 for branch_name, connection_name in zip(branch_names, branch_connections, strict=True):
-                    for value, field_label in (
-                        (branch_name, "branch name"),
-                        (connection_name, f"branch '{branch_name}' input connection"),
+                    for value, field_label, allow_discard in (
+                        (branch_name, "branch name", True),
+                        (connection_name, f"branch '{branch_name}' input connection", False),
                     ):
                         try:
                             if type(value) is not str or not value.strip():
@@ -9957,6 +9961,7 @@ class CompositionState:
                             _validate_connection_or_sink_name(
                                 value,
                                 field_label=f"row_union {field_label}",
+                                allow_discard=allow_discard,
                             )
                         except ValueError as exc:
                             invalid_row_union_branch_nodes.add(node.id)

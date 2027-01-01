@@ -30,7 +30,7 @@ from elspeth.plugins.sources.json_source import JSONSourceConfig
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.source_inspection import (
     SourceInspectionFacts,
-    SourceInspectionWire,
+    SourceInspectionFactsWire,
     derive_extra_column_risk,
     derive_required_header_mismatch_risk,
     facts_from_dict,
@@ -1175,7 +1175,7 @@ class TestFactsToDict:
         first, second = facts_to_dict(facts), facts_to_dict(facts)
         assert first is not second
         for wire in (first, second):
-            assert list(wire) == list(SourceInspectionWire.__annotations__)
+            assert list(wire) == list(SourceInspectionFactsWire.__annotations__)
             assert json.dumps(wire) == expected
             assert wire == json.loads(expected)
         for left, right in zip(first.values(), second.values(), strict=True):

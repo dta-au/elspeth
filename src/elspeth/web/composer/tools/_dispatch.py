@@ -41,6 +41,7 @@ from elspeth.web.composer.inline_prompt_limit import inline_prompt_refusal_messa
 from elspeth.web.composer.protocol import REQUEST_INTERPRETATION_REVIEW_KIND_VALUES, ToolArgumentError
 from elspeth.web.composer.received_arguments import DispatchableArguments, ReceivedToolArguments, ReviewedPipelineArguments
 from elspeth.web.composer.state import (
+    _DISCARD_ROUTE_TARGET,
     CompositionState,
     ValidationSummary,
 )
@@ -819,6 +820,14 @@ def _enforce_composition_interpretation_gate(
     if not result.success:
         return result
     if EffectDomain.GRAPH in effects.domains:
+        for problem in result.validation.errors:
+            if problem.rejected_name == _DISCARD_ROUTE_TARGET:
+                return _saved_graph_rejection_result(
+                    prior_state,
+                    problem.message,
+                    error_code=cast(str, problem.error_code),
+                    rejected_component=problem.component,
+                )
         # A repair may remove one of three owners and still leave two.
         for clash in component_name_clashes(result.updated_state):
             if clash.reason != "graph_namespace_collision":

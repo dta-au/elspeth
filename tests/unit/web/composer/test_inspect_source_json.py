@@ -183,7 +183,8 @@ async def test_cut_file_does_not_add_url_values_from_decoded_strings(env: dict[s
     body = rb'[{"link":"https:\/\/example.com\/item"},{"notes":"' + b"x" * 9000 + b'"}]'
     data = await _inspect(env, body)
     assert data["observed_headers"] == ["link"]
-    assert data["url_candidates"] == []
+    assert data["url_candidates"] is None
+    assert data["url_candidate_count"] == 0
 
 
 async def test_complete_documents_and_json_lines_keep_their_texts(env: dict[str, Any]) -> None:

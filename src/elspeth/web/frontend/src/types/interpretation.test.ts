@@ -93,9 +93,9 @@ describe("interpretation protocol types", () => {
   });
 
 
-  it("InterpretationEvent has the exhaustive 26-field shape (compile-time exact-keys check)", () => {
+  it("InterpretationEvent has the exhaustive 27-field shape (compile-time exact-keys check)", () => {
     // Adding/removing a field on the TS interface breaks this assignment.
-    // The 26-field count mirrors the InterpretationEventResponse pydantic
+    // The 27-field count mirrors the InterpretationEventResponse pydantic
     // schema in src/elspeth/web/sessions/schemas.py.
     const _exact: Equals<
       keyof InterpretationEvent,
@@ -109,6 +109,7 @@ describe("interpretation protocol types", () => {
       | "llm_draft"
       | "earlier_answer"
       | "decision"
+      | "prompt_file_names"
       | "accepted_value"
       | "choice"
       | "created_at"

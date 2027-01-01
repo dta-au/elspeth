@@ -19,6 +19,7 @@ from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_s
 from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.literal_values import literal_values
 from elspeth.web.composer.state import (
+    _DISCARD_ROUTE_TARGET,
     CompositionState,
     EdgeSpec,
     NodeSpec,
@@ -26,6 +27,7 @@ from elspeth.web.composer.state import (
     PipelineMetadata,
     SourceSpec,
     _composer_node_id_validation_message,
+    _routing_label_errors,
     queue_node_contract_error,
     structural_node_plugin_error,
     validate_composer_output_name,
@@ -243,6 +245,9 @@ def checkpoint_identity_problems(state: CompositionState) -> tuple[tuple[str, st
             validate_composer_output_name(output.name)
         except ValueError as exc:
             problems.append(("output_name_invalid", str(exc)))
+    for problem in _routing_label_errors(sources=state.sources, nodes=state.nodes, outputs=state.outputs):
+        if problem.error_code == "connection_label_invalid" and problem.rejected_name == _DISCARD_ROUTE_TARGET:
+            problems.append(("connection_label_invalid", problem.message))
     for node in state.nodes:
         node_id_error = _composer_node_id_validation_message(node.id, node.node_type)
         if node_id_error is not None:

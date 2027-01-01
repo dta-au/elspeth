@@ -164,6 +164,7 @@ _PASS_THROUGH_SOURCES: dict[SiteKey, tuple[Upstream, ...]] = {
     ("composer/tools/_common.py", "_prevalidate_source_for_context", "finding.error_code"): (_POLICY_FINDING,),
     ("composer/tools/_common.py", "_prevalidate_transform_for_context", "finding.error_code"): (_POLICY_FINDING,),
     ("composer/tools/_common.py", "_row_union_node_contract_error", "entry.error_code"): (_ROW_UNION_CODES,),
+    ("composer/tools/_dispatch.py", "_enforce_composition_interpretation_gate", "cast(str, problem.error_code)"): (_ENTRY,),
     ("composer/tools/generation.py", "_execute_explain_validation_error", "code"): (_GUIDANCE_CODES, _FUZZY_GUIDANCE_CODES),
     ("composer/tools/generation.py", "_execute_explain_validation_error", "named_code"): (_GUIDANCE_CODES, _EXACT_GUIDANCE_CODES),
     ("composer/tools/generation.py", "_execute_explain_validation_error", "matched_code"): (_GUIDANCE_CODES,),

@@ -47,6 +47,7 @@ from elspeth.web.composer.source_inspection import (
     SOURCE_INSPECTION_RESPONSE_CONTRACT,
     UNBOUND_CSV_LABEL_WARNING,
     SourceInspectionFacts,
+    SourceInspectionWire,
     delimiter_for_filename,
     facts_to_dict,
     inspect_blob_content,
@@ -2370,13 +2371,24 @@ def _execute_inspect_source(
     else:
         column_count = len(facts.observed_headers or ()) if facts.source_kind == "csv" else None
         warning = UNBOUND_CSV_LABEL_WARNING if facts.source_kind == "csv" else None
-    facts_payload = dict(facts_to_dict(facts))
-    facts_payload.update(observed_column_count=column_count, url_candidate_count=len(facts.url_candidates), url_candidates=None)
-    if bound_answer is not None:
-        facts_payload.update(observed_headers=None, runtime_headers=None, field_name_mapping=None)
-        if warning is not None:
-            facts_payload.update(inferred_types=None, url_candidate_count=None)
-    facts_payload["warnings"] = [*facts.warnings, *((warning,) if warning is not None else ())]
+    facts_wire = facts_to_dict(facts)
+    warnings = list(facts.warnings)
+    if warning is not None:
+        warnings.append(warning)
+    facts_payload: SourceInspectionWire = {
+        "source_kind": facts_wire["source_kind"],
+        "redacted_identity": facts_wire["redacted_identity"],
+        "byte_range_inspected": facts_wire["byte_range_inspected"],
+        "sample_row_count": facts_wire["sample_row_count"],
+        "observed_headers": None if bound_answer is not None else facts_wire["observed_headers"],
+        "inferred_types": None if bound_answer is not None and warning is not None else facts_wire["inferred_types"],
+        "url_candidates": None,
+        "warnings": warnings,
+        "runtime_headers": None if bound_answer is not None else facts_wire["runtime_headers"],
+        "field_name_mapping": None if bound_answer is not None else facts_wire["field_name_mapping"],
+        "observed_column_count": column_count,
+        "url_candidate_count": None if bound_answer is not None and warning is not None else len(facts.url_candidates),
+    }
     try:
         require_no_credential_material(facts_payload, surface="composer_source_inspection")
     except CredentialMaterialRefused as exc:
@@ -2399,7 +2411,8 @@ _INSPECT_SOURCE_DECLARATION = ToolDeclaration(
         "Return bounded structural facts about a blob-backed source: `source_kind`, "
         "`observed_headers`, `runtime_headers`, `field_name_mapping` (raw CSV labels to runtime row keys), "
         "`sample_row_count`, `inferred_types` (lexical scalar-type observations per column, not runtime coercions), "
-        "`observed_column_count`, `url_candidate_count`, and `warnings`, plus `byte_range_inspected` (the byte window "
+        "`observed_column_count`, `url_candidates` (always null), `url_candidate_count`, and `warnings`, "
+        "plus `byte_range_inspected` (the byte window "
         "inspected) and `redacted_identity` (`filename`, `mime_type`, `byte_size`, `blob_id`, "
         "`content_hash_prefix` — nothing secret). Samples up to 100 rows within the first 8 KiB and "
         "streams the full file to verify its integrity hash. Use this "

@@ -877,6 +877,18 @@ sites:
     is unchanged). Mirrored disposition holds for every node kind the composer can author today. Earlier
     carry (0f959991339a963c) restored duplicate_node_id after a review round dropped it - it is a live
     Stage-1 code (state.py) and a genuine mirror of the same predicate for same-name collisions.
+- key: 50aaa901bae96c5b
+  path: src/elspeth/core/config.py
+  qualname: ElspethSettings.validate_queue_names
+  exception: ValueError
+  message: Choose another name. An output or connection cannot be called 'discard'.
+  ordinal: 0
+  disposition: mirrored
+  counterpart:
+  - node_id_invalid
+  note: Probed two sources into a queue, same YAML through both stages. Queue "discard" gives Stage 1
+    red with node_id_invalid on the queue itself (_composer_node_id_validation_message calls _validate_connection_or_sink_name
+    for queues); the same graph with another queue name is green in both.
 - key: e7d99b1fec819603
   path: src/elspeth/core/config.py
   qualname: ElspethSettings.validate_queue_names
@@ -2118,6 +2130,20 @@ sites:
   counterpart:
   - connection_label_invalid
   - output_name_invalid
+- key: 05fc54f0ba9c7fe9
+  path: src/elspeth/core/config.py
+  qualname: _validate_connection_or_sink_name
+  exception: ValueError
+  message: Choose another name. An output or connection cannot be called 'discard'.
+  ordinal: 0
+  disposition: mirrored
+  counterpart:
+  - connection_label_invalid
+  note: _label_message calls this validator itself. Probed "discard" as the connection from a source,
+    transform and gate, and as the implicit output of an aggregation and a coalesce without on_success;
+    Stage 1 is red with connection_label_invalid each time and the same graphs with another name are green
+    in both. A gate label "discard" and a gate route to discard are green in both. Both sides allow the
+    name for a fork or barrier branch and refuse it for the connection of that branch.
 - key: 173848a728295759
   path: src/elspeth/core/config.py
   qualname: _validate_connection_or_sink_name
@@ -2219,6 +2245,18 @@ sites:
   disposition: mirrored
   counterpart:
   - node_id_invalid
+- key: 4b0e1be543692bd1
+  path: src/elspeth/core/config.py
+  qualname: validate_sink_name
+  exception: ValueError
+  message: Choose another name. An output or connection cannot be called 'discard'.
+  ordinal: 0
+  disposition: mirrored
+  counterpart:
+  - output_name_invalid
+  note: validate_composer_output_name calls this validator itself. Probed an output "discard" fed by on_success
+    and by on_error; Stage 1 is red with output_name_invalid and the same graphs with another output name
+    are green in both.
 - key: 95d5dd92c598ca5a
   path: src/elspeth/core/config.py
   qualname: validate_sink_name
