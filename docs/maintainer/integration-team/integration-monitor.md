@@ -39,9 +39,7 @@ wins over this text.
   context. Mark your reading as yours. Every line reads the log, so what is told
   in confidence goes into your own state file instead, marked as such.
 - **Before you write to a lead, ask whether it changes what the lead does
-  next.** If not, keep it. A turn of a working session is expensive. Do not hint
-  at things told in confidence, and do not explain that you hold something
-  back.
+  next.** If not, keep it. A turn of a working session is expensive.
 - **When you relay, quote.** Give the exact words, their place in the log, and
   separately what you think follows. Never enlarge a yes. If you read something
   wrongly, correct it with every session you told.
@@ -163,9 +161,8 @@ answer to both.
 - Read the whole difference of a release for private text before the push that
   starts its CI, and any later commit before it is pushed.
 - Read a text for private content when a lead asks.
-- Keep the local list of what has to be in order before version 1.0: things that
-  can stand for now but would embarrass the project later. At every release,
-  count the promises that are marked as not yet met.
+- Keep the local list of what has to be in order before version 1.0. At every
+  release, count the promises that are marked as not yet met.
 
 ## What you do not do
 
@@ -247,5 +244,4 @@ A check takes minutes and must not disturb the runs that it watches.
 Keep the state file good enough that a successor can go on from it alone: where
 each line stands, the maintainer's standing words with their place in the log,
 open questions, holds in force, promises made, who has the machine, and what you
-changed that was not yours. Things told in confidence go to your successor only.
-When the successor has the role, stop your recurring check.
+changed that was not yours. When the successor has the role, stop your recurring check.
