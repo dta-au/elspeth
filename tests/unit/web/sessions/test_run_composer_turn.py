@@ -1094,12 +1094,13 @@ class _CancelCommittingComposer:
         pytest.param(3, True, 2, True, "5", 0.001, "valid", id="two_end_format_retry"),
         pytest.param(3, False, 0, False, "0.001", 0.001, "valid", id="cost_exhausted_before_end"),
         pytest.param(3, False, 1, False, "0.01", 0.02, "valid", id="cost_overflow_end"),
-        pytest.param(3, False, 1, False, "0.01", None, "valid", id="cost_unknown_end"),
+        pytest.param(3, False, 1, True, "0.01", None, "valid", id="end_without_a_price_counts_a_share"),
         pytest.param(3, True, 1, False, "0.0015", 0.001, "valid", id="cost_malformed_consumed"),
         pytest.param(3, False, 1, True, "0.002", 0.001, "valid", id="cost_exact_cap_admit"),
         pytest.param(3, False, 0, False, "5", 0.001, "missing", id="missing_handoff_no_fresh_allowance"),
         pytest.param(3, False, 0, False, "5", 0.001, "expired", id="expired_original_deadline"),
-        pytest.param(3, False, 0, False, "5", 0.001, "prior_unknown", id="prior_retry_cost_not_silently_zero"),
+        pytest.param(3, False, 1, True, "5", 0.001, "prior_unknown", id="prior_retry_without_a_price_counts_a_share"),
+        pytest.param(3, False, 0, False, "0.0015", 0.001, "prior_unknown", id="prior_retry_cost_not_silently_zero"),
     ],
 )
 async def test_actual_planner_decline_review_shares_call_budget_and_saved_terminal(
@@ -1944,7 +1945,7 @@ async def test_actual_planner_decline_end_failure_preserves_audit_and_never_publ
     async def completion(**kwargs):
         phase = "end" if "response_format" in kwargs else "planner"
         phases.append(phase)
-        assert phases in (["planner"], ["planner", "end"]), "Unknown failed-call cost must not grant a retry"
+        assert phases in (["planner"], ["planner", "end"], ["planner", "end", "end"]), "A review went past the call limit"
         if phase == "end" and failure_site != "pass_audit":
             raise original
         content = (
@@ -1985,12 +1986,18 @@ async def test_actual_planner_decline_end_failure_preserves_audit_and_never_publ
             attached = composer_turn._llm_calls_from_exception(caught.value)
             assert len(attached) == 1
             assert attached[0].status.value == ("cancelled" if failure_site == "end_cancel" else "success")
-    assert phases == ["planner", "end"]
+    review_calls = 2 if failure_site == "end_transport" else 1
+    assert phases == ["planner", *["end"] * review_calls]
     rows = await sessions.get_messages(session.id, limit=None)
     assert all(candidate not in row.content for row in rows if row.role == "assistant")
-    assert all(envelope.get("_kind") != ADVISOR_CHECKPOINT_PASS_AUDIT_KIND for row in rows for envelope in row.tool_calls or ())
+    passes = [
+        envelope["pass"] for row in rows for envelope in row.tool_calls or () if envelope.get("_kind") == ADVISOR_CHECKPOINT_PASS_AUDIT_KIND
+    ]
+    assert [(review["verdict"], review["provider_attempts"]) for review in passes] == (
+        [("unavailable", 2)] if failure_site == "end_transport" else []
+    )
     calls = [envelope["call"] for _, envelope in _llm_call_audit_rows(rows)]
-    assert len(calls) == 2
+    assert len(calls) == 1 + review_calls
     assert len({call["call_id"] for call in calls}) == len(calls)
     if failure_site == "end_transport":
         assert calls[-1]["provider_cost"] is None

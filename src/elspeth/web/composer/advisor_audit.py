@@ -295,6 +295,7 @@ _CHECKPOINT_VERDICTS: Final = frozenset(literal_values(AdvisorCheckpointTelemetr
 _CHECKPOINT_SOURCES: Final = frozenset(literal_values(AdvisorCheckpointVerdictSource))
 _PUBLICATION_BRANCHES: Final = frozenset(literal_values(AdvisorTerminalPublicationBranch))
 _PREFLIGHT_SHAPES: Final = frozenset(literal_values(AdvisorPreflightShape))
+# No longer written: "prior_call_cost_unknown". Session stores of the current epoch can hold it.
 AdvisorReviewNotRunReason = Literal["budget_exhausted", "prior_call_cost_unknown"]
 AdvisorUnrenderedFailureClass = Literal["unavailable", "request_rejected", "malformed", AdvisorReviewNotRunReason]
 AdvisorOrdinaryFlagReason = Literal["flagged_final_pass", "flagged_no_repair"]
