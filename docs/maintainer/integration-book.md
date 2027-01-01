@@ -107,8 +107,10 @@ purpose, such as a bug burndown, has its own lead and does not count.
 | **May not** | Take in scope outside its core | Steer the working release, or build before the maintainer starts its own | Build, land or run wide tests |
 | **Pace** | Full | Full | Quiet. Idle time is fine and is not filled |
 
-- **Help at a blocker.** The working lead asks the planning lead directly and
-  names the piece. The planning lead returns it with its state.
+- **Help at a blocker.** The working lead tells the monitor what is stuck. The
+  monitor decides whether it is a blocker, who takes which piece and until when.
+  Sheer volume counts too. Decisions and landings of the working release stay
+  with its lead.
 - **New scope goes to the collector.** The exceptions are a proven P0 or P1,
   which is repaired at once in the release being built, and a small piece in
   code that is open anyway.
