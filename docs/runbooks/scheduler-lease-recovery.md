@@ -924,9 +924,10 @@ chgrp <shared-group> <state-dir> <state-dir>/audit.db    # shared group
 chmod g+rw <state-dir>/audit.db                          # database mode for the shared group
 chmod g+ws <state-dir>                                    # group-writable + setgid
 # only when rate_limit.persistence_path is shared between different accounts,
-# once the first process has created the file:
-chgrp <shared-group> <rate-limit-database>
+# once the first process has created the file (and its folder, if that was missing):
+chgrp <shared-group> <rate-limit-folder> <rate-limit-database>
 chmod g+rw <rate-limit-database>
+chmod g+ws <rate-limit-folder>
 ```
 
 Run these commands while no process has the database open. If that is not

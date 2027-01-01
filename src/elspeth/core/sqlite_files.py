@@ -1,8 +1,7 @@
 """The file that a SQLite connection opens, and its allocation."""
 
 import os
-from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import unquote, unquote_to_bytes
 
 from sqlalchemy.engine import URL
 
@@ -12,8 +11,10 @@ def sqlite_file(filename: str, *, uri: bool) -> tuple[str, tuple[str, ...]]:
     if not uri or not filename.startswith("file:"):
         return filename, ()
     address, _, query = filename.partition("#")[0].partition("?")
-    name = str(Path.from_uri(address)) if address.startswith("file:/") else unquote(address.removeprefix("file:"))
-    return name, tuple(part for part in query.split("&") if part)
+    path = address.removeprefix("file:")
+    if path.startswith(("///", "//localhost/")):
+        path = "/" + path.removeprefix("//").partition("/")[2]
+    return os.fsdecode(unquote_to_bytes(path)), tuple(part for part in query.split("&") if part)
 
 
 def create_private_sqlite_file(url: URL) -> bool:

@@ -221,6 +221,35 @@ def test_install_creates_the_file_that_sqlite_then_opens(tmp_path: Path, monkeyp
         engine.dispose()
 
 
+@pytest.mark.parametrize(
+    "address", ["file:a%FFb.db", "file:{folder}/a%FFb.db", "file:{folder}/a%09b.db", "file://localhost{folder}/a%09b.db"]
+)
+def test_install_reads_the_bytes_of_an_address_as_sqlite_does(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, address: str) -> None:
+    monkeypatch.chdir(tmp_path)
+    engine = create_engine(parse_database_url(f"sqlite:///{address.format(folder=tmp_path)}?uri=true"))
+    try:
+        with _process_umask(0o022):
+            install_sqlite_full_sync(engine)
+            with engine.begin() as connection:
+                connection.exec_driver_sql("CREATE TABLE output(id INTEGER)")
+        (created,) = tmp_path.iterdir()
+        assert os.fsencode(created.name) == (b"a\xffb.db" if "%FF" in address else b"a\tb.db")
+        assert _mode(created) == 0o600
+    finally:
+        engine.dispose()
+
+
+def test_sqlite_itself_refuses_an_address_on_another_host(tmp_path: Path) -> None:
+    engine = create_engine(parse_database_url(f"sqlite:///file://another{tmp_path}/a.db?uri=true"))
+    try:
+        install_sqlite_full_sync(engine)
+        with pytest.raises(OperationalError, match="invalid uri authority"), engine.connect():
+            pass
+        assert not any(tmp_path.iterdir())
+    finally:
+        engine.dispose()
+
+
 def test_product_memory_databases_leave_no_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Fails if either changed writer turns an in-memory address into a filename."""
     monkeypatch.chdir(tmp_path)

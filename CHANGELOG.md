@@ -40,9 +40,10 @@ stays in the commit history.
        aws_bedrock_prompt_shield: {requests_per_minute: 400}
        aws_bedrock_content_safety: {requests_per_minute: 400}
    ```
-5. New audit, session and output databases can be read and changed only by the
+5. New audit and session databases can be read and changed only by the
    account that runs ELSPETH. To give another account access, change the mode
-   of the database file, with its -wal and -shm files.
+   of the database file, with its -wal and -shm files. An output database
+   keeps the mode that it has when you provision it.
 6. Provision the target table and the effect ledger of every database output
    before a live run, even if no row reaches it. A missing table stops the
    pipeline before it processes a row.
