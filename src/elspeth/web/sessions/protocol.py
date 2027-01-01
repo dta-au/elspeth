@@ -12,7 +12,7 @@ CompositionStateData is the input DTO for saving new state versions.
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import InitVar, dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -3400,6 +3400,10 @@ class SessionServiceProtocol(Protocol):
         ``published_only`` hides pending cards on a turn's working revisions
         from the page. The turn itself still reads its own surfacing evidence.
         """
+        ...
+
+    async def closed_prompt_file_names(self, session_id: UUID, event_ids: Collection[UUID]) -> dict[UUID, tuple[str, ...] | None]:
+        """The names of the files each closed prompt card was about; ``None`` if its record is damaged."""
         ...
 
     async def get_prompt_review_snapshot(self, session_id: UUID, event_id: UUID) -> Mapping[str, Any] | None:

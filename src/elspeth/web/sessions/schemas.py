@@ -739,6 +739,8 @@ class InterpretationEventResponse(_StrictResponse):
     # Only on open pipeline_decision cards, and only in the list response.
     # Read from the draft, never from the LLM's text.
     decision: DecisionMatterResponse | None = None
+    # Historical names from a resolved prompt card's verified snapshot.
+    prompt_file_names: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
     accepted_value: str | None = None
     choice: InterpretationChoice
     created_at: datetime

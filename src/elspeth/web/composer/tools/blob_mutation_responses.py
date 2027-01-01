@@ -70,6 +70,7 @@ class _PluralSourceBinding(_SourceBinding):
 
 class _InlineRef(MutationPayload):
     field_path: str
+    filename: str
     superseded_review_ids: FrozenItems[str] | None = Field(default=None, min_length=1)
 
 

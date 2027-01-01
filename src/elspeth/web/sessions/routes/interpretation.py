@@ -54,18 +54,34 @@ from ._helpers import (
 
 
 def _display_events(
-    events: list[InterpretationEventRecord], matters: dict[UUID, DecisionMatterResponse]
+    events: list[InterpretationEventRecord],
+    matters: dict[UUID, DecisionMatterResponse],
+    prompt_file_names: dict[UUID, tuple[str, ...] | None],
 ) -> ListInterpretationEventsResponse:
     assert isinstance(events, PublishedInterpretations)
     cards = []
     for event in events:
+        names = prompt_file_names[event.id] if event.id in prompt_file_names else ()
+        if names is None:
+            events.omitted_ids.append(str(event.id))
+            continue
         try:
-            cards.append(_interpretation_event_response(event, matters[event.id] if event.id in matters else None))
+            card = _interpretation_event_response(event, matters[event.id] if event.id in matters else None)
+            cards.append(card.model_copy(update={"prompt_file_names": names}))
         except ValidationError:
             if event.choice is InterpretationChoice.PENDING:
                 raise
             events.omitted_ids.append(str(event.id))
     return ListInterpretationEventsResponse(events=cards, omitted_ids=events.omitted_ids)
+
+
+def _closed_prompt_cards(events: list[InterpretationEventRecord]) -> list[UUID]:
+    return [
+        event.id
+        for event in events
+        if event.kind is InterpretationKind.LLM_PROMPT_TEMPLATE
+        and event.choice in (InterpretationChoice.ACCEPTED_AS_DRAFTED, InterpretationChoice.AMENDED)
+    ]
 
 
 def register_interpretation_routes(router: APIRouter) -> None:
@@ -189,6 +205,7 @@ def register_interpretation_routes(router: APIRouter) -> None:
                     reviewed_anchor=body.reviewed_anchor,
                     session_operation_context=compose_operation_lease.context,
                 )
+                prompt_file_names = await service.closed_prompt_file_names(session_id, _closed_prompt_cards([event]))
         except InterpretationEventAlreadyResolvedError as exc:
             closed = next((e for e in await service.list_interpretation_events(session_id, status="all") if e.id == event_id), None)
             if closed is not None and closed.choice is InterpretationChoice.SUPERSEDED:
@@ -313,7 +330,7 @@ def register_interpretation_routes(router: APIRouter) -> None:
         # the gated composition_states insert; integrity failures surface in
         # the AuditIntegrityError arm above as a coded 500.
         return InterpretationResolveResponse(
-            event=_interpretation_event_response(event),
+            event=_interpretation_event_response(event).model_copy(update={"prompt_file_names": prompt_file_names.get(event.id) or ()}),
             new_state=_state_response(new_state),
         )
 
@@ -353,7 +370,7 @@ def register_interpretation_routes(router: APIRouter) -> None:
         service: SessionServiceProtocol = raw_request.app.state.session_service
         events = await service.list_interpretation_events(session_id, status=status, published_only=True)
         matters = await _open_decision_matters(service, session_id, events)
-        display = _display_events(events, matters)
+        display = _display_events(events, matters, await service.closed_prompt_file_names(session_id, _closed_prompt_cards(events)))
         if session.forked_from_session_id is not None and any(
             e.choice is InterpretationChoice.PENDING and e.kind is InterpretationKind.VAGUE_TERM for e in events
         ):
@@ -466,5 +483,5 @@ def register_interpretation_routes(router: APIRouter) -> None:
                 InterpretationSource.AUTO_INTERPRETED_NO_SURFACES,
             ),
         )
-        display = _display_events(events, {})
+        display = _display_events(events, {}, {})
         return OptOutSummaryResponse(events=display.events, omitted_ids=display.omitted_ids)

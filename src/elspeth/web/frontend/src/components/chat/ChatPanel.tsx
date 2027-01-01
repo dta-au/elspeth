@@ -138,11 +138,13 @@ function InterpretationConfirmation({
   kind,
   affectedNodeId,
   resolvedAt,
+  promptFileNames,
 }: {
   userTerm: string;
   kind: InterpretationEvent["kind"];
   affectedNodeId: string | null;
   resolvedAt: string | null;
+  promptFileNames: readonly string[];
 }) {
   // Validate BEFORE formatting: Intl.DateTimeFormat.format() THROWS
   // RangeError on an invalid Date, so an unparseable resolved_at must drop
@@ -182,6 +184,7 @@ function InterpretationConfirmation({
             </em>
           </>
         )}
+        {promptFileNames.length > 0 && <> from {promptFileNames.join(", ")}</>}
         .
         {resolvedAt !== null && resolvedLabel !== null && (
           <>
@@ -745,6 +748,7 @@ export function ChatPanelContent({
         kind: InterpretationEvent["kind"];
         affectedNodeId: string | null;
         resolvedAt: string | null;
+        promptFileNames: readonly string[];
       }[]
     >();
     for (const event of approvedInterpretations) {
@@ -758,6 +762,7 @@ export function ChatPanelContent({
         kind: event.kind,
         affectedNodeId: event.affected_node_id,
         resolvedAt: event.resolved_at,
+        promptFileNames: event.prompt_file_names ?? [],
       };
       const approvals = byToolCall.get(toolCallId);
       if (approvals === undefined) byToolCall.set(toolCallId, [approval]);
@@ -790,6 +795,7 @@ export function ChatPanelContent({
       kind: InterpretationEvent["kind"];
       affectedNodeId: string | null;
       resolvedAt: string | null;
+      promptFileNames: readonly string[];
     }[] = [];
     for (const event of approvedInterpretations) {
       const userTerm = event.user_term;
@@ -802,6 +808,7 @@ export function ChatPanelContent({
         kind: event.kind,
         affectedNodeId: event.affected_node_id,
         resolvedAt: event.resolved_at,
+        promptFileNames: event.prompt_file_names ?? [],
       });
     }
     return tail;
@@ -1254,6 +1261,7 @@ export function ChatPanelContent({
                         kind={conf.kind}
                         affectedNodeId={conf.affectedNodeId}
                         resolvedAt={conf.resolvedAt}
+                        promptFileNames={conf.promptFileNames}
                       />
                     ))}
                   </Fragment>
@@ -1333,6 +1341,7 @@ export function ChatPanelContent({
                   kind={conf.kind}
                   affectedNodeId={conf.affectedNodeId}
                   resolvedAt={conf.resolvedAt}
+                  promptFileNames={conf.promptFileNames}
                 />
               ))}
             </section>

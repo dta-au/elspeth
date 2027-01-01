@@ -13,7 +13,7 @@ import json
 import os
 import threading
 import uuid
-from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Coroutine, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -6267,6 +6267,29 @@ class SessionServiceImpl:
                 return display
 
         return cast(list[InterpretationEventRecord], await self._run_sync(_sync))
+
+    async def closed_prompt_file_names(self, session_id: UUID, event_ids: Collection[UUID]) -> dict[UUID, tuple[str, ...] | None]:
+        """Read the reviewed snapshots of these cards in one query, without their graphs."""
+
+        def _sync() -> dict[UUID, tuple[str, ...] | None]:
+            names: dict[UUID, tuple[str, ...] | None] = {}
+            snapshots = prompt_review_snapshots_table.c
+            with self._engine.connect() as conn:
+                for row in conn.execute(
+                    select(snapshots.event_id, snapshots.anchor, snapshots.snapshot_json).where(
+                        snapshots.session_id == str(session_id), snapshots.event_id.in_([str(event_id) for event_id in event_ids])
+                    )
+                ):
+                    try:
+                        snapshot = verify_prompt_review_snapshot_payload(row.snapshot_json)
+                    except AuditIntegrityError:
+                        names[UUID(row.event_id)] = None
+                        continue
+                    intact = snapshot.session_id == session_id and snapshot.anchor == row.anchor
+                    names[UUID(row.event_id)] = tuple(binding.filename for binding in snapshot.bindings) if intact else None
+            return names
+
+        return await self._run_sync(_sync) if event_ids else {}
 
     async def get_prompt_review_snapshot(self, session_id: UUID, event_id: UUID) -> Mapping[str, Any] | None:
         """Read an event-bound full prompt snapshot under its session identity."""

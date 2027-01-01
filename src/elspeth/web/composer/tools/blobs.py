@@ -869,6 +869,7 @@ class InlineContentMarker(TypedDict):
 
 class BlobReferenceNotes(TypedDict):
     field_path: str
+    filename: str
     superseded_review_ids: NotRequired[list[str]]
 
 
@@ -1840,7 +1841,7 @@ def _execute_wire_blob_inline_ref(
                     _query_file_stranded_term_refusal(node_id, ref.field_path, stranded_count, node_index=node_index),
                     error_code="vague_term_query_override",
                 )
-    data: BlobReferenceNotes = {"field_path": ref.field_path}
+    data: BlobReferenceNotes = {"field_path": ref.field_path, "filename": blob["filename"]}
     if superseded_review_ids:
         # The replaced prompt's vague-term reviews, named so the model can tell
         # the user which definitions no longer apply.
@@ -1865,7 +1866,7 @@ _WIRE_BLOB_INLINE_REF_DECLARATION = ToolDeclaration(
         "Wiring a file onto system_prompt or one query template replaces only that text and removes no term review. "
         "A query template is refused (vague_term_query_override) if the wire would strand pending node-level term reviews. "
         "The refusal names the repairs. "
-        "Once applied, returns `field_path` and, for removed prompt reviews, `superseded_review_ids`."
+        "Once applied, returns `field_path`, `filename` and, for removed prompt reviews, `superseded_review_ids`."
     ),
     json_schema={
         "type": "object",

@@ -239,6 +239,8 @@ export interface InterpretationEvent {
   // acknowledgement. The server always sends the key; it is optional here
   // because the other kinds never have one.
   decision?: DecisionMatter | null;
+  /** Historical file names from a resolved prompt card's verified snapshot. */
+  prompt_file_names?: string[];
   // Null until the row is resolved and for session-marker/no-surfaces
   // rows; non-null on surface-specific opt-out rows (= the baked draft).
   accepted_value: string | null;

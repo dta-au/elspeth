@@ -37,7 +37,7 @@ _OTHER = {**_BLOB, "blob_id": "05f01d28-6b41-41e9-8d17-75b427084d93", "filename"
 _CREATED = {**_BLOB, "originated_in": "this_tool_call"}
 _DELETED = {"blob_id": _BLOB["blob_id"], "deleted": True}
 _REPORT = {"blob_id": _BLOB["blob_id"], "filename": "report.json", "status": "suspected_unverified"}
-_INLINE = {"field_path": "nodes[0].options.prompt_template"}
+_INLINE = {"field_path": "nodes[0].options.prompt_template", "filename": "prompt.txt"}
 _NOTE = {"server_owned_metadata_note": "Kept the stored metadata."}
 
 
@@ -99,7 +99,7 @@ def test_inline_marker_order_and_notes_without_reviews(blob_env: dict[str, Any],
     if encoding == "latin-1":
         expected.append(("encoding", "latin-1"))
     assert list(marker.items()) == expected
-    assert result.data == {"field_path": path}
+    assert result.data == {"field_path": path, "filename": "prompt.txt"}
 
 
 def test_plural_binding_detaches_its_ordered_receipts_from_both_wire_copies() -> None:
