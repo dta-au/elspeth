@@ -44,13 +44,48 @@ stays in the commit history.
    account that runs ELSPETH. To give another account access, change the mode
    of the database file, with its -wal and -shm files. An output database
    keeps the mode that it has when you provision it.
-6. Provision the target table and the effect ledger of every database output
+6. Failed rows over the row limit of `batch_duplicate_annotator`, `batch_rank`,
+   `batch_outlier_annotator`, `batch_paired_preference` and
+   `batch_drift_compare` are recorded with the reason `too_many_rows`. Filters
+   that look for `validation_failed` need the new word.
+7. Provision the target table and the effect ledger of every database output
    before a live run, even if no row reaches it. A missing table stops the
    pipeline before it processes a row.
+8. Web pipelines where the operator requires a prompt shield or a content
+   safety check: a check inside a branch no longer goes with a join or a
+   collector that can give out a row without that branch (`first`,
+   `best_effort`, a quorum of some branches). Put the check before the split,
+   or use `require_all`. A check that reads only model answers made in the same
+   branch may stay there.
+9. In the same Web pipelines, a model step whose later question reads an
+   earlier answer is refused. Make two model steps and put the check between
+   them.
 
 ### Fixed
 
+- **Text you were still writing comes back after an expired sign-in.** In the
+  same tab, for up to 30 minutes, and only for the same person: a message, a
+  prompt file, pasted YAML, an answer on a card, an edited earlier message, the
+  instructions for connecting a file. Signing out removes it. Nothing is sent by itself.
+- If a service repeats the exact key that was sent (16 bytes or more), ELSPETH
+  replaces it before it records the answer. All other text stays as it is.
+- **An empty field no longer costs the row at a safety check.** An empty text,
+  a missing value (null), a number or a true/false value in a checked field is
+  recorded as "nothing to check", with the field's name. Text inside a named
+  list or object is checked too; an unreadable part fails the row. A field that
+  the row doesn't have still fails it.
+- **A join can't give out a row that a required check refused in one branch.**
+  In the Web such a pipeline is refused, and the message says what to change.
+- **Where the operator requires a check, a model's answer is checked before the
+  next question uses it.** Put the two questions into two model steps.
+- `blob_fetch` rejects a partial file (HTTP 206) and reports the status on that row.
+- Azure AI, Bedrock Guardrails, Textract, `web_scrape` (including POST) and `blob_fetch` retry HTTP 429 even with an unreadable body or an unknown error name.
+- A batch step that gets more rows than it can take says so; before, its rows
+  were reported as invalid. `elspeth validate` and the Composer tell the limit
+  before the run when no count limits the batch size.
 - `resume` accepts environment variables and their defaults in the audit database address.
+- If a write to a database output fails, the error names the cause without the
+  row's values.
 - An empty secret in Key Vault stops the command before the run and names the secret.
 - **Rows sent to a fallback output keep all their fields.** If a field already
   has the name of one of the three added details, the detail takes the next
@@ -87,7 +122,10 @@ stays in the commit history.
   The rate counts the calls ELSPETH makes. The AWS SDK can repeat each of them
   up to twice.
 - **Downloaded files keep their names.**
-- **A proxy's sign-in page is no longer saved as a result.**
+- **A proxy's sign-in page is no longer saved as a result** or shown as the
+  preview of a file.
+- **Every merge records its step.** If the merge record is damaged,
+  `explain` reports the error and stops.
 
 ---
 
