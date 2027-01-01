@@ -564,20 +564,19 @@ class _F144RefusingSDK:
         return None
 
 
-@pytest.mark.parametrize(
-    ("value", "error_type"),
-    [
-        pytest.param("", "empty_field", id="empty"),
-    ],
-)
-def test_f144_locally_rejected_empty_field_is_invalid_input_not_a_service_failure(value: str, error_type: str) -> None:
+def test_f144_empty_field_makes_no_service_call_and_records_skip() -> None:
     transform, context, sdk = _f144_started_transform()
 
-    result = transform.process(make_pipeline_row({"prompt": value}), context)
+    result = transform.process(make_pipeline_row({"prompt": ""}), context)
 
-    assert result.status == "error"
-    assert result.reason == {"reason": "invalid_input", "field": "prompt", "error_type": error_type}
-    assert result.retryable is False
+    assert result.status == "success"
+    assert result.row is not None
+    assert result.row.to_dict() == {"prompt": ""}
+    assert result.success_reason == {
+        "action": "skipped",
+        "metadata": {"fields_checked": 0},
+        "validation_warnings": ["field 'prompt' not scanned: nothing to check"],
+    }
     assert sdk.calls == 0
 
 

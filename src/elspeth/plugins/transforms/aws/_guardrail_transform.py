@@ -15,7 +15,7 @@ from elspeth.contracts import CallType, Determinism, RunMode
 from elspeth.contracts.audit_protocols import PluginAuditWriter
 from elspeth.contracts.batch_runtime import TimeBoundedCall
 from elspeth.contracts.contexts import LifecycleContext, LimiterProtocol, TransformContext
-from elspeth.contracts.errors import FrameworkBugError, PluginRetryableError, TransformErrorCategory
+from elspeth.contracts.errors import FrameworkBugError, PluginRetryableError, TransformErrorCategory, TransformSuccessReason
 from elspeth.contracts.events import TelemetryEvent
 from elspeth.contracts.limiter_wait import LimiterWaitClock, exclude_limiter_waits
 from elspeth.contracts.open_mappings import PluginOptions
@@ -42,7 +42,13 @@ from elspeth.plugins.transforms.aws.guardrails_client import (
     build_bedrock_runtime_client,
 )
 from elspeth.plugins.transforms.aws.replay_sdk import DeferredAWSClient, ReplayOnlySDK
-from elspeth.plugins.transforms.safety_utils import add_safety_text_part_position, iter_safety_text_parts, validate_fields_not_empty
+from elspeth.plugins.transforms.safety_utils import (
+    add_safety_text_part_position,
+    iter_safety_text_parts,
+    safety_unscanned_value_warning,
+    safety_value_text,
+    validate_fields_not_empty,
+)
 
 # Default row-scoped budget for STARTING field calls (config: row_deadline_seconds).
 # One ApplyGuardrail call is bounded by botocore at about 3 x (5 s connect + 15 s
@@ -150,10 +156,6 @@ class BedrockGuardrailTransformBase(BaseTransform, TimeBoundedCall, ABC):
         self._guardrail_version = cfg.guardrail_version
         self._region = cfg.region
         self._fields = tuple(cfg.fields)
-        # Every configured field must arrive string-valued or process() fails
-        # the row closed — declare that so the DAG rejects a provably
-        # non-string producer at build time (elspeth-b19dfe41fb).
-        self.declared_string_input_fields = frozenset(cfg.fields)
         self._schema_config = cfg.schema_config
         self._output_schema_config = self._build_output_schema_config(cfg.schema_config)
         self.input_schema, self.output_schema = self._create_schemas(cfg.schema_config, schema_name)
@@ -255,6 +257,11 @@ class BedrockGuardrailTransformBase(BaseTransform, TimeBoundedCall, ABC):
             self._limiter = prior_limiter
 
     @property
+    def declared_read_fields(self) -> frozenset[str]:
+        """The checked fields too: a value of any type may arrive, but each name must be the field's own."""
+        return super().declared_read_fields | frozenset(self._fields)
+
+    @property
     def longest_call_seconds(self) -> float:
         """The last field call starts before the row deadline."""
         return float(self._row_deadline_seconds) + LONGEST_GUARDRAIL_CALL_SECONDS
@@ -335,20 +342,26 @@ class BedrockGuardrailTransformBase(BaseTransform, TimeBoundedCall, ABC):
         # azure/base.py does: an invalid later field must not let an earlier
         # field be sent, billed, and recorded before the row fails.
         texts: list[tuple[str, str]] = []
+        warnings: list[str] = []
         for field_name in self._fields:
             if field_name not in row:
                 return TransformResult.error({"reason": "missing_field", "field": field_name}, retryable=False)
-            value = row[field_name]
-            if type(value) is not str:
+            collected = safety_value_text(row[field_name])
+            if collected.unread_type is not None:
                 return TransformResult.error(
-                    {"reason": "non_string_field", "field": field_name, "actual_type": type(value).__name__},
+                    {
+                        "reason": "non_string_field",
+                        "field": field_name,
+                        "actual_type": collected.unread_type,
+                    },
                     retryable=False,
                 )
-            # The client refuses empty text before allocating a call; reject it
-            # here as row data so it is never reported as a service failure.
-            if not value:
-                return TransformResult.error({"reason": "invalid_input", "field": field_name, "error_type": "empty_field"}, retryable=False)
-            texts.append((field_name, value))
+            if not collected.texts:
+                warning = safety_unscanned_value_warning(field_name, collected)
+                assert warning is not None
+                warnings.append(warning)
+                continue
+            texts.append((field_name, "\n".join(collected.texts) if collected.nested else collected.texts[0]))
         for field_name, value in texts:
             for text_part, part_index, part_count, part_start, part_end in iter_safety_text_parts(value):
                 # Shutdown and row-deadline checks precede every call. The
@@ -426,7 +439,13 @@ class BedrockGuardrailTransformBase(BaseTransform, TimeBoundedCall, ABC):
 
         # Pass through unchanged, under the node's declared contract: the ONE
         # stamp writes the operator's declared fields onto it (ADR-050 Decision 2).
+        success_reason: TransformSuccessReason = {
+            "action": "validated" if texts else "skipped",
+            "metadata": {"fields_checked": len(texts)},
+        }
+        if warnings:
+            success_reason["validation_warnings"] = warnings
         return TransformResult.success(
             PipelineRow(row.to_dict(), self._align_output_contract(self._apply_declared_output_field_contracts(row.contract))),
-            success_reason={"action": "validated", "metadata": {"fields_checked": len(self._fields)}},
+            success_reason=success_reason,
         )

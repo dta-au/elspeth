@@ -1991,17 +1991,15 @@ def validate_transform_string_typed_input_fields(graph: ExecutionGraph) -> None:
     Type-side sibling of ``validate_transform_declared_input_fields``. A
     transform's ``declared_string_input_fields`` are fields it requires to be
     present AND string-valued on every arriving row — the fail-closed contract
-    of the text-scanning family (Bedrock/Azure guardrails' ``fields``,
-    keyword_filter's named ``fields``, document intelligence's
-    ``source_field``) and of truncate's ``fields`` keys, which quarantines the
+    of keyword_filter's named ``fields``, document intelligence's
+    ``source_field`` and truncate's ``fields`` keys, which quarantines the
     row otherwise. A producer whose
     schema declares such a field ``int``/``float``/``bool`` therefore fails
     100% of rows, first row onward — a pipeline *configuration* error whose
     fatality is knowable statically, so it belongs on the build-time surface
-    both ``elspeth run`` and the web ``POST /validate`` reach. At HEAD the
-    round-5 g11 shape — a required ``aws_bedrock_prompt_shield`` on a
-    fixed-mode ``int`` seed column — passed every validation check and then
-    quarantined all six rows at runtime (elspeth-b19dfe41fb).
+    both ``elspeth run`` and the web ``POST /validate`` reach
+    (elspeth-b19dfe41fb). The guardrails are not in this family: a number has
+    no text to check, so they record that and pass the row on.
 
     Why Phase 2 of ``validate_single_edge`` cannot catch this: the consumer's
     generated ``input_schema`` comes from its ``schema:`` block, which may be

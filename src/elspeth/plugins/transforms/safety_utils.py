@@ -110,12 +110,27 @@ def value_text(value: object, *, sort_keys: bool = False) -> ValueText:
     return ValueText(tuple(texts), nested=True, unread_type=unread_type)
 
 
+def safety_value_text(value: object, *, sort_keys: bool = False) -> ValueText:
+    """Collect non-empty text while classifying scalar plain data as no text."""
+    collected = value_text(value, sort_keys=sort_keys)
+    unread_type = None if not collected.nested and (value is None or isinstance(value, Number)) else collected.unread_type
+    return ValueText(tuple(text for text in collected.texts if text), collected.nested, unread_type)
+
+
 def unscanned_value_warning(field_name: str, collected: ValueText) -> str | None:
     """Name unread content without retaining its value, or return no warning."""
     if collected.unread_type is None:
         return None
     place = "a value inside it" if collected.nested else "its value"
     return f"field {field_name!r} not scanned: {place} is no text (actual_type={collected.unread_type})"
+
+
+def safety_unscanned_value_warning(field_name: str, collected: ValueText) -> str | None:
+    """Name content a safety control did not send."""
+    warning = unscanned_value_warning(field_name, collected)
+    if warning is not None:
+        return warning
+    return None if collected.texts else f"field {field_name!r} not scanned: nothing to check"
 
 
 # deep_freeze (contracts/freeze.py) turns an authored dict into a

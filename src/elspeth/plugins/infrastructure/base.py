@@ -224,6 +224,23 @@ def aggregation_trigger_count_cap_error(
     )
 
 
+def aggregation_batch_cap_notice(
+    aggregation_name: str, plugin_name: str, max_batch_rows: int | None, *, has_count: bool, needs_whole_source: bool
+) -> str | None:
+    """Only a count guarantees a bound on the batch size."""
+    if max_batch_rows is None or has_count:
+        return None
+    way_out = (
+        "This step needs the whole source in one batch."
+        if needs_whole_source
+        else "A count can limit the batch size, but then each row is compared only within its own batch."
+    )
+    return (
+        f"Aggregation '{aggregation_name}' uses '{plugin_name}', which takes at most {max_batch_rows} rows per batch "
+        f"and fails every row in a larger batch. {way_out}"
+    )
+
+
 class BaseTransform(ABC):
     """Base class for all row transforms.
 
@@ -1661,8 +1678,7 @@ class BaseTransform(ABC):
           ``blob_ref_field``, ``key_field``, type_coerce's
           ``conversions[].field`` ...);
         - ``declared_string_input_fields``: the fields a transform requires
-          present and string-valued — keyword_filter's named ``fields``, the
-          content-safety and prompt-shield guardrails' ``fields``, document
+          present and string-valued — keyword_filter's named ``fields``, document
           intelligence's ``source_field`` and truncate's ``fields`` keys
           (plugin review #146). The string-type build validator compares them
           to the upstream schema as written, so a header spelling would walk

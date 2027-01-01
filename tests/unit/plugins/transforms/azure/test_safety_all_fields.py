@@ -30,8 +30,9 @@ from tests.unit.plugins.transforms.azure.safety_http import (
 
 
 @pytest.mark.parametrize("plugin_type", [AzureContentSafety, AzurePromptShield])
-def test_all_fields_rejects_row_with_no_scannable_text(plugin_type: type[AzureContentSafety] | type[AzurePromptShield]) -> None:
-    """A security control cannot validate a row without analyzing any field."""
+def test_all_fields_preserves_no_text_row_without_call_and_records_skip(
+    plugin_type: type[AzureContentSafety] | type[AzurePromptShield],
+) -> None:
     options: dict[str, Any] = {
         "endpoint": "https://test.cognitiveservices.azure.com",
         "api_key": "test-key",
@@ -56,8 +57,17 @@ def test_all_fields_rejects_row_with_no_scannable_text(plugin_type: type[AzureCo
         assert len(collector.results) == 1
         _, result, _ = collector.results[0]
         assert isinstance(result, TransformResult)
-        assert result.status == "error"
-        assert result.reason == {"reason": "no_scannable_fields"}
+        assert result.status == "success"
+        assert result.row is not None
+        assert result.row.to_dict() == {"id": 1, "count": 42}
+        assert result.success_reason == {
+            "action": "skipped",
+            "metadata": {"fields_checked": 0},
+            "validation_warnings": [
+                "field 'id' not scanned: nothing to check",
+                "field 'count' not scanned: nothing to check",
+            ],
+        }
     finally:
         transform.close()
 
@@ -624,9 +634,9 @@ def test_unscanned_values_keep_one_warning_per_top_level_field(plugin_type: Azur
 
     assert [_submitted_text(request) for request in requests] == ["text", "blob"]
     assert _warnings(result) == [
-        "field 'count' not scanned: its value is no text (actual_type=int)",
+        "field 'count' not scanned: nothing to check",
         "field 'day' not scanned: its value is no text (actual_type=date)",
-        "field 'nothing' not scanned: its value is no text (actual_type=NoneType)",
+        "field 'nothing' not scanned: nothing to check",
         "field 'object' not scanned: a value inside it is no text (actual_type=bytes)",
     ]
 
@@ -640,14 +650,14 @@ def test_unscanned_values_keep_one_warning_per_top_level_field(plugin_type: Azur
         pytest.param(MappingProxyType({"": ""}), id="object-with-empty-strings-only"),
     ],
 )
-def test_container_without_nonempty_text_has_no_call_or_warning(
+def test_container_without_nonempty_text_has_no_call_and_records_omission(
     plugin_type: AzureSafetyTransformType,
     value: object,
 ) -> None:
     result, requests, _request_bytes_seen = _run_scan(plugin_type, {"safe": "text", "empty": value})
 
     assert [_submitted_text(request) for request in requests] == ["text"]
-    assert _warnings(result) == []
+    assert _warnings(result) == ["field 'empty' not scanned: nothing to check"]
 
 
 @pytest.mark.parametrize("plugin_type", [AzureContentSafety, AzurePromptShield])
@@ -676,25 +686,24 @@ def test_keyword_filter_keeps_adjacent_strings_separate_while_azure_joins_them(
     [
         pytest.param(
             AzureContentSafety,
-            [b'{"text":"one"}', b'{"text":""}'],
+            [b'{"text":"one"}'],
             id="content-safety",
         ),
         pytest.param(
             AzurePromptShield,
             [
                 b'{"userPrompt":"one","documents":["one"]}',
-                b'{"userPrompt":"","documents":[""]}',
             ],
             id="prompt-shield",
         ),
     ],
 )
-def test_flat_row_request_bodies_stay_byte_identical(
+def test_real_text_request_body_stays_byte_identical_while_no_text_is_omitted(
     plugin_type: AzureSafetyTransformType,
     expected_bytes: list[bytes],
 ) -> None:
     result, requests, request_bytes_seen = _run_scan(plugin_type, {"first": "one", "second": "", "count": 2})
 
     assert result.status == "success"
-    assert len(requests) == 2
+    assert len(requests) == 1
     assert request_bytes_seen == expected_bytes

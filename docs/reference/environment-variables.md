@@ -966,10 +966,11 @@ web service after changing any of them.
 
 `required` is the consequential setting. Under `required`, a web-authored
 pipeline is rejected unless every LLM node is covered: the prompt shield must
-dominate the node's input, and content safety must dominate **every** one of
-its output streams. Authors cannot opt out, and the planner wires the controls
-rather than recommending them. Under `recommend` the control is advisory and an
-uncovered LLM node is allowed.
+stand directly before the node, and content safety must stand directly after
+**every** one of its output streams, apart from the documented transparent
+routing steps. Authors cannot opt out, and the planner wires the controls rather
+than recommending them. Under `recommend` the control is advisory and an uncovered
+LLM node is allowed.
 
 Guardrail profiles keep the same operator/author separation as LLM profiles.
 Web authors select only an opaque `profile` alias, row `fields`, `schema`, and —

@@ -39,6 +39,7 @@ from elspeth.contracts.errors import (
 from elspeth.contracts.events import TelemetryEvent
 from elspeth.contracts.http_header_values import require_http_header_value
 from elspeth.contracts.json_parser import parse_json_strict
+from elspeth.contracts.known_sent_values import KnownSentValues
 from elspeth.contracts.limiter_wait import exclude_limiter_waits
 from elspeth.contracts.malformed_response import MalformedResponseError as ContractResponseError
 from elspeth.contracts.malformed_response import MalformedResponseReason, ResponseRefusedError
@@ -59,8 +60,8 @@ from elspeth.plugins.transforms.azure.errors import MalformedResponseError
 from elspeth.plugins.transforms.safety_utils import (
     add_safety_text_part_position,
     iter_safety_text_parts,
-    unscanned_value_warning,
-    value_text,
+    safety_unscanned_value_warning,
+    safety_value_text,
 )
 from elspeth.plugins.transforms.safety_utils import (
     validate_fields_not_empty as _validate_fields,
@@ -213,12 +214,8 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
 
         self._endpoint = cfg.endpoint.rstrip("/")
         self._api_key = cfg.api_key
+        self._known_sent_values = KnownSentValues((cfg.api_key,))
         self._fields = cfg.fields
-        # Explicitly named scan fields fail the row closed when missing or
-        # non-string; "all" mode collects text from any value, so it makes no
-        # static type claim (elspeth-b19dfe41fb).
-        if not isinstance(self._fields, str):
-            self.declared_string_input_fields = frozenset(self._fields)
         self._max_capacity_retry_seconds = cfg.max_capacity_retry_seconds
         self._batch_wait_timeout_seconds = cfg.batch_wait_timeout_seconds
         self._effective_batch_wait_timeout_seconds = max(
@@ -253,6 +250,12 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
         self._run_id = ctx.run_id
         self._telemetry_emit = ctx.telemetry_emit
         self._limiter = ctx.rate_limit_registry.get_limiter(self.name) if ctx.rate_limit_registry is not None else None
+
+    @property
+    def declared_read_fields(self) -> frozenset[str]:
+        """The checked fields too: a value of any type may arrive, but each name must be the field's own."""
+        named = () if self._fields == "all" else (self._fields,) if isinstance(self._fields, str) else self._fields
+        return super().declared_read_fields | frozenset(named)
 
     @property
     def longest_call_seconds(self) -> float:
@@ -409,51 +412,28 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
         all_mode = self._fields == "all"
         validated_fields: list[tuple[str, str]] = []
         warnings: list[str] = []
+        unsupported = False
+        saw_text = False
+        fields_to_scan = tuple(row) if all_mode else (self._fields,) if isinstance(self._fields, str) else self._fields
+        for field_name in fields_to_scan:
+            if field_name not in row:
+                return TransformResult.error({"reason": "missing_field", "field": field_name}, retryable=False)
+            value = row[field_name]
+            collected = safety_value_text(value, sort_keys=True)
+            saw_text = saw_text or isinstance(value, str)
+            warning = safety_unscanned_value_warning(field_name, collected)
+            if warning is not None:
+                warnings.append(warning)
+            if collected.unread_type is not None and not all_mode:
+                return TransformResult.error(
+                    {"reason": "non_string_field", "field": field_name, "actual_type": collected.unread_type}, retryable=False
+                )
+            if not collected.texts:
+                unsupported = unsupported or collected.unread_type is not None
+                continue
+            validated_fields.append((field_name, "\n".join(collected.texts) if collected.nested else collected.texts[0]))
 
-        if all_mode:
-            for field_name in row:
-                collected = value_text(row[field_name], sort_keys=True)
-                warning = unscanned_value_warning(field_name, collected)
-                if warning is not None:
-                    warnings.append(warning)
-
-                if collected.nested:
-                    if not any(collected.texts):
-                        continue
-                    text = "\n".join(collected.texts)
-                elif collected.texts:
-                    [text] = collected.texts
-                else:
-                    continue
-                validated_fields.append((field_name, text))
-        else:
-            fields_to_scan = [self._fields] if isinstance(self._fields, str) else self._fields
-            for field_name in fields_to_scan:
-                if field_name not in row:
-                    # Explicitly-configured field is missing — fail CLOSED.
-                    # Security transform must not report "validated" when configured
-                    # fields were never analyzed.
-                    return TransformResult.error(
-                        {"reason": "missing_field", "field": field_name},
-                        retryable=False,
-                    )
-
-                value = row[field_name]
-                if not isinstance(value, str):
-                    # Explicitly-configured fields admit strings only. Objects and
-                    # lists are expanded only by fields='all'.
-                    return TransformResult.error(
-                        {
-                            "reason": "non_string_field",
-                            "field": field_name,
-                            "actual_type": type(value).__name__,
-                        },
-                        retryable=False,
-                    )
-
-                validated_fields.append((field_name, value))
-
-        if not validated_fields:
+        if not validated_fields and unsupported and not saw_text:
             return TransformResult.error(
                 {"reason": "no_scannable_fields"},
                 retryable=False,
@@ -505,7 +485,10 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
 
         # Pass through unchanged, under the node's declared contract. In
         # "all" mode, name only values or parts of values that were not sent.
-        success_reason: TransformSuccessReason = {"action": "validated"}
+        success_reason: TransformSuccessReason = {
+            "action": "validated" if validated_fields else "skipped",
+            "metadata": {"fields_checked": len(validated_fields)},
+        }
         if warnings:
             success_reason["validation_warnings"] = warnings
         return TransformResult.success(
@@ -552,6 +535,8 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
         except InvalidCallRequest:
             return TransformResult.error({"reason": "api_error", "error_type": "invalid_request"}, retryable=False)
         except HTTPResponseBodyRefused as e:
+            if e.response_payload.status_code == 429:
+                raise CapacityError(429, "HTTP 429") from e
             return TransformResult.error(e.as_transform_reason(), retryable=False)
         except ResponseAdmissionError as e:
             reason: TransformErrorReason = {"reason": "api_error", "error_type": str(e)}
@@ -705,6 +690,7 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
                         "Ocp-Apim-Subscription-Key": self._api_key,
                         "Content-Type": "application/json",
                     },
+                    known_sent_values=self._known_sent_values,
                     limiter=self._limiter,
                     call_mode_session=ctx.call_mode_session,
                     token_id=token_id,

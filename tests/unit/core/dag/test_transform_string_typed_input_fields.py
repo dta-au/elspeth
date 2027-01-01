@@ -195,9 +195,9 @@ class TestStringTypedInputFieldsNodeInfoGuard:
 
 
 class TestFamilyDeclarations:
-    """Each fail-closed text scanner declares exactly its named scan fields."""
+    """Each text scanner declares only the field-type contract it enforces."""
 
-    def test_bedrock_prompt_shield_declares_fields(self) -> None:
+    def test_bedrock_prompt_shield_declares_no_string_fields(self) -> None:
         from elspeth.plugins.transforms.aws.bedrock_prompt_shield import AWSBedrockPromptShield
 
         transform = AWSBedrockPromptShield(
@@ -210,9 +210,9 @@ class TestFamilyDeclarations:
             }
         )
 
-        assert transform.declared_string_input_fields == frozenset({"prompt", "context"})
+        assert transform.declared_string_input_fields == frozenset()
 
-    def test_bedrock_content_safety_declares_fields(self) -> None:
+    def test_bedrock_content_safety_declares_no_string_fields(self) -> None:
         from elspeth.plugins.transforms.aws.bedrock_content_safety import AWSBedrockContentSafety
 
         transform = AWSBedrockContentSafety(
@@ -225,7 +225,7 @@ class TestFamilyDeclarations:
             }
         )
 
-        assert transform.declared_string_input_fields == frozenset({"response"})
+        assert transform.declared_string_input_fields == frozenset()
 
     def test_keyword_filter_named_fields_declare(self) -> None:
         from elspeth.plugins.transforms.keyword_filter import KeywordFilter
@@ -254,7 +254,7 @@ class TestFamilyDeclarations:
 
         assert transform.declared_string_input_fields == frozenset()
 
-    def test_azure_prompt_shield_named_fields_declare(self) -> None:
+    def test_azure_prompt_shield_declares_no_string_fields(self) -> None:
         from elspeth.plugins.transforms.azure.prompt_shield import AzurePromptShield
 
         transform = AzurePromptShield(
@@ -266,7 +266,7 @@ class TestFamilyDeclarations:
             }
         )
 
-        assert transform.declared_string_input_fields == frozenset({"prompt"})
+        assert transform.declared_string_input_fields == frozenset()
 
     def test_azure_content_safety_all_mode_declares_nothing(self) -> None:
         from elspeth.plugins.transforms.azure.content_safety import AzureContentSafety
@@ -333,7 +333,7 @@ def _build(settings: Any) -> ExecutionGraph:
     )
 
 
-def _shield_settings(*, field_spec: str) -> Any:
+def _shield_settings(*, field_spec: str, checked: str = "sentence_num") -> Any:
     """g11's shape: fixed-mode CSV source -> bedrock prompt shield scanning its only column."""
     from elspeth.core.config import (
         ElspethSettings,
@@ -365,7 +365,7 @@ def _shield_settings(*, field_spec: str) -> Any:
                     "guardrail_identifier": "privateguardrail",
                     "guardrail_version": "7",
                     "region": "us-east-1",
-                    "fields": ["sentence_num"],
+                    "fields": [checked],
                     "schema": {"mode": "observed"},
                 },
             )
@@ -381,14 +381,12 @@ def _shield_settings(*, field_spec: str) -> Any:
 
 
 class TestBedrockShieldBuildPath:
-    """The auto-wired g11 configuration must not build green."""
+    """The build path carries the shield's field-type contract verbatim."""
 
-    def test_shield_on_declared_int_field_is_rejected(self, plugin_manager: Any) -> None:
-        """At HEAD this built green, passed /validate, and killed 100% of rows at runtime."""
+    def test_shield_on_declared_int_field_builds(self, plugin_manager: Any) -> None:
         settings = _shield_settings(field_spec="sentence_num: int")
 
-        with pytest.raises(GraphValidationError, match="sentence_num"):
-            _build(settings)
+        _build(settings)
 
     def test_shield_on_declared_str_field_builds(self, plugin_manager: Any) -> None:
         """Baseline: the intended wiring (a text column) must keep building."""
@@ -404,7 +402,7 @@ class TestBedrockShieldBuildPath:
 
         transform_nodes = [data["info"] for _nid, data in graph._graph.nodes(data=True) if data["info"].node_type == NodeType.TRANSFORM]
         assert len(transform_nodes) == 1
-        assert transform_nodes[0].declared_string_input_fields == frozenset({"sentence_num"})
+        assert transform_nodes[0].declared_string_input_fields == frozenset()
 
 
 def _truncate_settings(*, field_spec: str) -> Any:
