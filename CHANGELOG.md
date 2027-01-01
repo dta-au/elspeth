@@ -72,6 +72,9 @@ stays in the commit history.
     text column where a step needs a number; a wrong type in an optional field
     that every row carries; and an expression that reads a column no row can
     have. The message names the step and the column.
+13. Rows or documents that Composer saves from your message now ask for approval
+    once, including when you import YAML. With auto-save on, the first pipeline
+    built from pasted text now waits until you accept it.
 
 ### Fixed
 
@@ -95,9 +98,10 @@ stays in the commit history.
 - A batch step that gets more rows than it can take says so; before, its rows
   were reported as invalid. `elspeth validate` and the Composer tell the limit
   before the run when no count limits the batch size.
-- Composer shows the file and its row count for you to check when it saves
-  a source from your message. If it cannot finish reading, it says so.
-  Not yet met: several files as one source, and import.
+- Composer asks you to check the files it saves for each source together,
+  including when you import YAML. It shows how many rows or lines each file
+  contains, or says if it cannot count them. Your uploads need no file review.
+  Prompt cards also show line counts so you can check the saved instructions.
 - `resume` accepts environment variables and their defaults in the audit database address.
 - If a write to a database output fails, the error names the cause without the
   row's values.
