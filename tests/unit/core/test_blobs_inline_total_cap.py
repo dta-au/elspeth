@@ -73,10 +73,10 @@ def _distinct_files(sizes: list[int]) -> tuple[list[BlobInlineRef], dict[UUID, B
         blob_id = uuid4()
         digest = f"{index:064x}"
         field = f"file_{index}"
-        refs.append(BlobInlineRef(blob_id=blob_id, sha256=digest, field_path=f"source.options.{field}", encoding="utf-8"))
+        refs.append(BlobInlineRef(blob_id=blob_id, sha256=digest, field_path=f"source:source.options.{field}", encoding="utf-8"))
         records[blob_id] = _record(blob_id, size, digest)
         options[field] = {"blob_ref": str(blob_id), "mode": "inline_content", "sha256": digest}
-    return refs, records, {"source": {"options": options}}
+    return refs, records, {"sources": {"source": {"options": options}}}
 
 
 def test_cap_value_is_four_mib_and_per_file_cap_is_unchanged() -> None:
@@ -149,13 +149,15 @@ def test_one_file_bound_in_many_places_counts_once_per_binding(bindings: int, ad
     digest = "b" * 64
     record = _record(blob_id, BLOB_INLINE_PER_REF_BYTE_CAP, digest)
     refs = [
-        BlobInlineRef(blob_id=blob_id, sha256=digest, field_path=f"source.options.file_{index}", encoding="utf-8")
+        BlobInlineRef(blob_id=blob_id, sha256=digest, field_path=f"source:source.options.file_{index}", encoding="utf-8")
         for index in range(bindings)
     ]
     config = {
-        "source": {
-            "options": {
-                f"file_{index}": {"blob_ref": str(blob_id), "mode": "inline_content", "sha256": digest} for index in range(bindings)
+        "sources": {
+            "source": {
+                "options": {
+                    f"file_{index}": {"blob_ref": str(blob_id), "mode": "inline_content", "sha256": digest} for index in range(bindings)
+                }
             }
         }
     }
@@ -212,6 +214,6 @@ def test_per_file_cap_is_unchanged(size: int, refused: bool) -> None:
 
 
 def test_summary_without_a_total_refusal_is_unchanged() -> None:
-    error = BlobContentResolutionError(oversized=[("source.options.x", 10, 5)], missing=["source.options.y"])
+    error = BlobContentResolutionError(oversized=[("source:source.options.x", 10, 5)], missing=["source:source.options.y"])
     assert str(error) == "Blob inline content resolution failed: missing=1, oversized=1"
     assert error.aggregate_binding_count is None

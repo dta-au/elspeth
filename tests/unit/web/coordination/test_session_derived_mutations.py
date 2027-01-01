@@ -669,7 +669,7 @@ def test_inline_resolution_batch_rolls_back_when_one_blob_is_foreign(engine: Eng
     _foreign_run, foreign_blob = _seed_run_and_blob(engine, session_id=foreign.id, content_hash="b" * 64, size_bytes=5)
     resolutions = (
         ResolvedBlobContent(
-            field_path="source.options.first",
+            field_path="source:source.options.first",
             blob_id=owned_blob,
             content_hash="a" * 64,
             byte_length=3,
@@ -677,7 +677,7 @@ def test_inline_resolution_batch_rolls_back_when_one_blob_is_foreign(engine: Eng
             encoding="utf-8",
         ),
         ResolvedBlobContent(
-            field_path="source.options.second",
+            field_path="source:source.options.second",
             blob_id=foreign_blob,
             content_hash="b" * 64,
             byte_length=5,
@@ -909,7 +909,7 @@ def test_inline_resolution_exact_retry_preserves_original_receipt(engine: Engine
     context = _acquire(authority, session_id=session.id)
     resolutions = (
         ResolvedBlobContent(
-            field_path="source.options.text",
+            field_path="source:source.options.text",
             blob_id=blob_id,
             content_hash="a" * 64,
             byte_length=3,
@@ -943,7 +943,12 @@ def test_inline_resolution_retry_refuses_changed_manifest_without_mutation(engin
     run_id, blob_id = _seed_run_and_blob(engine, session_id=session.id, content_hash="a" * 64, size_bytes=3)
     context = _acquire(authority, session_id=session.id)
     resolution = ResolvedBlobContent(
-        field_path="source.options.text", blob_id=blob_id, content_hash="a" * 64, byte_length=3, mime_type="text/plain", encoding="utf-8"
+        field_path="source:source.options.text",
+        blob_id=blob_id,
+        content_hash="a" * 64,
+        byte_length=3,
+        mime_type="text/plain",
+        encoding="utf-8",
     )
     authority.mutate(
         context,
@@ -956,7 +961,7 @@ def test_inline_resolution_retry_refuses_changed_manifest_without_mutation(engin
     if changed == "encoding":
         retry = (replace(resolution, encoding="latin-1"),)
     elif changed == "additional_field":
-        retry = (resolution, replace(resolution, field_path="source.options.other"))
+        retry = (resolution, replace(resolution, field_path="source:source.options.other"))
     else:
         retry = ()
     with pytest.raises(AuditIntegrityError, match="inline resolution"):

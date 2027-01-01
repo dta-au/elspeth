@@ -145,7 +145,7 @@ def test_blob_inline_resolutions_encoding_check_rejects_unknown(engine) -> None:
             insert(blob_inline_resolutions_table).values(
                 run_id=run_id,
                 attempt=1,
-                field_path="source.options.system_prompt",
+                field_path="source:source.options.system_prompt",
                 blob_id=blob_id,
                 content_hash="a" * 64,
                 byte_length=10,
@@ -181,7 +181,7 @@ def test_blob_inline_resolutions_hash_check_rejects_non_lowercase_sha256(engine,
             insert(blob_inline_resolutions_table).values(
                 run_id=run_id,
                 attempt=1,
-                field_path="source.options.system_prompt",
+                field_path="source:source.options.system_prompt",
                 blob_id=blob_id,
                 content_hash=content_hash,
                 byte_length=10,
@@ -202,7 +202,7 @@ def test_blob_inline_resolutions_attempt_supports_resume(engine) -> None:
                 insert(blob_inline_resolutions_table).values(
                     run_id=run_id,
                     attempt=attempt,
-                    field_path="source.options.system_prompt",
+                    field_path="source:source.options.system_prompt",
                     blob_id=blob_id,
                     content_hash="a" * 64,
                     byte_length=10,

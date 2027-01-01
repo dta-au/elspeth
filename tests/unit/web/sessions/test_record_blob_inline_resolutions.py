@@ -68,7 +68,7 @@ async def test_record_blob_inline_resolutions_writes_one_row_per_resolution(serv
             run_id=run_id,
             resolutions=[
                 ResolvedBlobContent(
-                    field_path="source.options.system_prompt",
+                    field_path="source:source.options.system_prompt",
                     blob_id=blob_id,
                     content_hash="a" * 64,
                     byte_length=42,
@@ -88,7 +88,7 @@ async def test_record_blob_inline_resolutions_writes_one_row_per_resolution(serv
     assert len(rows) == 1
     assert rows[0].run_id == str(run_id)
     assert rows[0].blob_id == str(blob_id)
-    assert rows[0].field_path == "source.options.system_prompt"
+    assert rows[0].field_path == "source:source.options.system_prompt"
     assert rows[0].byte_length == 42
 
 
@@ -151,7 +151,7 @@ async def test_record_blob_inline_resolutions_raises_audit_integrity_error_on_db
                 run_id=run_id,
                 resolutions=[
                     ResolvedBlobContent(
-                        field_path="source.options.system_prompt",
+                        field_path="source:source.options.system_prompt",
                         blob_id=blob_id,
                         content_hash="a" * 64,
                         byte_length=42,

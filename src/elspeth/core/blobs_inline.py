@@ -105,8 +105,7 @@ def _discover_blob_content_refs(config: Mapping[str, object], *, pending_prompt_
     """Return inline-content refs from a YAML-shaped config dict.
 
     The returned field paths use the canonical audit form:
-    ``source.options.<field>`` for legacy singular-source dicts,
-    ``source:<name>.options.<field>`` for plural sources,
+    ``source:<name>.options.<field>``,
     ``node:<name>.options.<field>``, or ``output:<sink>.options.<field>``.
 
     Only pending review of an existing draft can use the well-formed
@@ -116,7 +115,6 @@ def _discover_blob_content_refs(config: Mapping[str, object], *, pending_prompt_
     refs: list[BlobInlineRef] = []
     malformed: list[tuple[str, str]] = []
 
-    _walk_source(config, refs, malformed)
     _walk_sources(config, refs, malformed)
     _walk_nodes(config, refs, malformed)
     _walk_outputs(config, refs, malformed)
@@ -454,9 +452,7 @@ def _substitute_at_path(config: dict[str, Any], field_path: str, value: str) -> 
         raise ValueError(f"Unrecognised blob inline field_path: {field_path!r}")
     prefix, rest = field_path.split(".options.", 1)
     keys = rest.split(".")
-    if prefix == "source":
-        container = _source_options(config, None)
-    elif prefix.startswith("source:"):
+    if prefix.startswith("source:"):
         container = _source_options(config, prefix[len("source:") :])
     elif prefix.startswith("node:"):
         container = _node_options(config, prefix[len("node:") :])
@@ -467,16 +463,12 @@ def _substitute_at_path(config: dict[str, Any], field_path: str, value: str) -> 
     _assign_nested_option(container, keys, value)
 
 
-def _source_options(config: dict[str, Any], source_name: str | None) -> dict[str, Any]:
-    if source_name is None:
-        source = config["source"]
-        error_prefix = "source"
-    else:
-        sources = config["sources"]
-        if type(sources) is not dict:
-            raise TypeError("sources must be a mapping")
-        source = cast(dict[object, object], sources)[source_name]
-        error_prefix = f"source:{source_name}"
+def _source_options(config: dict[str, Any], source_name: str) -> dict[str, Any]:
+    sources = config["sources"]
+    if type(sources) is not dict:
+        raise TypeError("sources must be a mapping")
+    source = cast(dict[object, object], sources)[source_name]
+    error_prefix = f"source:{source_name}"
     if type(source) is not dict:
         raise TypeError(f"{error_prefix} must be a mapping")
     source_dict = cast(dict[str, object], source)
@@ -558,25 +550,6 @@ def _inline_list_index(segment: str, length: int) -> int:
     if str(index) != segment or index >= length:
         raise ValueError("Inline blob list position must name an existing item")
     return index
-
-
-def _walk_source(
-    config: Mapping[str, object],
-    refs: list[BlobInlineRef],
-    malformed: list[tuple[str, str]],
-) -> None:
-    if "source" not in config:
-        return
-    source = config["source"]
-    if type(source) is not dict:
-        return
-    source_dict = cast(dict[str, object], source)
-    if "options" not in source_dict:
-        return
-    options = source_dict["options"]
-    if type(options) is not dict:
-        return
-    _walk_options(cast(dict[str, object], options), "source.options", refs, malformed, source_options=True)
 
 
 def _walk_sources(
@@ -749,8 +722,8 @@ def _is_source_options_unmoded_binding(mapping: dict[object, object]) -> bool:
     source plugin's own configuration, never a file marker, so the keys are
     walked as ordinary options.
 
-    Only reachable for the root options of a source: the callers that walk
-    ``source``/``sources`` pass ``source_options=True`` for that one mapping
+    Only reachable for the root options of a source. The source walker
+    passes ``source_options=True`` for that one mapping
     and it is not propagated to children. A mapping holding ``blob_ref``
     without ``mode`` anywhere else (a prompt slot, a nested source option, a
     node's or a sink's options) stays a malformed marker, and so does a root

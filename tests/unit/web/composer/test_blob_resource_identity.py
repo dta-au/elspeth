@@ -277,6 +277,6 @@ def test_conservative_marker_custody_does_not_make_invalid_marker_executable(spe
     arguments = {"source": {"options": {"prompt": marker}}}
     assert proposal_blob_reference_ids("set_pipeline", arguments) == (BLOB_UUID,)
     with pytest.raises(BlobContentResolutionError):
-        _discover_blob_content_refs(arguments)
-    valid = {"source": {"options": {"prompt": {**marker, "blob_ref": BLOB_UUID}}}}
+        _discover_blob_content_refs({"sources": arguments})
+    valid = {"sources": {"source": {"options": {"prompt": {**marker, "blob_ref": BLOB_UUID}}}}}
     assert str(_discover_blob_content_refs(valid)[0].blob_id) == BLOB_UUID

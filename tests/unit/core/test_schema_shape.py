@@ -542,7 +542,7 @@ def test_postgresql_literal_case_drift_is_not_normalized_away() -> None:
         ("status NOT IN ('live')", "(status)::text <> 'live'::text"),
         # The same rewrite on a column that takes no cast at all.
         ("id IN (1)", "id = 1"),
-        ("path LIKE 'source.options.%'", "path::text ~~ 'source.options.%'::text"),
+        ("path LIKE 'source:%.options.%'", "path::text ~~ 'source:%.options.%'::text"),
         (
             "length(btrim(path, chr(9) || chr(10) || chr(32))) > 0",
             "length(btrim(path, (chr(9) || chr(10)) || chr(32))) > 0",

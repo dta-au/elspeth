@@ -214,7 +214,7 @@ def _inline_resolution_values(content_hash: str) -> dict[str, object]:
     return {
         "run_id": "absent-run",
         "attempt": 1,
-        "field_path": "source.options.system_prompt",
+        "field_path": "source:source.options.system_prompt",
         "blob_id": "blob",
         "content_hash": content_hash,
         "byte_length": 1,

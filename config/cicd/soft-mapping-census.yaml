@@ -140,7 +140,7 @@ files:
   src/elspeth/contracts/transform_contract.py:
     dict[str, Any]: 1
   src/elspeth/core/blobs_inline.py:
-    Mapping[str, object]: 5
+    Mapping[str, object]: 4
     dict[str, Any]: 13
   src/elspeth/core/canonical.py:
     dict[str, Any]: 1
@@ -1165,7 +1165,7 @@ files:
 totals:
   JsonSchemaNode: 5
   Mapping[str, Any]: 570
-  Mapping[str, object]: 343
+  Mapping[str, object]: 342
   MutableMapping[str, Any]: 9
   PluginOptions: 19
   UnparsedObject: 10
@@ -1174,4 +1174,4 @@ totals:
   dict[str, object]: 381
   mapping[str, JsonValue]: 197
   mapping[str, wider Any]: 17
-  soft: 2129
+  soft: 2128

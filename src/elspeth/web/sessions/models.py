@@ -3104,7 +3104,7 @@ blob_inline_resolutions_table = Table(
         name="ck_blob_inline_resolutions_encoding",
     ),
     CheckConstraint(
-        "field_path LIKE 'source.options.%' OR field_path LIKE 'node:%.options.%' OR field_path LIKE 'output:%.options.%'",
+        "field_path LIKE 'source:%.options.%' OR field_path LIKE 'node:%.options.%' OR field_path LIKE 'output:%.options.%'",
         name="ck_blob_inline_resolutions_field_path",
     ),
     CheckConstraint(

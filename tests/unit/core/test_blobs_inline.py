@@ -47,11 +47,11 @@ def _marker(blob_id: str = BLOB1, sha256: str = VALID_HASH) -> dict[str, str]:
     return {"blob_ref": blob_id, "mode": "inline_content", "sha256": sha256}
 
 
-def _ref(blob_id: str = BLOB1, field_path: str = "source.options.x") -> BlobInlineRef:
+def _ref(blob_id: str = BLOB1, field_path: str = "source:source.options.x") -> BlobInlineRef:
     return BlobInlineRef(field_path=field_path, blob_id=UUID(blob_id), sha256=VALID_HASH, encoding="utf-8")
 
 
-def _ref_with_hash(content: bytes, field_path: str = "source.options.system_prompt", blob_id: str = BLOB1) -> BlobInlineRef:
+def _ref_with_hash(content: bytes, field_path: str = "source:source.options.system_prompt", blob_id: str = BLOB1) -> BlobInlineRef:
     return BlobInlineRef(
         field_path=field_path,
         blob_id=UUID(blob_id),
@@ -93,7 +93,7 @@ def _blob_record(
 def test_non_text_metadata_is_a_typed_refusal_before_content_read() -> None:
     ref = _ref()
     record = replace(_blob_record(), mime_type="application/pdf")
-    config = {"source": {"options": {"x": _marker()}}}
+    config = {"sources": {"source": {"options": {"x": _marker()}}}}
 
     violations = _validate_blob_content_refs_sync(lambda _blob_id: record, config)
     assert violations == [
@@ -107,7 +107,7 @@ def test_non_text_metadata_is_a_typed_refusal_before_content_read() -> None:
 def test_direct_materialization_refuses_non_text_mime_before_audit_row() -> None:
     content = b"PDF shaped bytes"
     ref = _ref_with_hash(content)
-    config = {"source": {"options": {"system_prompt": _marker(sha256=ref.sha256)}}}
+    config = {"sources": {"source": {"options": {"system_prompt": _marker(sha256=ref.sha256)}}}}
 
     with pytest.raises(InlineBlobNotTextError) as caught:
         _substitute_blob_content_refs(
@@ -118,17 +118,17 @@ def test_direct_materialization_refuses_non_text_mime_before_audit_row() -> None
         )
 
     assert caught.value.error_code == "inline_blob_not_text"
-    assert config["source"]["options"]["system_prompt"] == _marker(sha256=ref.sha256)
+    assert config["sources"]["source"]["options"]["system_prompt"] == _marker(sha256=ref.sha256)
 
 
 class TestDiscoverBlobContentRefs:
     def test_discovers_source_option_refs(self) -> None:
-        config = {"source": {"plugin": "csv", "options": {"system_prompt": _marker()}}}
+        config = {"sources": {"source": {"plugin": "csv", "options": {"system_prompt": _marker()}}}}
 
         refs = _discover_blob_content_refs(config)
 
         assert len(refs) == 1
-        assert refs[0].field_path == "source.options.system_prompt"
+        assert refs[0].field_path == "source:source.options.system_prompt"
         assert refs[0].blob_id == UUID(BLOB1)
         assert refs[0].sha256 == VALID_HASH
         assert refs[0].encoding == "utf-8"
@@ -191,38 +191,42 @@ class TestDiscoverBlobContentRefs:
 
     def test_discovers_nested_refs_inside_options(self) -> None:
         config = {
-            "source": {
-                "plugin": "csv",
-                "options": {
-                    "auth": {
-                        "system_prompt": _marker(),
+            "sources": {
+                "source": {
+                    "plugin": "csv",
+                    "options": {
+                        "auth": {
+                            "system_prompt": _marker(),
+                        },
                     },
                 },
-            },
+            }
         }
 
         refs = _discover_blob_content_refs(config)
 
         assert len(refs) == 1
-        assert refs[0].field_path == "source.options.auth.system_prompt"
+        assert refs[0].field_path == "source:source.options.auth.system_prompt"
 
     def test_ignores_bind_source_refs_and_secret_refs(self) -> None:
         config = {
-            "source": {
-                "plugin": "csv",
-                "options": {
-                    "blob_ref": BLOB1,
-                    "mode": "bind_source",
-                    "path": "/tmp/input.csv",
-                    "api_key": {"secret_ref": "OPENROUTER_KEY"},
-                },
+            "sources": {
+                "source": {
+                    "plugin": "csv",
+                    "options": {
+                        "blob_ref": BLOB1,
+                        "mode": "bind_source",
+                        "path": "/tmp/input.csv",
+                        "api_key": {"secret_ref": "OPENROUTER_KEY"},
+                    },
+                }
             }
         }
 
         assert _discover_blob_content_refs(config) == []
 
-    @pytest.mark.parametrize("source_name", [None, "orders", "orders.options.archive"])
-    def test_source_plugin_encoding_does_not_hide_prompt_refs(self, source_name: str | None) -> None:
+    @pytest.mark.parametrize("source_name", ["source", "orders", "orders.options.archive"])
+    def test_source_plugin_encoding_does_not_hide_prompt_refs(self, source_name: str) -> None:
         content = "Original prompt\r\n{{ row.text }}\nEnd é".encode()
         source_options = {
             "blob_ref": BLOB1,
@@ -237,10 +241,7 @@ class TestDiscoverBlobContentRefs:
                 {"name": "assess", "plugin": "llm", "options": {"system_prompt": _marker(BLOB2, hashlib.sha256(content).hexdigest())}}
             ]
         }
-        if source_name is None:
-            config["source"] = source
-        else:
-            config["sources"] = {source_name: source}
+        config["sources"] = {source_name: source}
         original = deepcopy(config)
 
         refs = _discover_blob_content_refs(config)
@@ -257,18 +258,15 @@ class TestDiscoverBlobContentRefs:
             config, {refs[0]: content}, refs=refs, blob_metadata={refs[0].blob_id: ("text/plain", len(content))}
         )
         assert resolved["transforms"][0]["options"]["system_prompt"].encode() == content
-        if source_name is None:
-            assert resolved["source"]["options"] == original["source"]["options"]
-        else:
-            assert resolved["sources"][source_name]["options"] == original["sources"][source_name]["options"]
+        assert resolved["sources"][source_name]["options"] == original["sources"][source_name]["options"]
 
     @pytest.mark.parametrize("extra", [{"encoding": "utf-8"}, {"sha256": VALID_HASH}])
-    @pytest.mark.parametrize("source_name", [None, "orders"])
-    def test_nested_bind_source_marker_still_rejects_inline_fields(self, extra: dict[str, str], source_name: str | None) -> None:
+    @pytest.mark.parametrize("source_name", ["source", "orders"])
+    def test_nested_bind_source_marker_still_rejects_inline_fields(self, extra: dict[str, str], source_name: str) -> None:
         marker = {"blob_ref": BLOB1, "mode": "bind_source", **extra}
         source = {"plugin": "csv", "options": {"payload": {"options": marker}}}
-        config = {"source": source} if source_name is None else {"sources": {source_name: source}}
-        prefix = "source" if source_name is None else f"source:{source_name}"
+        config = {"sources": {source_name: source}}
+        prefix = f"source:{source_name}"
 
         with pytest.raises(BlobContentResolutionError) as exc_info:
             _discover_blob_content_refs(config)
@@ -290,11 +288,9 @@ class TestDiscoverBlobContentRefs:
 
         assert exc_info.value.malformed == (("source:orders.options.payload.options", "invalid blob_ref marker"),)
 
-    @pytest.mark.parametrize("source_name", [None, "orders"])
+    @pytest.mark.parametrize("source_name", ["source", "orders"])
     @pytest.mark.parametrize("plugin_encoding", [{}, {"encoding": "utf-8-sig"}])
-    def test_source_binding_written_without_mode_does_not_hide_prompt_refs(
-        self, source_name: str | None, plugin_encoding: dict[str, str]
-    ) -> None:
+    def test_source_binding_written_without_mode_does_not_hide_prompt_refs(self, source_name: str, plugin_encoding: dict[str, str]) -> None:
         """``blob_ref`` + ``path`` on root source options is the source's own binding.
 
         The YAML import's ``source_blob_ids`` binding and a reviewed
@@ -309,10 +305,7 @@ class TestDiscoverBlobContentRefs:
             "transforms": [{"name": "assess", "plugin": "llm", "options": {"prompt_template": _marker(BLOB2)}}],
             "outputs": {"main": {"options": {"path": "outputs/out.json"}}},
         }
-        if source_name is None:
-            config["source"] = source
-        else:
-            config["sources"] = {source_name: source}
+        config["sources"] = {source_name: source}
         original = deepcopy(config)
 
         refs = _discover_blob_content_refs(config)
@@ -320,14 +313,14 @@ class TestDiscoverBlobContentRefs:
         assert [(ref.field_path, str(ref.blob_id)) for ref in refs] == [("node:assess.options.prompt_template", BLOB2)]
         assert config == original
 
-    @pytest.mark.parametrize("source_name", [None, "orders"])
-    def test_marker_nested_under_unmoded_source_binding_is_still_checked(self, source_name: str | None) -> None:
+    @pytest.mark.parametrize("source_name", ["source", "orders"])
+    def test_marker_nested_under_unmoded_source_binding_is_still_checked(self, source_name: str) -> None:
         source = {
             "plugin": "csv",
             "options": {"blob_ref": BLOB1, "path": "/data/blobs/s/input.csv", "header": _marker(BLOB2), "notes": {"blob_ref": BLOB2}},
         }
-        config = {"source": source} if source_name is None else {"sources": {source_name: source}}
-        prefix = "source" if source_name is None else f"source:{source_name}"
+        config = {"sources": {source_name: source}}
+        prefix = f"source:{source_name}"
 
         with pytest.raises(BlobContentResolutionError) as exc_info:
             _discover_blob_content_refs(config)
@@ -464,12 +457,12 @@ class TestDiscoverBlobContentRefs:
         }
 
     def test_malformed_markers_raise_batched_error(self) -> None:
-        config = {"source": {"plugin": "csv", "options": {"system_prompt": {"blob_ref": BLOB1}}}}
+        config = {"sources": {"source": {"plugin": "csv", "options": {"system_prompt": {"blob_ref": BLOB1}}}}}
 
         with pytest.raises(BlobContentResolutionError) as exc_info:
             _discover_blob_content_refs(config)
 
-        assert exc_info.value.malformed == (("source.options.system_prompt", "missing mode"),)
+        assert exc_info.value.malformed == (("source:source.options.system_prompt", "missing mode"),)
 
     @pytest.mark.parametrize(
         ("marker", "reason"),
@@ -479,28 +472,28 @@ class TestDiscoverBlobContentRefs:
         ],
     )
     def test_non_string_marker_fields_are_malformed(self, marker: dict[str, object], reason: str) -> None:
-        config = {"source": {"plugin": "csv", "options": {"system_prompt": marker}}}
+        config = {"sources": {"source": {"plugin": "csv", "options": {"system_prompt": marker}}}}
 
         with pytest.raises(BlobContentResolutionError) as exc_info:
             _discover_blob_content_refs(config)
 
-        assert exc_info.value.malformed == (("source.options.system_prompt", reason),)
+        assert exc_info.value.malformed == (("source:source.options.system_prompt", reason),)
 
     def test_discovers_markers_inside_lists_at_exact_positions(self) -> None:
-        config = {"source": {"plugin": "csv", "options": {"prompts": [_marker()]}}}
+        config = {"sources": {"source": {"plugin": "csv", "options": {"prompts": [_marker()]}}}}
 
-        assert [ref.field_path for ref in _discover_blob_content_refs(config)] == ["source.options.prompts.0"]
+        assert [ref.field_path for ref in _discover_blob_content_refs(config)] == ["source:source.options.prompts.0"]
 
     def test_discovers_nested_markers_inside_lists_at_exact_positions(self) -> None:
-        config = {"source": {"plugin": "csv", "options": {"prompts": [{"prompt": _marker()}]}}}
+        config = {"sources": {"source": {"plugin": "csv", "options": {"prompts": [{"prompt": _marker()}]}}}}
 
-        assert [ref.field_path for ref in _discover_blob_content_refs(config)] == ["source.options.prompts.0.prompt"]
+        assert [ref.field_path for ref in _discover_blob_content_refs(config)] == ["source:source.options.prompts.0.prompt"]
 
     def test_malformed_marker_in_list_is_not_skipped(self) -> None:
-        config = {"source": {"plugin": "csv", "options": {"prompts": [{"blob_ref": BLOB1}]}}}
+        config = {"sources": {"source": {"plugin": "csv", "options": {"prompts": [{"blob_ref": BLOB1}]}}}}
         with pytest.raises(BlobContentResolutionError) as exc_info:
             _discover_blob_content_refs(config)
-        assert exc_info.value.malformed[0][0] == "source.options.prompts.0"
+        assert exc_info.value.malformed[0][0] == "source:source.options.prompts.0"
 
     @pytest.mark.parametrize("key", ["0", "2024", "v1.2", "a/b"])
     def test_marker_under_a_key_that_is_not_a_path_name_is_refused(self, key: str) -> None:
@@ -572,8 +565,8 @@ class TestResolveBlobContentResults:
 
     def test_dedupes_reads_by_blob_id(self) -> None:
         refs = [
-            _ref(BLOB1, "source.options.a"),
-            _ref(BLOB1, "source.options.b"),
+            _ref(BLOB1, "source:source.options.a"),
+            _ref(BLOB1, "source:source.options.b"),
         ]
         unique = _unique_blob_ids(refs)
 
@@ -605,7 +598,7 @@ class TestResolveBlobContentResults:
         with pytest.raises(BlobContentResolutionError) as exc_info:
             _resolve_blob_content_results([ref], [UUID(BLOB1)], [BlobNotFoundError(BLOB1)])
 
-        assert exc_info.value.missing == ("source.options.x",)
+        assert exc_info.value.missing == ("source:source.options.x",)
 
     def test_collects_not_ready_by_field_path(self) -> None:
         ref = _ref()
@@ -613,7 +606,7 @@ class TestResolveBlobContentResults:
         with pytest.raises(BlobContentResolutionError) as exc_info:
             _resolve_blob_content_results([ref], [UUID(BLOB1)], [BlobStateError(BLOB1, message="Blob is pending")])
 
-        assert exc_info.value.not_ready == (("source.options.x", "Blob is pending"),)
+        assert exc_info.value.not_ready == (("source:source.options.x", "Blob is pending"),)
 
 
 class TestSubstituteBlobContentRefs:
@@ -621,12 +614,14 @@ class TestSubstituteBlobContentRefs:
         content = b"You are a helpful assistant."
         ref = _ref_with_hash(content)
         config = {
-            "source": {
-                "options": {
-                    "system_prompt": {
-                        "blob_ref": BLOB1,
-                        "mode": "inline_content",
-                        "sha256": ref.sha256,
+            "sources": {
+                "source": {
+                    "options": {
+                        "system_prompt": {
+                            "blob_ref": BLOB1,
+                            "mode": "inline_content",
+                            "sha256": ref.sha256,
+                        }
                     }
                 }
             }
@@ -639,10 +634,10 @@ class TestSubstituteBlobContentRefs:
             blob_metadata={ref.blob_id: ("text/plain", len(content))},
         )
 
-        assert substituted["source"]["options"]["system_prompt"] == "You are a helpful assistant."
+        assert substituted["sources"]["source"]["options"]["system_prompt"] == "You are a helpful assistant."
         assert audit == [
             ResolvedBlobContent(
-                field_path="source.options.system_prompt",
+                field_path="source:source.options.system_prompt",
                 blob_id=UUID(BLOB1),
                 content_hash=ref.sha256,
                 byte_length=len(content),
@@ -738,12 +733,12 @@ class TestSubstituteBlobContentRefs:
     def test_hash_mismatch_propagates_integrity_error(self) -> None:
         content = b"You are a helpful assistant."
         ref = BlobInlineRef(
-            field_path="source.options.system_prompt",
+            field_path="source:source.options.system_prompt",
             blob_id=UUID(BLOB1),
             sha256="b" * 64,
             encoding="utf-8",
         )
-        config = {"source": {"options": {"system_prompt": _marker(BLOB1, ref.sha256)}}}
+        config = {"sources": {"source": {"options": {"system_prompt": _marker(BLOB1, ref.sha256)}}}}
 
         with pytest.raises(BlobIntegrityError):
             _substitute_blob_content_refs(
@@ -756,12 +751,12 @@ class TestSubstituteBlobContentRefs:
     def test_decode_failures_are_batched_without_mutating_config(self) -> None:
         content = b"\xff\xfe\xfd"
         ref = BlobInlineRef(
-            field_path="source.options.x",
+            field_path="source:source.options.x",
             blob_id=UUID(BLOB1),
             sha256=hashlib.sha256(content).hexdigest(),
             encoding="utf-8",
         )
-        config = {"source": {"options": {"x": _marker(BLOB1, ref.sha256)}}}
+        config = {"sources": {"source": {"options": {"x": _marker(BLOB1, ref.sha256)}}}}
         original = deepcopy(config)
 
         with pytest.raises(BlobContentResolutionError) as exc_info:
@@ -772,7 +767,7 @@ class TestSubstituteBlobContentRefs:
                 blob_metadata={ref.blob_id: ("text/plain", len(content))},
             )
 
-        assert exc_info.value.undecodable == (("source.options.x", "utf-8"),)
+        assert exc_info.value.undecodable == (("source:source.options.x", "utf-8"),)
         assert config == original
 
 
@@ -782,10 +777,10 @@ class TestValidateBlobContentRefs:
         pending = _blob_record(blob_id=BLOB2, status="pending")
         mismatch = _blob_record(blob_id=BLOB3, content_hash="b" * 64)
         refs = [
-            _ref(BLOB1, "source.options.oversized"),
-            _ref(BLOB2, "source.options.pending"),
-            _ref(BLOB3, "source.options.mismatch"),
-            _ref("aaaaaaaa-9e4a-4f0b-8d3e-2c0e1f0d3ccc", "source.options.missing"),
+            _ref(BLOB1, "source:source.options.oversized"),
+            _ref(BLOB2, "source:source.options.pending"),
+            _ref(BLOB3, "source:source.options.mismatch"),
+            _ref("aaaaaaaa-9e4a-4f0b-8d3e-2c0e1f0d3ccc", "source:source.options.missing"),
         ]
 
         result = _evaluate_blob_content_ref_metadata(
@@ -799,11 +794,11 @@ class TestValidateBlobContentRefs:
             aggregate_byte_cap=64,
         )
 
-        assert result.missing == (("source.options.missing", UUID("aaaaaaaa-9e4a-4f0b-8d3e-2c0e1f0d3ccc")),)
-        assert result.not_ready == (("source.options.pending", f"blob {UUID(BLOB2)} status is 'pending'"),)
+        assert result.missing == (("source:source.options.missing", UUID("aaaaaaaa-9e4a-4f0b-8d3e-2c0e1f0d3ccc")),)
+        assert result.not_ready == (("source:source.options.pending", f"blob {UUID(BLOB2)} status is 'pending'"),)
         assert result.hash_mismatches == ((refs[2], "b" * 64),)
         assert result.oversized == (
-            ("source.options.oversized", 128, 64),
+            ("source:source.options.oversized", 128, 64),
             ("(aggregate)", 128, 64),
         )
 
@@ -811,9 +806,9 @@ class TestValidateBlobContentRefs:
         oversized = _blob_record(blob_id=BLOB1, content_hash=VALID_HASH, size_bytes=128)
         pending = _blob_record(blob_id=BLOB2, status="pending")
         refs = [
-            _ref(BLOB1, "source.options.oversized"),
-            _ref(BLOB2, "source.options.pending"),
-            _ref(BLOB3, "source.options.missing"),
+            _ref(BLOB1, "source:source.options.oversized"),
+            _ref(BLOB2, "source:source.options.pending"),
+            _ref(BLOB3, "source:source.options.missing"),
         ]
 
         with pytest.raises(BlobContentResolutionError) as exc_info:
@@ -827,10 +822,10 @@ class TestValidateBlobContentRefs:
                 aggregate_byte_cap=64,
             )
 
-        assert exc_info.value.missing == ("source.options.missing",)
-        assert exc_info.value.not_ready == (("source.options.pending", f"blob {UUID(BLOB2)} status is 'pending'"),)
+        assert exc_info.value.missing == ("source:source.options.missing",)
+        assert exc_info.value.not_ready == (("source:source.options.pending", f"blob {UUID(BLOB2)} status is 'pending'"),)
         assert exc_info.value.oversized == (
-            ("source.options.oversized", 128, 64),
+            ("source:source.options.oversized", 128, 64),
             ("(aggregate)", 128, 64),
         )
 
@@ -841,14 +836,14 @@ class TestValidateBlobContentRefs:
             looked_up.append(blob_id)
             return None
 
-        config = {"source": {"options": {"x": {"blob_ref": BLOB1}}}}
+        config = {"sources": {"source": {"options": {"x": {"blob_ref": BLOB1}}}}}
 
         violations = _validate_blob_content_refs_sync(blob_get_metadata=get_metadata, config=config)
 
         assert violations == [
             BlobInlineValidationViolation(
                 category="malformed",
-                field_path="source.options.x",
+                field_path="source:source.options.x",
                 detail="missing mode",
             )
         ]
@@ -861,14 +856,14 @@ class TestValidateBlobContentRefs:
             looked_up.append(blob_id)
             return None
 
-        config = {"source": {"options": {"x": {"blob_ref": BLOB1, "mode": []}}}}
+        config = {"sources": {"source": {"options": {"x": {"blob_ref": BLOB1, "mode": []}}}}}
 
         violations = _validate_blob_content_refs_sync(blob_get_metadata=get_metadata, config=config)
 
         assert violations == [
             BlobInlineValidationViolation(
                 category="malformed",
-                field_path="source.options.x",
+                field_path="source:source.options.x",
                 detail="mode must be string",
             )
         ]
@@ -879,7 +874,7 @@ class TestValidateBlobContentRefs:
         # when the record is also over the per-ref cap: the size comparison
         # is meaningless against bytes that are not the declared bytes.
         record = _blob_record(content_hash="b" * 64, size_bytes=128)
-        config = {"source": {"options": {"x": _marker(BLOB1, VALID_HASH)}}}
+        config = {"sources": {"source": {"options": {"x": _marker(BLOB1, VALID_HASH)}}}}
 
         violations = _validate_blob_content_refs_sync(
             blob_get_metadata=lambda blob_id: record if blob_id == UUID(BLOB1) else None,
@@ -888,10 +883,10 @@ class TestValidateBlobContentRefs:
         )
 
         assert [violation.category for violation in violations] == ["hash_mismatch"]
-        assert violations[0].field_path == "source.options.x"
+        assert violations[0].field_path == "source:source.options.x"
 
     def test_sync_returns_missing_violation_without_raising(self) -> None:
-        config = {"source": {"options": {"x": _marker(BLOB1, VALID_HASH)}}}
+        config = {"sources": {"source": {"options": {"x": _marker(BLOB1, VALID_HASH)}}}}
 
         violations = _validate_blob_content_refs_sync(
             blob_get_metadata=lambda _blob_id: None,
@@ -901,7 +896,7 @@ class TestValidateBlobContentRefs:
         assert violations == [
             BlobInlineValidationViolation(
                 category="missing",
-                field_path="source.options.x",
+                field_path="source:source.options.x",
                 detail=f"blob {UUID(BLOB1)} not found",
             )
         ]
@@ -910,7 +905,7 @@ class TestValidateBlobContentRefs:
         pending = _blob_record(status="pending")
         too_large = _blob_record(blob_id=BLOB2, content_hash=VALID_HASH, size_bytes=128)
         config = {
-            "source": {"options": {"x": _marker(BLOB1, VALID_HASH)}},
+            "sources": {"source": {"options": {"x": _marker(BLOB1, VALID_HASH)}}},
             "sinks": {"writeback": {"options": {"footer": _marker(BLOB2, VALID_HASH)}}},
         }
 
@@ -930,7 +925,7 @@ class TestValidateBlobContentRefs:
 
         assert [violation.category for violation in violations] == ["not_ready", "oversized", "oversized"]
         assert [violation.field_path for violation in violations] == [
-            "source.options.x",
+            "source:source.options.x",
             "output:writeback.options.footer",
             "(aggregate)",
         ]

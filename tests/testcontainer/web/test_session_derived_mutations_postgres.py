@@ -320,7 +320,7 @@ def test_postgres_rejects_foreign_parents_and_rolls_back_mixed_inline_batch(post
         )
     resolutions = (
         ResolvedBlobContent(
-            field_path="source.options.first",
+            field_path="source:source.options.first",
             blob_id=owned_blob,
             content_hash="a" * 64,
             byte_length=3,
@@ -328,7 +328,7 @@ def test_postgres_rejects_foreign_parents_and_rolls_back_mixed_inline_batch(post
             encoding="utf-8",
         ),
         ResolvedBlobContent(
-            field_path="source.options.second",
+            field_path="source:source.options.second",
             blob_id=foreign_blob,
             content_hash="b" * 64,
             byte_length=5,
