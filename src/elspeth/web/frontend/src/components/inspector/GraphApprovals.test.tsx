@@ -6,6 +6,7 @@ import { compositionStateAuthorityFields } from "@/test/composerFixtures";
 import { ApprovalsTable } from "./GraphApprovals";
 import { approvalRows } from "./approvalRows";
 import { GraphOutputs } from "./GraphOutputs";
+import { AutomaticDefinitions } from "../audit/AutomaticDefinitions";
 
 const event: InterpretationEvent = {
   id: "approval", session_id: "session", composition_state_id: "state",
@@ -40,6 +41,33 @@ function stateWithTitle(eventId: string): CompositionState {
 }
 
 describe("ApprovalsTable", () => {
+  const gate: InterpretationEvent = {
+    ...event, user_term: "gate_condition_authored", affected_node_id: "g", surface_origin: "composer_llm",
+    llm_draft: "Use 80 as cutoff.", accepted_value: "Use 80 as cutoff.",
+    decision: { shown_by_value: true, llm_gave_text: true, facts: [
+      { name: "condition", label: null, value: "row['score'] >= 50" },
+      { name: "route", label: "true", value: "main" },
+      { name: "route", label: "false", value: "discard" },
+      { name: "on_error", label: null, value: "discard" },
+    ] },
+  };
+
+  it("separates the saved condition and destinations from the model's wording", () => {
+    const automatic: InterpretationEvent = { ...gate, choice: "opted_out", interpretation_source: "auto_interpreted_opt_out" };
+    render(<><ApprovalsTable rows={approvalRows([gate], null)} /><AutomaticDefinitions events={[automatic]} /></>);
+    for (const value of ["row['score'] >= 50", "main", "discard"]) expect(screen.getAllByText(value)).toHaveLength(2);
+    expect(screen.getAllByText(/Use 80 as cutoff/)).toHaveLength(2);
+  });
+
+  it("keeps a reopened decision without wording and a scoped refusal distinct", () => {
+    const reopened = { ...gate, decision: { ...gate.decision!, llm_gave_text: false } };
+    const refused = { ...reopened, id: "other", decision: { ...reopened.decision, facts: [], refusal: "Version unavailable" } };
+    render(<ApprovalsTable rows={approvalRows([reopened, refused], null)} />);
+    expect(screen.getByText("row['score'] >= 50")).toBeVisible();
+    expect(screen.queryByText(/Use 80 as cutoff/)).toBeNull();
+    expect(screen.getByText("Version unavailable")).toBeVisible();
+  });
+
   it("shows the title of a spaced term at its own event", () => {
     const state = stateWithTitle(event.id);
     const answer = { ...event, kind: "vague_term" as const, user_term: "tone" };

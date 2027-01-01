@@ -3,6 +3,7 @@ import type { CompositionState } from "@/types";
 import { pluginBindingLabel } from "@/lib/pluginBindingLabel";
 import { sourceComponentId } from "@/utils/compositionState";
 import { reviewTermName } from "../chat/promptTemplateDisplay";
+import { historicalValue } from "../chat/DecisionMatterBody";
 
 const APPROVAL_DATE_FORMATTER = new Intl.DateTimeFormat(undefined, {
   dateStyle: "medium",
@@ -57,7 +58,7 @@ export interface ApprovalRow {
   plugin: string | null;
   /** The step's configuration NOW; `value` is what was approved THEN. */
   binding: string | null;
-  value: string;
+  value: React.ReactNode;
   resolvedAt: string;
   dateLabel: string;
 }
@@ -91,7 +92,7 @@ export function approvalRows(
       nodeName: source?.[0] ?? event.affected_node_id,
       plugin: component?.plugin ?? null,
       binding: component ? pluginBindingLabel(component.plugin, component.options) : null,
-      value: event.accepted_value,
+      value: historicalValue(event),
       resolvedAt: event.resolved_at,
       dateLabel: Number.isNaN(approvedAt.getTime())
         ? event.resolved_at

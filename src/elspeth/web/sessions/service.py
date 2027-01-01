@@ -5567,6 +5567,7 @@ class SessionServiceImpl:
         runtime_model_identifier: str | None = None,
         runtime_model_version: str | None = None,
         reviewed_anchor: str | None = None,
+        on_decision_draft: Callable[[CompositionState], None] | None = None,
         session_operation_context: SessionOperationContext,
     ) -> tuple[InterpretationEventRecord, CompositionStateRecord]:
         """Commit a resolution AND patch the affected LLM transform's prompt template.
@@ -5962,6 +5963,8 @@ class SessionServiceImpl:
                         llm_draft=event_row.llm_draft,
                         accepted_value=accepted_value,
                     )
+                    if on_decision_draft is not None:
+                        on_decision_draft(surfacing.restored_draft())
                 elif kind is InterpretationKind.LLM_MODEL_CHOICE:
                     final_sources, final_nodes, approved_prompt_artifact_hash = _resolve_model_choice_review(
                         live,

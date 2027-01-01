@@ -1,4 +1,5 @@
-import type { DecisionFact, DecisionMatter } from "@/types/interpretation";
+import type { DecisionFact, DecisionMatter, InterpretationEvent } from "@/types/interpretation";
+import { reviewAuthor } from "./promptTemplateDisplay";
 
 const FACT_NAMES: Readonly<Record<DecisionFact["name"], string>> = {
   condition: "Condition",
@@ -67,10 +68,24 @@ export function MissingDecisionReason() {
   return <>No reason was given for this decision.</>;
 }
 
-/** Show the current pipeline values first, then any recorded reason. */
-export function DecisionMatterBody({ matter, llmText, byLlm }: { matter: DecisionMatter; llmText: string; byLlm?: boolean }) {
+/** Display the values on the card separately from the words that accompanied it. */
+export function historicalValue(event: InterpretationEvent) {
+  if (event.interpretation_source === "auto_interpreted_no_surfaces") return "No definition was recorded.";
+  if (event.kind !== "pipeline_decision") return event.accepted_value ?? "No definition was recorded.";
+  const matter = event.decision;
+  const author = reviewAuthor(event) === "llm" ? "The LLM wrote"
+    : event.surface_origin === "yaml_import" ? "Imported wording" : "Recorded wording";
+  return <>
+    {matter?.facts.length ? <DecisionFacts matter={matter} />
+      : <p>{matter?.refusal ?? "The reviewed values are unavailable."}</p>}
+    {matter?.llm_gave_text === false ? <MissingDecisionReason />
+      : event.llm_draft && <p>{author}: <span>{event.llm_draft}</span></p>}
+  </>;
+}
+
+function DecisionFacts({ matter }: { matter: DecisionMatter }) {
   return (
-    <div className="ack-card-decision-matter">
+    <>
       <dl className="ack-card-decision-facts">
         {matter.facts.map((fact, index) => (
           <div key={index}>
@@ -84,6 +99,15 @@ export function DecisionMatterBody({ matter, llmText, byLlm }: { matter: Decisio
       {matter.facts.some((fact) => fact.name === "llm_step") && (
         <p className="ack-card-decision-scope">This decision covers these steps, links and the text, query, image and document fields the step reads. Other settings of these steps are not covered.</p>
       )}
+    </>
+  );
+}
+
+/** Show the current pipeline values first, then any recorded reason. */
+export function DecisionMatterBody({ matter, llmText, byLlm }: { matter: DecisionMatter; llmText: string; byLlm?: boolean }) {
+  return (
+    <div className="ack-card-decision-matter">
+      <DecisionFacts matter={matter} />
       <p className="ack-card-decision">
         {matter.llm_gave_text && llmText
           ? <>{byLlm ? "The LLM wrote" : "Reason"}: {llmText}</>

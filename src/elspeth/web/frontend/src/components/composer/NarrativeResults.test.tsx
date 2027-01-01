@@ -184,6 +184,22 @@ describe("NarrativeResults", () => {
   // ── Plan-mandated tests 5/6/7 (load-bearing run-window filter) ─────────────
   // 19b-phase-6b-frontend.md §Task 6 lines 311-337.
 
+  it("shows the approved condition in the run window beside the wording", () => {
+    useSessionStore.setState({ activeSessionId: "sess-1" });
+    useExecutionStore.setState({ runs: [makeRun()], activeRunId: "run-1" });
+    const gate = makeResolvedEvent({
+      kind: "pipeline_decision", user_term: "gate_condition_authored", surface_origin: "composer_llm",
+      llm_draft: "Use 80 as cutoff.", accepted_value: "Use 80 as cutoff.",
+      decision: { shown_by_value: true, llm_gave_text: true,
+        facts: [{ name: "condition", label: null, value: "row['score'] >= 50" }] },
+    });
+    useInterpretationEventsStore.setState({ resolvedBySession: { "sess-1": [gate] } });
+    render(<NarrativeResults runId="run-1" summaryOverride="Result" />);
+    const row = screen.getByTestId("narrative-overlay-event-evt-1");
+    expect(row).toHaveTextContent("row['score'] >= 50");
+    expect(row).toHaveTextContent(gate.llm_draft!);
+  });
+
   it("plan test 5: events whose resolved_at falls inside the run window render in the overlay", () => {
     useSessionStore.setState({ activeSessionId: "sess-1" } as never);
     useExecutionStore.setState({

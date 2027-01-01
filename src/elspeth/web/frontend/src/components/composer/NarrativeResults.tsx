@@ -78,6 +78,7 @@ import {
 } from "@/api/client";
 import { downloadErrorMessage } from "@/api/downloadError";
 import { MarkdownRenderer } from "@/components/chat/MarkdownRenderer";
+import { historicalValue } from "@/components/chat/DecisionMatterBody";
 import { Button } from "@/components/ui";
 import { useExecutionStore } from "@/stores/executionStore";
 import {
@@ -402,11 +403,7 @@ export function NarrativeResults({ runId, summaryOverride }: NarrativeResultsPro
           <h4>How user-supplied terms were interpreted</h4>
           <ul>
             {resolvedEventsInWindow.map((event) => {
-              // Approved rows carry the resolved `accepted_value`; the
-              // `llm_draft` fallback is wire-type narrowing (the field is
-              // nullable on the wire union), not a rendering path for
-              // declined rows — those never reach this list.
-              const displayValue = event.accepted_value ?? event.llm_draft;
+              const displayValue = historicalValue(event);
               return (
                 <li
                   key={event.id}

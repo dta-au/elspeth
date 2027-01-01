@@ -60,7 +60,7 @@ describe("ApprovalsView", () => {
     ]);
     const row = within(region).getByRole("row", { name: /Prompt injection protection for summarize_page/ });
     expect(row).toHaveTextContent("Now: profile sonnet");
-    expect(within(row).getByText(/Review untrusted\s+page content\./)).toHaveClass("graph-approvals-value");
+    expect(within(row).getByText("Review untrusted page content.").closest("td")).toHaveClass("graph-approvals-value");
     expect(row.querySelector("time")).toHaveAttribute("datetime", "2026-09-20T07:01:00Z");
     // The whole panel is available here, so no 12rem scroller caps the table.
     expect(region.querySelector(".graph-detail-table-scroll")).toBeNull();
@@ -121,7 +121,7 @@ describe("ApprovalsView", () => {
 
   it("omits a damaged approval without losing its sibling or labelling automatic choices as approvals", () => {
     seed([event, { ...event, id: "broken", accepted_value: null },
-      { ...event, id: "auto", choice: "opted_out", interpretation_source: "auto_interpreted_opt_out", accepted_value: "recorded" }]);
+      { ...event, id: "auto", choice: "opted_out", interpretation_source: "auto_interpreted_opt_out", llm_draft: "recorded", accepted_value: "recorded" }]);
     render(<ApprovalsView />);
     expect(screen.getByRole("status")).toHaveTextContent(/incomplete.*1/i);
     expect(screen.getAllByRole("row")).toHaveLength(2);

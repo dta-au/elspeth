@@ -159,6 +159,7 @@ from elspeth.web.sessions.audit_story_service import AuditStoryIntegrityError, A
 from elspeth.web.sessions.composer_operations import CONTEXT_BUDGET_FAILURE_CODE, ComposerRequiredRecoveryFailure
 from elspeth.web.sessions.converters import composition_save_columns
 from elspeth.web.sessions.converters import state_from_committed_record as _state_from_record
+from elspeth.web.sessions.graph_recovery import UnreadableCheckpoint
 from elspeth.web.sessions.models import composer_completion_events_table
 from elspeth.web.sessions.pipeline_settlement_payloads import ComposerRevocationEvidence, PipelineAcceptedEvidence
 from elspeth.web.sessions.proposal_projection import project_composition_proposal
@@ -1206,12 +1207,12 @@ def _open_decision_matter(
     event: InterpretationEventRecord,
     state: CompositionState,
     *,
-    graph: OutputStreamGraph,
+    graph: OutputStreamGraph | None = None,
 ) -> DecisionMatterResponse:
-    """The values one open decision card is about, from the draft the card belongs to."""
+    """Read the decision values from the draft the card belongs to."""
     node = next((candidate for candidate in state.nodes if candidate.id == event.affected_node_id), None)
     if node is None or event.user_term is None:
-        raise AuditIntegrityError(f"Open decision event {event.id} names no step of its own composition state")
+        raise AuditIntegrityError(f"Decision event {event.id} names no step of its own composition state")
     llm_gave_text = event.llm_draft != NO_LLM_TEXT_DRAFT
     try:
         facts = pipeline_decision_facts(node, state, user_term=event.user_term, graph=graph)
@@ -1229,28 +1230,41 @@ async def _open_decision_matters(
     session_id: UUID,
     events: Sequence[InterpretationEventRecord],
 ) -> dict[UUID, DecisionMatterResponse]:
-    """The matter of every open decision in ``events``; each draft is read once.
-
-    An open decision without an entry here is one this release does not know;
-    the page offers no Acknowledge for it.
-    """
-    states: dict[UUID, CompositionState] = {}
-    graphs: dict[UUID, OutputStreamGraph] = {}
+    """Read each card's draft once, retaining only its facts for the response."""
+    grouped: dict[UUID, list[InterpretationEventRecord]] = {}
     matters: dict[UUID, DecisionMatterResponse] = {}
     for event in events:
         if (
-            event.choice is not InterpretationChoice.PENDING
+            event.choice in (InterpretationChoice.SUPERSEDED, InterpretationChoice.ABANDONED)
             or event.kind is not InterpretationKind.PIPELINE_DECISION
             or event.user_term is None
             or not is_registered_decision_term(event.user_term)
             or event.composition_state_id is None
         ):
             continue
-        state_id = event.composition_state_id
-        if state_id not in states:
-            states[state_id] = _state_from_record(await service.get_state_in_session(state_id, session_id))
-            graphs[state_id] = build_output_stream_graph(states[state_id].nodes, states[state_id].sources)
-        matters[event.id] = _open_decision_matter(event, states[state_id], graph=graphs[state_id])
+        grouped.setdefault(event.composition_state_id, []).append(event)
+    for state_id, cards in grouped.items():
+        try:
+            state = _state_from_record(await service.get_state_in_session(state_id, session_id))
+        except UnreadableCheckpoint as exc:
+            if (
+                exc.session_id != session_id
+                or exc.head.state_id != state_id
+                or any(card.choice is InterpretationChoice.PENDING for card in cards)
+            ):
+                raise
+            for card in cards:
+                matters[card.id] = DecisionMatterResponse(
+                    shown_by_value=True,
+                    facts=(),
+                    llm_gave_text=card.llm_draft != NO_LLM_TEXT_DRAFT,
+                    refusal="The version reviewed for this decision is unreadable.",
+                )
+            continue
+        graph = build_output_stream_graph(state.nodes, state.sources)
+        for card in cards:
+            matters[card.id] = _open_decision_matter(card, state, graph=graph)
+        del graph, state
     return matters
 
 
@@ -4219,6 +4233,7 @@ __all__ = [
     "_llm_calls_from_exception",
     "_log_last_resort_diagnostic",
     "_message_response",
+    "_open_decision_matter",
     "_open_decision_matters",
     "_persist_llm_calls",
     "_persist_tool_invocations",

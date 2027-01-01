@@ -1,6 +1,7 @@
 import { useId, useState } from "react";
 import { fetchInterpretationHistory } from "@/api/interpretationHistory";
 import { Button } from "@/components/ui";
+import { historicalValue } from "@/components/chat/DecisionMatterBody";
 import { interpretationHistory } from "@/stores/interpretationEventsStore";
 import type { InterpretationEvent } from "@/types/interpretation";
 
@@ -8,7 +9,7 @@ export function AutomaticDefinitions({ events }: { events: InterpretationEvent[]
   return <dl>{events.map(event => (
     <div key={event.id}>
       <dt>{event.user_term ?? "Automatic decision"}{event.affected_node_id && <> for <code>{event.affected_node_id}</code></>}</dt>
-      <dd className="graph-approvals-value">{event.accepted_value ?? "No definition was recorded."}</dd>
+      <dd className="graph-approvals-value">{historicalValue(event)}</dd>
     </div>
   ))}</dl>;
 }

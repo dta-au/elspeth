@@ -19,6 +19,7 @@ from ._helpers import (
     UUID,
     APIRouter,
     AuditIntegrityError,
+    CompositionState,
     Depends,
     HTTPException,
     InterpretationChoice,
@@ -46,6 +47,7 @@ from ._helpers import (
     _extract_runtime_model_snapshot,
     _get_session_compose_lock_registry,
     _interpretation_event_response,
+    _open_decision_matter,
     _open_decision_matters,
     _state_response,
     _verify_session_ownership,
@@ -194,6 +196,7 @@ def register_interpretation_routes(router: APIRouter) -> None:
                     route=http_route_template(raw_request),
                 ) as compose_operation_lease,
             ):
+                reviewed: list[CompositionState] = []
                 event, new_state = await service.resolve_interpretation_event(
                     session_id=session_id,
                     event_id=event_id,
@@ -203,6 +206,7 @@ def register_interpretation_routes(router: APIRouter) -> None:
                     runtime_model_identifier=runtime_model_identifier,
                     runtime_model_version=runtime_model_version,
                     reviewed_anchor=body.reviewed_anchor,
+                    on_decision_draft=reviewed.append,
                     session_operation_context=compose_operation_lease.context,
                 )
                 prompt_file_names = await service.closed_prompt_file_names(session_id, _closed_prompt_cards([event]))
@@ -330,7 +334,9 @@ def register_interpretation_routes(router: APIRouter) -> None:
         # the gated composition_states insert; integrity failures surface in
         # the AuditIntegrityError arm above as a coded 500.
         return InterpretationResolveResponse(
-            event=_interpretation_event_response(event).model_copy(update={"prompt_file_names": prompt_file_names.get(event.id) or ()}),
+            event=_interpretation_event_response(event, _open_decision_matter(event, reviewed[0]) if reviewed else None).model_copy(
+                update={"prompt_file_names": prompt_file_names.get(event.id) or ()}
+            ),
             new_state=_state_response(new_state),
         )
 
@@ -483,5 +489,5 @@ def register_interpretation_routes(router: APIRouter) -> None:
                 InterpretationSource.AUTO_INTERPRETED_NO_SURFACES,
             ),
         )
-        display = _display_events(events, {}, {})
+        display = _display_events(events, await _open_decision_matters(service, session_id, events), {})
         return OptOutSummaryResponse(events=display.events, omitted_ids=display.omitted_ids)

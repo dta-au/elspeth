@@ -3344,6 +3344,7 @@ class SessionServiceProtocol(Protocol):
         runtime_model_identifier: str | None = None,
         runtime_model_version: str | None = None,
         reviewed_anchor: str | None = None,
+        on_decision_draft: Callable[[CompositionState], None] | None = None,
         session_operation_context: SessionOperationContext,
     ) -> tuple[InterpretationEventRecord, CompositionStateRecord]:
         """Commit a resolution and update the affected interpretation surface.
@@ -3357,6 +3358,9 @@ class SessionServiceProtocol(Protocol):
         the caller displayed. ``llm_prompt_template`` events require it and
         it must equal the event's stored snapshot anchor; every other kind
         refuses it. Each refusal writes nothing.
+
+        For a pipeline decision, `on_decision_draft` captures the already
+        verified draft of the card for the response. Use it only on success.
 
         Single transaction. Raises ``ValueError`` for no pending event
         (TOCTOU / IDOR), missing composition state or affected node,
