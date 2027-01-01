@@ -20,6 +20,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, Protocol, TypedDict, final, get_args, runtime_checkable
 from uuid import UUID
 
+from pydantic import JsonValue
 from sqlalchemy import Connection
 
 from elspeth.contracts.auth import AuthProviderType
@@ -96,7 +97,7 @@ if TYPE_CHECKING:
     from elspeth.web.composer.graph_recovery import GraphRecoveryContext, GraphRecoveryIntent
     from elspeth.web.composer.pipeline_commit import PipelineDispatchAuditBinding
     from elspeth.web.composer.pipeline_planner import PipelinePlanResult
-    from elspeth.web.composer.pipeline_proposal import PipelineProposal
+    from elspeth.web.composer.pipeline_proposal import PipelineProposal, ProposalBase
     from elspeth.web.composer.reply_stage_refusal import ReplyStageRefusalEnvelope
     from elspeth.web.composer.state import CompositionState
     from elspeth.web.composer.withheld_replies import WithheldReplyEnvelope
@@ -982,6 +983,25 @@ class ProposalEventRecord:
                 f"Tier 1: proposal_events.event_type is {self.event_type!r}, expected one of {sorted(PROPOSAL_EVENT_TYPE_VALUES)}"
             )
         freeze_fields(self, "payload")
+
+
+class WaitingProposal(TypedDict):
+    id: str
+    status: Literal["proposed, not applied"]
+    pipeline: JsonValue
+    declared_order: JsonValue
+
+
+class ProposalDecision(TypedDict):
+    id: str
+    outcome: str
+
+
+class PlannerProposalContext(TypedDict, total=False):
+    """What the planner is told about the proposal the user still has to decide, and the last one decided."""
+
+    waiting: WaitingProposal
+    last_decision: ProposalDecision
 
 
 @dataclass(frozen=True, slots=True)
@@ -3154,6 +3174,8 @@ class SessionServiceProtocol(Protocol):
         transition_ordinal: int,
         semantic_ordinal: int,
     ) -> PipelineRejectionFinishOnce: ...
+
+    async def planner_proposal_context(self, session_id: UUID, base: ProposalBase) -> PlannerProposalContext: ...
 
     async def get_authoritative_pipeline_proposal(
         self,

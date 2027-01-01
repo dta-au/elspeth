@@ -10,6 +10,9 @@ from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, final, overlo
 from uuid import UUID
 
 from pydantic import JsonValue
+from sqlalchemy import ColumnElement, case, exists, func, select
+from sqlalchemy import cast as sql_cast
+from sqlalchemy.dialects.postgresql import JSONB
 
 from elspeth.contracts.composer_admission import require_admission_reference
 from elspeth.contracts.composer_audit import (
@@ -24,6 +27,7 @@ from elspeth.contracts.composer_audit import (
 from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import is_lower_sha256_hex
+from elspeth.web.sessions.models import chat_messages_table
 
 if TYPE_CHECKING:
     from elspeth.web.sessions.protocol import ChatMessageRecord
@@ -125,6 +129,27 @@ def indexed_invocation_call_id(envelope: JsonValue) -> str | None:
         if type(payload) is dict and type(call_id := payload.get("tool_call_id")) is str:
             return call_id
     return None
+
+
+def invocation_call_id_predicate(dialect_name: str, call_id: str) -> ColumnElement[bool]:
+    """Select chat rows that hold this call id in any slot, before their payload is read.
+
+    The row still goes through ``indexed_invocation_call_id``, which decides
+    the slots that count.
+    """
+    calls = chat_messages_table.c.tool_calls
+    stored_id: ColumnElement[str | None]
+    if dialect_name == "sqlite":
+        slots = func.json_each(calls).table_valued("value", "type")
+        stored_id = case((slots.c.type == "object", func.json_extract(slots.c.value, "$.invocation.tool_call_id")))
+    elif dialect_name == "postgresql":
+        document = sql_cast(calls, JSONB)
+        array = case((func.jsonb_typeof(document) == "array", document), else_=func.jsonb_build_array())
+        slots = func.jsonb_array_elements(array).table_valued("value")
+        stored_id = func.jsonb_extract_path_text(slots.c.value, "invocation", "tool_call_id")
+    else:
+        raise AuditIntegrityError("Dispatch reads require SQLite or PostgreSQL")
+    return exists(select(1).select_from(slots).where(stored_id == call_id))
 
 
 def require_readable_stored_tool_invocations(messages: Iterable[ChatMessageRecord], *, before: UUID | None = None) -> None:

@@ -1163,6 +1163,7 @@ class PlanningApplication:
             plan = await plan_pipeline(
                 intent=message,
                 conversation_context=_freeform_planner_conversation_context(message, messages),
+                proposal_context=await self._sessions_service.planner_proposal_context(session_uuid, base),
                 recovery_context=recovery_context,
                 retained_operation_context=retained_operation_context,
                 turn_evidence=turn_evidence,

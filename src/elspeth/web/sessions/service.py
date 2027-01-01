@@ -88,6 +88,7 @@ from elspeth.web.composer.pipeline_planner import PipelinePlanResult
 from elspeth.web.composer.pipeline_proposal import (
     AbsentBase,
     PresentBase,
+    ProposalBase,
     composition_content_hash,
     is_owned_composition_state_authority,
     owned_composition_state_review_arguments,
@@ -446,6 +447,7 @@ from elspeth.web.sessions.protocol import (
     PipelineDispatchRecovery,
     PipelineProposalRejectionReason,
     PipelineProposalSettlementResult,
+    PlannerProposalContext,
     PreparedInterpretationEventDraft,
     PromptFileTooLargeError,
     PromptReviewAnchorRequiredError,
@@ -497,7 +499,7 @@ from elspeth.web.sessions.protocol import (
 from elspeth.web.sessions.protocol import (
     InterpretationResolveError as InterpretationResolveError,
 )
-from elspeth.web.sessions.schemas import ChatMessageResponse, ChatMessageSegmentResponse, MessageWithStateResponse
+from elspeth.web.sessions.schemas import ChatMessageResponse, ChatMessageSegmentResponse, DeclaredOrder, MessageWithStateResponse
 from elspeth.web.sessions.shared_imports import ImportRecord, publish_import_on, visible_session
 from elspeth.web.sessions.skill_markdown_history import (
     RepositorySkillMarkdownHistoryAuthority,
@@ -842,6 +844,36 @@ class _PendingInterpretationPublication:
 
 
 _UNREADABLE_DECISION_NOTE = "The decision note on the draft you left could not be read. Only the restored draft's own note was kept."
+
+
+def _verified_planner_proposal(conn: Connection, service: SessionServiceImpl, session_id: UUID, pid: str) -> AuthoritativePipelineProposal:
+    """Restore one proposal and verify its lifecycle before its content may reach the planner."""
+    from elspeth.web.sessions.proposal_authority import PipelineDispatchEnvelopeIndex
+
+    sid = str(session_id)
+    p, c = composition_proposals_table.c, proposal_events_table.c
+    row = conn.execute(select(composition_proposals_table).where(p.session_id == sid, p.id == pid)).one()
+    events = conn.execute(
+        select(proposal_events_table).where(c.session_id == sid, c.proposal_id == pid, c.event_type == "proposal.created").limit(2)
+    ).all()
+    if len(events) != 1:
+        raise AuditIntegrityError("Planner proposal requires a unique creation event")
+    authority = _restore_authoritative_pipeline_proposal(
+        row=_proposal_record_from_row(row), creation_event=_proposal_event_record_from_row(events[0])
+    )
+    if not authority.candidate_evidence_id or is_owned_composition_state_authority(authority.proposal.pipeline):
+        raise AuditIntegrityError("Planner proposal requires a canonical admitted candidate")
+    if authority.composer_operation is not None:
+        verify_historical_proposal_composer_binding_on_connection(
+            conn,
+            binding=authority.composer_operation,
+            session_id=session_id,
+            user_message_id=authority.row.user_message_id,
+            actor=authority.creation_actor,
+        )
+    index = PipelineDispatchEnvelopeIndex(conn, session_id=sid, keyed=True)
+    _verify_pipeline_lifecycle_authority(conn, service=service, authority=authority, dispatch_index=index)
+    return authority
 
 
 class SessionServiceImpl:
@@ -3639,6 +3671,92 @@ class SessionServiceImpl:
         _PIPELINE_PLANNER_COUNTER.add(1, {"surface": "freeform", "result": "proposal_created"})
         _PIPELINE_CUSTODY_COUNTER.add(1, {"surface": "freeform", "result": plan.custody_result})
         return record
+
+    async def planner_proposal_context(self, session_id: UUID, base: ProposalBase) -> PlannerProposalContext:
+        """Read the published draft and latest decision independently of conversation retention."""
+        sid = str(session_id)
+        p, job = composition_proposals_table.c, composer_async_operations_table.c
+        creation = proposal_events_table.alias()
+        c, event = creation.c, proposal_events_table.c
+        operation = c.payload["composer_operation"]["operation_id"].as_string()
+        # Only an explicit JSON null identifies a direct set_pipeline call.
+        marker = (
+            func.json_type(c.payload, "$.candidate_evidence_id")
+            if self._engine.dialect.name == "sqlite"
+            else func.json_typeof(c.payload["candidate_evidence_id"])
+        )
+        planner = (
+            select(p.id)
+            .select_from(composition_proposals_table)
+            .outerjoin(creation, and_(c.session_id == sid, c.proposal_id == p.id, c.event_type == "proposal.created"))
+            .where(
+                p.session_id == sid,
+                p.tool_name == "set_pipeline",
+                marker.is_distinct_from("null"),
+            )
+        )
+        # Jobless synchronous writes have no epoch. A missing bound job must be verified before considering an older draft.
+        epoch = case((and_(marker.is_not(None), operation.is_(None)), 0), else_=job.session_operation_epoch)
+        candidates = (
+            planner.add_columns(epoch.label("epoch"))
+            .outerjoin(composer_async_operations_table, and_(job.session_id == sid, job.operation_id == operation))
+            .where(
+                p.base_state_id.is_not_distinct_from(selected_state_id(sid)),
+                or_(
+                    p.status == "committed",
+                    and_(
+                        p.status == "pending",
+                        or_(job.operation_id.is_(None), func.coalesce(job.failure_code, job.status).in_(PUBLISHING_ENDS)),
+                    ),
+                ),
+            )
+            .order_by(epoch.desc().nulls_first(), p.created_at.desc(), p.id.desc())
+            .limit(2)
+        )
+        decision = (
+            planner.add_columns(event.payload["outcome"].as_string().label("outcome"))
+            .outerjoin(
+                proposal_events_table,
+                and_(event.session_id == sid, event.proposal_id == p.id, event.event_type.in_(("proposal.accepted", "proposal.rejected"))),
+            )
+            .where(or_(p.status != "pending", event.id.is_not(None)))
+            .order_by(event.created_at.desc().nulls_first(), event.id.desc())
+            .limit(1)
+        )
+
+        def _sync() -> PlannerProposalContext:
+            context: PlannerProposalContext = {}
+            with self._engine.connect() as conn:
+                # The proposal, its events and its dispatch records must describe one moment.
+                if conn.dialect.name == "postgresql":
+                    conn.execution_options(isolation_level="REPEATABLE READ")
+                with conn.begin():
+                    ranked = conn.execute(candidates).all()
+                    if len(ranked) == 2 and ranked[0].epoch and ranked[0].epoch == ranked[1].epoch:
+                        raise AuditIntegrityError("Ambiguous planner proposal epoch")
+                    if ranked:
+                        latest = _verified_planner_proposal(conn, self, session_id, ranked[0].id)
+                        if latest.proposal.base != base:
+                            raise AuditIntegrityError("Planner proposal base differs from the published state")
+                        if latest.row.status == "pending":
+                            pipeline = deep_thaw(latest.proposal.pipeline)
+                            sources = {"source": pipeline["source"]} if "source" in pipeline else pipeline["sources"]
+                            order = DeclaredOrder.from_graph(sources, pipeline["nodes"] if "nodes" in pipeline else None)
+                            context["waiting"] = {
+                                "id": str(latest.row.id),
+                                "status": "proposed, not applied",
+                                "pipeline": pipeline,
+                                "declared_order": order.model_dump(mode="json"),
+                            }
+                    terminal = conn.execute(decision).one_or_none()
+                    if terminal is not None:
+                        closed = _verified_planner_proposal(conn, self, session_id, terminal.id)
+                        if closed.row.status == "pending" or not terminal.outcome:
+                            raise AuditIntegrityError("Planner decision requires a closed proposal")
+                        context["last_decision"] = {"id": terminal.id, "outcome": terminal.outcome}
+            return context
+
+        return cast(PlannerProposalContext, await self._run_sync(_sync))
 
     async def get_authoritative_pipeline_proposal(
         self,

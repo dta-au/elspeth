@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, TypedDict, cast
@@ -26,7 +26,7 @@ from elspeth.web.composer.pipeline_proposal import (
     composition_content_hash,
 )
 from elspeth.web.composer.redaction import semantic_redacted_pipeline_arguments_hash
-from elspeth.web.composer.stored_tool_invocation import StoredToolInvocation, indexed_invocation_call_id
+from elspeth.web.composer.stored_tool_invocation import StoredToolInvocation, indexed_invocation_call_id, invocation_call_id_predicate
 from elspeth.web.composer_metadata import ComposerMetadata
 from elspeth.web.coordination.repository import (
     _ForkCreationTransaction,
@@ -362,6 +362,16 @@ def _load_pipeline_dispatch_envelope_groups(conn: Connection, *, session_id: str
     return MappingProxyType({tool_call_id: tuple(envelopes) for tool_call_id, envelopes in groups.items()})
 
 
+def _dispatch_envelopes_for_call(conn: Connection, session_id: str, call_id: str) -> Iterable[JsonValue]:
+    """Select matching rows in SQL, retaining duplicate evidence in any slot."""
+    calls = chat_messages_table.c.tool_calls
+    matches = invocation_call_id_predicate(conn.dialect.name, call_id)
+    rows = conn.scalars(select(calls).where(chat_messages_table.c.session_id == session_id, matches).execution_options(yield_per=1))
+    for row in rows:
+        if type(row) is list:
+            yield from (item for item in row if indexed_invocation_call_id(item) == call_id)
+
+
 class PipelineDispatchEnvelopeIndex:
     """One transaction's dispatch envelopes, grouped by invocation ``tool_call_id``.
 
@@ -375,17 +385,20 @@ class PipelineDispatchEnvelopeIndex:
     copies, so a consumer sees exactly what a per-call decode gave it.
     """
 
-    __slots__ = ("_conn", "_groups", "_session_id")
+    __slots__ = ("_conn", "_groups", "_keyed", "_session_id")
 
-    def __init__(self, conn: Connection, *, session_id: str) -> None:
+    def __init__(self, conn: Connection, *, session_id: str, keyed: bool = False) -> None:
         self._conn = conn
+        self._keyed = keyed
         self._session_id = session_id
         self._groups: Mapping[str, tuple[JsonValue, ...]] | None = None
 
-    def envelopes_for(self, conn: Connection, *, session_id: str, tool_call_id: str) -> tuple[JsonValue, ...]:
+    def envelopes_for(self, conn: Connection, *, session_id: str, tool_call_id: str) -> Iterable[JsonValue]:
         """Return every envelope whose ``invocation.tool_call_id`` equals ``tool_call_id``."""
         if conn is not self._conn or session_id != self._session_id:
             raise AuditIntegrityError("pipeline dispatch envelope index was used outside its transaction")
+        if self._keyed:
+            return _dispatch_envelopes_for_call(conn, session_id, tool_call_id)
         if self._groups is None:
             self._groups = _load_pipeline_dispatch_envelope_groups(conn, session_id=session_id)
         envelopes = self._groups[tool_call_id] if tool_call_id in self._groups else ()

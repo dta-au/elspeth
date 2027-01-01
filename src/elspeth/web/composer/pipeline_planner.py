@@ -298,7 +298,7 @@ from elspeth.web.required_work import required_failure_leaves
 from elspeth.web.resource_identity import canonical_resource_uuid
 from elspeth.web.secrets.wiring_policy import SecretWiringPolicy
 from elspeth.web.sessions.composer_operations import ComposerOperationFenceLost
-from elspeth.web.sessions.protocol import SessionOperationAuthority, SessionServiceProtocol
+from elspeth.web.sessions.protocol import PlannerProposalContext, SessionOperationAuthority, SessionServiceProtocol
 
 _PLANNER_DISCOVERY_TOOL_NAME_SET: Final[frozenset[str]] = frozenset(PLANNER_DISCOVERY_TOOL_NAMES)
 _TERMINAL_TOOL_NAME: Final[str] = PLANNER_TERMINAL_TOOL_NAME
@@ -375,6 +375,7 @@ class _PlannerRequest(TypedDict):
     information_manifest: _PlannerInformationWire
     instruction: str
     conversation_context: NotRequired[PlannerConversationContextDict]
+    proposal_context: NotRequired[PlannerProposalContext]
     graph_recovery_context: NotRequired[_GraphRecoveryRecord]
     retained_operation_history: _RetainedOperationHistory
 
@@ -2259,6 +2260,8 @@ _SELECTED_SCHEMA_CONTRACTS_BUDGET_BYTES: Final[int] = 48 * 1024
 
 # The terminal instruction rides every planner request.
 PLANNER_TERMINAL_INSTRUCTION: Final[str] = (
+    "proposal_context.waiting is proposed, not applied. For revisions preserve its file bindings, declared_order and "
+    "unchanged settings. last_decision describes a closed proposal. "
     "Finish any discovery first. Call emit_pipeline_proposal "
     "alone in its turn with one complete canonical set_pipeline argument object: pipeline is a JSON "
     "object, never a JSON-encoded string, and carries exactly one of source or sources. Never "
@@ -3702,6 +3705,7 @@ async def plan_pipeline(
     schemas_loaded: frozenset[tuple[str, str]],
     mark_schema_loaded: Callable[[str, str], None] | None,
     conversation_context: PlannerConversationContext | None = None,
+    proposal_context: PlannerProposalContext | None = None,
     recovery_context: GraphRecoveryContext | None = None,
     retained_operation_context: RetainedOperationContext | None = None,
     turn_evidence: TurnEvidence | None = None,
@@ -3787,6 +3791,7 @@ async def plan_pipeline(
                 schemas_loaded=schemas_loaded,
                 mark_schema_loaded=mark_schema_loaded,
                 conversation_context=conversation_context,
+                proposal_context=proposal_context,
                 recovery_context=recovery_context,
                 retained_operation_context=retained_operation_context,
                 turn_evidence=turn_evidence,
@@ -3873,6 +3878,7 @@ async def _plan_pipeline_inner(
     schemas_loaded: frozenset[tuple[str, str]],
     mark_schema_loaded: Callable[[str, str], None] | None,
     conversation_context: PlannerConversationContext | None,
+    proposal_context: PlannerProposalContext | None,
     recovery_context: GraphRecoveryContext | None,
     retained_operation_context: RetainedOperationContext | None,
     turn_evidence: TurnEvidence | None,
@@ -3996,6 +4002,8 @@ async def _plan_pipeline_inner(
             "retained_operation_history"
         ],
     }
+    if proposal_context:
+        provider_request["proposal_context"] = proposal_context
     if conversation_context is not None:
         provider_request["conversation_context"] = conversation_context.to_dict()
     if recovery_context is not None:
