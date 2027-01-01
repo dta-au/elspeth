@@ -242,7 +242,7 @@ def check_only_current(call: Dispatch, earlier: Sequence[str], current: str) -> 
 
 def test_only_current_fits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """When no earlier request fits under the byte limit, only the complete current question reaches the compose loop."""
-    settings = settings_for(tmp_path, monkeypatch, 130_000, composer_planner_max_request_bytes=338_000)
+    settings = settings_for(tmp_path, monkeypatch, 130_000, composer_planner_max_request_bytes=339_000)
     with chat_server(settings, monkeypatch) as chat:
         chat.warm_up(2, 4000)
         earlier = chat.history.copy()
