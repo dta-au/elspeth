@@ -19,9 +19,11 @@ stays in the commit history.
    FetchXML of Dataverse sources. ELSPETH does the paging.
 2. Before anything runs, ELSPETH checks each local file that an output will
    append to, also when no row reaches that output. Repair a refused file or
-   choose another output.
-3. A collector whose plugin returns no rows without declaring it now ends the
-   run, as an aggregation already does. A plugin that filters rows declares
+   choose another output. The check reads the whole file once more: a few
+   seconds for each 100 MB. A file that a dependency replaces is left out.
+3. A collector whose plugin returns no rows without declaring it now fails that
+   group. If the plugin passes its input through, the run ends, as at an
+   aggregation. A plugin that filters rows declares
    `passes_through_input` and `can_drop_rows`; a plugin that summarises returns
    an error when it has nothing to give out.
 
@@ -34,8 +36,9 @@ stays in the commit history.
 - **A replaced output file keeps its group and access bits.** The new file stays
   private if the owners differ, if an access list is set or if the system
   refuses. New files, numbered files and audit exports are private as before.
-- **A CSV output that gains columns keeps the existing text byte for byte.**
-  Only the new headings and empty cells are added.
+- **A CSV output that gains columns keeps the existing text.** Only the new
+  headings and empty cells are added. Where an encoding has two spellings for a
+  character, the file gets the standard one.
 - **A Dataverse query no longer ends early without a word.** The run stops if
   the server promises more records without a link to them.
 - **A disk that does not answer is no longer taken for a missing file.** The
@@ -48,14 +51,15 @@ stays in the commit history.
 - **An approved wording reaches the model as the card shows it.** Wording that
   would change the prompt's own instructions is refused and the card stays
   open. With reviews switched off, such wording gets a card.
-- **A closed proposal says why it was closed** when you accept or reject it
-  again.
+- **A closed pipeline proposal says why it was closed** when you accept or
+  reject it again.
 - **YAML export names the decision that is still open** and where to answer it.
-- **Planning goes on when the price of a call is unknown or an answer is cut
-  off.** A call without a known price counts with an equal share of the cost
-  limit.
-- **A NUL character in a message is refused with a sentence** that says what to
-  remove.
+- **Planning goes on when the price of a call is unknown.** The call counts with
+  an equal share of the cost limit. A request that reaches the limit says so.
+- **An answer that is cut off no longer uses up a repair.** If it happens again
+  and again, the senior model is asked.
+- **A NUL character in a message or a session title is refused with a sentence**
+  that says what to remove.
 
 ---
 
