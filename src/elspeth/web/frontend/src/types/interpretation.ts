@@ -188,6 +188,7 @@ export type DecisionFact = {
         | "abuse_contact"
         | "scraping_reason"
         | "allowed_hosts"
+        | "request"
         | "llm_step"
         | "shield_risk"
         | "whole_row"

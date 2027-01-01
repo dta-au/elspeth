@@ -11,8 +11,10 @@ from typing import Any
 import pytest
 
 from elspeth.contracts.composer_interpretation import InterpretationKind
+from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
 from elspeth.core.prompt_artifact import approved_prompt_artifact_hash
+from elspeth.plugins.transforms.web_scrape import WebScrapeConfig
 from elspeth.web.composer.state import CompositionState, NodeSpec, PipelineMetadata, SourceSpec
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
@@ -21,6 +23,7 @@ from elspeth.web.interpretation_state import (
     PROMPT_TEMPLATE_PARTS_KEY,
     RAW_HTML_CLEANUP_USER_TERM,
     SOURCE_AUTHORING_KEY,
+    DecisionFact,
     DecisionValuesMissingError,
     InterpretationReviewPending,
     approved_prompt_artifact_hash_from_options,
@@ -2027,8 +2030,87 @@ def test_web_scrape_http_identity_hash_binds_wire_visible_defaults() -> None:
             "abuse_contact": "abuse-contact-unset@elspeth.example.gov.au",
             "scraping_reason": "User-requested public web fetch for rules download",
             "allowed_hosts": "public_only",
+            "address": None,
+            "address_field": "url",
+            "allowed_origins": (),
+            "method": "GET",
+            "body_fields": (),
+            "query": (),
+            "query_fields": (),
+            "header_names": (),
+            "headers_hash": stable_hash({}),
+            "header_fields": (),
+            "pagination": (),
         }
     )
+
+
+def _state_with_request_change(change: dict[str, object], *, http_change: dict[str, object] | None = None) -> CompositionState:
+    state = _state_with_web_scrape_identity_node()
+    node = state.nodes[0]
+    options = deep_thaw(node.options)
+    options.update(change)
+    if http_change is not None:
+        options["http"].update(http_change)
+    WebScrapeConfig.model_validate(options)
+    return replace(state, nodes=(replace(node, options=options),))
+
+
+@pytest.mark.parametrize(
+    ("change", "http_change"),
+    [
+        pytest.param({"url": "https://example.gov/page", "url_field": None}, None, id="fixed-address"),
+        pytest.param({"url_field": "page_url"}, None, id="address-row-field"),
+        pytest.param({"method": "POST", "request_json_field": "json_payload"}, None, id="json-body-row-field"),
+        pytest.param({"method": "POST", "request_form_field": "form_payload"}, None, id="form-body-row-field"),
+        pytest.param({"method": "POST", "request_multipart_field": "multipart_payload"}, None, id="multipart-body-row-field"),
+        pytest.param({"query": {"region": "au"}}, None, id="query-name-and-value"),
+        pytest.param({"query_fields": {"q": "search_text"}}, None, id="query-name-and-row-field"),
+        pytest.param({"headers": {"Accept-Language": "en-AU"}}, None, id="header-name"),
+        pytest.param({"header_fields": {"User-Agent": "request_agent"}}, None, id="header-name-and-row-field"),
+        pytest.param({}, {"allowed_origins": ["https://example.gov"]}, id="allowed-origins"),
+        pytest.param(
+            {"pagination": {"mode": "next_link_css", "next_link_selector": "a.next", "max_pages": 6}},
+            {"allowed_origins": ["https://example.gov"]},
+            id="paging",
+        ),
+    ],
+)
+def test_web_scrape_http_identity_hash_binds_each_request_shaping_setting(
+    change: dict[str, object], http_change: dict[str, object] | None
+) -> None:
+    base = _state_with_web_scrape_identity_node()
+    changed = _state_with_request_change(change, http_change=http_change)
+
+    assert pipeline_decision_artifact_hash(
+        changed.nodes[0], changed, user_term="web_scrape_http_identity"
+    ) != pipeline_decision_artifact_hash(base.nodes[0], base, user_term="web_scrape_http_identity")
+
+
+def test_web_scrape_http_identity_hash_tells_apart_how_one_field_is_sent() -> None:
+    hashes = set()
+    for option in ("request_json_field", "request_form_field", "request_multipart_field"):
+        state = _state_with_request_change({"method": "POST", option: "payload"})
+        hashes.add(pipeline_decision_artifact_hash(state.nodes[0], state, user_term="web_scrape_http_identity"))
+
+    assert len(hashes) == 3
+
+
+def test_web_scrape_http_identity_binds_header_values_without_showing_them_and_excludes_response_settings() -> None:
+    first = _state_with_request_change({"headers": {"Accept-Language": "en-AU"}})
+    second = _state_with_request_change({"headers": {"Accept-Language": "en-US"}})
+    response_only = _state_with_request_change({"format": "text"})
+    base = _state_with_web_scrape_identity_node()
+
+    assert pipeline_decision_artifact_hash(first.nodes[0], first, user_term="web_scrape_http_identity") != pipeline_decision_artifact_hash(
+        second.nodes[0], second, user_term="web_scrape_http_identity"
+    )
+    facts = pipeline_decision_facts(first.nodes[0], first, user_term="web_scrape_http_identity")
+    assert DecisionFact("request", "Accept-Language", "header_names") in facts
+    assert "en-AU" not in repr(facts)
+    assert pipeline_decision_artifact_hash(
+        response_only.nodes[0], response_only, user_term="web_scrape_http_identity"
+    ) == pipeline_decision_artifact_hash(base.nodes[0], base, user_term="web_scrape_http_identity")
 
 
 def test_web_scrape_http_identity_hash_changes_when_identity_changes() -> None:

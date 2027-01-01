@@ -8,6 +8,7 @@ const FACT_NAMES: Readonly<Record<DecisionFact["name"], string>> = {
   abuse_contact: "Contact address sent with each request",
   scraping_reason: "Reason sent with each request",
   allowed_hosts: "Allowed hosts",
+  request: "Request",
   llm_step: "Model step",
   shield_risk: "Risk",
   whole_row: "Whole row",
@@ -23,8 +24,22 @@ const FACT_NAMES: Readonly<Record<DecisionFact["name"], string>> = {
   removed_field: "Remove scraped field",
 };
 
+const REQUEST_NAMES: Readonly<Record<string, string>> = {
+  address: "Address",
+  address_field: "Address from row field",
+  allowed_origins: "Allowed site",
+  method: "Method",
+  body_fields: "Body from row field",
+  query: "Query parameter",
+  query_fields: "Query parameter from row field",
+  header_names: "Header sent",
+  header_fields: "Header from row field",
+  pagination: "Paging",
+};
+
 function factName(fact: DecisionFact): string {
   if (fact.name === "model_input") return `${fact.label} field`;
+  if (fact.name === "request" && fact.label !== null) return REQUEST_NAMES[fact.label] ?? FACT_NAMES.request;
   if (fact.name === "mapping" && fact.label !== null) return `Save ${fact.label} as`;
   if (fact.name === "route") return `When ${fact.label ?? "(unnamed)"}, rows go to`;
   if (fact.name === "shield_field" && fact.label !== null) return `Field checked by prompt shield ${JSON.stringify(fact.label)}`;

@@ -2607,6 +2607,17 @@ class _WebRequestIdentityMatter(TypedDict):
     abuse_contact: str
     scraping_reason: str
     allowed_hosts: str | tuple[str, ...]
+    address: str | None
+    address_field: str | None
+    allowed_origins: tuple[str, ...]
+    method: str
+    body_fields: tuple[tuple[str, str], ...]
+    query: tuple[tuple[str, str], ...]
+    query_fields: tuple[tuple[str, str], ...]
+    header_names: tuple[str, ...]
+    headers_hash: str
+    header_fields: tuple[tuple[str, str], ...]
+    pagination: tuple[tuple[str, str], ...]
 
 
 class _PromptShieldMatter(TypedDict):
@@ -2631,16 +2642,30 @@ def _gate_condition_authored_matter(node: NodeSpec) -> _GateDecisionMatter:
     }
 
 
+def _web_request_string_pairs(node: NodeSpec, key: str) -> tuple[tuple[str, str], ...]:
+    value = node.options[key] if key in node.options else {}
+    if not isinstance(value, Mapping) or not all(isinstance(name, str) and isinstance(item, str) for name, item in value.items()):
+        raise ValueError(f"pipeline_decision_artifact_hash: web_scrape_http_identity requires options.{key} to map text to text")
+    return tuple(sorted(value.items()))
+
+
+def _web_request_optional_text(node: NodeSpec, key: str) -> str | None:
+    value = node.options[key] if key in node.options else None
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"pipeline_decision_artifact_hash: web_scrape_http_identity requires options.{key} to be text")
+    return value
+
+
 @trust_boundary(
     tier=3,
     source="node.options, an untyped Mapping[str, Any] persisted on the composer node and round-tripped "
-    "through sessions.db storage; only options.http is parsed here — node's other, typed fields are "
-    "nominal ELSPETH-owned data, not part of this boundary",
+    "through sessions.db storage; request-shaping options and options.http are parsed here — node's "
+    "other typed fields are nominal ELSPETH-owned data, not part of this boundary",
     source_param="node",
     suppresses=("R5",),
-    invariant="raises ValueError when options.http is present but not a Mapping, or when its "
-    "abuse_contact/scraping_reason fields are missing or non-string; never substitutes a default for a "
-    "present-but-malformed field",
+    invariant="raises ValueError when any request-shaping option has the wrong container or value type, "
+    "or when required HTTP identity fields are missing; defaults only documented absent options and "
+    "never substitutes a default for a present-but-malformed field",
     test_ref="tests/unit/web/test_interpretation_state.py::test_web_scrape_http_identity_artifact_hash_rejects_malformed_http_mapping",
     test_fingerprint="e78273a816e376e45a84a7978a02212f6a467c3542bcc791c68c6cff17023abc",
 )
@@ -2674,12 +2699,34 @@ def _web_scrape_http_identity_matter(node: NodeSpec) -> _WebRequestIdentityMatte
                 f"Step {node.id!r} has an invalid allowed_hosts value. Use public_only, allow_private or a non-empty list of CIDR strings."
             ),
         )
+    allowed_origins = http["allowed_origins"] if "allowed_origins" in http else ()
+    if not isinstance(allowed_origins, (list, tuple)) or not all(isinstance(origin, str) for origin in allowed_origins):
+        raise ValueError("pipeline_decision_artifact_hash: web_scrape_http_identity requires http.allowed_origins to be text entries")
+    paging = deep_thaw(node.options["pagination"]) if "pagination" in node.options else None
+    if paging is not None and (not isinstance(paging, dict) or not all(isinstance(name, str) for name in paging)):
+        raise ValueError("pipeline_decision_artifact_hash: web_scrape_http_identity requires options.pagination to be a mapping")
     return {
         "review_kind": "web_scrape_http_identity",
         "node_id": node.id,
         "abuse_contact": abuse_contact,
         "scraping_reason": scraping_reason,
         "allowed_hosts": allowed_hosts,
+        "address": _web_request_optional_text(node, "url"),
+        "address_field": _web_request_optional_text(node, "url_field"),
+        "allowed_origins": tuple(sorted(allowed_origins)),
+        "method": _web_request_optional_text(node, "method") or "GET",
+        "body_fields": tuple(
+            (key, value)
+            for key in ("request_json_field", "request_form_field", "request_multipart_field")
+            if (value := _web_request_optional_text(node, key)) is not None
+        ),
+        "query": _web_request_string_pairs(node, "query"),
+        "query_fields": _web_request_string_pairs(node, "query_fields"),
+        "header_names": tuple(name for name, _value in _web_request_string_pairs(node, "headers")),
+        # A changed value asks again; the card shows the names only.
+        "headers_hash": stable_hash(dict(_web_request_string_pairs(node, "headers"))),
+        "header_fields": _web_request_string_pairs(node, "header_fields"),
+        "pagination": tuple((name, json.dumps(value, sort_keys=True)) for name, value in sorted((paging or {}).items())),
     }
 
 
@@ -2759,6 +2806,7 @@ DecisionFactName = Literal[
     "abuse_contact",
     "scraping_reason",
     "allowed_hosts",
+    "request",
     "llm_step",
     "shield_risk",
     "whole_row",
@@ -2793,6 +2841,27 @@ def _shield_field_facts(step: NodeSpec) -> tuple[DecisionFact, ...]:
     if not fields:
         return (DecisionFact("shield_scope", "The shield needs at least one field to run.", step.id),)
     return tuple(DecisionFact("shield_field", field, step.id) for field in fields)
+
+
+def _web_request_facts(identity: _WebRequestIdentityMatter) -> tuple[DecisionFact, ...]:
+    """One line for each setting that shapes the request; ``label`` is the setting."""
+    settings: tuple[tuple[str, str | tuple[str | tuple[str, str], ...] | None], ...] = (
+        ("address", identity["address"]),
+        ("address_field", identity["address_field"]),
+        ("allowed_origins", identity["allowed_origins"]),
+        ("method", identity["method"]),
+        ("body_fields", identity["body_fields"]),
+        ("query", identity["query"]),
+        ("query_fields", identity["query_fields"]),
+        ("header_names", identity["header_names"]),
+        ("header_fields", identity["header_fields"]),
+        ("pagination", identity["pagination"]),
+    )
+    return tuple(
+        DecisionFact("request", item if isinstance(item, str) else f"{item[0]}: {item[1]}", label)
+        for label, value in settings
+        for item in ((value,) if isinstance(value, str) else value or ())
+    )
 
 
 class DecisionValuesMissingError(ValueError):
@@ -2849,6 +2918,7 @@ def pipeline_decision_facts(
             DecisionFact("abuse_contact", identity["abuse_contact"]),
             DecisionFact("scraping_reason", identity["scraping_reason"]),
             *(DecisionFact("allowed_hosts", host) for host in hosts),
+            *_web_request_facts(identity),
         )
     if user_term == PROMPT_SHIELD_USER_TERM:
         stream_graph = _output_stream_graph(state.nodes, state.sources) if graph is None else graph

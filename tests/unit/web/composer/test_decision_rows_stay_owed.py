@@ -366,7 +366,40 @@ def test_facts_of_a_request_identity_are_what_is_sent_and_where() -> None:
         ("scraping_reason", None, IDENTITY["scraping_reason"]),
         ("allowed_hosts", None, "a.example"),
         ("allowed_hosts", None, "b.example"),
+        ("request", "address_field", "url"),
+        ("request", "method", "GET"),
     ]
+
+
+def test_a_changed_request_is_shown_line_by_line_without_header_values() -> None:
+    options = {
+        **_scrape_options({**IDENTITY, "allowed_origins": ["https://b.example", "https://a.example"]}),
+        "method": "POST",
+        "request_form_field": "payload",
+        "query": {"region": "au"},
+        "query_fields": {"q": "words"},
+        "headers": {"Accept-Language": "header-value-stays-out"},
+        "header_fields": {"User-Agent": "agent"},
+        "pagination": {"mode": "next_link_css", "max_pages": 6},
+    }
+    state = _state(_node("scrape", "web_scrape", options))
+
+    facts = _facts(state, "scrape", WEB_SCRAPE_HTTP_IDENTITY_USER_TERM)
+
+    assert [(label, value) for name, label, value in facts if name == "request"] == [
+        ("address_field", "url"),
+        ("allowed_origins", "https://a.example"),
+        ("allowed_origins", "https://b.example"),
+        ("method", "POST"),
+        ("body_fields", "request_form_field: payload"),
+        ("query", "region: au"),
+        ("query_fields", "q: words"),
+        ("header_names", "Accept-Language"),
+        ("header_fields", "User-Agent: agent"),
+        ("pagination", "max_pages: 6"),
+        ("pagination", 'mode: "next_link_css"'),
+    ]
+    assert "header-value-stays-out" not in repr(facts)
 
 
 def test_facts_of_a_shield_decision_are_the_llm_step_and_the_steps_before_it() -> None:
