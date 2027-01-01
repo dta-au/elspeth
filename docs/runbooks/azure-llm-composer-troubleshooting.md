@@ -58,8 +58,11 @@ If cost admission still fails, inspect the failed call's sanitized audit:
   unavailable cost.
 - `prompt_tokens` and `completion_tokens` show whether pricing had complete
   reported usage.
-- `COST_UNAVAILABLE` indicates accounting failed before proposal parsing or
-  tool dispatch. Repeating the request cannot repair a missing catalog entry.
+- `COST_UNAVAILABLE` indicates that the provider sent a malformed cost.
+  Accounting failed before proposal parsing or tool dispatch.
+- `COST_CAP_EXCEEDED` indicates that the request reached its cost limit. A call
+  without a known price counts with an equal share of that limit. Repeating the
+  request cannot repair a missing catalog entry.
 
 Absent and explicit `null` cost fields both mean that the provider supplied
 no price. They permit catalogue calculation, but never fabricate a known price.

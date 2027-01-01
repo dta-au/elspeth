@@ -318,7 +318,6 @@ _AID_SUPPLIED_INFORMATION_KEYS: Final[frozenset[str]] = frozenset({"model.catalo
 _ALL_INFORMATION_GAPS_CLOSED_NOTICE: Final[str] = "All declared information gaps are closed; emit the terminal proposal now."
 _ARGUMENT_REJECTION_HINT_AFTER: Final[int] = 3
 _MAX_CONSECUTIVE_ARGUMENT_REJECTIONS: Final[int] = 6
-_ESTIMATED_COST_REMEDY: Final[str] = "; part of the total is estimated; enter a price or raise the cap"
 
 
 def _valid_information_key(key: str) -> bool:
@@ -1174,10 +1173,6 @@ class PlannerBudgetPolicy:
         scaled_cap = self.max_cumulative_provider_cost * self.max_total_provider_calls
         scaled_cost = known_cost * self.max_total_provider_calls + unknown_cost_calls * self.max_cumulative_provider_cost
         return scaled_cost <= scaled_cap if inclusive else scaled_cost < scaled_cap
-
-    def cost_cap_error(self, estimated: bool) -> PipelinePlannerError:
-        detail = "planner provider cost continuation cap exceeded" + (_ESTIMATED_COST_REMEDY if estimated else "")
-        return _planner_error(detail, code=ComposerPlannerCode.COST_CAP_EXCEEDED)
 
 
 class _PlannerCatalogSchemaReference(TypedDict):
@@ -4029,6 +4024,7 @@ async def _plan_pipeline_inner(
     private_response_namespace = str(uuid4())
     total_cost = Decimal("0")
     unknown_cost_calls = 0
+    truncated_in_a_row = 0
     discovery_turns = 0
     composition_turns = 0
     repair_count = 0
@@ -4308,7 +4304,7 @@ async def _plan_pipeline_inner(
             if total_calls >= budget_policy.max_total_provider_calls:
                 raise _planner_error("planner provider call budget exhausted", code=ComposerPlannerCode.PROVIDER_CALLS_EXHAUSTED)
             if not budget_policy.cost_allows(total_cost, unknown_cost_calls, inclusive=True):
-                raise budget_policy.cost_cap_error(estimated=bool(unknown_cost_calls))
+                raise _planner_error("planner provider cost continuation cap exceeded", code=ComposerPlannerCode.COST_CAP_EXCEEDED)
             remaining = deadline - _planner_deadline_time()
             if remaining <= 0:
                 raise _planner_error("planner wall-clock budget exhausted", code=ComposerPlannerCode.TIMEOUT)
@@ -4669,7 +4665,7 @@ async def _plan_pipeline_inner(
             if not budget_policy.cost_allows(total_cost, unknown_cost_calls, inclusive=True):
                 record_response_with_transcript(call, ComposerPlannerCode.COST_CAP_EXCEEDED.value)
                 begin_response_attempt(call)
-                raise budget_policy.cost_cap_error(estimated=bool(unknown_cost_calls))
+                raise _planner_error("planner provider cost continuation cap exceeded", code=ComposerPlannerCode.COST_CAP_EXCEEDED)
             if call.finish_reason == "length":
                 # A provider output-limit stop is authoritative even when its
                 # partial tool arguments happen to form valid JSON. Reject the
@@ -5051,6 +5047,19 @@ async def _plan_pipeline_inner(
                 )
                 assert hatch_error is not None
                 raise hatch_error from None
+            truncated_in_a_row += 1
+            if truncated_in_a_row > repair_budget:
+                use_hatch = _hatch_available()
+                trail.finish_attempt(
+                    ComposerPlannerAttemptPhase.REPAIR,
+                    ComposerPlannerAttemptOutcome.TRUNCATED,
+                    planner_code=ComposerPlannerCode.RESPONSE_TRUNCATED,
+                    led_to=ComposerPlannerAttemptLedTo.HATCH if use_hatch else ComposerPlannerAttemptLedTo.TERMINAL,
+                )
+                if not use_hatch:
+                    raise
+                _engage_escape_hatch(exc)
+                continue
             trail.finish_attempt(
                 ComposerPlannerAttemptPhase.REPAIR, ComposerPlannerAttemptOutcome.TRUNCATED, led_to=ComposerPlannerAttemptLedTo.REPAIR
             )
@@ -5071,6 +5080,7 @@ async def _plan_pipeline_inner(
             raise
         if reply.preflight_error is not None:
             raise reply.preflight_error
+        truncated_in_a_row = 0
         message, calls, audited_call = reply.message, reply.calls, reply.audit
         if reply.recovery_intent is not None:
             trail.finish_attempt(

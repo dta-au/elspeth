@@ -21,7 +21,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, create_autospec
 from uuid import UUID, uuid4
 
 import httpx
@@ -52,7 +52,7 @@ from elspeth.web.composer.service import ComposerAvailability, ComposerServiceIm
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
 from elspeth.web.config import WebSettings
-from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
+from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationContext, SessionOperationFenceLost
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.middleware.rate_limit import ComposerRateLimiter
 from elspeth.web.plugin_policy.availability import build_plugin_snapshot
@@ -2050,6 +2050,20 @@ def test_freeform_failure_http_envelope_respects_policy_precedence(
     status, safe_detail = _FREEFORM_PLANNER_FAILURE_HTTP[actual_failure]
     assert status == expected_status
     assert safe_detail
+
+
+@pytest.mark.asyncio
+async def test_a_request_at_its_cost_limit_names_the_remedy() -> None:
+    from elspeth.web.composer.pipeline_planner import PipelinePlannerError
+    from elspeth.web.sessions.protocol import SessionServiceProtocol
+    from elspeth.web.sessions.routes._helpers import _handle_planner_failure
+
+    exc = PipelinePlannerError("planner failure", code=ComposerPlannerCode.COST_CAP_EXCEEDED)
+    service = create_autospec(SessionServiceProtocol, instance=True)
+    context = create_autospec(SessionOperationContext, instance=True)
+    status, body = await _handle_planner_failure(exc, service, uuid4(), None, session_operation_context=context)
+    assert (status, body["failure_code"]) == (500, "operation_failed")
+    assert "cost limit" in body["detail"] and "enter a price" in body["detail"]
 
 
 def test_freeform_policy_blocked_copy_blames_neither_provider_nor_operation_id() -> None:

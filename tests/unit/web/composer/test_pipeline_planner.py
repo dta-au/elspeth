@@ -4858,8 +4858,6 @@ async def test_unknown_price_share_can_be_the_marginal_mixed_cost_cap_charge(tmp
         )
 
     assert caught.value.code == ComposerPlannerCode.COST_CAP_EXCEEDED
-    assert "part of the total is estimated" in str(caught.value)
-    assert "enter a price or raise the cap" in str(caught.value)
     assert [(call.provider_cost, call.provider_cost_source) for call in recorder.llm_calls] == [
         (0.81, "response_usage.cost"),
         (None, "not_available"),
@@ -4901,7 +4899,6 @@ async def test_a_zero_cap_has_no_share_for_an_unknown_price(tmp_path: Path, tool
         )
 
     assert caught.value.code == ComposerPlannerCode.COST_CAP_EXCEEDED
-    assert "enter a price or raise the cap" in str(caught.value)
     assert len(completion.requests) == 1
 
 
@@ -9357,14 +9354,13 @@ async def test_escape_hatch_retains_unexecuted_composition_call_for_review(
 
 
 @pytest.mark.asyncio
-async def test_escape_hatch_retains_truncated_visible_responses_after_a_genuine_refusal(
+async def test_escape_hatch_retains_truncated_visible_responses_without_executing_them(
     tmp_path: Path,
     tool_context: ToolContext,
 ) -> None:
     completion = _ScriptedCompletion(
         _truncated_response(completion_tokens=800),
         _truncated_response(completion_tokens=800),
-        _response(("emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)})),
         _response_with_call_id("hatch-proposal", "emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)}),
     )
 
@@ -9374,23 +9370,21 @@ async def test_escape_hatch_retains_truncated_visible_responses_after_a_genuine_
         tool_context=tool_context,
         completion=completion,
         recorder=recorder,
-        repair_budget=0,
+        repair_budget=1,
         model_overrides={
             "escape_hatch_model": "openrouter/advisor-under-test",
             "escape_hatch_provider": "openrouter",
         },
     )
 
-    hatch_messages = completion.requests[3]["messages"]
-    events = _hatch_visible_events(completion.requests[3])
+    hatch_messages = completion.requests[2]["messages"]
+    events = _hatch_visible_events(completion.requests[2])
     received = [event for event in events if event.get("provider_call_id")]
-    assert [event["provider_call_id"] for event in received] == [call.call_id for call in recorder.llm_calls[:3]]
-    assert all(event["content"] == '{"pipeline": {"source": {"plugin": "csv", "opti' for event in received[:2])
-    assert all(event["admission"] == "received_unadmitted" and event["tool_calls"] == [] for event in received[:2])
-    assert received[2]["admission"] == "admitted" and received[2]["content"] is None
-    [refused_call] = received[2]["tool_calls"]
-    assert refused_call["tool_name"] == "emit_pipeline_proposal"
-    assert [event["tool_call_id"] for event in events if event["role"] == "tool"] == [refused_call["tool_call_id"]]
+    assert len(received) == 2
+    assert [event["provider_call_id"] for event in received] == [call.call_id for call in recorder.llm_calls[:2]]
+    assert all(event["content"] == '{"pipeline": {"source": {"plugin": "csv", "opti' for event in received)
+    assert all(event["admission"] == "received_unadmitted" and event["tool_calls"] == [] for event in received)
+    assert not any(event["role"] == "tool" for event in events)
     assert recorder.invocations == ()
     assert [call.error_message for call in recorder.llm_calls[:2]] == ["response_truncated", "response_truncated"]
     notice = next(
@@ -10240,26 +10234,48 @@ async def test_explicit_stop_text_at_completion_cap_is_a_conversational_exit(
 
 
 @pytest.mark.asyncio
-async def test_truncated_responses_keep_the_call_end_independent_of_repairs(
-    tmp_path: Path,
-    tool_context: ToolContext,
-) -> None:
+@pytest.mark.parametrize("senior", [True, False])
+async def test_answers_cut_off_every_time_go_to_the_senior_model_or_stop(tmp_path: Path, tool_context: ToolContext, senior: bool) -> None:
+    cut = [_truncated_response(completion_tokens=800) for _ in range(3)]
+    completion = _ScriptedCompletion(*cut, _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})))
+    plan = _plan(
+        tmp_path=tmp_path,
+        tool_context=tool_context,
+        completion=completion,
+        repair_budget=2,
+        model_overrides={
+            "escape_hatch_model": "openrouter/senior" if senior else None,
+            "escape_hatch_provider": "openrouter" if senior else None,
+        },
+    )
+    if senior:
+        assert deep_thaw((await plan).proposal.pipeline) == _pipeline(tmp_path)
+        assert [request["model"] for request in completion.requests].count("openrouter/senior") == 1
+        assert len(completion.requests) == 4
+    else:
+        with pytest.raises(PipelinePlannerError) as caught:
+            await plan
+        assert caught.value.code == "response_truncated"
+        assert len(completion.requests) == 3
+
+
+@pytest.mark.asyncio
+async def test_answers_cut_off_do_not_use_up_repairs(tmp_path: Path, tool_context: ToolContext) -> None:
     completion = _ScriptedCompletion(
         _truncated_response(completion_tokens=800),
+        _response(("emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)})),
         _truncated_response(completion_tokens=800),
+        _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
     )
-
-    with pytest.raises(PipelinePlannerError) as excinfo:
-        await _plan(
-            tmp_path=tmp_path,
-            tool_context=tool_context,
-            completion=completion,
-            repair_budget=0,
-            budget=_budget(max_total_provider_calls=2),
-        )
-
-    assert excinfo.value.code == "provider_calls_exhausted"
-    assert len(completion.requests) == 2
+    proposal = await _plan(
+        tmp_path=tmp_path,
+        tool_context=tool_context,
+        completion=completion,
+        repair_budget=1,
+        model_overrides={"escape_hatch_model": None},
+    )
+    assert deep_thaw(proposal.proposal.pipeline) == _pipeline(tmp_path)
+    assert proposal.proposal.repair_count == 1
 
 
 @pytest.mark.asyncio

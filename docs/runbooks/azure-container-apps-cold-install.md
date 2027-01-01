@@ -502,9 +502,9 @@ flat JSON object mapping Bicep parameter names to values, without an ARM
   requests; they are not pricing identities. For example, an Azure deployment
   of GPT-4o can use `azure/gpt-4o` for pricing while retaining its private
   deployment name for routing. Choose each role independently and verify that
-  identity in the selected image's bundled LiteLLM cost map. Unknown pricing
-  fails the first Composer request closed with `COST_UNAVAILABLE`, even when
-  startup and the doctor succeed. Do not disable cost admission or substitute
+  identity in the selected image's bundled LiteLLM cost map. A call without a
+  known price counts with an equal share of the cost limit, so a request can
+  reach the limit early, even when startup and the doctor succeed. Do not disable cost admission or substitute
   an unrelated cheaper model. See the
   [pricing troubleshooting guide](azure-llm-composer-troubleshooting.md).
 - `authProvider`: choose the actual nonlocal production provider and complete

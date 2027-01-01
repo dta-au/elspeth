@@ -3143,7 +3143,7 @@ async def _failed_turn_response_body(
 
 
 # Closed planner-failure taxonomy. ``COST_CAP_EXCEEDED`` falls through to
-# ``operation_failed``.
+# ``operation_failed`` and keeps its own sentence.
 #
 # ``policy_blocked`` is NOT keyed on ``PipelinePlannerError.code`` at all — it is
 # keyed on the rejection's ``detail_codes`` (see
@@ -3326,6 +3326,8 @@ async def _handle_planner_failure(
         # reported as the gateway's, not as ELSPETH's budget, chosen by its typed
         # reason: the compose loop's sentence for the same ceiling (ComposerConvergenceError).
         detail = context_budget_provider_refusal_detail(exc.provider_size_reason)
+    if failure_code == "operation_failed" and exc.code == ComposerPlannerCode.COST_CAP_EXCEEDED.value:
+        detail = "This request reached its cost limit. Ask an administrator to raise the limit, or to enter a price if the model has none."
     envelope: PlannerFailureDisposition = {
         "_kind": "planner_failure_disposition",
         "surface": "freeform",
