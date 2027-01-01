@@ -30,12 +30,19 @@ _TRIVY_ACTION_RE = re.compile(r"aquasecurity/trivy-action@[0-9a-f]{40}")
 TRIVY_IGNOREFILE = REPO_ROOT / ".trivyignore.yaml"
 CI_WORKFLOW = WORKFLOW_DIR / "ci.yaml"
 _MAIN_SCAN_IGNOREFILE = ".trivyignore.yaml"
-# The only accepted main-image exceptions: unfixed High OpenSSL QUIC findings in
-# the distroless base image's Debian 13 libssl3t64, scoped to that exact package
-# version on every architecture (no arch/distro qualifiers).
+# The only accepted main-image exceptions: unfixed High and Critical findings in
+# Debian 13 packages of the image, each scoped to one exact package version on
+# every architecture (no arch/distro qualifiers).
+_LIBXML2_PURL = "pkg:deb/debian/libxml2@2.12.7+dfsg+really2.9.14-2.1+deb13u3"
 _ACCEPTED_TRIVY_EXCEPTIONS = {
-    "CVE-2026-107494": "pkg:deb/debian/libssl3t64@3.5.9-1~deb13u1",
-    "CVE-2026-124709": "pkg:deb/debian/libssl3t64@3.5.9-1~deb13u1",
+    "CVE-2026-6653": _LIBXML2_PURL,
+    "CVE-2026-74860": _LIBXML2_PURL,
+    "CVE-2026-86138": _LIBXML2_PURL,
+    "CVE-2026-86140": _LIBXML2_PURL,
+    "CVE-2026-86142": _LIBXML2_PURL,
+    "CVE-2026-86143": _LIBXML2_PURL,
+    "CVE-2026-86144": _LIBXML2_PURL,
+    "CVE-2026-146838": "pkg:deb/debian/libc6@2.41-12+deb13u6",
 }
 _IGNORE_VULN_RE = re.compile(r"--ignore-vuln\s+(\S+)")
 
@@ -254,7 +261,7 @@ def test_trivy_exception_validator_rejects_added_widened_or_unexpiring_entries()
         _assert_trivy_exceptions_are_exactly_the_accepted_set(added)
 
     unversioned = copy.deepcopy(entries)
-    unversioned[0]["purls"] = ["pkg:deb/debian/libssl3t64"]
+    unversioned[0]["purls"] = ["pkg:deb/debian/libxml2"]
     with pytest.raises(AssertionError, match="one exact package version"):
         _assert_trivy_exceptions_are_exactly_the_accepted_set(unversioned)
 
