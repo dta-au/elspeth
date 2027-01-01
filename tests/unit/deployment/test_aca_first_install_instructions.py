@@ -192,6 +192,10 @@ elif cmd == "az":
     elif a[:2] == ["keyvault", "show"]: print(prefix + "Microsoft.KeyVault/vaults/" + value("--name"))
     elif a[:3] == ["acr", "manifest", "show-metadata"]: print(digest)
     elif a[:2] == ["containerapp", "show"]: print("elspeth-web.example.com")
+    elif a[:2] == ["resource", "list"]:
+        assert (root / "app").exists()
+        assert a[2:] == ["--resource-group", "aca-live", "--query", "[].id", "--output", "tsv"]
+        print(prefix + "Microsoft.App/containerApps/elspeth-web")
     else:
         assert tuple(a[:2]) in {("account", "set"), ("account", "show"), ("group", "create"),
             ("acr", "show"), ("acr", "config"), ("acr", "login"), ("role", "assignment"),
@@ -260,7 +264,11 @@ PY
     assert params["image"]["value"] == "aca.azurecr.io/elspeth@sha256:" + "c" * 64
     assert not (operator / "environment.parameters.json").exists()
     events = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
-    assert events[-1] == ["curl", "--silent", "--fail-with-body", "https://elspeth-web.example.com/api/system/status"]
+    assert events[-3:] == [
+        ["curl", "--silent", "--fail-with-body", "https://elspeth-web.example.com/api/system/status"],
+        ["az", "account", "show", "--query", "id", "--output", "tsv"],
+        ["az", "resource", "list", "--resource-group", "aca-live", "--query", "[].id", "--output", "tsv"],
+    ]
 
 
 @pytest.mark.parametrize("missing_role", (None, "composer", "advisor"), ids=("both-configured", "missing-composer", "missing-advisor"))

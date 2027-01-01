@@ -283,8 +283,7 @@ def test_every_current_epoch_literal_matches_live_constants_and_history_is_pinne
     session_hits = 0
     landscape_hits = 0
     for runbook in RUNBOOKS:
-        historical_statement = HISTORICAL_REDEPLOY_SCHEMA_STATEMENT if runbook == REDEPLOY_RUNBOOK else None
-        sessions, landscape = _assert_epoch_literals(_text(runbook), historical_statement=historical_statement)
+        sessions, landscape = _assert_epoch_literals(_text(runbook))
         session_hits += sessions
         landscape_hits += landscape
     assert session_hits >= 3
@@ -305,8 +304,8 @@ def test_every_current_epoch_literal_matches_live_constants_and_history_is_pinne
 )
 def test_epoch_gate_rejects_current_drift_and_historical_corruption(mutation: str) -> None:
     if mutation.startswith("historical"):
-        original = _text(REDEPLOY_RUNBOOK)
         historical_statement = HISTORICAL_REDEPLOY_SCHEMA_STATEMENT
+        original = historical_statement
         if mutation == "historical-epoch":
             changed = original.replace("session epoch 76", "session epoch 77", 1)
         elif mutation == "historical-removed":
@@ -362,10 +361,6 @@ def test_replica_probes_name_their_mechanism_and_run_in_order() -> None:
     for mechanism in MECHANISMS:
         assert f"`{mechanism}`" in probes, mechanism
     for phrase in (
-        "ALTER ROLE elspeth_runtime_a NOLOGIN;",
-        "pg_terminate_backend(pid)",
-        "usename = current_user AND pid <> pg_backend_pid()",
-        "ALTER ROLE elspeth_runtime_a LOGIN;",
         "terminationGracePeriodSeconds: 0",
         "downgrades to `graceful_stop`",
         "does not measure durable permit admission or handoff",
@@ -380,6 +375,15 @@ def test_replica_probes_name_their_mechanism_and_run_in_order() -> None:
         assert phrase in normalized or phrase in probes, phrase
     assert "cannot grant `pg_signal_backend`" in normalized
     assert "GRANT pg_signal_backend" not in probes
+    controller = _text(REPO_ROOT / "src/elspeth/web/_azure_container_apps_acceptance/controller.py")
+    for statement in (
+        'ALTER ROLE "{_runtime_role(role)}" NOLOGIN',
+        "pg_terminate_backend(pid)",
+        "usename = current_user AND pid <> pg_backend_pid()",
+        'ALTER ROLE "{_runtime_role(role)}" LOGIN',
+    ):
+        assert statement in controller
+    assert "acceptance.sh restore" in probes
 
 
 def test_transport_ceiling_is_bound_below_the_ingress_timeout() -> None:
@@ -439,6 +443,16 @@ def test_prospective_receipt_paths_match_the_current_release() -> None:
 def test_image_publication_is_a_digest_preserving_copy_in_every_runbook() -> None:
     for runbook in RUNBOOKS:
         text = _text(runbook)
+        if runbook == ACCEPTANCE_RUNBOOK:
+            driver = _text(REPO_ROOT / "deploy/azure-container-apps/scripts/acceptance.sh")
+            image = driver[driver.index("stage_image()") : driver.index("candidate_image()")]
+            assert 'test "$digest" = "$CANDIDATE_IMAGE_DIGEST" || fail' in image
+            assert "docker buildx imagetools create" in image
+            assert "acr manifest show-metadata" in image
+            assert "@${CANDIDATE_IMAGE_DIGEST}" in image
+            assert "docker build " not in image + text
+            assert "cosign verify" in text
+            continue
         assert "docker buildx imagetools create" in text, runbook.name
         assert "acr manifest show-metadata" in text, runbook.name
         assert 'test "$ACR_DIGEST" = "$' in text, runbook.name
@@ -460,15 +474,15 @@ def test_redeploy_pins_single_revision_rollout_and_conditional_rollback() -> Non
         "/api/ready",
         "/api/system/status",
         "X-Elspeth-Instance",
-        "rollback_permitted: true",
+        "rollback_permitted: false",
         "repair forward",
         "cosign verify",
     ):
         assert phrase in normalized or phrase in text, phrase
     rollback = text[text.index("## Rollback") :]
-    assert "revision activate" in rollback
-    assert "revision deactivate" in rollback
-    assert "--revision-weight" in rollback
+    for operation in ("revision activate", "revision deactivate", "--revision-weight"):
+        assert operation not in rollback
+    assert text.index("On hold") < text.index("```bash")
 
 
 def test_cold_install_orders_storage_schema_runtime_before_traffic() -> None:
@@ -987,9 +1001,14 @@ def test_testcontainer_run_is_recorded_with_the_ci_selection_and_gated() -> None
 
     text = _text(ACCEPTANCE_RUNBOOK)
     section = text[text.index("## Testcontainer run") : text.index("## Evidence")]
-    assert "uv run --frozen pytest " + " ".join(TESTCONTAINER_SELECTION) in section
-    assert "python -m elspeth.web._acceptance_common.testcontainer_run" in section
-    assert "--provider azure" in section
+    scripts = REPO_ROOT / "deploy/azure-container-apps/scripts"
+    driver = _text(scripts / "acceptance.sh")
+    stage = driver[driver.index("stage_testcontainer()") : driver.index("stage_workload()")]
+    selection = " ".join(TESTCONTAINER_SELECTION).replace("testcontainer-junit.xml", '"$junit"')
+    assert 'local junit="$EVIDENCE_DIR/testcontainer-junit.xml"' in stage
+    assert '"$PYTHON" -m pytest ' + selection in stage
+    assert '"$PYTHON" -m elspeth.web._acceptance_common.testcontainer_run' in stage
+    assert '--provider azure --junit "$junit" --exit-code "$status"' in stage
     assert "`testcontainer_run_gate`" in section
     for reason in sorted(TESTCONTAINER_RUN_GATE_REASONS - {"testcontainer_run_invalid"}):
         assert f"`{reason}`" in section, reason
@@ -997,14 +1016,12 @@ def test_testcontainer_run_is_recorded_with_the_ci_selection_and_gated() -> None
     assert "no external-DSN seam" not in flat
     assert "`tests/helpers/postgres_target.py`" in flat and "`ELSPETH_TEST_POSTGRES_URL`" in flat
     assert "`database`, `database_identity_sha256`" in flat
-    assert (
-        'export ELSPETH_TEST_POSTGRES_URL="postgresql+psycopg://${PG_ADMIN_USER}:${PGPASSWORD}@${PGHOST}:5432/postgres?sslmode=verify-full&sslrootcert=${AZURE_PG_ROOTS_PEM}"'
-        in section
-    )
-    assert ': "${AZURE_PG_ROOTS_PEM:?' in section and "unset ELSPETH_TEST_POSTGRES_URL" in section
-    assert (
-        section.index("export ELSPETH_TEST_POSTGRES_URL=")
-        < section.index("uv run --frozen pytest ")
-        < section.index("unset ELSPETH_TEST_POSTGRES_URL")
-    )
+    bootstrap = _text(scripts / "bootstrap-acceptance.sh")
+    assert 'ELSPETH_TEST_POSTGRES_URL: ($admin + "postgres" + $tls)' in bootstrap
+    assert '"?sslmode=verify-full&sslrootcert=" + ($cert | @uri)' in bootstrap
+    assert '--arg cert "$PGSSLROOTCERT"' in bootstrap
+    assert "testcontainer) load_database_environment; stage_testcontainer" in driver
+    assert stage.index("ELSPETH_TEST_POSTGRES_URL:?") < stage.index("postgres_target_mismatch") < stage.index("-m pytest ")
+    assert 'export TESTCONTAINER_RECEIPT="$EVIDENCE_DIR/testcontainer-run.json"' in text
+    assert 'TESTCONTAINER_RECEIPT="$EVIDENCE_DIR/testcontainer-run.json"' in stage
     assert text.index("## Connection budget") < text.index("## Testcontainer run") < text.index("## Evidence")

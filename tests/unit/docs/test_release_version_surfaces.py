@@ -53,18 +53,6 @@ def _new_store_jq_filter() -> str:
     return matches[0]
 
 
-def _rollback_refusal_jq_filter() -> str:
-    """Read the retained diagnostic predicate, which grants no deployment authority."""
-    runbook = _text("docs/runbooks/aws-ecs-deployment.md")
-    matches = re.findall(
-        r"^  jq -e '\n(?P<query>(?:    [^\n]*\n)+)  ' \"\$ROLLBACK_REFUSAL_RECEIPT\" >/dev/null$",
-        runbook,
-        re.MULTILINE,
-    )
-    assert len(matches) == 1
-    return matches[0]
-
-
 def _run_jq(query: str, payload: dict[str, object]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["jq", "-e", query],
@@ -165,18 +153,14 @@ def test_operator_schema_version_examples_match_live_constants() -> None:
     assert f"requires Landscape epoch {SQLITE_SCHEMA_EPOCH} and Sessions epoch {SESSION_SCHEMA_EPOCH}" in architecture
 
 
-def test_retained_rollback_diagnostic_checks_the_live_landscape_epoch() -> None:
-    payload: dict[str, object] = {
-        "schema_facts": receipt_contracts._expected_schema_facts("B"),
-        "backward_compatible": False,
-        "rollback_permitted": False,
-    }
-    query = _rollback_refusal_jq_filter()
-    accepted = _run_jq(query, payload)
-    assert accepted.returncode == 0, accepted.stderr
-    stale = json.loads(json.dumps(payload))
-    stale["schema_facts"]["candidate"]["landscape_epoch"] = SQLITE_SCHEMA_EPOCH - 1
-    assert _run_jq(query, stale).returncode == 1
+def test_live_schema_comparison_rejects_stale_landscape_epochs() -> None:
+    for scenario in ("A", "B"):
+        expected = receipt_contracts._expected_schema_facts(scenario)
+        candidate = json.loads(json.dumps(expected))
+        assert candidate["candidate"]["landscape_epoch"] == SQLITE_SCHEMA_EPOCH
+        assert receipt_contracts._schema_facts_equal(candidate, expected)
+        candidate["candidate"]["landscape_epoch"] = SQLITE_SCHEMA_EPOCH - 1
+        assert not receipt_contracts._schema_facts_equal(candidate, expected)
 
 
 def test_scenario_a_runbook_record_matches_live_new_store_derivation() -> None:
@@ -258,14 +242,11 @@ def test_scenario_b_stops_before_documented_provisioning_with_negative_control()
         assert negative.stdout == "provisioning_reached\n", name
 
 
-def test_historical_scenario_b_baseline_stops_before_storage_and_schema_work() -> None:
+def test_only_scenario_a_can_reach_the_documented_schema_bootstrap() -> None:
     runbook = _text("docs/runbooks/aws-ecs-deployment.md")
-    start = runbook.index("### Fresh Scenario B upgrade baseline")
-    fence = runbook.index("```bash\n", start) + len("```bash\n")
-    end = runbook.index("```", fence)
-    script = runbook[fence:end]
-    assert script.index("exit 64") < script.index("load_scenario B") < script.index("provision_scenario_storage")
-    stopped = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
-    assert stopped.returncode == 64
-    assert stopped.stderr == "compatibility_transition_unsupported\n"
-    assert stopped.stdout == ""
+    assert "load_scenario B" not in runbook
+    assert "activate_scenario_stack B" not in runbook
+    assert "ROLLBACK_REFUSAL_RECEIPT" not in runbook
+    start = runbook.index("load_scenario A")
+    baseline = runbook[start : runbook.index("## ECS probe wiring", start)]
+    assert baseline.index('test "$ACTIVE_SCENARIO_ID" = A') < baseline.index("provision_scenario_storage") < baseline.index("--init-schema")

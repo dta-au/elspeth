@@ -108,6 +108,7 @@ commands handle sensitive values.
 set -Eeuo pipefail
 umask 077
 export AWS_PAGER=""
+: "${TMPDIR:?export an absolute private directory outside Git and system temp}"
 
 : "${AWS_PROFILE:?set the normal installer profile}"
 : "${IAM_LIFECYCLE_AWS_PROFILE:?set the IAM lifecycle profile}"
@@ -386,7 +387,39 @@ export gateway_oauth_client_secret_secret_arn="REPLACE_WITH_EXACT_GATEWAY_OAUTH_
 Refuse unresolved placeholders, then initialize, review, and apply:
 
 ```bash
-! rg -n 'REPLACE_WITH|2030-01-01' examples/bootstrap.tfvars
+check_install_inputs() {
+  python3 - "$@" <<'PY'
+import pathlib, re, sys
+
+# Compare whole values and the fields of the package's compound values.
+formats = (
+    r"(.+)@sha256:([^:]+)",
+    r"arn:([^:]+):bedrock:([^:]+):([^:]*):[^/]+/(.+)",
+    r"arn:aws:iam::([^:]+):policy/elspeth-(.+)-ecs-boundary",
+    r"arn:aws:secretsmanager:([^:]+):([^:]+):secret:(.+)",
+    r"bedrock/(.+)",
+    r"https://([^/]+)(?:/.*)?",
+)
+
+for name in sys.argv[1:]:
+    template = pathlib.Path(name + ".example").read_text()
+    tokens = set(re.findall(r"\bREPLACE_[A-Z0-9_]+\b", template))
+    tokens.update({
+        "2030-01-01T00:00:00Z", "REPLACE_WITH_EXACT_GATEWAY_BEARER_SECRET_ARN",
+        "REPLACE_WITH_EXACT_GATEWAY_OAUTH_CLIENT_ID_SECRET_ARN",
+        "REPLACE_WITH_EXACT_GATEWAY_OAUTH_CLIENT_SECRET_ARN",
+    })
+    for line in pathlib.Path(name).read_text().splitlines():
+        for value in re.findall(r'"([^"]*)"|#.*', line):
+            fields = {value}
+            for pattern in formats:
+                if match := re.fullmatch(pattern, value):
+                    fields.update(match.groups())
+            if fields & tokens:
+                sys.exit(f"Replace the sample values in {name}")
+PY
+}
+check_install_inputs examples/bootstrap.tfvars
 terraform fmt -check -recursive
 terraform -chdir=bootstrap init
 terraform -chdir=bootstrap validate
@@ -396,9 +429,9 @@ terraform -chdir=bootstrap plan \
   -var-file=../examples/bootstrap.tfvars \
   -out=.terraform/bootstrap.tfplan
 terraform -chdir=bootstrap show -no-color .terraform/bootstrap.tfplan
-terraform -chdir=bootstrap show -json .terraform/bootstrap.tfplan >.terraform/bootstrap.json
+terraform -chdir=bootstrap show -json .terraform/bootstrap.tfplan >bootstrap/.terraform/bootstrap.json
 python3 scripts/verify-terraform-profiles.py plan \
-  --plan-json .terraform/bootstrap.json \
+  --plan-json bootstrap/.terraform/bootstrap.json \
   --installer-profile "$AWS_PROFILE" \
   --iam-lifecycle-profile "$IAM_LIFECYCLE_AWS_PROFILE" \
   --forbidden-profile "$AWS_ROOT_PROFILE"
@@ -568,7 +601,7 @@ not guess IDs or copy ARNs from another account or Region.
 : "${ADVISOR_PROFILE_ID:?set a distinct advisor inference-profile ID}"
 test "$PRIMARY_PROFILE_ID" != "$ADVISOR_PROFILE_ID"
 
-WORK=$(mktemp -d -p /tmp elspeth-aws-install.XXXXXX)
+WORK=$(mktemp -d -p "${TMPDIR:?set a private working directory}" elspeth-aws-install.XXXXXX)
 chmod 700 "$WORK"
 trap 'rm -rf -- "$WORK"' EXIT HUP INT TERM
 
@@ -639,8 +672,7 @@ currently admits PostgreSQL `16.13` because that exact Aurora version was
 verified for `db.serverless` in `ap-southeast-1`.
 
 ```bash
-! rg -n 'REPLACE_WITH|2030-01-01' \
-  examples/scenario-a.tfvars examples/scenario-a.s3.tfbackend
+check_install_inputs examples/scenario-a.tfvars examples/scenario-a.s3.tfbackend
 terraform -chdir=scenario-a init -reconfigure \
   -backend-config=../examples/scenario-a.s3.tfbackend
 terraform -chdir=scenario-a workspace select default
@@ -668,9 +700,9 @@ terraform -chdir=scenario-a plan \
   -var-file=../examples/scenario-a.tfvars \
   -out=.terraform/scenario-a.tfplan
 terraform -chdir=scenario-a show -no-color .terraform/scenario-a.tfplan
-terraform -chdir=scenario-a show -json .terraform/scenario-a.tfplan >.terraform/scenario-a.json
+terraform -chdir=scenario-a show -json .terraform/scenario-a.tfplan >scenario-a/.terraform/scenario-a.json
 python3 scripts/verify-terraform-profiles.py plan \
-  --plan-json .terraform/scenario-a.json \
+  --plan-json scenario-a/.terraform/scenario-a.json \
   --installer-profile "$AWS_PROFILE" \
   --iam-lifecycle-profile "$IAM_LIFECYCLE_AWS_PROFILE" \
   --forbidden-profile "$AWS_ROOT_PROFILE"
@@ -929,6 +961,12 @@ CloudWatch logs. Fix forward, rerun both doctors, and only then re-enable.
 
 ## Teardown
 
+Only remove the disposable installation you created here. Match `RUN_ID`,
+account, region, state bucket and every workspace to the installation record.
+Stop if the inventory is incomplete or ownership is uncertain. Preserve any
+required records first. Destruction removes the databases, audit data and files.
+Stop all other Terraform writers until cleanup is complete.
+
 Destroy Scenario A before bootstrap. Use the same repository checkout, tfvars,
 backend, workspace, profiles, account, and Region used to install it.
 
@@ -941,8 +979,7 @@ test "$(aws sts get-caller-identity \
   --profile "$IAM_LIFECYCLE_AWS_PROFILE" --region "$AWS_REGION" \
   --query Account --output text)" = "$AWS_ACCOUNT_ID"
 
-! rg -n 'REPLACE_WITH|2030-01-01' \
-  examples/scenario-a.tfvars examples/scenario-a.s3.tfbackend
+check_install_inputs examples/scenario-a.tfvars examples/scenario-a.s3.tfbackend
 terraform -chdir=scenario-a init -reconfigure \
   -backend-config=../examples/scenario-a.s3.tfbackend
 python3 scripts/verify-terraform-profiles.py backend \
@@ -974,89 +1011,91 @@ terraform -chdir=scenario-a plan -destroy \
   -var-file=../examples/scenario-a.tfvars \
   -out=.terraform/scenario-a-destroy.tfplan
 terraform -chdir=scenario-a show -no-color .terraform/scenario-a-destroy.tfplan
-terraform -chdir=scenario-a show -json .terraform/scenario-a-destroy.tfplan >.terraform/scenario-a-destroy.json
+terraform -chdir=scenario-a show -json .terraform/scenario-a-destroy.tfplan >scenario-a/.terraform/scenario-a-destroy.json
 python3 scripts/verify-terraform-profiles.py plan \
-  --plan-json .terraform/scenario-a-destroy.json \
+  --plan-json scenario-a/.terraform/scenario-a-destroy.json \
   --installer-profile "$AWS_PROFILE" \
   --iam-lifecycle-profile "$IAM_LIFECYCLE_AWS_PROFILE" \
   --forbidden-profile "$AWS_ROOT_PROFILE"
 terraform -chdir=scenario-a apply .terraform/scenario-a-destroy.tfplan
-test -z "$(terraform -chdir=scenario-a state list)"
+remaining=$(terraform -chdir=scenario-a state list)
+test -z "$remaining"
 ```
 
-Both values are captured **before** the destroy on purpose: the outputs are
+Capture the cluster, service and namespace **before** destroying the stack. The outputs are
 gone once state is empty, and two later steps — the task-definition sweep and
 the Container Insights cleanup — need them afterwards. `namespace` is the
 run-scoped prefix every resource name is built from; read it rather than
 re-deriving it from another name.
 
-The backend bucket is shared by every scenario and workspace, so destroying
-Scenario A proves nothing about Scenario B. Census every state object in the
-bucket — bootstrap teardown must not proceed while any of them still tracks
-resources.
+### Empty the disposable state bucket
 
-`aws s3api get-object … /dev/stdout` emits **two** JSON documents: the object
-body first, then the CLI's own response metadata. `jq -e` takes its exit status
-from the *last* value it produced, so a bare `jq -e '(.resources // []) |
-length == 0'` grades the metadata document — which has no `.resources`, always
-satisfies the test, and makes the census pass unconditionally. Slurp the stream
-and assert against the first document, which is the state:
+Complete teardown of every applied scenario and workspace first. Reconcile the
+full version and delete-marker inventory with the installation record before
+proceeding. Stop on a missing state, an active lock or an unknown key.
+The versioned bucket has no `force_destroy`. Define this helper in the same
+shell. It checks the current state of each approved installation and deletes
+only the exact versions and markers it inventoried.
 
 ```bash
-for key in $(aws s3api list-objects-v2 \
-  --profile "$AWS_PROFILE" --region "$AWS_REGION" \
-  --bucket "$STATE_BUCKET" \
-  --query 'Contents[].Key' --output text); do
-  test "$key" != None || break
-  aws s3api get-object \
-    --profile "$AWS_PROFILE" --region "$AWS_REGION" \
-    --bucket "$STATE_BUCKET" --key "$key" /dev/stdout \
-    | jq -e -s '(.[0].resources // []) | length == 0' >/dev/null || {
-    printf 'state object %s still tracks live resources\n' "$key" >&2
-    exit 1
+empty_state_bucket() (
+  set -Eeuo pipefail
+  umask 077
+  bucket=${1:?name the disposable state bucket}
+  shift
+  test "$#" -gt 0 || exit 1
+  work=$(mktemp -d -p "${TMPDIR:?set a private working directory}" state.XXXXXXXX) || exit 1
+  trap 'rm -rf -- "$work"' EXIT
+  s3_state() {
+    aws s3api "$@" --profile "$AWS_PROFILE" --region "$AWS_REGION" \
+      --bucket "$bucket" --expected-bucket-owner "$AWS_ACCOUNT_ID" --output json
   }
-done
+  s3_state list-object-versions >"$work/inventory" || exit 1
+  jq -se --args '
+    select(length == 1) | .[0] | ($ARGS.positional | unique) as $keys |
+    ([.Versions[]? | select(.IsLatest) | .Key] | sort) == $keys and
+    all((.Versions[]?, .DeleteMarkers[]?);
+        (.VersionId | type == "string" and length > 0) and
+        (.Key as $key | any($keys[]; . == $key or . + ".tflock" == $key)))
+  ' "$@" <"$work/inventory" >/dev/null || exit 1
+  for key in "$@"; do
+    s3_state get-object --key "$key" "$work/state" >/dev/null || exit 1
+    jq -se 'length == 1 and .[0].resources == []' "$work/state" >/dev/null || exit 1
+  done
+  jq -c '[.Versions[]?, .DeleteMarkers[]?] | map({Key, VersionId}) |
+    range(0; length; 1000) as $i | {Objects: .[$i:$i+1000], Quiet:false}' \
+    "$work/inventory" >"$work/batches" || exit 1
+  while IFS= read -r batch; do
+    s3_state delete-objects --delete "$batch" >"$work/result" || exit 1
+    jq -se --argjson batch "$batch" 'length == 1 and (.[0].Errors // []) == [] and
+      (.[0].Deleted | length) == ($batch.Objects | length)' "$work/result" >/dev/null || exit 1
+  done <"$work/batches"
+  s3_state list-object-versions |
+    jq -se 'length == 1 and (.[0] | type == "object" and [.Versions[]?, .DeleteMarkers[]?] == [])' >/dev/null
+)
 ```
 
-Confirm the gate discriminates before resting on it — a census that cannot fail
-is worse than none, because it reads as proof. Both directions:
+For the default Scenario A installation, check the bucket against bootstrap
+and run the helper below. For multiple installations, pass **all** verified
+state keys as separate arguments after the bucket. Stop on any error.
 
 ```bash
-printf '%s\n%s\n' '{"resources":[{"a":1}]}' '{"ETag":"x"}' \
-  | jq -e -s '(.[0].resources // []) | length == 0' >/dev/null; echo "tracked -> $? (want 1)"
-printf '%s\n%s\n' '{"resources":[]}' '{"ETag":"x"}' \
-  | jq -e -s '(.[0].resources // []) | length == 0' >/dev/null; echo "empty   -> $? (want 0)"
-```
-
-The versioned backend bucket deliberately carries no `force_destroy`:
-bootstrap destroy refuses a non-empty bucket, so a live state can never be
-erased by teardown ordering alone. Empty the bucket explicitly — object
-versions and delete markers both — only after the census above has passed:
-
-```bash
-while :; do
-  batch=$(aws s3api list-object-versions \
-    --profile "$AWS_PROFILE" --region "$AWS_REGION" \
-    --bucket "$STATE_BUCKET" --max-items 1000 --output json \
-    | jq -c '{Objects: ([.Versions[]?, .DeleteMarkers[]?] | map({Key, VersionId})), Quiet: true}')
-  test "$(jq '.Objects | length' <<<"$batch")" -gt 0 || break
-  aws s3api delete-objects \
-    --profile "$AWS_PROFILE" --region "$AWS_REGION" \
-    --bucket "$STATE_BUCKET" --delete "$batch" >/dev/null
-done
+test "$STATE_BUCKET" = "$(terraform -chdir=bootstrap output -raw backend_state_bucket)"
+empty_state_bucket "$STATE_BUCKET" elspeth/scenario-a/terraform.tfstate
 
 terraform -chdir=bootstrap plan -destroy \
   -var-file=../examples/bootstrap.tfvars \
   -out=.terraform/bootstrap-destroy.tfplan
 terraform -chdir=bootstrap show -no-color .terraform/bootstrap-destroy.tfplan
-terraform -chdir=bootstrap show -json .terraform/bootstrap-destroy.tfplan >.terraform/bootstrap-destroy.json
+terraform -chdir=bootstrap show -json .terraform/bootstrap-destroy.tfplan >bootstrap/.terraform/bootstrap-destroy.json
 python3 scripts/verify-terraform-profiles.py plan \
-  --plan-json .terraform/bootstrap-destroy.json \
+  --plan-json bootstrap/.terraform/bootstrap-destroy.json \
   --installer-profile "$AWS_PROFILE" \
   --iam-lifecycle-profile "$IAM_LIFECYCLE_AWS_PROFILE" \
   --forbidden-profile "$AWS_ROOT_PROFILE"
 terraform -chdir=bootstrap apply .terraform/bootstrap-destroy.tfplan
-test -z "$(terraform -chdir=bootstrap state list)"
+remaining=$(terraform -chdir=bootstrap state list)
+test -z "$remaining"
 ```
 
 ### Task definitions registered outside Terraform
@@ -1287,9 +1326,9 @@ terraform -chdir=scenario-a plan \
   -var='adopt_container_insights_log_group=true' \
   -out=.terraform/scenario-a-adopt.tfplan
 terraform -chdir=scenario-a show -no-color .terraform/scenario-a-adopt.tfplan
-terraform -chdir=scenario-a show -json .terraform/scenario-a-adopt.tfplan >.terraform/scenario-a-adopt.json
+terraform -chdir=scenario-a show -json .terraform/scenario-a-adopt.tfplan >scenario-a/.terraform/scenario-a-adopt.json
 python3 scripts/verify-terraform-profiles.py plan \
-  --plan-json .terraform/scenario-a-adopt.json \
+  --plan-json scenario-a/.terraform/scenario-a-adopt.json \
   --installer-profile "$AWS_PROFILE" \
   --iam-lifecycle-profile "$IAM_LIFECYCLE_AWS_PROFILE" \
   --forbidden-profile "$AWS_ROOT_PROFILE"
@@ -1319,8 +1358,11 @@ version remains, so a successful delete confirms the detach.
 Finally, query the run tag:
 
 ```bash
+: "${INSPECTION_AWS_PROFILE:?set a read-only profile with tag:GetResources and logs:DescribeLogGroups}"
+test "$(aws sts get-caller-identity --profile "$INSPECTION_AWS_PROFILE" \
+  --region "$AWS_REGION" --query Account --output text)" = "$AWS_ACCOUNT_ID"
 aws resourcegroupstaggingapi get-resources \
-  --profile "$AWS_PROFILE" --region "$AWS_REGION" \
+  --profile "$INSPECTION_AWS_PROFILE" --region "$AWS_REGION" \
   --tag-filters "Key=ACCEPTANCE_RUN_ID,Values=$RUN_ID" \
   --query 'ResourceTagMappingList[].ResourceARN' --output text
 ```
@@ -1341,7 +1383,7 @@ resembles this run.
 Completion requires empty Scenario A and bootstrap state, no live run-tagged
 resources, no matching Container Insights log group (the tag query above
 cannot see it — confirm separately with `aws logs describe-log-groups
---profile "$AWS_PROFILE" --region "$AWS_REGION" --log-group-name-prefix
+--profile "$INSPECTION_AWS_PROFILE" --region "$AWS_REGION" --log-group-name-prefix
 "/aws/ecs/containerinsights/${ECS_CLUSTER}"` and expect an empty
 `logGroups` list), **zero ACTIVE task-definition revisions under
 `$NAMESPACE`** — `sweep_run_task_definitions` exited 0 and reported

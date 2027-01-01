@@ -22,8 +22,8 @@ database persistence: preserve both stores across every replacement.
 | Profile | Database | Payload storage | Deployment entry point | Status |
 | --- | --- | --- | --- | --- |
 | Docker Compose | Bundled PostgreSQL sidecar, or operator external PostgreSQL; SQLite remains suitable for CLI/local work | Named `elspeth_state` volume | [Docker guide](../guides/docker.md) and [`deploy/compose`](../../deploy/compose) three-file bundle | Maintained |
-| AWS ECS | Terraform-provisioned Aurora PostgreSQL for a cold install, or the existing service's external PostgreSQL | Terraform-provisioned EFS for a cold install, or the existing service's persistent filesystem | [Cold install](../runbooks/aws-ecs-cold-install.md) with [`deploy/aws-ecs/terraform`](../../deploy/aws-ecs/terraform); [existing-service redeploy](../runbooks/aws-ecs-existing-service-redeploy.md); [full disposable acceptance](../runbooks/aws-ecs-deployment.md) | Maintained disposable single-replica package |
-| Azure Container Apps | Separate external Azure Database for PostgreSQL databases | Shared NFS 4.1 Azure Files share | [Bicep bundle](../../deploy/azure-container-apps/README.md), [cold install](../runbooks/azure-container-apps-cold-install.md), [redeploy](../runbooks/azure-container-apps-existing-service-redeploy.md), [disposable 0.8.22 acceptance](../runbooks/azure-container-apps-deployment.md) | Implemented; desktop acceptance for Single/sticky configuration with the limitations below |
+| AWS ECS | Terraform-provisioned Aurora PostgreSQL for a cold install, or the existing service's external PostgreSQL | Terraform-provisioned EFS for a cold install, or the existing service's persistent filesystem | [Cold install](../runbooks/aws-ecs-cold-install.md) with [`deploy/aws-ecs/terraform`](../../deploy/aws-ecs/terraform); [existing-service redeploy](../runbooks/aws-ecs-existing-service-redeploy.md); [full disposable acceptance](../runbooks/aws-ecs-deployment.md) on hold | Maintained disposable single-replica package |
+| Azure Container Apps | Separate external Azure Database for PostgreSQL databases | Shared NFS 4.1 Azure Files share | [Bicep bundle](../../deploy/azure-container-apps/README.md), [cold install](../runbooks/azure-container-apps-cold-install.md), [redeploy](../runbooks/azure-container-apps-existing-service-redeploy.md) and [disposable acceptance](../runbooks/azure-container-apps-deployment.md) on hold | Implemented; desktop acceptance for Single/sticky configuration with the limitations below |
 | Azure Ubuntu VM | External Azure Database for PostgreSQL in production; SQLite only for explicitly non-production use on one persistent host | Persistent host storage | [Native Linux/Azure VM runbook](../runbooks/ansible-ubuntu-deployment.md) using [`deploy/linux-systemd/elspeth-web.service`](../../deploy/linux-systemd/elspeth-web.service) | Maintained as exactly one Azure Ubuntu VM |
 | Kubernetes (BYO manifests) | External PostgreSQL | Operator-provided persistent payload storage | BYO manifests only | Runtime contract only; no maintained bundle in this release |
 | Native Linux | SQLite on one single host, or external PostgreSQL | Persistent host directory | [Native Linux/Azure VM runbook](../runbooks/ansible-ubuntu-deployment.md) and [portable systemd unit](../../deploy/linux-systemd/elspeth-web.service) | Maintained |
@@ -46,12 +46,11 @@ for local volumes, Amazon EFS and Azure Files.
   and GID 1654. Payload persistence is separate from database persistence.
 - For an external database, configure distinct session and Landscape URLs with
   `ELSPETH_WEB__DEPLOYMENT_STATE_MODE=external-postgresql`.
-- Grant the runtime role read access to every session table plus `INSERT` and
-  `UPDATE` on `web_instances`. A read-only runtime role is no longer sufficient:
-  a PostgreSQL-backed replica registers itself in that table at boot, so a role
-  without those two verbs fails startup with `permission denied for table
-  web_instances`. This is provisioning-time work wherever you create the role
-  yourself; the AWS ECS Terraform path already grants it.
+- Before initialization, grant the runtime role `CONNECT` to both databases
+  and `USAGE` on the public schema. As schema owner, grant default privileges
+  of `SELECT, INSERT, UPDATE, DELETE` on tables, `USAGE, SELECT, UPDATE` on
+  sequences and `EXECUTE` on functions. Keep schema changes with the owner.
+  See [bootstrap-roles.sql](../../deploy/azure-container-apps/scripts/bootstrap-roles.sql).
 - Initialize empty external schemas once with
   `elspeth doctor deployment --init-schema`, then run the same command without
   `--init-schema` before admitting traffic. AWS keeps the compatible operator
@@ -112,17 +111,15 @@ storage, the ECS/Fargate service and ALB, CloudWatch/X-Ray monitoring, Bedrock
 guardrails, and bounded task roles. The service remains disabled until a
 schema-owner doctor and then the least-privilege runtime doctor both pass.
 
-For an everyday image/config replacement on an existing service, follow the
+For image or configuration changes within the same release, follow the
 [existing-service redeploy runbook](../runbooks/aws-ecs-existing-service-redeploy.md).
 It discovers the current service, publishes an immutable ECR image, requires
 the registry scan, clones the selected task definition narrowly, runs a
 one-shot doctor, and proves the candidate task and both probes.
 
-The exhaustive [full acceptance runbook](../runbooks/aws-ecs-deployment.md)
-provisions, exercises, and destroys a disposable two-scenario release
-qualification environment. It is neither the cold-install path nor the
-everyday redeploy procedure. Its acceptance controller consumes explicitly
-selected candidate, doctor, and previous task-definition ARNs and enforces
+The [full acceptance runbook](../runbooks/aws-ecs-deployment.md) covers
+disposable Scenario A. Stop before provisioning for acceptance in 0.8.22.
+The controller uses the candidate and doctor task definitions and enforces
 `minimumHealthyPercent=0`, `maximumPercent=100`, and `desiredCount=1` so
 replacement is deliberately zero-overlap.
 
@@ -142,10 +139,10 @@ host. Back up its database with the payload store.
 The `azure-container-apps` runtime contract and
 [Bicep bundle](../../deploy/azure-container-apps/README.md) are implemented,
 including external PostgreSQL, shared NFS storage, membership and session
-fencing. The [cold-install](../runbooks/azure-container-apps-cold-install.md),
-[redeploy](../runbooks/azure-container-apps-existing-service-redeploy.md) and
-[acceptance](../runbooks/azure-container-apps-deployment.md) procedures are
-executable operator procedures. Task `elspeth-5ec3befc1a` closed on 2026-09-10
+fencing. Use the [cold-install](../runbooks/azure-container-apps-cold-install.md)
+procedure with new, empty stores. The [redeploy](../runbooks/azure-container-apps-existing-service-redeploy.md)
+and [live acceptance](../runbooks/azure-container-apps-deployment.md) procedures
+are on hold in 0.8.22. Task `elspeth-5ec3befc1a` closed on 2026-09-10
 by operator-directed desktop acceptance. No live cloud acceptance is claimed;
 a sanitized live receipt may be produced by a future operator run, but is no
 longer a condition of that task's closure or this documentation status.

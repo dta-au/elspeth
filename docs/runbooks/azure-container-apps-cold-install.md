@@ -17,12 +17,8 @@ the web app and its Jobs.
 > `docs/operator/evidence/azure-container-apps/0.8.22.json` is no longer a tracker
 > closure or documentation-promotion condition.
 
-> **Temporary deployment policy:** only fresh/new stores are supported until
-> explicit revision; this policy has no fixed expiry. This procedure initializes
-> new stores in an empty resource group. Preserve existing stores: do not delete,
-> recreate, restamp, migrate or silently modify them to satisfy the candidate.
-> Existing-store transitions and old approved transition receipts cannot
-> authorize this installation path.
+> Start with new, empty stores in an empty resource group. Leave existing
+> stores unchanged with their matching application.
 
 The supported configuration retains `Single` revision mode, `sticky` session
 affinity and 2–4 replicas with one web process per replica. External PostgreSQL
@@ -48,7 +44,7 @@ Receipt evolution is deferred.
 | Need | Procedure |
 | --- | --- |
 | Create a new, complete stack in an empty resource group | This runbook |
-| Replace the image or configuration of an existing container app | [Existing-service redeploy](azure-container-apps-existing-service-redeploy.md) |
+| Existing app (redeployment on hold) | [Existing-service redeploy](azure-container-apps-existing-service-redeploy.md) |
 | Run the release qualification program with the replica > 1 probes | [Full disposable acceptance](azure-container-apps-deployment.md) |
 | Run exactly one Azure Ubuntu VM instead | [Native Linux/Azure VM runbook](ansible-ubuntu-deployment.md) |
 
@@ -483,7 +479,7 @@ flat JSON object mapping Bicep parameter names to values, without an ARM
 
 - `composerMaxCompositionTurns`, `composerMaxDiscoveryTurns`,
   `composerTimeoutSeconds`, `composerRateLimitPerMinute`: select actual limits.
-  The durable job timeout is independent of the transport idle ceiling. Keep the ceiling above 30 seconds for synchronous request headroom. Use package and image from the same commit: older images reject a job budget above the socket-safe cap.
+  The durable job timeout is independent of the transport idle ceiling. Keep the ceiling above 30 seconds for synchronous request headroom. Use package and image from the same commit.
   These parameters flow to web **and both doctor Jobs**; web-only
   `extraEnvironment` cannot fix doctor startup.
 - `composerContextMaxPromptTokens`: required; set it to your model gateway's
@@ -535,6 +531,10 @@ Alternatively run `elspeth composer users bootstrap-admin PROVIDER SUBJECT
 schema initialization. Neither mechanism grants an author/run workload role:
 use the administrator UI/API to grant the intended user's explicit workload
 role before testing Composer and execution.
+
+For Azure AI Search, complete [the optional Search settings](#10-optional-grant-azure-ai-search-access-for-rag-retrieval)
+now. Step 5 reads the finished application file once and creates a new workload
+file for the Jobs and Step 8.
 
 ## 5. Provision storage
 
@@ -657,6 +657,10 @@ when offering the tutorial. Public health probes alone do not prove this flow.
 
 ## 10. Optional: grant Azure AI Search access for RAG retrieval
 
+Complete this section during Step 4, before resolving the workload file.
+Editing the application file after deployment has no effect on the running app.
+Leave existing installations unchanged.
+
 The `azure_ai_search` transform queries an existing Azure AI Search index; the default image already carries it
 (`INSTALL_EXTRAS=all` includes `azure-identity`). The bundle does not create a
 search service or an index. The recommended credential on this target is the web app's
@@ -749,8 +753,22 @@ period; read the system log messages in `ContainerAppSystemLogs_CL`.
 
 ## Teardown
 
+Only delete a disposable test group you created in Step 2. Confirm the active
+subscription, group name and full resource list against your deployment record.
+Stop if the inventory fails or anything is shared or unaccounted for. Deletion
+removes both databases, the audit trail, uploads and payloads. Preserve required
+records using [Backup and recovery](backup-and-recovery.md) and obtain approval
+before confirming deletion. Leave a working installation intact.
+
 ```bash
-az group delete --name "$RESOURCE_GROUP" --yes
+az account show --query id --output tsv
+az resource list --resource-group "$RESOURCE_GROUP" --query '[].id' --output tsv
+```
+
+After checking the inventory, confirm the exact group at the prompt.
+
+```bash
+az group delete --name "$RESOURCE_GROUP"
 az graph query -q "Resources | where resourceGroup =~ '${RESOURCE_GROUP}' | count"
 ```
 

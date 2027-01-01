@@ -1,8 +1,10 @@
 # Runbook: Redeploy an existing Azure Container Apps service
 
-Publish one immutable ELSPETH image and roll it onto an existing container
-app as a new revision. This is the everyday image/config replacement path. It
-does not create or destroy Azure infrastructure.
+> **On hold.** Do not run these steps.
+> **Not yet met in 0.8.22:** The release does not support in-place redeployment.
+> Leave the existing application,
+> databases and stored files unchanged. Install this release separately with
+> new, empty stores. The steps below are for reference only.
 
 For a first installation use
 [Azure Container Apps cold install](azure-container-apps-cold-install.md); for
@@ -13,20 +15,9 @@ Every platform literal below is measured in the
 
 > **Status.** The implemented ACA slice received desktop acceptance:
 > `elspeth-5ec3befc1a` closed on 2026-09-10 by operator ruling. No live cloud
-> acceptance is claimed. This is an executable operator procedure; steps marked
-> **LIVE** require measurements during execution. A future acceptance receipt at
+> acceptance is claimed. Steps marked **LIVE** require live measurements. A future acceptance receipt at
 > `docs/operator/evidence/azure-container-apps/0.8.22.json` is no longer a tracker
 > closure or documentation-promotion condition.
-
-> **Temporary deployment hold:** the current candidate supports only fresh/new
-> stores until explicit policy revision, with no fixed expiry. An existing-store
-> candidate transition is unsupported, even with an old approved receipt.
-> Do not execute the retained redeploy or rollback procedure below under this
-> policy. Preserve existing stores: do not delete, recreate, restamp, migrate
-> or silently modify them to satisfy the candidate. Use the
-> [cold-install runbook](azure-container-apps-cold-install.md) only for a separate
-> genuinely fresh deployment. The following procedure remains historical
-> operational reference, not current deployment authorization.
 
 The supported configuration retains `Single` revision mode, `sticky` session
 affinity and 2–4 replicas with one web process per replica. External PostgreSQL
@@ -67,15 +58,7 @@ Receipt evolution is deferred.
 - Treat `/api/health` as liveness and `/api/ready` as the traffic gate.
 - Never print secret values or the resolved secret references.
 
-Rollback is a compatibility decision, not a reflex: only when the
-compatibility record says `rollback_permitted: true`, which is never the case
-for a Scenario A install. Otherwise keep the candidate and repair forward.
-
 ## Prerequisites
-
-An installation made with the shared-identity bundle must first complete the
-credential isolation migration below. An image-only update cannot change
-vault access, Job identities or the web container's `AZURE_CLIENT_ID`.
 
 - Azure CLI with the `containerapp` extension, `jq`, `curl`, Docker Buildx,
   and an authenticated `az login` context with `Contributor` on the
@@ -128,52 +111,6 @@ az containerapp revision list --name "$CONTAINER_APP" --resource-group "$RESOURC
 
 Require `activeRevisionsMode == "Single"`, exactly one active revision at
 100 %, and a `@sha256:` image reference. Stop on anything else.
-
-### One-time credential isolation migration
-
-Treat this as an infrastructure/configuration change with its own reviewed
-what-if, before the ordinary image-only procedure. Retain the current
-parameters and inspect live role assignments, including inherited grants;
-Incremental deployment does not remove old secrets or role assignments.
-
-1. Deploy the updated `environment.bicep` using the installation's retained
-   environment inputs in Incremental mode. Preserve the existing runtime
-   resources. Capture its outputs, including `schemaOwnerKeyVaultName`,
-   `schemaOwnerKeyVaultUri`, `schemaOwnerIdentityResourceId` and
-   `identityClientId`. Grant the operator Secrets Officer on both vaults as
-   shown in the cold-install runbook.
-2. Rotate the schema-owner PostgreSQL password through the operator's private
-   database/secret workflow. Store new versioned owner URLs only in the new
-   schema-owner vault. Delete the old owner URL secrets (all their versions)
-   from the runtime vault and remove any other owner-password secret stored
-   there. Do not rerun `bootstrap-roles.sql`: its cold-only role creation is
-   unsuitable for an existing database. Rotation invalidates credentials
-   previously readable by runtime replicas; terminate existing sessions for
-   that owner role during the maintenance window to revoke established access.
-3. Create a candidate copy of the retained workload parameters. Set
-   `schemaOwnerIdentityResourceId` and `identityClientId` from the new outputs
-   and replace only the two schema-owner URL references with their new pinned
-   versions. Preserve runtime URL and application-key versions. Validate the
-   candidate and review the full workload what-if. The expected migration
-   changes include the schema-init Job identity, its owner-secret references,
-   removal of identity from `provision-storage`, and web `AZURE_CLIENT_ID`.
-4. Deploy the candidate workload with `deployWebApp=false` in Incremental
-   mode; run `doctor-runtime`. Then deploy that same file with
-   `deployWebApp=true` and prove rollout and public behaviour using steps 6–7.
-   Do not run `doctor-schema-init` on an already initialized installation.
-5. Remove any old grant that lets the runtime identity read the owner vault
-   or owner credentials, including inherited assignments if present. Confirm
-   only the schema-init Job attaches the schema-owner identity and the root
-   provisioner has no identity. From the runtime identity, verify that owner
-   vault secret reads are denied; from the web container, exercise an Azure
-   plugin using managed identity. Recheck the live runtime vault contains no
-   schema-owner credentials and retain the migrated workload parameters.
-
-Keep the service in maintenance until credential rotation, old-secret removal
-and access checks are complete. Do not restore the old shared-access
-configuration during image rollback. After migration, resume the image-only
-procedure below; its requirement to preserve identities and secret versions
-applies to the migrated configuration.
 
 ## 2. Verify and publish the exact source
 
@@ -252,9 +189,8 @@ az deployment group create --name "elspeth-jobs-${CANDIDATE_SHA:0:12}" --resourc
 bash deploy/azure-container-apps/scripts/run-job.sh "$RESOURCE_GROUP" doctor-runtime
 ```
 
-The Job runs `elspeth doctor deployment --json`; require `Succeeded`. A
-schema check of `STALE` means the candidate needs a compatibility decision
-first; do not proceed to step 5.
+The Job runs `elspeth doctor deployment --json`. Require `Succeeded`.
+Stop on `STALE` and leave the stores unchanged.
 
 ## 5. Deploy the candidate revision
 
@@ -306,33 +242,7 @@ status; health alone does not prove LLM or login setup.
 > **LIVE:** the console-log query by revision name that shows no new
 > unhandled startup or runtime failure.
 
-**Historical 0.8.6:** The 0.8.6 candidate expects session epoch 76 and Landscape epoch 49. An
-epoch-crossing candidate is unsupported under the temporary fresh-store-only
-policy. Stop without applying the candidate or altering either existing store.
-For a separate fresh deployment, the
-[identity workflow cutover handoff](identity-workflow-cutover.md) describes how
-to admit the same people again. It is not authority to recreate a store. This
-retained image-only procedure cannot turn a `STALE` doctor result into an
-initialized store.
-
 ## Rollback
 
-**Current policy stop:** no current candidate receipt permits rollback.
-The retained compatibility-conditional procedure below is historical reference.
-
-Rollback is permitted only when the compatibility record for this candidate
-says `rollback_permitted: true`, meaning the previous image understands the
-current schemas. For a Scenario A install that is `false` by the record's
-own rule: keep the candidate and repair forward. When it is permitted:
-
-```bash
-printf '%s\n' compatibility_transition_unsupported >&2
-exit 64
-az containerapp revision activate --name "$CONTAINER_APP" --resource-group "$RESOURCE_GROUP" --revision "$PREVIOUS_REVISION"
-az containerapp ingress traffic set --name "$CONTAINER_APP" --resource-group "$RESOURCE_GROUP" \
-  --revision-weight "${PREVIOUS_REVISION}=100"
-az containerapp revision deactivate --name "$CONTAINER_APP" --resource-group "$RESOURCE_GROUP" \
-  --revision "${CONTAINER_APP}--r${CANDIDATE_SHA:0:12}"
-```
-
-Then repeat step 6 and step 7 against the previous revision.
+Leave the original application and its stores together. For a fresh installation
+the record requires `rollback_permitted: false`. Stop and repair forward.

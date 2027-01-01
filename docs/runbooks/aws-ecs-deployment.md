@@ -1,13 +1,12 @@
 # Runbook: Full disposable AWS ECS acceptance environment
 
 Deploy one ELSPETH web task to AWS ECS Fargate with Aurora PostgreSQL, EFS,
-Cognito/OIDC, task-role S3 and Bedrock access, and CloudWatch operator
+local sign-in, task-role S3 and Bedrock access, and CloudWatch operator
 telemetry. This runbook permits planned downtime: it deliberately uses a
 zero-overlap, single-task deployment.
 
 > **Scope:** This is the exhaustive, release-specific acceptance and teardown
-> program for fresh Scenario A, with historical Scenario B procedures retained
-> below. Its supported Terraform source IS tracked in this
+> program for fresh Scenario A. Use the tracked Terraform source in this
 > repository at [`deploy/aws-ecs/terraform/`](../../deploy/aws-ecs/terraform/README.md)
 > — start a cold install from that package's README. Only the owning remote
 > state (the per-run S3 state bucket and its contents) lives outside the
@@ -17,14 +16,11 @@ zero-overlap, single-task deployment.
 > Reconcile every schema epoch, task-definition input, and external Terraform
 > path with the selected release before using this acceptance program.
 
-> **Temporary deployment policy:** only fresh/new stores are supported. This
-> policy remains in force until explicitly revised; it has no fixed expiry.
-> Scenario A is the supported path. Scenario B and its upgrade/rollback
-> procedures below are retained as historical reference and must not execute.
-> The controller refuses Scenario B with `compatibility_transition_unsupported`
-> before compatibility admission. An old approved record cannot authorize it.
-> Preserve existing stores: do not delete, recreate, restamp, migrate, or
-> silently modify them to make the candidate pass.
+> Use new, empty stores and leave the previous application, databases and files
+> together unchanged. Scenario B (Cognito/OIDC upgrade) is unsupported in 0.8.22.
+
+> **Not yet met in 0.8.22:** Full acceptance requires the resolved inventory
+> to identify the operator's Terraform variables and binding file.
 
 > **Acceptance stop for 0.8.22.** The required `verify-bedrock` command
 > exits 1 before invoking the model because it cannot record a prompt guard
@@ -41,8 +37,7 @@ Use this runbook when you need to:
   acceptance environment;
 - prove schema, persistence, authentication, S3, Bedrock, Guardrail, and
   operator-telemetry behavior before admitting traffic;
-- roll back one immutable task definition without guessing about database
-  compatibility; or
+- verify recovery with the same candidate image; or
 - tear down a disposable acceptance environment without leaving run-scoped
   AWS resources.
 
@@ -66,8 +61,7 @@ evidence roles:
 
 The controller does not synthesize or clone a generic task definition. The
 operator supplies exact `CANDIDATE_TASK_DEFINITION` and
-`DOCTOR_TASK_DEFINITION` ARNs, plus `PREVIOUS_TASK_DEFINITION` and
-`ROLLBACK_DOCTOR_TASK_DEFINITION` ARNs for an upgrade. The runbook resolves and
+`DOCTOR_TASK_DEFINITION` ARNs. The runbook resolves and
 validates those definitions before any service mutation.
 
 `ELSPETH_WEB__DEPLOYMENT_TARGET=aws-ecs` requires external PostgreSQL
@@ -171,8 +165,9 @@ then sets `landscape_evidence` true only after the atomic
 - AWS authentication comes only from the ECS task role/default credential
   chain. Do not add keys, profiles, credential headers, role overrides, or
   AWS service endpoint overrides to either container.
-- AWS CLI v2, `jq`, `curl`, Docker, the Session Manager plugin, Node 24/npm 11,
-  and Playwright Chromium are installed from reviewed locks before mutation.
+- Install AWS CLI v2, `jq`, `curl`, Docker, the Session Manager plugin and
+  Node 24/npm 11. Export `TMPDIR` as an absolute, owner-only directory unique
+  to this run outside Git and system temp. Keep it available for cleanup.
 - Every web, doctor, payload-verifier, and local-auth-verifier task definition
   uses Linux Fargate 1.4.0 or `LATEST`, declares `runtimePlatform`, and uses
   the approved EFS access point and immutable image digest.
@@ -226,7 +221,10 @@ Chromium SPKI pin. Repeat this after every `load_scenario`; the active CA and
 pin must belong to the same scenario as `ALB_BASE_URL`:
 
 ```bash
-ACCEPTANCE_TLS_DIR="/tmp/elspeth-acceptance-tls-${ACCEPTANCE_RUN_ID}"
+set +x
+umask 077
+: "${TMPDIR:?set the private directory for this run}"
+ACCEPTANCE_TLS_DIR="$TMPDIR/elspeth-acceptance-tls-${ACCEPTANCE_RUN_ID}"
 if test -e "$ACCEPTANCE_TLS_DIR"; then
   test ! -L "$ACCEPTANCE_TLS_DIR" && test -d "$ACCEPTANCE_TLS_DIR"
   test "$(stat -c %u "$ACCEPTANCE_TLS_DIR")" = "$(id -u)"
@@ -264,9 +262,8 @@ activate_scenario_tls() {
 
 Host-side HTTP clients trust only the active scenario certificate. Use
 `--cacert "$ACCEPTANCE_TLS_CA_BUNDLE"` for curl,
-`SSL_CERT_FILE="$ACCEPTANCE_TLS_CA_BUNDLE"` for Python/httpx, and both
-`NODE_EXTRA_CA_CERTS="$ACCEPTANCE_TLS_CA_BUNDLE"` and the exact Chromium SPKI
-pin for the OIDC browser. Never use curl `-k`, `verify=False`, Playwright
+`SSL_CERT_FILE="$ACCEPTANCE_TLS_CA_BUNDLE"` for Python/httpx and
+`NODE_EXTRA_CA_CERTS="$ACCEPTANCE_TLS_CA_BUNDLE"` for Node. Never use curl `-k`, `verify=False`, Playwright
 `ignoreHTTPSErrors`, or a general Chromium certificate-error bypass. The CA
 files and pins are live-only material and are removed with the protected local
 acceptance evidence after final export.
@@ -325,7 +322,7 @@ protected_timeout_seconds() {
         printf '%s\n' 'cleanup_control_manifest_missing' >&2
         return 1
       }
-      refresh_file=$(mktemp -p /tmp elspeth-cleanup-timeout.XXXXXX) || return 1
+      refresh_file=$(mktemp -p "$TMPDIR" elspeth-cleanup-timeout.XXXXXX) || return 1
       chmod 600 "$refresh_file" || { rm -f -- "$refresh_file"; return 1; }
       if ! uv run --frozen python -m elspeth.web.aws_ecs_acceptance control-manifest load-cleanup \
           --file "$CONTROL_MANIFEST" --shell-assignments >"$refresh_file"; then
@@ -655,23 +652,24 @@ bind mode-0600 `elspeth.aws-ecs-retained-evidence.v1` receipts monotonically.
 Every positive
 operator-telemetry proof exposes its exact allowlisted metric query and X-Ray
 trace ID; the controller immediately creates and binds a new immutable strict-
-superset checkpoint before any later live operation. Before Plan 12 records
-the `live` phase, revalidate the latest bound checkpoint with
-`--require-complete` so both scenarios have non-empty matching counts.
+superset checkpoint before any later live operation. Revalidate the latest
+bound checkpoint with `--require-complete` before recording live acceptance.
+**Not yet met in 0.8.22:** The completeness check requires evidence for both
+scenarios and only Scenario A can run.
 Omitted fields, duplicate identities, count/identity disagreement, drift from
 either pre-mutation hash, or a foreign run/scenario fail closed.
 
 Every Terraform root derives its AWS resource namespace identically. The
 input is the canonical lowercase UUID, a literal NUL byte, and the uppercase
 scenario ID; take the first 20 lowercase hex characters of SHA-256 and prefix
-them with `a-` or `b-`. The full UUID remains in tags, telemetry dimensions,
+them with `a-`, `b-` or `c-`. The full UUID remains in tags, telemetry dimensions,
 and the terminal S3 prefix segment; it is not placed in length-constrained AWS
 resource names.
 
 ```hcl
 locals {
   scenario_id_upper          = upper(var.scenario_id)
-  scenario_resource_digest  = substr(sha256("${lower(var.acceptance_run_id)}\u0000${local.scenario_id_upper}"), 0, 20)
+  scenario_resource_digest  = substr(sha256("${lower(var.run_id)}\u0000${local.scenario_id_upper}"), 0, 20)
   scenario_resource_namespace = "${lower(local.scenario_id_upper)}-${local.scenario_resource_digest}"
 }
 ```
@@ -719,7 +717,7 @@ record_testcontainer_run() {
   : "${ELSPETH_TEST_POSTGRES_URL:?record_testcontainer_run needs the provisioned RDS admin URL in ELSPETH_TEST_POSTGRES_URL}"
   rm -f testcontainer-junit.xml
   uv run --frozen pytest tests/ -m testcontainer -n 0 --junitxml=testcontainer-junit.xml || exit_status=$?
-  receipt_file=$(mktemp -p /tmp elspeth-testcontainer-receipt.XXXXXX)
+  receipt_file=$(mktemp -p "$TMPDIR" elspeth-testcontainer-receipt.XXXXXX)
   chmod 600 "$receipt_file"
   uv run --frozen python -m elspeth.web._acceptance_common.testcontainer_run \
     --provider aws --junit testcontainer-junit.xml --exit-code "$exit_status" \
@@ -883,7 +881,7 @@ bind_final_evidence_export() {
 
 load_cleanup_state() {
   local assignments iac_parent bootstrap_state_entries
-  assignments="$(mktemp -p /tmp elspeth-cleanup-state.XXXXXX)"
+  assignments="$(mktemp -p "$TMPDIR" elspeth-cleanup-state.XXXXXX)"
   chmod 600 "$assignments"
   uv run --frozen python -m elspeth.web.aws_ecs_acceptance control-manifest load-cleanup \
     --file "$CONTROL_MANIFEST" --shell-assignments >"$assignments"
@@ -894,8 +892,8 @@ load_cleanup_state() {
   BOOTSTRAP_TF_DIR="$iac_parent/bootstrap"
   BOOTSTRAP_STATE="$BOOTSTRAP_TF_DIR/terraform.tfstate"
   BACKEND_STATE_BUCKET="elspeth-acc-${ACCEPTANCE_RUN_ID//-/}"
-  ACCEPTANCE_TLS_DIR="/tmp/elspeth-acceptance-tls-${ACCEPTANCE_RUN_ID}"
-  SANITIZED_ORPHAN_RECEIPT="/tmp/elspeth-orphan-${ACCEPTANCE_RUN_ID}.json"
+  ACCEPTANCE_TLS_DIR="$TMPDIR/elspeth-acceptance-tls-${ACCEPTANCE_RUN_ID}"
+  SANITIZED_ORPHAN_RECEIPT="$TMPDIR/elspeth-orphan-${ACCEPTANCE_RUN_ID}.json"
   test ! -L "$BOOTSTRAP_TF_DIR" && test -d "$BOOTSTRAP_TF_DIR"
   if test -e "$BOOTSTRAP_STATE"; then
     test ! -L "$BOOTSTRAP_STATE" && test -f "$BOOTSTRAP_STATE"
@@ -907,7 +905,7 @@ load_cleanup_state() {
     fi
   fi
   [[ "$BACKEND_STATE_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]
-  case "$SANITIZED_ORPHAN_RECEIPT" in /tmp/elspeth-orphan-*.json) ;; *) return 1 ;; esac
+  case "$SANITIZED_ORPHAN_RECEIPT" in "$TMPDIR/elspeth-orphan-${ACCEPTANCE_RUN_ID}.json") ;; *) return 1 ;; esac
   test ! -L "$SANITIZED_ORPHAN_RECEIPT"
   export BOOTSTRAP_TF_DIR BOOTSTRAP_STATE BACKEND_STATE_BUCKET ACCEPTANCE_TLS_DIR SANITIZED_ORPHAN_RECEIPT
   export ACCEPTANCE_TEARDOWN_DEADLINE_UTC
@@ -931,16 +929,14 @@ remove_local_acceptance_images() {
 
 remove_local_acceptance_evidence() {
   if test -n "${ACCEPTANCE_STATE:-}"; then
-    case "$ACCEPTANCE_STATE" in /tmp/*) rm -f -- "$ACCEPTANCE_STATE" ;; *) return 1 ;; esac
-  fi
-  if test -n "${OIDC_EVIDENCE_DIR:-}"; then
-    case "$OIDC_EVIDENCE_DIR" in /tmp/*) rm -rf -- "$OIDC_EVIDENCE_DIR" ;; *) return 1 ;; esac
+    test "$(dirname -- "$ACCEPTANCE_STATE")" = "$TMPDIR" || return 1
+    case "$ACCEPTANCE_STATE" in "$TMPDIR"/elspeth-aws-ecs-state.??????) rm -f -- "$ACCEPTANCE_STATE" ;; *) return 1 ;; esac
   fi
   if test -n "${ACCEPTANCE_TLS_DIR:-}"; then
-    case "$ACCEPTANCE_TLS_DIR" in /tmp/*) rm -rf -- "$ACCEPTANCE_TLS_DIR" ;; *) return 1 ;; esac
+    case "$ACCEPTANCE_TLS_DIR" in "$TMPDIR/elspeth-acceptance-tls-${ACCEPTANCE_RUN_ID}") rm -rf -- "$ACCEPTANCE_TLS_DIR" ;; *) return 1 ;; esac
   fi
   if test -n "${SANITIZED_ORPHAN_RECEIPT:-}"; then
-    case "$SANITIZED_ORPHAN_RECEIPT" in /tmp/elspeth-orphan-*.json) rm -f -- "$SANITIZED_ORPHAN_RECEIPT" ;; *) return 1 ;; esac
+    case "$SANITIZED_ORPHAN_RECEIPT" in "$TMPDIR/elspeth-orphan-${ACCEPTANCE_RUN_ID}.json") rm -f -- "$SANITIZED_ORPHAN_RECEIPT" ;; *) return 1 ;; esac
     test ! -e "$SANITIZED_ORPHAN_RECEIPT"
   fi
 }
@@ -963,25 +959,16 @@ candidate, run, state binding, receipt, approval, inventory, tag, or digest.
 
 ### Fresh-account shared bootstrap
 
-In a new disposable account the encrypted S3 backend and ECR repository do
-not exist yet. Prepare one separate bootstrap Terraform root outside the
-repository with protected local state. It owns exactly the run-scoped S3
-backend state bucket and ECR repository; it does not own either scenario's
-application resources. The bucket enables versioning, SSE-S3 or SSE-KMS,
-public-access blocking, and native S3 lockfiles. The ECR repository enables
-scan-on-push. Both resources are tagged with the full `ACCEPTANCE_RUN_ID` and
-the cleanup owner. Their names are known before creation, so the two scenario
-binding receipts and pre-apply inventories can bind distinct hashed state keys
-before Plan 12 initializes the control manifest.
-
-Plan 12 must initialize and validate the control manifest before this block.
-The three Terraform roots share one protected parent directory: `bootstrap/`,
-`scenario-a/`, and `scenario-b/`. The backend bucket name is derived only from
-the manifest-bound account and run UUID, so cleanup can recover it even if the
-bootstrap apply is interrupted before local state is written. Arm cleanup with
-the planned ECR identity before the bootstrap apply, keep the bootstrap state
-under that protected parent, and checkpoint the still-pending shared cleanup
-immediately after the mutation:
+Use the tracked [Terraform package](../../deploy/aws-ecs/terraform/README.md)
+in a private checkout. Its `bootstrap/` root keeps protected local state and
+creates the versioned S3 backend bucket, application and CloudWatch Agent
+ECR repositories and IAM permissions boundary. Keep that state for cleanup.
+Complete the [bootstrap inputs](aws-ecs-cold-install.md#3-bootstrap-remote-state-and-image-repositories)
+and matching backend files before initialization. Use the bucket name below
+in each file. Keep the manifest's separate backend bindings, including the
+unused B binding. Use the default workspace for both. Initialize and validate
+the manifest before applying. Set `SCENARIO_A_INVENTORY` and
+`SCENARIO_B_INVENTORY` to the two pre-apply inventory paths in that manifest.
 
 ```bash
 SCENARIO_A_TF_DIR=$(jq -er '.values.SCENARIO_TF_DIR' "$SCENARIO_A_INVENTORY")
@@ -1009,26 +996,17 @@ uv run --frozen python -m elspeth.web.aws_ecs_acceptance control-manifest valida
   --candidate-sha "$CANDIDATE_SHA"
 test "$(aws_capture aws sts get-caller-identity --query Account --output text)" = "$AWS_ACCOUNT_ID"
 
-# Complete the credential-free browser installation/discovery and require the
-# operator-provided identity inputs before the first AWS mutation.
-test -n "${OIDC_TEST_USERNAME:-}" && test -n "${OIDC_TEST_PASSWORD:-}"
-[[ "$OIDC_TEST_USERNAME" =~ ^[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}$ ]]
-test "${#OIDC_TEST_PASSWORD}" -ge 12 && test "${#OIDC_TEST_PASSWORD}" -le 256
-npm --prefix src/elspeth/web/frontend ci
-npm --prefix src/elspeth/web/frontend exec -- playwright install chromium
-OIDC_LIST_OUTPUT=$(npm --prefix src/elspeth/web/frontend run test:e2e:oidc -- --list)
-grep -Fq '[chromium] aws-ecs-oidc.staging.spec.ts' <<<"$OIDC_LIST_OUTPUT"
-test "$(grep -Fc '[chromium] aws-ecs-oidc.staging.spec.ts' <<<"$OIDC_LIST_OUTPUT")" = 1
-unset OIDC_LIST_OUTPUT
+test -f "$IAC_PACKAGE_DIR/examples/bootstrap.tfvars"
 arm_external_cleanup
 
 terraform_capture -chdir="$BOOTSTRAP_TF_DIR" init -input=false >/dev/null
 terraform_capture -chdir="$BOOTSTRAP_TF_DIR" validate >/dev/null
 BOOTSTRAP_PLAN="$BOOTSTRAP_TF_DIR/bootstrap.tfplan"
-BOOTSTRAP_PLAN_RECEIPT=$(mktemp -p /tmp elspeth-bootstrap-plan.XXXXXX)
+BOOTSTRAP_PLAN_RECEIPT=$(mktemp -p "$TMPDIR" elspeth-bootstrap-plan.XXXXXX)
 chmod 600 "$BOOTSTRAP_PLAN_RECEIPT"
 terraform_capture -chdir="$BOOTSTRAP_TF_DIR" plan -input=false \
-  -var="acceptance_run_id=$ACCEPTANCE_RUN_ID" \
+  -var-file=../examples/bootstrap.tfvars \
+  -var="run_id=$ACCEPTANCE_RUN_ID" \
   -var="aws_account_id=$AWS_ACCOUNT_ID" \
   -var="aws_region=$AWS_REGION" \
   -var="backend_state_bucket=$BACKEND_STATE_BUCKET" \
@@ -1084,10 +1062,10 @@ pushed. This does not apply Scenario B or create application resources:
 ```bash
 initialize_scenario_backend() {
   local scenario_id="$1" directory="$2" vars="$3" binding="$4" binding_file="$5" workspace
-  workspace=$(jq -er '.workspace | select(test("^[A-Za-z0-9_-]{1,90}$"))' "$binding_file")
-  terraform_capture -chdir="$directory" init -input=false -reconfigure -lock-timeout=5m >/dev/null
-  terraform_capture -chdir="$directory" workspace select "$workspace" >/dev/null \
-    || terraform_capture -chdir="$directory" workspace new "$workspace" >/dev/null
+  workspace=$(jq -er '.workspace | select(. == "default")' "$binding_file")
+  terraform_capture -chdir="$directory" init -input=false -reconfigure -lock-timeout=5m \
+    -backend-config="../examples/scenario-${scenario_id,,}.s3.tfbackend" >/dev/null
+  terraform_capture -chdir="$directory" workspace select "$workspace" >/dev/null
   verify_tf_binding "$scenario_id" "$directory" "$vars" "$binding" "$binding_file"
 }
 
@@ -1097,11 +1075,10 @@ initialize_scenario_backend B "$SCENARIO_B_TF_DIR" "$SCENARIO_B_TF_VARS" \
   "$SCENARIO_B_TF_BINDING_SHA" "$SCENARIO_B_TF_BINDING_FILE"
 ```
 
-Only after both checks pass may an image be pushed. Cleanup destroys Scenario
-A and B first, removes the two image tags, then destroys this bootstrap root
-before the terminal orphan sweep. Its run-scoped bucket may use
-`force_destroy` because it contains only these two disposable state objects;
-no shared or pre-existing bucket is permitted.
+Push only after both checks pass. Keep the unused backend empty. The state
+bucket has no `force_destroy`. [Cleanup](#disposable-acceptance-cleanup)
+must account for every workspace, object version and delete marker before
+bootstrap can be destroyed.
 
 ### Temporary image publication
 
@@ -1112,8 +1089,7 @@ first push so interruption always routes to cleanup:
 The rollback build takes only `Dockerfile` and `.dockerignore` from the
 candidate. Check the baseline archive before building. Stop if it lacks
 any required input, including `deploy/third-party-licences/`,
-`deploy/compiled-licences/` or `gateway/compiled_notices/`. The 0.8.20
-archive lacks all three.
+`deploy/compiled-licences/` or `gateway/compiled_notices/`.
 
 This build serves the acceptance run only. Keep the previous installation
 with its own databases, payload files and consistent [backup](backup-and-recovery.md).
@@ -1133,7 +1109,7 @@ test "${TARGET_PLATFORM:?}" = linux/amd64 || test "$TARGET_PLATFORM" = linux/arm
 # contains the exact rollback source tree consumed by the runtime; only its
 # packaging control files come from the candidate that earned this runbook.
 (
-  ROLLBACK_CONTEXT="$(mktemp -d -p /tmp elspeth-rollback-context.XXXXXX)"
+  ROLLBACK_CONTEXT="$(mktemp -d -p "$TMPDIR" elspeth-rollback-context.XXXXXX)"
   chmod 700 "$ROLLBACK_CONTEXT"
   trap 'rm -rf -- "$ROLLBACK_CONTEXT"' EXIT HUP INT TERM
   git archive "$ROLLBACK_BASELINE_SHA" | tar -x -C "$ROLLBACK_CONTEXT"
@@ -1206,7 +1182,7 @@ checkpoint_ecr_digests
 ### Saved-plan apply and scenario binding
 
 Apply only fresh Scenario A under the current policy. Terraform plan files may
-contain secrets: keep them mode 0600 under `/tmp`, apply only the reviewed
+contain secrets: keep them mode 0600 under `$TMPDIR`, apply only the reviewed
 saved plan, and delete them immediately. The durable receipt is a sanitized
 projection and hash, not the plan itself. `TERRAFORM_APPROVAL_HANDOFF` is the
 reviewed owner-side executable defined above: it receives the newly created
@@ -1215,72 +1191,12 @@ approval. An approval file cannot validly be prepared before its receipt hash
 exists.
 
 ```bash
-provision_scenario_b_test_identity() (
-  set -Eeuo pipefail
-  printf '%s\n' compatibility_transition_unsupported >&2
-  exit 64
-  local pool_id="$1" users count work create_input password_input verified subject
-  test -n "$pool_id"
-  work=$(mktemp -d -p /tmp elspeth-oidc-identity.XXXXXX)
-  chmod 700 "$work"
-  trap 'rm -rf -- "$work"' EXIT
-  create_input="$work/create.json"
-  password_input="$work/password.json"
-
-  users=$(aws_capture aws cognito-idp list-users --region "$AWS_REGION" \
-    --user-pool-id "$pool_id" --filter "username = \"$OIDC_TEST_USERNAME\"" \
-    --attributes-to-get sub --limit 60 --output json)
-  count=$(jq -er --arg username "$OIDC_TEST_USERNAME" \
-    '[.Users[] | select(.Username == $username)] | length' <<<"$users")
-  test "$count" = 0 || test "$count" = 1
-  if test "$count" = 0; then
-    jq -cn --arg pool "$pool_id" --arg username "$OIDC_TEST_USERNAME" \
-      --arg password "$OIDC_TEST_PASSWORD" \
-      '{UserPoolId:$pool,Username:$username,TemporaryPassword:$password,MessageAction:"SUPPRESS"}' \
-      >"$create_input"
-    chmod 600 "$create_input"
-    aws_capture aws cognito-idp admin-create-user --region "$AWS_REGION" \
-      --cli-input-json "file://$create_input" --query 'User.UserStatus' --output text \
-      | grep -Fxq FORCE_CHANGE_PASSWORD
-  fi
-
-  jq -cn --arg pool "$pool_id" --arg username "$OIDC_TEST_USERNAME" \
-    --arg password "$OIDC_TEST_PASSWORD" \
-    '{UserPoolId:$pool,Username:$username,Password:$password,Permanent:true}' \
-    >"$password_input"
-  chmod 600 "$password_input"
-  aws_capture aws cognito-idp admin-set-user-password --region "$AWS_REGION" \
-    --cli-input-json "file://$password_input" >/dev/null
-  verified=$(aws_capture aws cognito-idp admin-get-user --region "$AWS_REGION" \
-    --user-pool-id "$pool_id" --username "$OIDC_TEST_USERNAME" \
-    --query '{username:Username,enabled:Enabled,status:UserStatus,sub:UserAttributes[?Name==`sub`]|[0].Value}' \
-    --output json)
-  subject=$(jq -er --arg username "$OIDC_TEST_USERNAME" '
-    select(keys == ["enabled","status","sub","username"])
-    | select(.username == $username and .enabled == true and .status == "CONFIRMED")
-    | .sub | select(type == "string" and length > 0 and length <= 128)
-  ' <<<"$verified")
-  printf '%s\n' "$subject"
-)
-
 render_resolved_inventory() (
-  local scenario_id="$1" directory="$2" output_path="$3" rendered rebound pool_id subject
-  rendered=$(mktemp -p /tmp "elspeth-${scenario_id}-inventory.XXXXXX")
-  rebound=""
-  trap 'test -z "$rendered" || rm -f -- "$rendered"; test -z "$rebound" || rm -f -- "$rebound"' EXIT
+  local scenario_id="$1" directory="$2" output_path="$3" rendered
+  rendered=$(mktemp -p "$TMPDIR" "elspeth-${scenario_id}-inventory.XXXXXX")
+  trap 'test -z "$rendered" || rm -f -- "$rendered"' EXIT
   chmod 600 "$rendered"
   terraform_capture -chdir="$directory" output -json resolved_inventory >"$rendered"
-  if test "$scenario_id" = B; then
-    test "$(jq -er '.orphan_sweep.cognito_subject_sub' "$rendered")" = ""
-    pool_id=$(jq -er '.values.COGNITO_USER_POOL_ID | select(type == "string" and length > 0)' "$rendered")
-    subject=$(provision_scenario_b_test_identity "$pool_id")
-    rebound=$(mktemp -p /tmp elspeth-B-inventory-bound.XXXXXX)
-    chmod 600 "$rebound"
-    jq --arg subject "$subject" '.orphan_sweep.cognito_subject_sub = $subject' \
-      "$rendered" >"$rebound"
-    mv -fT -- "$rebound" "$rendered"
-    rebound=""
-  fi
   jq -e --arg run "$ACCEPTANCE_RUN_ID" --arg candidate "$CANDIDATE_SHA" \
     --arg account "$AWS_ACCOUNT_ID" --arg region "$AWS_REGION" --arg scenario "$scenario_id" '
       type == "object"
@@ -1312,7 +1228,7 @@ plan_and_apply_scenario() {
     printf '%s\n' compatibility_transition_unsupported >&2
     return 64
   fi
-  work="$(mktemp -d -p /tmp "elspeth-${scenario_id}-tf.XXXXXX")"
+  work="$(mktemp -d -p "$TMPDIR" "elspeth-${scenario_id}-tf.XXXXXX")"
   chmod 700 "$work"
   plan="$work/apply.tfplan"
   receipt="$work/apply.receipt.json"
@@ -1321,10 +1237,10 @@ plan_and_apply_scenario() {
   verify_tf_binding "$scenario_id" "$directory" "$vars" "$expected_binding" "$binding_file"
   terraform_capture -chdir="$directory" validate >/dev/null
   terraform_capture -chdir="$directory" plan -input=false -lock-timeout=5m \
-    -var-file="$vars" -var="acceptance_run_id=$ACCEPTANCE_RUN_ID" \
+    -var-file="$vars" -var="run_id=$ACCEPTANCE_RUN_ID" \
     -var="scenario_id=$scenario_id" -var="aws_account_id=$AWS_ACCOUNT_ID" \
     -var="candidate_image=$CANDIDATE_IMAGE" \
-    -var="rollback_baseline_image=$ROLLBACK_BASELINE_IMAGE" -out="$plan" >/dev/null
+    -out="$plan" >/dev/null
   chmod 600 "$plan"
   plan_sha="$(sha256sum "$plan" | awk '{print $1}')"
   terraform_capture -chdir="$directory" show -json "$plan" | \
@@ -1347,10 +1263,10 @@ plan_and_apply_scenario() {
   receipt="$work/noop.receipt.json"
   terraform_capture -chdir="$directory" plan -input=false -lock-timeout=5m \
     -detailed-exitcode -var-file="$vars" \
-    -var="acceptance_run_id=$ACCEPTANCE_RUN_ID" -var="scenario_id=$scenario_id" \
+    -var="run_id=$ACCEPTANCE_RUN_ID" -var="scenario_id=$scenario_id" \
     -var="aws_account_id=$AWS_ACCOUNT_ID" \
     -var="candidate_image=$CANDIDATE_IMAGE" \
-    -var="rollback_baseline_image=$ROLLBACK_BASELINE_IMAGE" -out="$plan" >/dev/null
+    -out="$plan" >/dev/null
   chmod 600 "$plan"
   noop_sha="$(sha256sum "$plan" | awk '{print $1}')"
   terraform_capture -chdir="$directory" show -json "$plan" | \
@@ -1378,13 +1294,6 @@ activate_scenario_stack() {
       binding_file="$SCENARIO_A_TF_BINDING_FILE"
       inventory="${SCENARIO_A_INVENTORY%.json}.resolved.json"
       ;;
-    B)
-      directory="$SCENARIO_B_TF_DIR"
-      vars="$SCENARIO_B_TF_VARS"
-      binding="$SCENARIO_B_TF_BINDING_SHA"
-      binding_file="$SCENARIO_B_TF_BINDING_FILE"
-      inventory="${SCENARIO_B_INVENTORY%.json}.resolved.json"
-      ;;
     *) return 64 ;;
   esac
   plan_and_apply_scenario "$scenario_id" "$directory" "$vars" \
@@ -1394,161 +1303,12 @@ activate_scenario_stack() {
   activate_scenario_tls "$scenario_id"
 }
 
-# Scenario B is unsupported; activate only the fresh Scenario A stack.
 activate_scenario_stack A
 ```
 
-After Scenario A completes section 7, proceed to the applicable disposable
-acceptance cleanup. Do not activate Scenario B. Its retained procedures are
-historical reference, not authorization to create an upgrade environment.
-An interruption/failure still requires Task 6 cleanup of resources this run owns.
+After section 7 or an interruption, follow [cleanup](#disposable-acceptance-cleanup).
 
 ## Authentication and secret injection
-
-The Cognito/OIDC upgrade instructions in this section are historical Scenario
-B reference and are disabled by the current policy. Fresh Scenario A retains
-local authentication. Do not provision a pool, identity or predecessor store
-using these retained instructions.
-
-A cold install (`first` mode) comes up on `auth_provider=local`, because it
-has no user pool yet and an operator has to be able to sign in to it. The
-upgrade deployment carries a Cognito user pool and selects `auth_provider=oidc`.
-
-Cognito is registered as a CONFIDENTIAL client, and Terraform creates it:
-`generate_secret = true` on `aws_cognito_user_pool_client.web`. Cognito mints
-the secret, Terraform reads it as an attribute into the runtime Secrets
-Manager entry beside the database credentials and the signing keys, and the
-task definition references it by ARN. There is no console step and no secret
-in the repository. The backend redeems the authorization code as that client:
-the browser never holds the secret and never performs the token exchange, and
-the implicit flow must not be enabled.
-
-The upgrade mode exports all eight settings the profile requires, together:
-`ELSPETH_WEB__SSO_ISSUER` (the user pool), `ELSPETH_WEB__SSO_CLIENT_ID` and
-`ELSPETH_WEB__SSO_CLIENT_SECRET` (the confidential client, the secret by ARN
-reference), `ELSPETH_WEB__SSO_ENDPOINT_ORIGINS` (the hosted domain, a JSON
-list, because Cognito serves authorize and token from a different origin than
-the pool issuer), `ELSPETH_WEB__SSO_TRANSACTION_SECRET`,
-`ELSPETH_WEB__PUBLIC_BASE_URL`, `ELSPETH_WEB__COMPARTMENT_ID` and the two
-quota defaults. Fewer than all eight is a task definition that does not
-start: since the legacy browser-client path was deleted, every registered
-profile is validated from the profile registry, and a partial identity
-configuration fails at settings load rather than reporting "not ready". They
-land in one revision rather than incrementally, for that reason.
-
-The client's `callback_urls` is the exact URI the backend redeems against,
-`https://<alb>/api/auth/sso/callback`. Cognito matches it exactly, so the
-load balancer root would be refused at the callback with nothing in the
-browser to say why.
-
-**A working upgrade deployment admits nobody until an operator makes the first
-administrator, and nothing in the deploy fails to tell you so.** The pool is
-created with `allow_admin_create_user_only = true`, so it ships with no users:
-you create one with `aws cognito-idp admin-create-user`. That person then
-authenticates successfully and lands **pending**, because an SSO first login
-is always pending until an administrator activates it — and on a new
-deployment there is no administrator to do it. The task is healthy, readiness
-passes, and the login walk works end to end; there is simply no way in. The
-seed setting is not exported by this package, and `dev_admin_user` is refused
-outright on any non-local provider, so there is no fallback to reach for.
-
-Make the first administrator with the operator command, against the
-deployment's sessions store:
-
-```bash
-elspeth composer users bootstrap-admin oidc <cognito-sub> \
-  --note "first administrator, <run id>"
-```
-
-`<cognito-sub>` is the user's `sub` claim, not their email or username — the
-same value `admin-get-user` reports and the acceptance inventory binds. The
-command creates or binds the identity row, activates it, grants a
-deployment-wide `admin`, writes its quota row and records the audit rows, in
-one transaction, and is refused once an active human admin exists.
-
-Then activate a second administrator through the admin API. Both bootstrap
-paths are gated on the deployment having *zero* active human admins, so
-neither can help once the count is above zero — and a deployment whose sole
-administrator keeps an active row but loses their provider account is
-recoverable by neither, only by direct work against the sessions store. Full
-background, including the alternative seed path and its hazards, is in the
-[Identity Providers guide](../guides/identity-providers.md), §Admitting the
-first person.
-
-An existing pool crossing a schema boundary is outside the current deployment
-policy. Stop candidate deployment and preserve its existing Sessions and
-Landscape stores. For a separate fresh deployment, the
-[identity workflow cutover handoff](identity-workflow-cutover.md) describes how
-to admit the same people again. It is not permission to drop, recreate, restamp
-or restore those stores under this policy.
-
-The legacy browser-client settings (`oidc_*`), the browser-origin allowlist
-and the Cognito access-token audience-claim mode are deleted; a task
-definition that still exports any of them refuses to boot on an unknown
-setting (`tests/unit/deployment/test_web_settings_exports_resolve.py` pins
-that no tracked export or runbook names a setting that does not exist).
-
-Before browser acceptance, query the one approved pool/client through the
-protected capture wrapper and project only booleans and counts:
-
-```bash
-prepare_scenario_b_oidc() {
-  local cognito_client_json identity_json inventory_path expected_sub OIDC_REDIRECT_URI
-  printf '%s\n' compatibility_transition_unsupported >&2
-  return 64
-  test "$ACTIVE_SCENARIO_ID" = B
-  cognito_client_json=$(aws_capture aws cognito-idp describe-user-pool-client \
-    --user-pool-id "$COGNITO_USER_POOL_ID" \
-    --client-id "$OIDC_EXPECTED_AUDIENCE" \
-    --query "UserPoolClient.{clientId:ClientId,allowedOAuthFlowsUserPoolClient:AllowedOAuthFlowsUserPoolClient,allowedOAuthFlows:AllowedOAuthFlows,allowedOAuthScopes:AllowedOAuthScopes,callbackURLs:CallbackURLs,hasClientSecret:contains(keys(@), 'ClientSecret')}" \
-    --output json)
-  OIDC_REDIRECT_URI="${ALB_BASE_URL}/api/auth/sso/callback"
-  jq -e --arg callback "$OIDC_REDIRECT_URI" '
-    keys == ["allowedOAuthFlows","allowedOAuthFlowsUserPoolClient","allowedOAuthScopes","callbackURLs","clientId","hasClientSecret"]
-    and .hasClientSecret == true
-    and .allowedOAuthFlowsUserPoolClient == true
-    and (.allowedOAuthFlows | index("code") != null)
-    and (.allowedOAuthFlows | index("implicit") == null)
-    and (["openid", "profile", "email"] - .allowedOAuthScopes | length == 0)
-    and (.callbackURLs | index($callback) != null)
-  ' <<<"$cognito_client_json" >/dev/null
-  inventory_path=$(uv run --frozen python -m elspeth.web.aws_ecs_acceptance \
-    control-manifest get --file "$CONTROL_MANIFEST" --field scenarios.B.inventory_path)
-  expected_sub=$(jq -er '.orphan_sweep.cognito_subject_sub \
-    | select(type == "string" and length > 0)' "$inventory_path")
-  identity_json=$(aws_capture aws cognito-idp admin-get-user --region "$AWS_REGION" \
-    --user-pool-id "$COGNITO_USER_POOL_ID" --username "$OIDC_TEST_USERNAME" \
-    --query '{username:Username,enabled:Enabled,status:UserStatus,sub:UserAttributes[?Name==`sub`]|[0].Value}' \
-    --output json)
-  jq -e --arg username "$OIDC_TEST_USERNAME" --arg subject "$expected_sub" '
-    keys == ["enabled","status","sub","username"]
-    and .username == $username and .sub == $subject
-    and .enabled == true and .status == "CONFIRMED"
-  ' <<<"$identity_json" >/dev/null
-  OIDC_EVIDENCE_DIR="/tmp/elspeth-oidc-${ACCEPTANCE_RUN_ID}"
-  if test -e "$OIDC_EVIDENCE_DIR"; then
-    test ! -L "$OIDC_EVIDENCE_DIR" && test -d "$OIDC_EVIDENCE_DIR"
-    test "$(stat -c %u "$OIDC_EVIDENCE_DIR")" = "$(id -u)"
-    test "$(stat -c %a "$OIDC_EVIDENCE_DIR")" = 700
-  else
-    mkdir -m 700 -- "$OIDC_EVIDENCE_DIR"
-  fi
-  uv run --frozen python -m elspeth.web.aws_ecs_acceptance control-manifest update \
-    --file "$CONTROL_MANIFEST" --oidc-evidence-dir "$OIDC_EVIDENCE_DIR"
-}
-```
-
-`ALB_BASE_URL` is an exact HTTPS origin with no path, query, fragment, or
-trailing slash. `OIDC_REDIRECT_URI` is the exact callback URL the BACKEND
-redeems against: `ALB_BASE_URL` joined to `sso_wiring.SSO_CALLBACK_PATH`. It
-must equal the `callback_urls` entry the Terraform sets, because Cognito
-matches that list exactly — the load balancer root is refused at the callback
-with nothing in the browser to say why. ELSPETH disables Uvicorn's raw
-request-line access logger so the callback code is not logged. If ALB access
-logging is enabled, its short retention and access policy must be separately
-approved because those logs retain callback codes. Redemption additionally
-requires the confidential client's secret and the PKCE verifier sealed in the
-transaction cookie, and neither is in the URL.
 
 Local auth (`auth_provider=local`) is an explicit single-task option. Mount
 `data_dir/auth.db` on EFS and keep SQLite journal mode `DELETE`, never WAL.
@@ -1556,75 +1316,6 @@ Local auth (`auth_provider=local`) is an explicit single-task option. Mount
 local-auth verifier opens `auth.db` read-only only after traffic is fixed at
 503 and desired count is zero. A third `auth.db` reminder: never inspect it
 through root-running ECS Exec beside uvicorn.
-
-### Real-browser OIDC evidence
-
-Chromium installation and exact test discovery already completed in the
-fresh-account preflight before `arm_external_cleanup`; never defer them until
-after bootstrap or Scenario A mutation.
-
-The live runner accepts credentials only through the existing environment,
-uses no storage state, screenshot, trace, video, or secondary reporter, and
-writes one owner-only evidence document only after the created session is
-deleted successfully:
-
-```bash
-run_oidc_evidence() {
-  local phase="$1"
-  STAGING_BASE_URL="$ALB_BASE_URL" \
-  NODE_EXTRA_CA_CERTS="$ACCEPTANCE_TLS_CA_BUNDLE" \
-  OIDC_TLS_SPKI_SHA256="$ACCEPTANCE_TLS_SPKI_SHA256" \
-  OIDC_TEST_USERNAME="$OIDC_TEST_USERNAME" \
-  OIDC_TEST_PASSWORD="$OIDC_TEST_PASSWORD" \
-  OIDC_EXPECTED_ISSUER="$OIDC_EXPECTED_ISSUER" \
-  OIDC_EXPECTED_AUDIENCE="$OIDC_EXPECTED_AUDIENCE" \
-  OIDC_EXPECTED_AUTHORIZATION_ORIGIN="$OIDC_EXPECTED_AUTHORIZATION_ORIGIN" \
-  OIDC_EXPECTED_AUDIENCE_CLAIM="$OIDC_EXPECTED_AUDIENCE_CLAIM" \
-  OIDC_EVIDENCE_PHASE="$phase" \
-  OIDC_EVIDENCE_FILE="$OIDC_EVIDENCE_DIR/$phase.json" \
-  OIDC_BEARER_HANDOFF_FILE="${OIDC_BEARER_HANDOFF_FILE:-}" \
-    npm --prefix src/elspeth/web/frontend run test:e2e:oidc
-  test "$(stat -c '%a' "$OIDC_EVIDENCE_DIR/$phase.json")" = 600
-}
-
-capture_oidc_lifecycle_handoff() {
-  local handoff_dir handoff_file
-  test "$ACTIVE_SCENARIO_ID" = B
-  handoff_dir=$(mktemp -d -p /tmp elspeth-oidc-bearer.XXXXXX)
-  chmod 700 "$handoff_dir"
-  handoff_file="$handoff_dir/access-token"
-  OIDC_LIFECYCLE_STATE="$OIDC_EVIDENCE_DIR/candidate-lifecycle.state"
-  test ! -e "$OIDC_LIFECYCLE_STATE" && test ! -L "$OIDC_LIFECYCLE_STATE"
-  (
-    set -Eeuo pipefail
-    trap 'unset OIDC_BEARER_TOKEN; rm -rf -- "$handoff_dir"' EXIT HUP INT TERM
-    OIDC_BEARER_HANDOFF_FILE="$handoff_file" run_oidc_evidence candidate-initial
-    test -f "$handoff_file" && test ! -L "$handoff_file"
-    test "$(stat -c '%a' "$handoff_file")" = 600
-    test "$(wc -c <"$handoff_file")" -le 16384
-    OIDC_BEARER_TOKEN=$(<"$handoff_file")
-    rm -f -- "$handoff_file"
-    [[ "$OIDC_BEARER_TOKEN" =~ ^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$ ]]
-    SSL_CERT_FILE="$ACCEPTANCE_TLS_CA_BUNDLE" \
-    ELSPETH_ACCEPTANCE_BEARER_TOKEN="$OIDC_BEARER_TOKEN" \
-      uv run --frozen python -m elspeth.web.aws_ecs_acceptance capture \
-        --state-file "$OIDC_LIFECYCLE_STATE"
-    unset OIDC_BEARER_TOKEN
-  )
-  OIDC_LANDSCAPE_RUN_ID=$(jq -er \
-    '.landscape_run_id | select(test("^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$"))' \
-    "$OIDC_LIFECYCLE_STATE")
-}
-```
-
-Run exactly `previous-before-candidate`, `candidate-initial`, and
-`candidate-after-rollback-refusal`. Each JSON document
-contains only `phase`, `timestamp`, `issuer`, `authorization_origin`,
-`audience_claim`, `audience`, `subject_sha256`, `auth_me_status: 200`,
-`session_create_status: 201`, `session_read_status: 200`,
-`session_delete_status: 204`, and `session_round_trip: true`. It never contains a token,
-authorization code, verifier, credential, callback URL/query/fragment,
-cookie, header, page HTML, or artifact path.
 
 ### Bound release/schema compatibility record
 
@@ -1679,9 +1370,7 @@ approvals, not invented evidence:
 
 `new_store_compatible: true` asserts only fresh-store initial creation.
 It makes no forward-migration claim. `backward_compatible` and
-`rollback_permitted` remain false. Scenario B has no admissible current
-record; old approved B records and stored B receipts are rejected. Legacy
-v2 records/receipts do not satisfy the current v3 contract.
+`rollback_permitted` remain false.
 
 The controller binds the record to the manifest, image digest, exact task
 and doctor definitions, candidate and previous package/image identities,
@@ -1705,21 +1394,16 @@ probes in all three directories. It emits no paths:
 resolve_bound_task_definition() {
   local variable="$1" container_name="$2" expected_user="${3:-}"
   local reference raw validated resolved expected_image expected_log_group expected_log_prefix expected_arch
-  local -a user_args=() image_role_args=()
+  local -a user_args=()
   if test -n "$expected_user"; then
     user_args=(--expected-user "$expected_user")
   fi
   reference=${!variable}
   raw=$(aws_capture aws ecs describe-task-definition \
     --task-definition "$reference" --output json)
+  expected_image="$CANDIDATE_IMAGE"
   case "$variable" in
-    PREVIOUS_TASK_DEFINITION|ROLLBACK_DOCTOR_TASK_DEFINITION)
-      expected_image="$ROLLBACK_BASELINE_IMAGE"
-      image_role_args=(--expected-image-role rollback-baseline) ;;
-    *) expected_image="$CANDIDATE_IMAGE" ;;
-  esac
-  case "$variable" in
-    DOCTOR_TASK_DEFINITION|ROLLBACK_DOCTOR_TASK_DEFINITION)
+    DOCTOR_TASK_DEFINITION)
       expected_log_group="$DOCTOR_LOG_GROUP"; expected_log_prefix="$DOCTOR_LOG_STREAM_PREFIX" ;;
     *) expected_log_group="$WEB_LOG_GROUP"; expected_log_prefix="$WEB_LOG_STREAM_PREFIX" ;;
   esac
@@ -1750,7 +1434,7 @@ resolve_bound_task_definition() {
     | uv run --frozen python -m elspeth.web.aws_ecs_acceptance \
         validate-task-definition-policy --file "$CONTROL_MANIFEST" \
         --scenario-id "$ACTIVE_SCENARIO_ID" --container-name "$container_name" \
-        "${user_args[@]}" "${image_role_args[@]}")
+        "${user_args[@]}")
   resolved=$(jq -er '.task_definition_arn | select(length > 0)' <<<"$validated")
   printf -v "$variable" '%s' "$resolved"
 }
@@ -1760,17 +1444,13 @@ validate_scenario_task_definitions() {
   resolve_bound_task_definition DOCTOR_TASK_DEFINITION "$DOCTOR_CONTAINER_NAME"
   resolve_bound_task_definition PAYLOAD_VERIFIER_TASK_DEFINITION "$WEB_CONTAINER_NAME" 1654:1654
   resolve_bound_task_definition LOCAL_AUTH_VERIFIER_TASK_DEFINITION "$WEB_CONTAINER_NAME" 1654:1654
-  if test "$DEPLOYMENT_MODE" = upgrade; then
-    resolve_bound_task_definition ROLLBACK_DOCTOR_TASK_DEFINITION "$DOCTOR_CONTAINER_NAME"
-    resolve_bound_task_definition PREVIOUS_TASK_DEFINITION "$WEB_CONTAINER_NAME"
-  fi
   TASK_DEFINITIONS_VALIDATED_FOR="$ACTIVE_SCENARIO_ID"
 }
 
 bind_compatibility_record() {
   local variable="SCENARIO_${ACTIVE_SCENARIO_ID}_COMPATIBILITY_RECORD_FILE" record receipt raw_sha
   record=${!variable:?set the protected compatibility record for the active scenario}
-  receipt=$(mktemp -p /tmp "elspeth-compatibility-${ACTIVE_SCENARIO_ID}.XXXXXX")
+  receipt=$(mktemp -p "$TMPDIR" "elspeth-compatibility-${ACTIVE_SCENARIO_ID}.XXXXXX")
   chmod 600 "$receipt"
   uv run --frozen python -m elspeth.web.aws_ecs_acceptance \
     compatibility-record-validate --file "$CONTROL_MANIFEST" \
@@ -1785,7 +1465,7 @@ bind_compatibility_record() {
 
 require_compatibility_record_current() {
   local receipt current_sha
-  receipt=$(mktemp -p /tmp "elspeth-compatibility-current-${ACTIVE_SCENARIO_ID}.XXXXXX")
+  receipt=$(mktemp -p "$TMPDIR" "elspeth-compatibility-current-${ACTIVE_SCENARIO_ID}.XXXXXX")
   chmod 600 "$receipt"
   current_sha=$(jq -cS . "$COMPATIBILITY_RECORD_FILE" | sha256sum | awk '{print $1}')
   test "$current_sha" = "$COMPATIBILITY_RECORD_SHA256"
@@ -1877,8 +1557,8 @@ verify_task_definition_target_mapping() {
 
 verify_public_probes() {
   local health_body ready_body health_status ready_status
-  health_body=$(mktemp -p /tmp elspeth-health.XXXXXX)
-  ready_body=$(mktemp -p /tmp elspeth-ready.XXXXXX)
+  health_body=$(mktemp -p "$TMPDIR" elspeth-health.XXXXXX)
+  ready_body=$(mktemp -p "$TMPDIR" elspeth-ready.XXXXXX)
   chmod 600 "$health_body" "$ready_body"
   if health_status=$(curl --cacert "$ACCEPTANCE_TLS_CA_BUNDLE" \
       --connect-timeout 5 --max-time 10 --max-redirs 0 --max-filesize 1048576 \
@@ -1945,7 +1625,7 @@ then runs the same candidate's read-only doctor before launching the first web
 task.
 
 Execute this block only on the first pass, immediately after
-`activate_scenario_stack A`. Skip the Scenario B baseline below and continue
+`activate_scenario_stack A`. Continue
 with ordered rollout sections 1 through 7.
 
 ```bash
@@ -1980,85 +1660,6 @@ unset FIRST_INIT_OVERRIDES
 Failure leaves desired count zero and the listener fixed at 503. Do not run
 the candidate service or switch the listener until the later read-only doctor
 and schema compatibility gate both pass.
-
-### Fresh Scenario B upgrade baseline
-
-**Historical reference — unsupported under the current policy.** Do not run
-this procedure, even against an empty account. It creates predecessor state
-for a transition the candidate does not support. The explicit stop below
-precedes storage provisioning and schema initialization.
-
-The legacy Scenario B procedure targeted an upgrade, but a fresh account has
-neither schema nor a running previous revision. Its Terraform stack therefore creates the service
-at desired count zero while registering both the rollback-baseline web task
-and its database-operator-approved init-capable doctor definition. After the
-resolved inventory, TLS material, and test identity are bound, initialize the
-empty database with the rollback baseline, then launch that previous web
-revision. Only this bootstrap establishes the pre-candidate state; it is not a
-candidate deployment or a substitute for the later rollback-refusal and
-forward-recovery proof.
-
-The following retained block must stop before loading or mutating Scenario B.
-
-```bash
-printf '%s\n' compatibility_transition_unsupported >&2
-exit 64
-load_scenario B
-test "$ACTIVE_SCENARIO_ID" = B
-validate_scenario_task_definitions
-bind_compatibility_record
-require_compatibility_record_current
-prepare_scenario_b_oidc
-set_traffic_action disabled
-SERVICE_JSON=$(aws_capture aws ecs describe-services \
-  --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" --output json)
-jq -e '(.failures | length) == 0 and (.services | length) == 1
-  and .services[0].desiredCount == 0 and .services[0].runningCount == 0
-  and .services[0].pendingCount == 0' <<<"$SERVICE_JSON" >/dev/null
-unset SERVICE_JSON
-provision_scenario_storage
-
-require_compatibility_record_current
-ROLLBACK_INIT_OVERRIDES=$(jq -cn --arg name "$DOCTOR_CONTAINER_NAME" \
-  '{containerOverrides:[{name:$name,command:["doctor","aws-ecs","--init-schema","--json"]}]}')
-ROLLBACK_INIT_TASK=$(aws_capture aws ecs run-task \
-  --cluster "$ECS_CLUSTER" \
-  --task-definition "$ROLLBACK_DOCTOR_TASK_DEFINITION" \
-  --launch-type FARGATE --network-configuration "$DOCTOR_NETWORK_CONFIGURATION" \
-  --count 1 --overrides "$ROLLBACK_INIT_OVERRIDES" \
-  --query 'tasks[0].taskArn' --output text)
-aws_waiter_capture aws ecs wait tasks-stopped \
-  --cluster "$ECS_CLUSTER" --tasks "$ROLLBACK_INIT_TASK" >/dev/null
-require_stopped_task_success "$ROLLBACK_DOCTOR_TASK_DEFINITION" "$ROLLBACK_INIT_TASK"
-unset ROLLBACK_INIT_OVERRIDES
-
-require_compatibility_record_current
-aws_capture aws ecs update-service \
-  --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" \
-  --task-definition "$PREVIOUS_TASK_DEFINITION" --desired-count 1 \
-  --force-new-deployment \
-  --deployment-configuration '{"deploymentCircuitBreaker":{"enable":true,"rollback":true},"minimumHealthyPercent":0,"maximumPercent":100}' \
-  >/dev/null
-aws_waiter_capture aws ecs wait services-stable \
-  --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" >/dev/null
-SERVICE_JSON=$(aws_capture aws ecs describe-services \
-  --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" --output json)
-jq -e --arg previous "$PREVIOUS_TASK_DEFINITION" '
-  (.failures | length) == 0 and (.services | length) == 1
-  and .services[0].taskDefinition == $previous
-  and .services[0].desiredCount == 1 and .services[0].runningCount == 1
-  and .services[0].pendingCount == 0' <<<"$SERVICE_JSON" >/dev/null
-unset SERVICE_JSON
-verify_task_definition_target_mapping "$PREVIOUS_TASK_DEFINITION"
-set_traffic_action forward
-verify_public_probes
-run_oidc_evidence previous-before-candidate
-set_traffic_action disabled
-```
-
-From this point the ordinary upgrade preflight requires desired/running count
-one on `PREVIOUS_TASK_DEFINITION`. Any failed baseline doctor, unstable
-service, unhealthy target, or failed browser round trip blocks the candidate.
 
 ## ECS probe wiring
 
@@ -2225,9 +1826,7 @@ container name (see
 [Saved-plan apply and scenario binding](#saved-plan-apply-and-scenario-binding)),
 so against either of them the `name!='elspeth-web'` projection returns an
 empty array and `length > 0` fails closed rather than silently passing. Run
-the second check only against a candidate or rollback web task definition —
-`$CANDIDATE_TASK_DEFINITION`, or `$PREVIOUS_TASK_DEFINITION` on an upgrade:
-its `readonlyRootFilesystem` field is absent, so the projection yields
+the second check only against `$CANDIDATE_TASK_DEFINITION`. Its `readonlyRootFilesystem` field is absent, so the projection yields
 `[{"name": "elspeth-web", "readonlyRootFilesystem": null}]`; `length == 1`
 proves the query found exactly the intended container (a bare-field
 projection would drop the null and yield `[]`, which an unguarded `all()`
@@ -2702,7 +2301,7 @@ numbered phase; a failed phase never falls through to the next one.
 
 ### 1. Resolve and validate inventory without service mutation
 
-Set `DEPLOYMENT_MODE` to `upgrade`, `first`, or the narrow `first-recovery`.
+Set `DEPLOYMENT_MODE` to `first` or `first-recovery`.
 `first-recovery` can restart only the same immutable candidate after a failed
 first deploy left desired count zero and traffic fixed at 503. Validate these
 inputs from the approved inventory:
@@ -2718,7 +2317,6 @@ inputs from the approved inventory:
   `DOCTOR_LOG_STREAM_PREFIX`, and `OPERATOR_METRICS_LOG_GROUP`;
 - `ECS_DEPLOYMENT_EVENT_RULE`, `ECS_DEPLOYMENT_EVENT_TARGET_ID`, and
   `ECS_DEPLOYMENT_EVENT_LOG_GROUP`;
-- `PREVIOUS_TASK_DEFINITION` for upgrades; and
 - `FIRST_DEPLOY_LISTENER_RULE_ARN`, `FIRST_DEPLOY_FORWARD_ACTIONS`, and
   `FIRST_DEPLOY_DISABLED_ACTIONS` for first/first-recovery.
 
@@ -2747,7 +2345,6 @@ hash over a substituted bundle is not sufficient.
 : "${ECS_DEPLOYMENT_EVENT_LOG_GROUP:?} ${ACCEPTANCE_RUN_ID:?}"
 
 case "$DEPLOYMENT_MODE" in
-  upgrade) : "${PREVIOUS_TASK_DEFINITION:?} ${ROLLBACK_DOCTOR_TASK_DEFINITION:?}" ;;
   first|first-recovery)
     : "${FIRST_DEPLOY_LISTENER_RULE_ARN:?}"
     : "${FIRST_DEPLOY_FORWARD_ACTIONS:?} ${FIRST_DEPLOY_DISABLED_ACTIONS:?}"
@@ -2767,7 +2364,7 @@ SCALING_JSON=$(aws_capture aws application-autoscaling describe-scalable-targets
   --resource-ids "service/$ECS_CLUSTER/$ECS_SERVICE" --output json)
 jq -e --arg cluster "$ECS_CLUSTER" --arg service "$ECS_SERVICE" \
   --arg target_group "$TARGET_GROUP_ARN" --arg container "$WEB_CONTAINER_NAME" \
-  --arg mode "$DEPLOYMENT_MODE" '
+  '
     (.failures | length) == 0 and (.services | length) == 1
     and (.services[0].serviceArn | endswith("/" + $service))
     and (.services[0].clusterArn | endswith("/" + $cluster))
@@ -2780,13 +2377,8 @@ jq -e --arg cluster "$ECS_CLUSTER" --arg service "$ECS_SERVICE" \
     and .services[0].healthCheckGracePeriodSeconds >= 150
     and ([.services[0].loadBalancers[]
       | select(.targetGroupArn == $target_group and .containerName == $container)] | length) == 1
-    and (if $mode == "upgrade" then
-      .services[0].desiredCount == 1 and .services[0].runningCount == 1
-      and .services[0].pendingCount == 0
-    else
-      .services[0].desiredCount == 0 and .services[0].runningCount == 0
-      and .services[0].pendingCount == 0
-    end)
+    and .services[0].desiredCount == 0 and .services[0].runningCount == 0
+    and .services[0].pendingCount == 0
   ' <<<"$SERVICE_JSON" >/dev/null
 jq -e '.ScalableTargets | length == 0' <<<"$SCALING_JSON" >/dev/null
 TARGET_GROUP_JSON=$(aws_capture aws elbv2 describe-target-groups \
@@ -2807,7 +2399,7 @@ jq -e --arg container "$WEB_CONTAINER_NAME" '
   [.taskDefinition.containerDefinitions[] | select(.name == $container)] | length == 1
   and .[0].healthCheck.startPeriod >= 150
   and .[0].healthCheck.command == ["CMD","python","-c",
-    "import http.client,sys; c=http.client.HTTPConnection('\''127.0.0.1'\'',8451,timeout=5); c.request('\''GET'\','\''/api/health'\''); r=c.getresponse(); sys.exit(0 if r.status == 200 else 1)"]
+    "import http.client,sys; c=http.client.HTTPConnection(\u0027127.0.0.1\u0027,8451,timeout=5); c.request(\u0027GET\u0027,\u0027/api/health\u0027); r=c.getresponse(); sys.exit(0 if r.status == 200 else 1)"]
 ' <<<"$CANDIDATE_DEFINITION_JSON" >/dev/null
 unset SERVICE_JSON SCALING_JSON TARGET_GROUP_JSON CANDIDATE_DEFINITION_JSON
 ```
@@ -2816,7 +2408,7 @@ The returned service ARN/name must agree with the short names. The
 `ScalableTargets` array must be empty; any registered target is NO-GO. Require
 the rolling `ECS` controller, Fargate 1.4.0 or `LATEST`,
 `enableExecuteCommand == true`, zero-overlap deployment settings, current
-`desiredCount == 1` for upgrade and zero for first modes. After launch,
+`desiredCount == 0`. After launch,
 `describe-tasks` must report the named container's
 `ExecuteCommandAgent.lastStatus == RUNNING`.
 
@@ -2926,9 +2518,9 @@ run_event_delivery_canary() (
   test "$(aws_capture aws events list-rules --region "$AWS_REGION" \
     --event-bus-name default --name-prefix "$rule" \
     --query "length(Rules[?Name=='$rule'])" --output text)" = 0
-  printf '%s' '{"schema":"elspeth.aws-ecs-event-canary.v1","delivered":true,"removed":true}' \
-    | persist_sanitized_receipt "$ACTIVE_SCENARIO_ID" deployment-event-canary \
-      "$ECS_DEPLOYMENT_EVENT_RULE"
+  persist_sanitized_receipt "$ACTIVE_SCENARIO_ID" deployment-event-canary \
+    "$ECS_DEPLOYMENT_EVENT_RULE" \
+    '{"schema":"elspeth.aws-ecs-event-canary.v1","delivered":true,"removed":true}'
 )
 
 run_event_delivery_canary
@@ -3010,8 +2602,7 @@ record_testcontainer_run
 ### 4. Deploy exactly one candidate task
 
 Capture the previous primary deployment ID/time. Changing desired count alone
-does not prove a new deployment. Every intentional launch, relaunch, upgrade,
-or manual upgrade rollback uses a forced new deployment:
+does not prove a new deployment. Force a new deployment each time.
 
 ```bash
 require_compatibility_record_current
@@ -3050,6 +2641,12 @@ Only then, in first/first-recovery, change
 `FIRST_DEPLOY_FORWARD_ACTIONS` and verify it forwards only to
 `TARGET_GROUP_ARN`.
 
+Before the first check, export the four
+[Guardrail probe texts](../../deploy/aws-ecs/terraform/README.md#guardrail-probes).
+Use only invented, non-sensitive text approved for the paid calls. ECS Exec
+receives these texts as command arguments. The helper sets the live switch
+and passes all four to the verifier in the task.
+
 ```bash
 verify_candidate_target_mapping() {
   verify_task_definition_target_mapping "$CANDIDATE_TASK_DEFINITION"
@@ -3074,12 +2671,25 @@ run_candidate_role_check() {
     *) return 64 ;;
   esac
   if test "$check" = verify-bedrock-guardrails; then
+    command=$(python3 - <<'PY'
+import os, shlex
+args = ["ELSPETH_RUN_LIVE_BEDROCK_GUARDRAILS=1"]
+for name in ("ELSPETH_LIVE_BEDROCK_PROMPT_SAFE_TEXT", "ELSPETH_LIVE_BEDROCK_PROMPT_BLOCKED_TEXT",
+             "ELSPETH_LIVE_BEDROCK_CONTENT_SAFE_TEXT", "ELSPETH_LIVE_BEDROCK_CONTENT_BLOCKED_TEXT"):
+    value = os.environ[name]
+    if not value.strip():
+        raise SystemExit(name)
+    args.append(f"{name}={shlex.quote(value)}")
+args.extend(["python", "-m", "elspeth.web.aws_ecs_acceptance", "verify-bedrock-guardrails"])
+print(shlex.join(["/usr/bin/sh", "-c", " ".join(args)]))
+PY
+    ) || return 1
     binding_args=(--plugin-policy-binding-sha256 "$ELSPETH_ACCEPTANCE_PLUGIN_POLICY_BINDING_SHA256")
   fi
   stream=$(aws_exec_capture aws ecs execute-command \
     --cluster "$ECS_CLUSTER" --task "$task_arn" --container "$WEB_CONTAINER_NAME" \
     --interactive --command "$command")
-  receipt_file=$(mktemp -p /tmp elspeth-exec-receipt.XXXXXX)
+  receipt_file=$(mktemp -p "$TMPDIR" elspeth-exec-receipt.XXXXXX)
   chmod 600 "$receipt_file"
   printf '%s' "$stream" | uv run --frozen python -m elspeth.web.aws_ecs_acceptance \
     extract-exec-receipt --check "$check" --candidate-sha "$CANDIDATE_SHA" \
@@ -3126,10 +2736,23 @@ one:
 7. Drain traffic to fixed 503, scale the service to zero, then start the
    explicit `1654:1654` local-auth verifier against the same EFS mount.
 
+Load the disposable local account name and password privately from your
+secret store. Use the inventory's application data directory and default
+model profile for both `capture` and `verify-api` in this shell.
+
 ```bash
+set +x
+umask 077
+: "${ELSPETH_ACCEPTANCE_USERNAME:?load the disposable user name}"
+: "${ELSPETH_ACCEPTANCE_PASSWORD:?load the disposable password}"
+: "${ELSPETH_WEB__DEFAULT_LLM_PROFILE:?load the scenario inventory}"
+: "${ELSPETH_WEB__DATA_DIR:?load the scenario inventory}"
+export ELSPETH_ACCEPTANCE_BASE_URL="${ALB_BASE_URL:?load the application origin}"
+export ELSPETH_ACCEPTANCE_USERNAME ELSPETH_ACCEPTANCE_PASSWORD
+export ELSPETH_WEB__DEFAULT_LLM_PROFILE ELSPETH_WEB__DATA_DIR
 case "$ACTIVE_SCENARIO_ID" in
   A)
-    ACCEPTANCE_STATE=$(mktemp -p /tmp elspeth-aws-ecs-state.XXXXXX)
+    ACCEPTANCE_STATE=$(mktemp -p "$TMPDIR" elspeth-aws-ecs-state.XXXXXX)
     rm -f "$ACCEPTANCE_STATE"
     uv run --frozen python -m elspeth.web.aws_ecs_acceptance control-manifest update \
       --file "$CONTROL_MANIFEST" --acceptance-state-path "$ACCEPTANCE_STATE"
@@ -3138,10 +2761,6 @@ case "$ACTIVE_SCENARIO_ID" in
       uv run --frozen python -m elspeth.web.aws_ecs_acceptance capture \
         --state-file "$ACCEPTANCE_STATE"
     LANDSCAPE_RUN_ID=$(jq -er '.landscape_run_id' "$ACCEPTANCE_STATE")
-    ;;
-  B)
-    capture_oidc_lifecycle_handoff
-    LANDSCAPE_RUN_ID="$OIDC_LANDSCAPE_RUN_ID"
     ;;
   *) exit 64 ;;
 esac
@@ -3164,9 +2783,6 @@ if test "$ACTIVE_SCENARIO_ID" = A; then
   SSL_CERT_FILE="$ACCEPTANCE_TLS_CA_BUNDLE" \
     uv run --frozen python -m elspeth.web.aws_ecs_acceptance verify-api \
     --state-file "$ACCEPTANCE_STATE"
-else
-  test "$ACTIVE_SCENARIO_ID" = B
-  test "$(jq -er '.landscape_run_id' "$OIDC_LIFECYCLE_STATE")" = "$LANDSCAPE_RUN_ID"
 fi
 
 PAYLOAD_OVERRIDES=$(jq -cn --arg name "$WEB_CONTAINER_NAME" --arg run "$LANDSCAPE_RUN_ID" \
@@ -3202,7 +2818,7 @@ run_connection_budget_check() {
   stream=$(aws_exec_capture aws ecs execute-command \
     --cluster "$ECS_CLUSTER" --task "$task_arn" --container "$WEB_CONTAINER_NAME" \
     --interactive --command "$command")
-  envelope_file=$(mktemp -p /tmp elspeth-connection-envelope.XXXXXX)
+  envelope_file=$(mktemp -p "$TMPDIR" elspeth-connection-envelope.XXXXXX)
   chmod 600 "$envelope_file"
   printf '%s' "$stream" | uv run --frozen python -m elspeth.web.aws_ecs_acceptance \
     extract-exec-receipt --check verify-connection-budget \
@@ -3219,7 +2835,6 @@ run_candidate_role_check "$CANDIDATE_TASK_ARN" verify-bedrock
 run_candidate_role_check "$CANDIDATE_TASK_ARN" verify-bedrock-guardrails
 case "$ACTIVE_SCENARIO_ID" in
   A) run_candidate_role_check "$CANDIDATE_TASK_ARN" verify-operator-telemetry positive ;;
-  B) run_candidate_role_check "$CANDIDATE_TASK_ARN" verify-operator-telemetry positive "$OIDC_LANDSCAPE_RUN_ID" ;;
   *) exit 64 ;;
 esac
 
@@ -3348,59 +2963,20 @@ Retain only allowlisted checks, classes, counts, and hashes.
 
 ### 7. Prove rollback refusal without crossing the schema stop
 
-**Historical Scenario B reference — unsupported under the current policy.**
-No current upgrade record is admissible. The retained upgrade branch stops
-before receipt processing, role probes or deployment actions. Scenario A's
-first/first-recovery safeguards below remain applicable to the fresh deployment.
+Keep `rollback_permitted` false. Validate the current record and prove the
+candidate still serves traffic before the recovery exercise.
 
 ```bash
-if test "$DEPLOYMENT_MODE" = upgrade; then
-  printf '%s\n' compatibility_transition_unsupported >&2
-  exit 64
-  require_compatibility_record_current
-  ROLLBACK_REFUSAL_RECEIPT=$(mktemp -p /tmp \
-    "elspeth-rollback-refusal-${ACTIVE_SCENARIO_ID}.XXXXXX")
-  chmod 600 "$ROLLBACK_REFUSAL_RECEIPT"
-  uv run --frozen python -m elspeth.web.aws_ecs_acceptance \
-    compatibility-record-validate --file "$CONTROL_MANIFEST" \
-    --scenario-id "$ACTIVE_SCENARIO_ID" \
-    --record "$COMPATIBILITY_RECORD_FILE" >"$ROLLBACK_REFUSAL_RECEIPT"
-  jq -e '
-    .backward_compatible == false
-    and .rollback_permitted == false
-    and .schema_facts.previous.landscape_epoch == 29
-    and .schema_facts.candidate.landscape_epoch == 59
-  ' "$ROLLBACK_REFUSAL_RECEIPT" >/dev/null
-  persist_sanitized_receipt "$ACTIVE_SCENARIO_ID" compatibility-record \
-    "$COMPATIBILITY_RECORD_SHA256" "$ROLLBACK_REFUSAL_RECEIPT" >/dev/null
-  rm -f -- "$ROLLBACK_REFUSAL_RECEIPT"
-
-  verify_candidate_target_mapping
-  run_candidate_role_check "$CANDIDATE_TASK_ARN" verify-s3
-  run_candidate_role_check "$CANDIDATE_TASK_ARN" verify-bedrock
-  run_candidate_role_check "$CANDIDATE_TASK_ARN" verify-bedrock-guardrails
-  run_candidate_role_check "$CANDIDATE_TASK_ARN" verify-operator-telemetry positive "$OIDC_LANDSCAPE_RUN_ID"
-  verify_public_probes
-  run_oidc_evidence candidate-after-rollback-refusal
-fi
+require_compatibility_record_current
+verify_candidate_target_mapping
+verify_public_probes
 ```
-
-The legacy compatibility receipt plus `candidate-after-rollback-refusal`
-evidence does not authorize a current deployment. Preserve existing stores
-and keep the unsupported transition stopped. No cloud acceptance or recovery
-evidence is created by retaining this historical procedure.
-
-No image digest that predates the immutable trust-root contract is
-rollback-eligible: such images lack the baked bundle and are rejected by the
-canonical URL contract at startup. Scenario B rollback evidence is therefore
-structurally impossible until a second, independently qualified trust-root
-digest exists; until then, record live rollback as unavailable.
 
 For first/first-recovery, remove traffic before compute, verify the listener's
 fixed 503 action, then scale to zero:
 
 ```bash
-if test "$DEPLOYMENT_MODE" != upgrade; then
+if [[ "$DEPLOYMENT_MODE" == first || "$DEPLOYMENT_MODE" == first-recovery ]]; then
   PRE_FIRST_RECOVERY_TASK_ARN="$CANDIDATE_TASK_ARN"
   aws_capture aws elbv2 modify-rule \
     --rule-arn "$FIRST_DEPLOY_LISTENER_RULE_ARN" \
@@ -3468,8 +3044,8 @@ sanitized log receipts until the incident record is complete.
 
 ## Disposable acceptance cleanup
 
-Before either Terraform scenario is created, record infrastructure owner,
-identity owner for the Cognito test identity, sanitized evidence destination, non-secret UUID
+Before creating the disposable environment, record the infrastructure owner,
+sanitized evidence destination, non-secret UUID
 `ACCEPTANCE_RUN_ID`, and a teardown deadline no later than four hours after
 the live gate. Tag every disposable resource. Promotion is forbidden before Plan 12 final GO
 and while cleanup is pending.
@@ -3477,20 +3053,27 @@ and while cleanup is pending.
 On success, failure, interruption, or timeout:
 
 1. Export only approved sanitized evidence.
-2. Destroy both Terraform stacks, verify separately bound state is empty, and
-   prove the Scenario B-owned Cognito pool/identity is absent.
+2. Match the account, region, bucket and all workspaces to this run. Preserve
+   required records. Destroy only this run's Scenario A and prove that the
+   unused backend and Cognito test identity inventory are empty.
 3. Delete the rollback-baseline ECR tag and candidate acceptance ECR tag.
-4. Destroy the shared bootstrap bucket/repository only after both remote
-   scenario states are empty.
+4. Load the [state bucket helper](aws-ecs-cold-install.md#empty-the-disposable-state-bucket)
+   in this shell before running cleanup. Use the same installer profile.
+   Stop other writers, reconcile all versions with the installation record
+   and stop if ownership is uncertain. The call below assumes the default
+   Scenario A state key. An empty bucket needs no deletion.
 5. Run the closed terminal `orphan-sweep` across ECS, ALB, Aurora, EFS, Secrets
    Manager, CloudWatch Logs, EventBridge, Cognito, ECR, and Guardrails.
 6. Clear `CLEANUP_REQUIRED=0` only after all independent surfaces pass.
 
 ```bash
-set -o pipefail
+set -Eeuo pipefail
+: "${AWS_PROFILE:?export the installer profile used by the backend}"
+: "${INITIAL_EXPORT_PATH:?set a new protected initial-export receipt path}"
 load_cleanup_state
 test "$(aws_capture aws sts get-caller-identity --query Account --output text)" = "$AWS_ACCOUNT_ID"
-: "${EVIDENCE_EXPORT_RECEIPT:?set a new protected initial-export receipt path}"
+test -z "$EVIDENCE_EXPORT_RECEIPT"
+EVIDENCE_EXPORT_RECEIPT="$INITIAL_EXPORT_PATH"
 : "${INITIAL_EVIDENCE_ARTIFACT_COUNT:?set the verified initial export artifact count}"
 uv run --frozen python -m elspeth.web.aws_ecs_acceptance evidence-export-receipt \
   --file "$CONTROL_MANIFEST" --ledger "$GATE_LEDGER" \
@@ -3498,29 +3081,21 @@ uv run --frozen python -m elspeth.web.aws_ecs_acceptance evidence-export-receipt
   --artifact-count "$INITIAL_EVIDENCE_ARTIFACT_COUNT" >/dev/null
 bind_initial_evidence_export "$EVIDENCE_EXPORT_RECEIPT"
 cleanup_failures=()
-SCENARIO_B_COGNITO_POOL_ID=$(jq -er '.values.COGNITO_USER_POOL_ID // ""' "$SCENARIO_B_INVENTORY")
+SCENARIO_B_COGNITO_POOL_ID=$(jq -r '.values.COGNITO_USER_POOL_ID // ""' "$SCENARIO_B_INVENTORY")
 SCENARIO_B_COGNITO_POOL_OWNED=$(jq -r '.orphan_sweep.cognito_pool_owned' "$SCENARIO_B_INVENTORY")
 case "$SCENARIO_B_COGNITO_POOL_OWNED" in true|false) ;; *) exit 1 ;; esac
 
-# R2-D3 (elspeth-a229c247a1): a successful destroy here does not fully close
-# out the scenario's Container Insights performance log group. ECS's
-# service-linked role re-creates that exact log-group name minutes after the
-# cluster goes INACTIVE (a final metrics flush), and the recreated group is
-# untagged and outside every Terraform state, so `orphan-sweep`'s tag query
-# cannot see it. `cleanup_container_insights_log_group` below (called from
-# the disposable-cleanup sequence, after both scenario destroys and the
-# ECR/identity/bootstrap steps have bought the flush enough wall-clock time)
-# is the corresponding cleanup. A same-namespace redeploy retry that still
-# hits `ResourceAlreadyExistsException` on `CreateLogGroup` must generate a
-# replacement plan with `-var=adopt_container_insights_log_group=true`, pass
-# that replacement through the ordinary sanitized review, obtain a new signed
-# approval, and apply only those newly approved plan bytes.
+# After a CreateLogGroup name conflict, generate a replacement plan with
+# -var=adopt_container_insights_log_group=true. Review the sanitized plan,
+# obtain a new signed approval and apply only those approved plan bytes.
+# Call these functions directly so each subshell stops on the first error.
 destroy_scenario() {
   local scenario_id="$1" directory="$2" vars="$3" binding="$4"
-  local binding_file="$5" approval_file="$6" surface="$7"
-  if (
+  local binding_file="$5" approval_file="$6" surface="$7" status
+  set +e
+  (
     set -Eeuo pipefail
-    work="$(mktemp -d -p /tmp "elspeth-${scenario_id}-destroy.XXXXXX")"
+    work="$(mktemp -d -p "$TMPDIR" "elspeth-${scenario_id}-destroy.XXXXXX")"
     chmod 700 "$work"
     trap 'rm -rf -- "$work"' EXIT
     plan="$work/destroy.tfplan"
@@ -3532,10 +3107,10 @@ destroy_scenario() {
       exit 0
     fi
     terraform_capture -chdir="$directory" plan -destroy -input=false -lock-timeout=5m \
-      -var-file="$vars" -var="acceptance_run_id=$ACCEPTANCE_RUN_ID" \
+      -var-file="$vars" -var="run_id=$ACCEPTANCE_RUN_ID" \
       -var="scenario_id=$scenario_id" -var="aws_account_id=$AWS_ACCOUNT_ID" \
       -var="candidate_image=$CANDIDATE_IMAGE" \
-      -var="rollback_baseline_image=$ROLLBACK_BASELINE_IMAGE" -out="$plan" >/dev/null
+      -out="$plan" >/dev/null
     chmod 600 "$plan"
     plan_sha="$(sha256sum "$plan" | awk '{print $1}')"
     terraform_capture -chdir="$directory" show -json "$plan" | \
@@ -3556,12 +3131,17 @@ destroy_scenario() {
       --approval-hash "$approval_hash"
     test "$(sha256sum "$plan" | awk '{print $1}')" = "$plan_sha"
     terraform_capture -chdir="$directory" apply -input=false -lock-timeout=5m "$plan" >/dev/null
-    test -z "$(terraform_capture -chdir="$directory" state list)"
-  ); then
+    remaining=$(terraform_capture -chdir="$directory" state list) || exit 1
+    test -z "$remaining"
+  )
+  status=$?
+  set -e
+  if test "$status" = 0; then
     checkpoint_cleanup "$surface" confirmed
+    scenario_a_destroyed=1
   else
     checkpoint_cleanup "$surface" failed || true
-    return 1
+    cleanup_failures+=("$surface")
   fi
 }
 
@@ -3597,7 +3177,9 @@ delete_ecr_tag() {
 }
 
 destroy_shared_bootstrap() {
-  if (
+  local status
+  set +e
+  (
     set -Eeuo pipefail
     if test -e "$BOOTSTRAP_STATE"; then
       state_before=$(terraform_capture -chdir="$BOOTSTRAP_TF_DIR" state list)
@@ -3606,7 +3188,8 @@ destroy_shared_bootstrap() {
         receipt="$BOOTSTRAP_TF_DIR/destroy.receipt.json"
         trap 'rm -f -- "$plan" "$receipt"' EXIT
         terraform_capture -chdir="$BOOTSTRAP_TF_DIR" plan -destroy -input=false \
-          -var="acceptance_run_id=$ACCEPTANCE_RUN_ID" \
+          -var-file=../examples/bootstrap.tfvars \
+          -var="run_id=$ACCEPTANCE_RUN_ID" \
           -var="aws_account_id=$AWS_ACCOUNT_ID" \
           -var="aws_region=$AWS_REGION" \
           -var="backend_state_bucket=$BACKEND_STATE_BUCKET" \
@@ -3629,33 +3212,31 @@ destroy_shared_bootstrap() {
           --file "$CONTROL_MANIFEST" --scenario-id bootstrap --kind terraform-destroy-plan \
           --plan-receipt-hash "$receipt_hash" --approval-hash "$approval_hash"
         test "$(sha256sum "$plan" | awk '{print $1}')" = "$plan_sha"
-        terraform_capture -chdir="$BOOTSTRAP_TF_DIR" apply -input=false "$plan" >/dev/null
+        inventory=$(aws_capture aws s3api list-object-versions --bucket "$BACKEND_STATE_BUCKET" \
+          --expected-bucket-owner "$AWS_ACCOUNT_ID" --output json) || exit 1
+        if ! jq -e '[.Versions[]?, .DeleteMarkers[]?] == []' <<<"$inventory" >/dev/null; then
+          empty_state_bucket "$BACKEND_STATE_BUCKET" elspeth/scenario-a/terraform.tfstate
+        fi
+        terraform_capture -chdir="$BOOTSTRAP_TF_DIR" apply -input=false "$plan" >/dev/null || exit 1
       fi
-      test -z "$(terraform_capture -chdir="$BOOTSTRAP_TF_DIR" state list)"
+      remaining=$(terraform_capture -chdir="$BOOTSTRAP_TF_DIR" state list) || exit 1
+      test -z "$remaining"
     else
-      # Recovery for interruption before the first local-state write. At this
-      # point no scenario backend could have been initialized, so the planned
-      # bucket must be empty.
-      if test "$(aws_capture aws s3api list-buckets \
-          --query "length(Buckets[?Name=='$BACKEND_STATE_BUCKET'])" --output text)" = 1; then
-        aws_capture aws s3api delete-bucket --bucket "$BACKEND_STATE_BUCKET" \
-          --region "$AWS_REGION" >/dev/null
-      fi
-      if test "$(aws_capture aws ecr describe-repositories --region "$AWS_REGION" \
-          --query "length(repositories[?repositoryName=='$ECR_REPOSITORY'])" --output text)" = 1; then
-        aws_capture aws ecr delete-repository --region "$AWS_REGION" \
-          --repository-name "$ECR_REPOSITORY" --force >/dev/null
-      fi
+      printf '%s\n' 'Stop and reconcile the missing bootstrap state.' >&2
+      exit 1
     fi
     test "$(aws_capture aws s3api list-buckets \
       --query "length(Buckets[?Name=='$BACKEND_STATE_BUCKET'])" --output text)" = 0
     test "$(aws_capture aws ecr describe-repositories --region "$AWS_REGION" \
       --query "length(repositories[?repositoryName=='$ECR_REPOSITORY'])" --output text)" = 0
-  ); then
+  )
+  status=$?
+  set -e
+  if test "$status" = 0; then
     checkpoint_cleanup shared_resource_cleanup confirmed
   else
     checkpoint_cleanup shared_resource_cleanup failed || true
-    return 1
+    cleanup_failures+=(shared_resource_cleanup)
   fi
 }
 
@@ -3674,19 +3255,18 @@ if test "$EARLY_BOOTSTRAP_ONLY" = true; then
   scenario_a_destroyed=1
   scenario_b_destroyed=1
 else
-  if ! destroy_scenario A "$SCENARIO_A_TF_DIR" "$SCENARIO_A_TF_VARS" \
+  destroy_scenario A "$SCENARIO_A_TF_DIR" "$SCENARIO_A_TF_VARS" \
     "$SCENARIO_A_TF_BINDING_SHA" "$SCENARIO_A_TF_BINDING_FILE" \
-    "$SCENARIO_A_DESTROY_APPROVAL_FILE" terraform_scenario_a; then
-    cleanup_failures+=(terraform_scenario_a)
-  else
-    scenario_a_destroyed=1
-  fi
-  if ! destroy_scenario B "$SCENARIO_B_TF_DIR" "$SCENARIO_B_TF_VARS" \
-    "$SCENARIO_B_TF_BINDING_SHA" "$SCENARIO_B_TF_BINDING_FILE" \
-    "$SCENARIO_B_DESTROY_APPROVAL_FILE" terraform_scenario_b; then
-    cleanup_failures+=(terraform_scenario_b)
-  else
+    "$SCENARIO_A_DESTROY_APPROVAL_FILE" terraform_scenario_a
+  unused_inventory=$(aws_capture aws s3api list-object-versions --bucket "$BACKEND_STATE_BUCKET" \
+    --expected-bucket-owner "$AWS_ACCOUNT_ID" --output json)
+  if jq -se 'length == 1 and (.[0] | type == "object" and
+      all((.Versions[]?, .DeleteMarkers[]?); .Key != "elspeth/scenario-b/terraform.tfstate"))' \
+      <<<"$unused_inventory" >/dev/null; then
+    checkpoint_cleanup terraform_scenario_b confirmed
     scenario_b_destroyed=1
+  else
+    cleanup_failures+=(terraform_scenario_b)
   fi
 fi
 unset EARLY_BOOTSTRAP_ONLY
@@ -3702,8 +3282,6 @@ if test "$scenario_b_destroyed" = 1 && (
     test "$SCENARIO_B_COGNITO_POOL_OWNED" = false
   fi
 ); then
-  # Scenario B owns the disposable pool. Its successful Terraform destroy and
-  # this independent absence query delete the user and invalidate all sessions.
   checkpoint_cleanup identity_cleanup confirmed
 else
   checkpoint_cleanup identity_cleanup failed || true
@@ -3716,36 +3294,16 @@ fi
 if ! delete_ecr_tag candidate "$CANDIDATE_TAG"; then
   cleanup_failures+=(ecr_candidate)
 fi
-if test "$scenario_a_destroyed" = 1 && test "$scenario_b_destroyed" = 1; then
-  destroy_shared_bootstrap || cleanup_failures+=(shared_resource_cleanup)
+if test "$scenario_a_destroyed" = 1 && test "$scenario_b_destroyed" = 1 && test "${#cleanup_failures[@]}" = 0; then
+  destroy_shared_bootstrap
 else
   checkpoint_cleanup shared_resource_cleanup failed || true
   cleanup_failures+=(shared_resource_cleanup)
 fi
 
-# R2-D3 (elspeth-a229c247a1): delete each scenario's Container Insights
-# performance log group if ECS's service-linked role has already re-created
-# it. That role re-creates the group, untagged, minutes after the cluster
-# goes INACTIVE (a final metrics flush) — outside every Terraform state and
-# invisible to the tagged orphan-sweep below. Unlike delete_ecr_tag(),
-# point-in-time absence is not terminal here: the known service-linked-role
-# writer can still run later. Poll for the delayed recreation, delete every
-# exact-name appearance, and require one fully elapsed quiet window whether
-# the group was already absent or was deleted here. A deletion restarts that
-# window. The separate maximum bounds the procedure and fails cleanup if a
-# late recreation leaves too little time to demonstrate quiescence. Every
-# AWS call routes through aws_capture, so a real failure — AccessDenied,
-# throttling, a malformed region — also surfaces as a genuine, non-swallowed
-# error. This does not call checkpoint_cleanup (no
-# new cleanup-manifest surface; `_CLEANUP_SURFACES` in
-# aws_ecs_acceptance/manifest_schema.py is a closed, set-equality-validated
-# enum and adding to it is a separate change), but a real failure still
-# fails the overall cleanup run via cleanup_failures, exactly like
-# ecr_baseline/ecr_candidate above. If a later same-namespace redeploy still
-# hits `ResourceAlreadyExistsException` on `CreateLogGroup`, do not reuse the
-# failed saved plan: generate a replacement plan with the adoption variable,
-# sanitize and review it, obtain a new signed approval, and then apply exactly
-# that replacement plan without adding planning options to `terraform apply`.
+# ECS can recreate Scenario A's log group after the cluster goes inactive.
+# Restart the quiet window after each deletion. Fail if it cannot finish
+# within the time limit.
 cleanup_container_insights_log_group() {
   local inventory="$1"
   if (
@@ -3812,9 +3370,6 @@ cleanup_container_insights_log_group() {
 if ! cleanup_container_insights_log_group "$SCENARIO_A_INVENTORY"; then
   cleanup_failures+=(container_insights_log_group_a)
 fi
-if ! cleanup_container_insights_log_group "$SCENARIO_B_INVENTORY"; then
-  cleanup_failures+=(container_insights_log_group_b)
-fi
 
 ORPHAN_RECEIPT_DIR=$(dirname -- "$SANITIZED_ORPHAN_RECEIPT")
 test ! -e "$SANITIZED_ORPHAN_RECEIPT" || {
@@ -3840,14 +3395,7 @@ if test "${#cleanup_failures[@]}" -ne 0; then
 fi
 ```
 
-In this fresh-account topology Scenario B owns the complete disposable Cognito
-pool. Destroying that stack deletes the test identity and invalidates its
-sessions; the independent paginated absence query above is the identity
-cleanup proof. A deployment that reuses an approved pool must instead delete
-the disposable user, invalidate its sessions, validate the owner receipt, and
-checkpoint that action before destroying Scenario B. The fresh-account shared
-bucket and ECR repository are removed by `destroy_shared_bootstrap` after both
-scenario states and image tags are gone and before the terminal orphan sweep.
+Destroy bootstrap only after verifying all scenario states and image tags.
 Failed or timed-out actions are checkpointed `failed`; they do not prevent
 other independent cleanup attempts unless a later action depends on them.
 

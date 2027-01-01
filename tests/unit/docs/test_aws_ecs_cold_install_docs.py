@@ -96,7 +96,7 @@ def test_cold_install_sets_the_agent_repository_for_scenario_a() -> None:
     text = _read(RUNBOOK)
     scenario = text[text.index("## 6. Configure Scenario A") : text.index("## 7. Plan and create the stack")]
     repository_input = '- `cloudwatch_agent_ecr_repository = "$AGENT_REPOSITORY"`;'
-    placeholder_gate = "! rg -n 'REPLACE_WITH|2030-01-01'"
+    placeholder_gate = "check_install_inputs examples/scenario-a.tfvars examples/scenario-a.s3.tfbackend"
 
     assert repository_input in scenario
     assert scenario.index(repository_input) < scenario.index(placeholder_gate)
@@ -135,8 +135,8 @@ def test_cold_install_teardown_is_scenario_then_bootstrap_with_orphan_check() ->
     orphan_check = teardown.index("resourcegroupstaggingapi get-resources")
 
     assert scenario_destroy < bootstrap_destroy < orphan_check
-    assert 'test -z "$(terraform -chdir=scenario-a state list)"' in teardown
-    assert 'test -z "$(terraform -chdir=bootstrap state list)"' in teardown
+    for root in ("scenario-a", "bootstrap"):
+        assert f'remaining=$(terraform -chdir={root} state list)\ntest -z "$remaining"' in teardown
     assert "no active ECS tasks, Aurora instances, ALBs, NAT gateways, EFS" in teardown
 
 
@@ -287,9 +287,10 @@ def test_every_saved_plan_json_is_profile_verified_before_apply() -> None:
 
     for plan in recorded_plans:
         plan_file = f".terraform/{plan}.tfplan"
-        json_file = f".terraform/{plan}.json"
+        root = "bootstrap" if plan in {"bootstrap", "bootstrap-destroy"} else "scenario-a"
+        json_file = f"{root}/.terraform/{plan}.json"
         plan_at = text.index(f"-out={plan_file}")
-        json_at = text.index(f"show -json {plan_file} >{json_file}", plan_at)
+        json_at = text.index(f"terraform -chdir={root} show -json {plan_file} >{json_file}", plan_at)
         verify_at = text.index(f"--plan-json {json_file}", json_at)
         apply_at = text.index(f"apply {plan_file}", verify_at)
         assert plan_at < json_at < verify_at < apply_at
