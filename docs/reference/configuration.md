@@ -3346,7 +3346,8 @@ in `runs.rate_limit_policy_json`, separate from `settings_json` and `config_hash
 This required field captures the policy in force at run start, including for
 Web runs where the operator supplies it. The policy records `enabled`, the
 default rate and wait cap, `persistence_enabled` and configured services.
-It omits the persistence path. Each service records the resolved rate and
+The flag describes CLI file sharing. Web stores counts in Sessions and leaves
+the flag off. The policy omits the path. Each service records the resolved rate and
 cap, with `requests_per_minute_source` and `limiter_wait_seconds_source` set
 independently to `entry` or `default`. Unlisted services use the defaults.
 
@@ -3510,7 +3511,7 @@ compatibility record rather than relying on a structural probe alone.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `enabled` | bool | `false` | Enable audit trail export after a run that ends `completed`, `completed_with_failures` or `empty`. A `failed` run is not exported, because it can still be resumed |
+| `enabled` | bool | `false` | Enable audit trail export after a run that ends `completed`, `completed_with_failures` or `empty`. A `failed` run is not exported, because it can still be resumed. **Not yet met in 0.8.22:** A run that fails first and ends well after `elspeth resume` is exported too. Until then, make that export with `elspeth export-resume <run-id> --execute` |
 | `sink` | string | - | Sink name to export to (required when enabled) |
 | `format` | string | `csv` | Export format: `csv`, `json` |
 | `signing_mode` | string | required when enabled | `unsigned` or `hmac_sha256`; disabled export settings retain the `unsigned` model default, while every enabled export must state the decision |
@@ -3783,7 +3784,7 @@ rate_limit:
 | `enabled` | bool | `true` | Enable rate limiting |
 | `default_requests_per_minute` | int | `200` | Positive rate for any service without its own rate |
 | `default_limiter_wait_seconds` | float | `null` | Maximum seconds a call may wait for capacity. Use a finite positive value or leave unset for no cap. |
-| `persistence_path` | string | - | SQLite path for cross-process rate limit state |
+| `persistence_path` | string | - | CLI only. SQLite path for sharing the count across processes |
 | `services` | object | `{}` | Per-service rate limit configurations |
 
 ### Service Rate Limit
@@ -3843,7 +3844,13 @@ single site can receive up to 200 requests per minute. Set a lower rate for
 3. Plugins acquire tokens before making external calls.
 4. When a service reaches its limit, calls wait for capacity up to any configured wait cap.
 
-Rate limits apply per-service across all uses in a pipeline. For example, if you have two `llm` transforms (provider: azure), they share the `azure_openai` rate limit.
+Two `llm` transforms using Azure share the `azure_openai` allowance. In Web,
+all runs and replicas share one count per service in Sessions. Each request
+uses its configured rate and counts permissions granted in the last 60
+seconds, including those granted before a restart, continuation or rate change.
+Startup checks and source reads also use permissions.
+
+On SQLite, Web grants at most 1,500 permits a minute across all services. PostgreSQL has no such limit.
 
 The CLI announces the defaults and service count at run start when rate
 limiting is enabled. JSON mode includes a bounded `rate_limit_policy`
@@ -3857,8 +3864,11 @@ wait. Textract's request and polling timeouts exclude these waits.
 If the wait cap expires before the first request, nothing is sent.
 The refusal records `request_sent=false`, `refusal_category=rate_limiter`,
 `service` and `wait_budget_seconds`. A transform routes `limiter_wait_exceeded`
-through `on_error` without retrying. A preflight or source refusal fails
-the run. Sinks apply their existing failure handling. A provider HTTP 429
+through `on_error` without retrying. In Web, startup checks, input reads,
+output checks and writes wait without a cap. Time waiting for Sessions to
+answer does not use up the cap. On the command line the cap also applies
+to these calls. A refusal during startup, input or output can end the run.
+A provider HTTP 429
 is a separate response to a request that reached the provider.
 
 For Bedrock Guardrails and Textract, the AWS library can make up to three
@@ -3938,7 +3948,8 @@ rate_limit:
 
 ### Persistence for Distributed Systems
 
-For multi-process or distributed deployments, configure `persistence_path` to share rate limit state:
+CLI processes can share a count through `persistence_path`. Web refuses
+this setting even when limiting is disabled.
 
 ```yaml
 rate_limit:

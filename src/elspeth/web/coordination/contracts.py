@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import final
 
+from elspeth.contracts.errors import PermitWaitLoss
 from elspeth.contracts.session_operation import (
     SessionOperationContext as SessionOperationContext,
 )
@@ -181,7 +182,7 @@ class _LeakSafeCoordinationError(RuntimeError):
         super().__init__(f"{self._AUTHORITY} authority lost: {reason.value}")
 
 
-class SessionOperationFenceLost(_LeakSafeCoordinationError):
+class SessionOperationFenceLost(_LeakSafeCoordinationError, PermitWaitLoss):
     _AUTHORITY = "session operation"
 
 

@@ -17,8 +17,11 @@ import concurrent.futures
 import contextlib
 import hashlib
 import json
+import shutil
 import sys
+import tempfile
 import threading
+import weakref
 from collections.abc import Callable, Coroutine, Iterator, Mapping
 from concurrent.futures import Future
 from dataclasses import replace
@@ -155,7 +158,10 @@ class _WebSettingsStub:
         self.deployment_state_mode = "sqlite-single"
         self.workflow_governance = "off"
         self.compartment_id: str | None = None
-        self.landscape_url = "sqlite:///test_audit.db"
+        # An own folder: a file in the current folder outlives the run, and the next schema refuses it.
+        folder = tempfile.mkdtemp(prefix="web-settings-")
+        weakref.finalize(self, shutil.rmtree, folder, ignore_errors=True)
+        self.landscape_url = f"sqlite:///{folder}/audit.db"
         self.payload_store_path = Path("/tmp/test_payloads")
         self.landscape_passphrase = None
         self.data_dir: str | Path = "/tmp/data"
@@ -1596,6 +1602,55 @@ sinks:
         assert attribution_row.initiated_by_user_id == "alice"
         assert attribution_row.auth_provider_type == "local"
         assert (tmp_path / "out.jsonl").exists()
+
+    def test_resume_and_next_web_run_spend_the_same_sessions_allowance(
+        self, service: ExecutionServiceImpl, file_pipeline: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from elspeth.plugins.sinks.json_sink import JSONSink
+        from elspeth.web.coordination import rate_limit_authority
+        from elspeth.web.sessions.engine import create_session_engine
+        from elspeth.web.sessions.schema import initialize_session_schema
+
+        start = JSONSink.on_start
+        seen = []
+
+        def start_with_check(sink, ctx):
+            start(sink, ctx)
+            ctx.rate_limit_registry.get_limiter("output_check").acquire()
+            seen.append(ctx.run_id)
+
+        monkeypatch.setattr(JSONSink, "on_start", start_with_check)
+        url = f"sqlite:///{tmp_path / 'counter.db'}"
+        engine = create_session_engine(url)
+        key = b"c" * 32
+        run_id, next_id = str(uuid4()), str(uuid4())
+        try:
+            initialize_session_schema(engine)
+            with engine.connect() as conn:
+                instant = rate_limit_authority.database_now(conn)
+            monkeypatch.setattr(rate_limit_authority, "database_now", lambda conn: instant)
+            service._rate_limit_authority = rate_limit_authority.RepositoryRateLimitAuthority(engine, signing_key=key)
+            with (
+                patch(
+                    "elspeth.engine.executors.sink.SinkExecutor.write",
+                    side_effect=RuntimeError("interrupted"),
+                ),
+                pytest.raises(RuntimeError, match="interrupted"),
+            ):
+                service._run_pipeline(run_id, file_pipeline, threading.Event(), **_worker_args())
+        finally:
+            engine.dispose()
+        reopened = create_session_engine(url)
+        try:
+            authority = rate_limit_authority.RepositoryRateLimitAuthority(reopened, signing_key=key)
+            service._rate_limit_authority = authority
+            service._run_pipeline(run_id, file_pipeline, threading.Event(), **_worker_args(), resume_existing=True)
+            service._run_pipeline(next_id, file_pipeline, threading.Event(), **_worker_args())
+            assert seen == [run_id, run_id, next_id]
+            assert not authority.admit_run_call("output_check", 3).allowed
+            assert authority.admit_run_call("output_check", 4).allowed
+        finally:
+            reopened.dispose()
 
     def test_web_resume_requires_original_operator_rate_limits(
         self, service: ExecutionServiceImpl, mock_settings: _WebSettingsStub, file_pipeline: str, tmp_path: Path

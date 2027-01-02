@@ -57,6 +57,7 @@ from elspeth.engine.admission import (
     advance_source,
     record_work_prevented,
     shutdown_requested,
+    uncapped_calls,
     work_was_prevented,
 )
 from elspeth.engine.orchestrator.aggregation import check_aggregation_timeouts
@@ -98,7 +99,8 @@ def _advance_for_context(ctx: PluginContext, source_iterator: Iterator[SourceRow
     permit = admit_work(ctx.shutdown_event)
     if permit is None:
         raise WorkAdmissionRefused("shutdown requested before source advance")
-    return advance_source(permit, source_iterator)
+    with uncapped_calls():
+        return advance_source(permit, source_iterator)
 
 
 class SourceIterationDriver:
@@ -503,9 +505,10 @@ class SourceIterationDriver:
 
             with ExitStack() as resources:
                 try:
-                    source_iterator = resources.enter_context(
-                        managed_source_rows(iter(active_source.load(ctx)) if source_rows is None else source_rows)
-                    )
+                    with uncapped_calls():
+                        source_iterator = resources.enter_context(
+                            managed_source_rows(iter(active_source.load(ctx)) if source_rows is None else source_rows)
+                        )
                     try:
                         first_row = _advance_for_context(ctx, source_iterator)
                     except StopIteration:

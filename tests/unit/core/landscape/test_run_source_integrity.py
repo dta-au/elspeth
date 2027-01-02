@@ -182,6 +182,7 @@ def test_refused_publication_preserves_context_and_prior_pair(recorder_setup: Re
     from unittest.mock import Mock
 
     from elspeth.contracts.errors import RunLeadershipLostError
+    from elspeth.contracts.plugin_protocols import SourceProtocol
     from elspeth.contracts.types import NodeID
     from elspeth.engine.orchestrator.source_iteration import SourceIterationDriver
     from elspeth.engine.orchestrator.source_replay import AuditedSource
@@ -190,7 +191,7 @@ def test_refused_publication_preserves_context_and_prior_pair(recorder_setup: Re
     setup, prior = _source_setup(recorder_setup, contract=False)
     ctx = make_context(run_id=setup.run_id, landscape=setup.factory.plugin_audit_writer(), coordination_token=setup.coordination_token)
     ctx.contract = prior
-    active = Mock()
+    active = Mock(spec=SourceProtocol)
     contract = (
         None
         if fault == "no-candidate"

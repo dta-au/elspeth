@@ -11277,8 +11277,10 @@ _reserve_SINK_OWNER_DIGESTS = {
     # Pipeline claims inspect afresh. A recorded commit can keep a write on hold before restaging.
     # The same fenced begin_attempt checks first publication for both scopes.
     # A sink can request terminal paths. Accepted predecessors use the shared outcome read. Reservation is unchanged.
+    # Reviewed: a member call waits for its permission without a cap. A wait that ends before anything was sent is
+    # recorded as a refusal, otherwise as a lost answer, and the same error leaves. Reservation is unchanged.
     # Reviewed: an answer counts after a lost commit by its attempt number, not by its clock time. Reservation, authority and renewal calls are unchanged.
-    "SinkEffectCoordinator": "dcd9da5b813b24211e2aaf1a3020bcfc14b3675965dc0deed7ddf27d127fe8ff",
+    "SinkEffectCoordinator": "6d6e8e069e478e76e5d480b6f389b0a25e1720d9cab46130f88c6150ec5ccfa6",
 }
 # Every member the coordinator keeps, with the value its constructor gives it.
 _reserve_SINK_COORDINATOR_MEMBERS = (
@@ -12085,7 +12087,8 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/web/coordination/lifecycle.py",
             "SessionOperationLease",
-            "1bd3151cf5c551ec96da1adf1e25757b050f48b9a94c51c3b205a643850367ea",
+            # Reviewed: until_answered can call a hook before it asks again. Renewal and the authority checks are unchanged.
+            "38913cb12c5961202873966efd35c4afb571ba4d72e2065deb0a42e38b3bef89",
         ),
         (
             "src/elspeth/web/coordination/lifecycle.py",

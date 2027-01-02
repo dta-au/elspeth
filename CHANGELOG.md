@@ -106,11 +106,22 @@ stays in the commit history.
     Audit exports use format `audit-export-v5`. The portable records file is
     `audit_records.v5.jsonl`. If your settings name
     `landscape.export.serialization_version`, set it to `audit-export-v5`
-    or remove the setting to use the default. Finish pending exports and
-    verify archived bundles before upgrading.
+    or remove the setting to use the default. Before you upgrade, finish
+    pending exports and verify archived bundles with the earlier version.
+19. Remove `persistence_path` from `ELSPETH_WEB__EXECUTION_RATE_LIMIT` before
+    starting Web, even if limiting is disabled. CLI file sharing stays available.
+20. Until now each Web run had its own allowance of calls. Now all Web runs on
+    all servers share one allowance for each service, 200 calls a minute unless
+    you set another number. If you run several pipelines at once, each gets
+    less than before. Compare the number with what your provider allows, and
+    raise `requests_per_minute` for that service in
+    `ELSPETH_WEB__EXECUTION_RATE_LIMIT` where needed. All model gateways count
+    as the one service `gateway`, and all Azure OpenAI endpoints as
+    `azure_openai`. With SQLite, Web grants at most 1,500 calls a minute in all.
 
 ### Fixed
 
+- Stopping a command line run while it waits for permission during startup or input marks it as interrupted.
 - **A Web run that waits says why.** When a run can't go on at the moment, its
   page and the run list say so: storage is unavailable, a key it needs is
   missing, or it waits. If a run can't continue at all, the page says that you
@@ -255,6 +266,10 @@ stays in the commit history.
   still has its earlier file.
 - The diagnosis of an output that finished after a lost answer no longer tells
   you to check the target first. It names the finished result.
+- **Where you add a file, the page says what happens to it:** the AI assistant may
+  read some or all of your files to help you build the pipeline.
+- Release leads can compare the published images and the next ones with the
+  public advisory database: `python3 scripts/scan_image_advisories.py --help`.
 
 ---
 

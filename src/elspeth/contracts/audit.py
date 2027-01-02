@@ -685,8 +685,9 @@ def validate_call_admission_outcome(
     if error_data["type"] == "InterruptedError":
         from elspeth.contracts.call_data import HTTPCallError, LLMCallError
 
-        expected = LLMCallError.interrupted_before_send() if is_llm else HTTPCallError.interrupted_before_send()
-        if error_data["request_sent"] is not False or (is_llm and error_data["retryable"] is not False) or error_data != expected.to_dict():
+        interrupted = any(error_data == HTTPCallError.interrupted_before_send(m).to_dict() for m in HTTPCallError.interruption_messages)
+        valid = error_data == LLMCallError.interrupted_before_send().to_dict() if is_llm else interrupted
+        if error_data["request_sent"] is not False or (is_llm and error_data["retryable"] is not False) or not valid:
             raise AuditIntegrityError("Invalid limiter interruption evidence")
     else:
         LimiterWaitExceeded.from_audit_dict(error_data)

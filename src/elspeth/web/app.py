@@ -1045,6 +1045,7 @@ async def _service_lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.broadcaster = broadcaster
 
         execution_service = ExecutionServiceImpl(
+            rate_limit_authority=app.state.rate_limit_authority,
             loop=loop,
             broadcaster=broadcaster,
             settings=settings,
@@ -2634,6 +2635,7 @@ def _create_app(
         session_engine,
         signing_key=derive_rate_limit_key(settings.secret_key),
     )
+    app.state.rate_limit_authority = rate_limit_authority
     app.state.rate_limiter = SharedRateLimiter(settings.composer_rate_limit_per_minute, authority=rate_limit_authority, scope="composer")
     # PostgreSQL owns cross-process UI state and other quotas. Construction never
     # falls back to a process-local store when the database refuses a call.

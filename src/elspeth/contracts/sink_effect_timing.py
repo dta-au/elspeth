@@ -9,19 +9,17 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TypeGuard
 
-from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, LimiterWaitInterrupted
+from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, LimiterWaitInterrupted, PermitWaitLoss
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 
-type MemberAdmissionFailure = InvalidHTTPHeaderValue | LimiterWaitExceeded | LimiterWaitInterrupted
+type MemberAdmissionFailure = InvalidHTTPHeaderValue | LimiterWaitExceeded | LimiterWaitInterrupted | PermitWaitLoss
 
 
 def validate_member_no_send(data: Mapping[str, object]) -> None:
     from elspeth.contracts.call_data import HTTPCallError
 
-    if (
-        data in (HTTPCallError.interrupted_before_send().to_dict(), HTTPCallError.invalid_header().to_dict())
-        and data["request_sent"] is False
-    ):
+    interrupted = any(data == HTTPCallError.interrupted_before_send(m).to_dict() for m in HTTPCallError.interruption_messages)
+    if (data == HTTPCallError.invalid_header().to_dict() or interrupted) and data["request_sent"] is False:
         return
     if data != LimiterWaitExceeded.from_audit_dict(data).to_audit_dict():
         raise AuditIntegrityError("Invalid member limiter failure")
@@ -37,16 +35,16 @@ def validate_retry_not_sent(data: Mapping[str, object]) -> None:
         raise AuditIntegrityError("Invalid member retry failure")
     statuses = data["prior_statuses"]
     retry = data["retry"]
-    if (
-        not isinstance(statuses, list | tuple)
-        or not statuses
-        or any(type(status) is not int or status not in (429, 503) for status in statuses)
-        or not isinstance(retry, Mapping)
-    ):
+    if not isinstance(statuses, list | tuple) or not statuses or not only_throttled(statuses) or not isinstance(retry, Mapping):
         raise AuditIntegrityError("Invalid member retry evidence")
     validate_member_no_send(retry)
     if (data["type"] == "HeaderRetryNotSent") != (retry["type"] == InvalidHTTPHeaderValue.code):
         raise AuditIntegrityError("Member retry category disagrees with its refusal")
+
+
+def only_throttled(statuses: Sequence[object]) -> bool:
+    """Was every earlier send turned away, so that a later unsent try leaves the whole member unsent?"""
+    return all(type(status) is int and status in (429, 503) for status in statuses)
 
 
 def are_error_answers(statuses: Sequence[object]) -> TypeGuard[Sequence[int]]:
@@ -100,6 +98,8 @@ class MemberCallTiming:
             raise ValueError("Member limiter failure requires a measured wait")
         elif type(failure) is LimiterWaitInterrupted:
             error = HTTPCallError.interrupted_before_send()
+        elif isinstance(failure, PermitWaitLoss):
+            error = HTTPCallError.interrupted_before_send(type(failure).__name__)
         elif type(failure) is LimiterWaitExceeded:
             error = HTTPCallError.from_limiter_refusal(failure)
         else:

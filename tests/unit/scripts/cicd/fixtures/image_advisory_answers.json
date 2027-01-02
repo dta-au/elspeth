@@ -1,0 +1,954 @@
+{
+  "alpine-3.24": {
+    "Metadata": {
+      "OS": {
+        "Family": "alpine",
+        "Name": "3.24.4"
+      }
+    },
+    "Results": [
+      {
+        "Class": "os-pkgs",
+        "Type": "alpine",
+        "Packages": [
+          {
+            "Name": ".python-rundeps"
+          },
+          {
+            "Name": "alpine-baselayout"
+          },
+          {
+            "Name": "alpine-baselayout-data"
+          },
+          {
+            "Name": "alpine-keys"
+          },
+          {
+            "Name": "alpine-release"
+          },
+          {
+            "Name": "apk-tools"
+          },
+          {
+            "Name": "busybox"
+          },
+          {
+            "Name": "busybox-binsh"
+          },
+          {
+            "Name": "ca-certificates"
+          },
+          {
+            "Name": "ca-certificates-bundle"
+          },
+          {
+            "Name": "gdbm"
+          },
+          {
+            "Name": "libapk"
+          },
+          {
+            "Name": "libbz2"
+          },
+          {
+            "Name": "libcrypto3"
+          },
+          {
+            "Name": "libffi"
+          },
+          {
+            "Name": "libncursesw"
+          },
+          {
+            "Name": "libpanelw"
+          },
+          {
+            "Name": "libssl3"
+          },
+          {
+            "Name": "libuuid"
+          },
+          {
+            "Name": "musl"
+          },
+          {
+            "Name": "musl-utils"
+          },
+          {
+            "Name": "ncurses-terminfo-base"
+          },
+          {
+            "Name": "readline"
+          },
+          {
+            "Name": "scanelf"
+          },
+          {
+            "Name": "sqlite-libs"
+          },
+          {
+            "Name": "ssl_client"
+          },
+          {
+            "Name": "tzdata"
+          },
+          {
+            "Name": "xz-libs"
+          },
+          {
+            "Name": "zlib"
+          },
+          {
+            "Name": "zstd-libs"
+          }
+        ],
+        "Vulnerabilities": [
+          {
+            "VulnerabilityID": "CVE-2026-119373",
+            "PkgName": "sqlite-libs",
+            "InstalledVersion": "3.53.4-r0",
+            "FixedVersion": "3.54.1-r0",
+            "Severity": "HIGH",
+            "Title": "sqlite: sqlite: Denial of service via heap-based buffer overflow in FTS5",
+            "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-119373"
+          },
+          {
+            "VulnerabilityID": "CVE-2026-119374",
+            "PkgName": "sqlite-libs",
+            "InstalledVersion": "3.53.4-r0",
+            "FixedVersion": "3.54.1-r0",
+            "Severity": "HIGH",
+            "Title": "sqlite: sqlite: Arbitrary code execution via corrupted FTS5 index",
+            "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-119374"
+          },
+          {
+            "VulnerabilityID": "CVE-2026-119379",
+            "PkgName": "sqlite-libs",
+            "InstalledVersion": "3.53.4-r0",
+            "FixedVersion": "3.54.1-r0",
+            "Severity": "HIGH",
+            "Title": "sqlite: sqlite: Arbitrary code execution via crafted session changesets",
+            "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-119379"
+          }
+        ]
+      },
+      {
+        "Class": "lang-pkgs",
+        "Type": "python-pkg",
+        "Packages": [
+          {
+            "Name": "CacheControl"
+          },
+          {
+            "Name": "certifi"
+          },
+          {
+            "Name": "distlib"
+          },
+          {
+            "Name": "distro"
+          },
+          {
+            "Name": "idna"
+          },
+          {
+            "Name": "msgpack"
+          },
+          {
+            "Name": "packaging"
+          },
+          {
+            "Name": "pip"
+          },
+          {
+            "Name": "platformdirs"
+          },
+          {
+            "Name": "pygments"
+          },
+          {
+            "Name": "pyproject-hooks"
+          },
+          {
+            "Name": "requests"
+          },
+          {
+            "Name": "resolvelib"
+          },
+          {
+            "Name": "rich"
+          },
+          {
+            "Name": "setuptools"
+          },
+          {
+            "Name": "tomli"
+          },
+          {
+            "Name": "tomli-w"
+          },
+          {
+            "Name": "truststore"
+          },
+          {
+            "Name": "urllib3"
+          }
+        ],
+        "Vulnerabilities": [
+          {
+            "VulnerabilityID": "CVE-2026-97687",
+            "PkgName": "urllib3",
+            "InstalledVersion": "2.7.0",
+            "FixedVersion": "2.8.0",
+            "Severity": "HIGH",
+            "Title": "urllib3: urllib3: Traffic interception via HTTPS proxy TLS configuration override",
+            "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-97687"
+          }
+        ]
+      }
+    ]
+  },
+  "alpine-3.25": {
+    "Metadata": {
+      "OS": {
+        "Family": "alpine",
+        "Name": "3.25.1"
+      }
+    },
+    "Results": [
+      {
+        "Class": "os-pkgs",
+        "Type": "alpine",
+        "Packages": [
+          {
+            "Name": ".python-rundeps"
+          },
+          {
+            "Name": "alpine-baselayout"
+          },
+          {
+            "Name": "alpine-baselayout-data"
+          },
+          {
+            "Name": "alpine-keys"
+          },
+          {
+            "Name": "alpine-release"
+          },
+          {
+            "Name": "apk-tools"
+          },
+          {
+            "Name": "busybox"
+          },
+          {
+            "Name": "busybox-binsh"
+          },
+          {
+            "Name": "ca-certificates"
+          },
+          {
+            "Name": "ca-certificates-bundle"
+          },
+          {
+            "Name": "gdbm"
+          },
+          {
+            "Name": "libapk"
+          },
+          {
+            "Name": "libbz2"
+          },
+          {
+            "Name": "libcrypto3"
+          },
+          {
+            "Name": "libffi"
+          },
+          {
+            "Name": "libncursesw"
+          },
+          {
+            "Name": "libpanelw"
+          },
+          {
+            "Name": "libssl3"
+          },
+          {
+            "Name": "libuuid"
+          },
+          {
+            "Name": "musl"
+          },
+          {
+            "Name": "musl-utils"
+          },
+          {
+            "Name": "ncurses-terminfo-base"
+          },
+          {
+            "Name": "readline"
+          },
+          {
+            "Name": "scanelf"
+          },
+          {
+            "Name": "sqlite-libs"
+          },
+          {
+            "Name": "ssl_client"
+          },
+          {
+            "Name": "tzdata"
+          },
+          {
+            "Name": "xz-libs"
+          },
+          {
+            "Name": "zlib"
+          },
+          {
+            "Name": "zstd-libs"
+          }
+        ],
+        "Vulnerabilities": [
+          {
+            "VulnerabilityID": "CVE-2026-124747",
+            "PkgName": "busybox",
+            "InstalledVersion": "1.38.0-r9",
+            "FixedVersion": "1.38.0-r12",
+            "Severity": "HIGH",
+            "Title": "busybox: Heap buffer overflow in wget FTP resume when the resume offset exceeds the reported file size",
+            "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-124747"
+          },
+          {
+            "VulnerabilityID": "CVE-2026-124747",
+            "PkgName": "busybox-binsh",
+            "InstalledVersion": "1.38.0-r9",
+            "FixedVersion": "1.38.0-r12",
+            "Severity": "HIGH",
+            "Title": "busybox: Heap buffer overflow in wget FTP resume when the resume offset exceeds the reported file size",
+            "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-124747"
+          },
+          {
+            "VulnerabilityID": "CVE-2026-124747",
+            "PkgName": "ssl_client",
+            "InstalledVersion": "1.38.0-r9",
+            "FixedVersion": "1.38.0-r12",
+            "Severity": "HIGH",
+            "Title": "busybox: Heap buffer overflow in wget FTP resume when the resume offset exceeds the reported file size",
+            "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-124747"
+          }
+        ]
+      },
+      {
+        "Class": "lang-pkgs",
+        "Type": "python-pkg",
+        "Packages": [
+          {
+            "Name": "CacheControl"
+          },
+          {
+            "Name": "certifi"
+          },
+          {
+            "Name": "distlib"
+          },
+          {
+            "Name": "distro"
+          },
+          {
+            "Name": "idna"
+          },
+          {
+            "Name": "msgpack"
+          },
+          {
+            "Name": "packaging"
+          },
+          {
+            "Name": "pip"
+          },
+          {
+            "Name": "platformdirs"
+          },
+          {
+            "Name": "pygments"
+          },
+          {
+            "Name": "pyproject-hooks"
+          },
+          {
+            "Name": "requests"
+          },
+          {
+            "Name": "resolvelib"
+          },
+          {
+            "Name": "rich"
+          },
+          {
+            "Name": "setuptools"
+          },
+          {
+            "Name": "tomli"
+          },
+          {
+            "Name": "tomli-w"
+          },
+          {
+            "Name": "truststore"
+          },
+          {
+            "Name": "urllib3"
+          }
+        ],
+        "Vulnerabilities": []
+      }
+    ]
+  },
+  "debian-13": {
+    "Metadata": {
+      "OS": {
+        "Family": "debian",
+        "Name": "13.8"
+      }
+    },
+    "Results": [
+      {
+        "Class": "os-pkgs",
+        "Type": "debian",
+        "Packages": [
+          {
+            "Name": "base-files"
+          },
+          {
+            "Name": "ca-certificates"
+          },
+          {
+            "Name": "gcc-14-base"
+          },
+          {
+            "Name": "libc6"
+          },
+          {
+            "Name": "libgcc-s1"
+          },
+          {
+            "Name": "libgomp1"
+          },
+          {
+            "Name": "libssl3t64"
+          },
+          {
+            "Name": "libstdc++6"
+          },
+          {
+            "Name": "libzstd1"
+          },
+          {
+            "Name": "media-types"
+          },
+          {
+            "Name": "netbase"
+          },
+          {
+            "Name": "tzdata"
+          },
+          {
+            "Name": "tzdata-legacy"
+          },
+          {
+            "Name": "zlib1g"
+          }
+        ],
+        "Vulnerabilities": [
+          {
+            "VulnerabilityID": "CVE-2026-136270",
+            "PkgName": "libc6",
+            "InstalledVersion": "2.41-12+deb13u5",
+            "FixedVersion": "2.41-12+deb13u6",
+            "Severity": "HIGH",
+            "Title": "glibc: Privilege escalation in AT_SECURE programs using OUTPUT_CHARSET environment variable",
+            "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-136270"
+          }
+        ]
+      }
+    ]
+  },
+  "main": {
+    "Metadata": {
+      "OS": {
+        "Family": "debian",
+        "Name": "13.8"
+      }
+    },
+    "Results": [
+      {
+        "Class": "os-pkgs",
+        "Type": "debian",
+        "Packages": [
+          {
+            "Name": "base-files"
+          },
+          {
+            "Name": "ca-certificates"
+          },
+          {
+            "Name": "gcc-14-base"
+          },
+          {
+            "Name": "libc6"
+          },
+          {
+            "Name": "libgcc-s1"
+          },
+          {
+            "Name": "libgcrypt20"
+          },
+          {
+            "Name": "libgomp1"
+          },
+          {
+            "Name": "libgpg-error0"
+          },
+          {
+            "Name": "liblzma5"
+          },
+          {
+            "Name": "libssl3t64"
+          },
+          {
+            "Name": "libstdc++6"
+          },
+          {
+            "Name": "libxml2"
+          },
+          {
+            "Name": "libxslt1.1"
+          },
+          {
+            "Name": "libzstd1"
+          },
+          {
+            "Name": "media-types"
+          },
+          {
+            "Name": "netbase"
+          },
+          {
+            "Name": "tzdata"
+          },
+          {
+            "Name": "tzdata-legacy"
+          },
+          {
+            "Name": "zlib1g"
+          }
+        ],
+        "Vulnerabilities": [
+          {
+            "VulnerabilityID": "CVE-2026-146838",
+            "PkgName": "libc6",
+            "InstalledVersion": "2.41-12+deb13u6",
+            "Severity": "HIGH",
+            "Title": "glibc: glibc: Arbitrary code execution via buffer overflow in character conversion routines",
+            "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-146838"
+          },
+          {
+            "VulnerabilityID": "CVE-2026-6653",
+            "PkgName": "libxml2",
+            "InstalledVersion": "2.12.7+dfsg+really2.9.14-2.1+deb13u3",
+            "Severity": "CRITICAL",
+            "Title": "libxml2: mingw-libxml2: libxml2: Denial of Service via crafted XML input due to use-after-free",
+            "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-6653"
+          },
+          {
+            "VulnerabilityID": "CVE-2026-74860",
+            "PkgName": "libxml2",
+            "InstalledVersion": "2.12.7+dfsg+really2.9.14-2.1+deb13u3",
+            "Severity": "HIGH",
+            "Title": "libxml2: double-free/UAF in libxml2 Python bindings",
+            "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-74860"
+          },
+          {
+            "VulnerabilityID": "CVE-2026-86138",
+            "PkgName": "libxml2",
+            "InstalledVersion": "2.12.7+dfsg+really2.9.14-2.1+deb13u3",
+            "Severity": "HIGH",
+            "Title": "libxml2: libxml2: Arbitrary code execution via heap-based buffer overflow",
+            "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-86138"
+          },
+          {
+            "VulnerabilityID": "CVE-2026-86140",
+            "PkgName": "libxml2",
+            "InstalledVersion": "2.12.7+dfsg+really2.9.14-2.1+deb13u3",
+            "Severity": "HIGH",
+            "Title": "libxml2: libxml2: Arbitrary code execution via stack-based buffer overflow in xmlSnprintfElements",
+            "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-86140"
+          },
+          {
+            "VulnerabilityID": "CVE-2026-86142",
+            "PkgName": "libxml2",
+            "InstalledVersion": "2.12.7+dfsg+really2.9.14-2.1+deb13u3",
+            "Severity": "HIGH",
+            "Title": "libxml2: libxml2: Heap-based buffer overflow in xmlXPtrEval due to xpointer length saturation",
+            "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-86142"
+          },
+          {
+            "VulnerabilityID": "CVE-2026-86143",
+            "PkgName": "libxml2",
+            "InstalledVersion": "2.12.7+dfsg+really2.9.14-2.1+deb13u3",
+            "Severity": "HIGH",
+            "Title": "libxml2: libxml2: Data integrity issues due to integer overflow in write callbacks",
+            "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-86143"
+          },
+          {
+            "VulnerabilityID": "CVE-2026-86144",
+            "PkgName": "libxml2",
+            "InstalledVersion": "2.12.7+dfsg+really2.9.14-2.1+deb13u3",
+            "Severity": "HIGH",
+            "Title": "libxml2: libxml2: Information disclosure, SSRF, or denial of service due to improper parseFlags propagation.",
+            "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-86144"
+          }
+        ]
+      },
+      {
+        "Class": "lang-pkgs",
+        "Type": "node-pkg",
+        "Packages": [
+          {
+            "Name": "elspeth-frontend"
+          }
+        ],
+        "Vulnerabilities": []
+      },
+      {
+        "Class": "lang-pkgs",
+        "Type": "python-pkg",
+        "Packages": [
+          {
+            "Name": "Jinja2"
+          },
+          {
+            "Name": "MarkupSafe"
+          },
+          {
+            "Name": "PyJWT"
+          }
+        ],
+        "Vulnerabilities": []
+      }
+    ]
+  },
+  "gateway": {
+    "Metadata": {
+      "OS": {
+        "Family": "alpine",
+        "Name": "3.24.4"
+      }
+    },
+    "Results": [
+      {
+        "Class": "os-pkgs",
+        "Type": "alpine",
+        "Packages": [
+          {
+            "Name": ".python-rundeps"
+          },
+          {
+            "Name": "alpine-baselayout"
+          },
+          {
+            "Name": "alpine-baselayout-data"
+          },
+          {
+            "Name": "alpine-keys"
+          },
+          {
+            "Name": "alpine-release"
+          },
+          {
+            "Name": "apk-tools"
+          },
+          {
+            "Name": "busybox"
+          },
+          {
+            "Name": "busybox-binsh"
+          },
+          {
+            "Name": "ca-certificates"
+          },
+          {
+            "Name": "ca-certificates-bundle"
+          },
+          {
+            "Name": "gdbm"
+          },
+          {
+            "Name": "libapk"
+          },
+          {
+            "Name": "libbz2"
+          },
+          {
+            "Name": "libcrypto3"
+          },
+          {
+            "Name": "libffi"
+          },
+          {
+            "Name": "libncursesw"
+          },
+          {
+            "Name": "libpanelw"
+          },
+          {
+            "Name": "libssl3"
+          },
+          {
+            "Name": "libuuid"
+          },
+          {
+            "Name": "musl"
+          },
+          {
+            "Name": "musl-utils"
+          },
+          {
+            "Name": "ncurses-terminfo-base"
+          },
+          {
+            "Name": "readline"
+          },
+          {
+            "Name": "scanelf"
+          },
+          {
+            "Name": "sqlite-libs"
+          },
+          {
+            "Name": "ssl_client"
+          },
+          {
+            "Name": "tzdata"
+          },
+          {
+            "Name": "xz-libs"
+          },
+          {
+            "Name": "zlib"
+          },
+          {
+            "Name": "zstd-libs"
+          }
+        ],
+        "Vulnerabilities": []
+      },
+      {
+        "Class": "lang-pkgs",
+        "Type": "python-pkg",
+        "Packages": [
+          {
+            "Name": "annotated-doc"
+          },
+          {
+            "Name": "annotated-types"
+          },
+          {
+            "Name": "anyio"
+          },
+          {
+            "Name": "certifi"
+          },
+          {
+            "Name": "click"
+          },
+          {
+            "Name": "elspeth-llm-gateway"
+          },
+          {
+            "Name": "fastapi"
+          },
+          {
+            "Name": "h11"
+          },
+          {
+            "Name": "httpcore"
+          },
+          {
+            "Name": "httpx"
+          },
+          {
+            "Name": "idna"
+          },
+          {
+            "Name": "opentelemetry-api"
+          },
+          {
+            "Name": "pydantic"
+          },
+          {
+            "Name": "pydantic_core"
+          },
+          {
+            "Name": "starlette"
+          },
+          {
+            "Name": "typing-inspection"
+          },
+          {
+            "Name": "typing_extensions"
+          },
+          {
+            "Name": "uvicorn"
+          }
+        ],
+        "Vulnerabilities": []
+      }
+    ]
+  },
+  "next-main": {
+    "Metadata": {
+      "OS": {
+        "Family": "debian",
+        "Name": "13.8"
+      }
+    },
+    "Results": [
+      {
+        "Class": "os-pkgs",
+        "Type": "debian",
+        "Packages": [
+          {
+            "Name": "base-files"
+          },
+          {
+            "Name": "ca-certificates"
+          },
+          {
+            "Name": "gcc-14-base"
+          },
+          {
+            "Name": "libc6"
+          },
+          {
+            "Name": "libgcc-s1"
+          },
+          {
+            "Name": "libgcrypt20"
+          },
+          {
+            "Name": "libgomp1"
+          },
+          {
+            "Name": "libgpg-error0"
+          },
+          {
+            "Name": "liblzma5"
+          },
+          {
+            "Name": "libssl3t64"
+          },
+          {
+            "Name": "libstdc++6"
+          },
+          {
+            "Name": "libxml2"
+          },
+          {
+            "Name": "libxslt1.1"
+          },
+          {
+            "Name": "libzstd1"
+          },
+          {
+            "Name": "media-types"
+          },
+          {
+            "Name": "netbase"
+          },
+          {
+            "Name": "tini"
+          },
+          {
+            "Name": "tzdata"
+          },
+          {
+            "Name": "tzdata-legacy"
+          },
+          {
+            "Name": "zlib1g"
+          }
+        ],
+        "Vulnerabilities": [
+          {
+            "VulnerabilityID": "CVE-2026-146838",
+            "PkgName": "libc6",
+            "InstalledVersion": "2.41-12+deb13u6",
+            "Severity": "HIGH",
+            "Title": "glibc: glibc: Arbitrary code execution via buffer overflow in character conversion routines",
+            "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-146838"
+          },
+          {
+            "VulnerabilityID": "CVE-2026-6653",
+            "PkgName": "libxml2",
+            "InstalledVersion": "2.12.7+dfsg+really2.9.14-2.1+deb13u3",
+            "Severity": "CRITICAL",
+            "Title": "libxml2: mingw-libxml2: libxml2: Denial of Service via crafted XML input due to use-after-free",
+            "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-6653"
+          },
+          {
+            "VulnerabilityID": "CVE-2026-74860",
+            "PkgName": "libxml2",
+            "InstalledVersion": "2.12.7+dfsg+really2.9.14-2.1+deb13u3",
+            "Severity": "HIGH",
+            "Title": "libxml2: double-free/UAF in libxml2 Python bindings",
+            "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-74860"
+          },
+          {
+            "VulnerabilityID": "CVE-2026-86138",
+            "PkgName": "libxml2",
+            "InstalledVersion": "2.12.7+dfsg+really2.9.14-2.1+deb13u3",
+            "Severity": "HIGH",
+            "Title": "libxml2: libxml2: Arbitrary code execution via heap-based buffer overflow",
+            "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-86138"
+          },
+          {
+            "VulnerabilityID": "CVE-2026-86140",
+            "PkgName": "libxml2",
+            "InstalledVersion": "2.12.7+dfsg+really2.9.14-2.1+deb13u3",
+            "Severity": "HIGH",
+            "Title": "libxml2: libxml2: Arbitrary code execution via stack-based buffer overflow in xmlSnprintfElements",
+            "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-86140"
+          },
+          {
+            "VulnerabilityID": "CVE-2026-86142",
+            "PkgName": "libxml2",
+            "InstalledVersion": "2.12.7+dfsg+really2.9.14-2.1+deb13u3",
+            "Severity": "HIGH",
+            "Title": "libxml2: libxml2: Heap-based buffer overflow in xmlXPtrEval due to xpointer length saturation",
+            "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-86142"
+          },
+          {
+            "VulnerabilityID": "CVE-2026-86143",
+            "PkgName": "libxml2",
+            "InstalledVersion": "2.12.7+dfsg+really2.9.14-2.1+deb13u3",
+            "Severity": "HIGH",
+            "Title": "libxml2: libxml2: Data integrity issues due to integer overflow in write callbacks",
+            "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-86143"
+          },
+          {
+            "VulnerabilityID": "CVE-2026-86144",
+            "PkgName": "libxml2",
+            "InstalledVersion": "2.12.7+dfsg+really2.9.14-2.1+deb13u3",
+            "Severity": "HIGH",
+            "Title": "libxml2: libxml2: Information disclosure, SSRF, or denial of service due to improper parseFlags propagation.",
+            "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-86144"
+          }
+        ]
+      }
+    ]
+  }
+}
