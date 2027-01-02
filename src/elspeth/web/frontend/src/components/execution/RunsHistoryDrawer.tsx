@@ -11,7 +11,7 @@ import { useExecutionStore } from "@/stores/executionStore";
 import { useSessionStore } from "@/stores/sessionStore";
 import { useShowAdvanced } from "@/stores/preferencesStore";
 import { useFocusTrap } from "@/hooks/useFocusTrap";
-import { runHoldMessage } from "@/utils/runHold";
+import { runEnding, runHoldMessage } from "@/utils/runHold";
 import { makePhraseFor } from "@/lib/validationHumaniser";
 import { UNKNOWN_COMPONENT_PHRASE } from "@/components/chat/pipelineGloss";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
@@ -384,6 +384,7 @@ export function RunsHistoryDrawer({ onClose, runsOverride }: RunsHistoryDrawerPr
             {numberedRuns.map(({ run, ordinal }) => {
               const runLabel = labelRun(run, ordinal);
               const damagedMessage = damagedRunMessage(run);
+              const ending = runEnding(run.status, run);
               const hold = isTerminalRunStatus(run.status) ? null : runHoldMessage(run.hold, run.cancel_requested);
               return (
               <li key={run.id} className="runs-history-item">
@@ -399,7 +400,7 @@ export function RunsHistoryDrawer({ onClose, runsOverride }: RunsHistoryDrawerPr
                   <span className="runs-history-item-actions">
                   {damagedMessage === null && (
                     <StatusBadge status={run.status}>
-                      {run.status.replace(/_/g, " ")}
+                      {ending?.label ?? run.status.replace(/_/g, " ")}
                     </StatusBadge>
                   )}
                   {hold && <span className="runs-history-settlement">{hold}</span>}
@@ -439,7 +440,7 @@ export function RunsHistoryDrawer({ onClose, runsOverride }: RunsHistoryDrawerPr
                       {run.cancel_requested === true ? "Cancelling..." : "Cancel"}
                     </Button>
                   )}
-                  <Button
+                  {run.settlement !== "not_started" && <Button
                     aria-expanded={expandedRunId === run.id}
                     aria-controls={`run-history-diagnostics-${run.id}`}
                     aria-label={
@@ -457,7 +458,7 @@ export function RunsHistoryDrawer({ onClose, runsOverride }: RunsHistoryDrawerPr
                     }}
                   >
                     {expandedRunId === run.id ? "Hide detail" : "Show detail"}
-                  </Button>
+                  </Button>}
                   </span>
                 </div>
                 <div
@@ -465,7 +466,7 @@ export function RunsHistoryDrawer({ onClose, runsOverride }: RunsHistoryDrawerPr
                   hidden={expandedRunId !== run.id}
                   className="run-diagnostics"
                 >
-                  {expandedRunId === run.id && (
+                  {expandedRunId === run.id && run.settlement !== "not_started" && (
                     <>
                       <RunDiagnosticsPanel
                         diagnostics={diagnosticsByRunId[run.id]}
@@ -518,7 +519,7 @@ interface RunDiagnosticsPanelProps {
   isEvaluating: boolean;
   isLoading: boolean;
   runError: string | null;
-  settlement: "stopped_by_system" | null;
+  settlement: Run["settlement"];
   workingView: RunDiagnosticsWorkingView | null;
   onExplain: () => void;
   onRefresh: () => void;

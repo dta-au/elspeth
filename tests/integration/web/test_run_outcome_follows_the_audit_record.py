@@ -257,6 +257,15 @@ async def test_unanswered_start_waits_for_recovery(
             monkeypatch.setattr(service_module, "open_landscape_db", first_open)
         else:
             monkeypatch.setattr(sessions, "get_run", first_question)
+            read_candidate = sessions.read_recoverable_run_record
+
+            async def first_visit(run_id: UUID) -> Any:
+                if during_visit and len(failures) < tries:
+                    failures.append(fault)
+                    raise errors.pop()
+                return await read_candidate(run_id)
+
+            monkeypatch.setattr(sessions, "read_recoverable_run_record", first_visit)
         (run,) = await admit_runs(app, tmp_path, 1)
         await _released(app, run.id)
         assert failures == [fault]

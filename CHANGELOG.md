@@ -82,6 +82,9 @@ stays in the commit history.
     the wrong type follows the source's `on_validation_failure`, and an
     optional one that is missing arrives as null, which can change the output
     and the row's hash.
+17. A Web run that an update overtook before it began is stored as `cancelled`
+    with `settlement: not_started` and the cancellation source `operator`. A
+    program that reads runs through the API must know these two values.
 
 ### Fixed
 
@@ -90,6 +93,12 @@ stays in the commit history.
   missing, or it waits. If a run can't continue at all, the page says that you
   can cancel it and start again. The same reason appears when such a run keeps
   you from starting another.
+- **A run that an update overtook says "Not started".** If ELSPETH is updated
+  before a requested Web run begins, the page says that nothing was processed
+  and that you can start it again. Before, the run looked as if you had
+  cancelled it.
+- With several servers, a run that one of them set aside after an uncertain
+  write is no longer cancelled by another.
 - **Text you were still writing comes back after an expired sign-in.** In the
   same tab, for up to 30 minutes, and only for the same person: a message, a
   prompt file, pasted YAML, an answer on a card, an edited earlier message, the

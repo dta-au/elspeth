@@ -9,6 +9,7 @@ import { useExecutionStore } from "@/stores/executionStore";
 import { useSessionStore } from "@/stores/sessionStore";
 import type { Run, RunAccounting } from "@/types/index";
 import { InlineRunResults } from "./InlineRunResults";
+import { RunOutcomeNotice } from "./RunOutcomeNotice";
 
 vi.mock("@/api/websocket", () => ({ connectToRun: vi.fn(() => ({ close: vi.fn() })) }));
 vi.mock("@/components/audit/AuditReadinessPanel", () => ({ AuditReadinessPanel: () => null }));
@@ -53,7 +54,7 @@ async function follow() {
   return { reads, socket, view };
 }
 
-async function finish(socket: WebSocketCallbacks, how: "failed" | "cancelled" | "REST") {
+async function finish(socket: WebSocketCallbacks, how: "failed" | "cancelled" | "REST" | "queued") {
   await act(async () => {
     if (how === "REST") {
       await store().cancel(run.id);
@@ -61,7 +62,8 @@ async function finish(socket: WebSocketCallbacks, how: "failed" | "cancelled" | 
       const data = { status: "failed" as const, detail: "Processing stopped.", node_id: null };
       socket.onFailed({ ...event, event_type: "failed", data }, data);
     } else {
-      const data = { status: "cancelled" as const, ...live };
+      const counts = how === "queued" ? { ...live, source_rows_processed: 0, tokens_succeeded: 0, tokens_failed: 0 } : live;
+      const data = { status: "cancelled" as const, ...counts };
       socket.onCancelled({ ...event, event_type: "cancelled", data }, data);
     }
   });
@@ -303,6 +305,7 @@ describe("final run counts", () => {
 
   it.each(["unmount", "session change"])("removes the pending retry on %s", async (change) => {
     const { reads, socket, view } = await follow();
+    reads.mockResolvedValue([{ ...run, status: "cancelled", settlement: null }]);
     await finish(socket, "cancelled");
     expect(screen.getByText(waiting)).toBeInTheDocument();
     if (change === "unmount") view.unmount();
@@ -315,13 +318,87 @@ describe("final run counts", () => {
     expect(reads.mock.calls.map(([session]) => session)).toEqual(change === "unmount" ? ["s1"] : ["s1", "s2"]);
   });
 
-  it("speaks a late settlement once, including across later accounting updates", async () => {
+  it.each(["socket", "REST", "off-tab"])("shows an update before start through %s, history and reload", async (how) => {
+    const pending: Run = { ...run, status: "pending", hold: "storage" };
+    const message = "Not started. ELSPETH was updated before this run began, and nothing was processed. Start it again.";
+    const ended: Run = { ...run, status: "cancelled", settlement: "not_started", error: message, hold: null };
+    const reads = vi.spyOn(api, "fetchRuns").mockResolvedValue([pending]);
+    const view = render(<InlineRunResults />);
+    render(<RunOutcomeNotice />);
+    await advance(0);
+    const progress = within(screen.getByRole("region", { name: "Pipeline run results" })).getByRole("status");
+    const outcome = screen.getByTestId("run-outcome-status-region");
+    const spoken: string[] = [];
+    const observer = new MutationObserver(() => spoken.push(progress.textContent ?? "", outcome.textContent ?? ""));
+    for (const region of [progress, outcome]) observer.observe(region, { childList: true, characterData: true, subtree: true });
+    if (how === "off-tab") view.unmount();
+    if (how !== "REST") {
+      reads.mockRejectedValueOnce(new Error("Offline"));
+      await finish(vi.mocked(connectToRun).mock.calls[0][2], "queued");
+    } else {
+      vi.mocked(api.cancelRun).mockResolvedValue({ status: "cancelled", cancel_requested: false, settlement: "not_started", error: message });
+      await act(async () => { await store().cancel(run.id); });
+    }
+    await advance(0);
+    expect(document.body).not.toHaveTextContent(/cancelled/i);
+    expect(outcome).toHaveTextContent(how === "REST" ? message : "Run ended.");
+    reads.mockResolvedValue([ended]);
+    await advance(1000);
+    observer.disconnect();
+    expect(spoken.join(" ")).not.toMatch(/cancelled/i);
+    expect(outcome).toHaveTextContent(message);
+    if (how === "off-tab") {
+      expect(document.querySelector(".run-outcome-notice")).toHaveTextContent(message);
+      return;
+    }
+    expect(progress).toHaveTextContent(message);
+    expect(document.body).not.toHaveTextContent(/cancelled/i);
+    expect(screen.getByText("Not started")).toBeVisible();
+    expect(document.querySelector(".progress-cancelled-msg")).toHaveTextContent(message);
+    expect(document.querySelector(".run-outcome-notice")).toHaveTextContent(message);
+    expect(screen.queryByText(waiting)).not.toBeInTheDocument();
+    expect(screen.queryByText(holds[0][2])).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Hide run results" }));
+    expect(screen.getByText("Not started")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Runs (1)" }));
+    const history = within(screen.getByRole("dialog"));
+    expect(history.getByText("Not started")).toBeVisible();
+    expect(history.getByText(message)).toBeVisible();
+    expect(document.body).not.toHaveTextContent(/cancelled/i);
+    cleanup();
+    store().reset();
+    render(<InlineRunResults />);
+    await advance(0);
+    expect(screen.getByRole("status")).toHaveTextContent(message);
+    expect(document.body).not.toHaveTextContent(/cancelled/i);
+  });
+
+  it.each(["REST", "socket", "confirmed"])("announces an ordinary queued cancellation immediately through %s", async (how) => {
+    const reads = vi.spyOn(api, "fetchRuns").mockResolvedValue([{ ...run, status: "pending", cancel_requested: how === "socket" }]);
+    render(<InlineRunResults />);
+    await advance(0);
+    if (how === "confirmed") reads.mockResolvedValue([{ ...run, status: "cancelled", settlement: null }]);
+    else reads.mockRejectedValueOnce(new Error("Offline"));
+    await finish(vi.mocked(connectToRun).mock.calls[0][2], how === "socket" ? "queued" : "REST");
+    expect(screen.getByRole("status")).toHaveTextContent("Pipeline execution was cancelled.");
+    expect(screen.getByText("cancelled")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Hide run results" }));
+    expect(screen.getByText("Cancelled")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Runs (1)" }));
+    expect(within(screen.getByRole("dialog")).getByText("cancelled")).toBeVisible();
+  });
+
+  it.each(["event", "list"])("speaks a late settlement once with the %s first", async (first) => {
     const { reads, socket } = await follow();
     const region = screen.getByRole("status");
     const spoken: string[] = [];
     const observer = new MutationObserver(() => spoken.push(region.textContent ?? ""));
     observer.observe(region, { childList: true, characterData: true, subtree: true });
     const settled: Run = { ...run, status: "cancelled", settlement: "stopped_by_system", error: "Interrupted while reading input." };
+    if (first === "list") {
+      reads.mockResolvedValue([{ ...run, status: "cancelled", settlement: null }]);
+      await act(async () => { await store().loadRuns("s1"); });
+    }
     await finish(socket, "cancelled");
     reads.mockResolvedValue([settled]);
     await act(async () => { await store().loadRuns("s1"); });
@@ -329,7 +406,7 @@ describe("final run counts", () => {
     await act(async () => { await store().loadRuns("s1"); });
     observer.disconnect();
     expect(screen.getByRole("status")).toBe(region);
-    expect(spoken).toEqual(["Pipeline execution was cancelled.", settled.error]);
+    expect(spoken).toEqual([first === "list" ? "Pipeline execution was cancelled." : "Run ended.", settled.error]);
     expect(screen.getByText("Pipeline execution was cancelled.", { selector: "strong" })).toHaveAttribute("aria-hidden", "true");
   });
 

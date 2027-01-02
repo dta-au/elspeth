@@ -45,7 +45,8 @@ GRAMMARS = {
 # closed_prompt_file_names reads the file names of closed prompt cards: one select on its own connection, bound to the session.
 # planner_proposal_context reads the waiting proposal and the last decision in its own transaction; it writes nothing.
 # resolve_interpretation_event hands the verified draft of a card to a callback; no statement, lease or lock changed.
-NAMESPACE_GRAMMAR = "c6c13681e270d022175fe86ad15dc5737033e3d825b342406b18d56c75c421b9"
+# has_run_events reads one event id of a run on its own connection; it writes nothing.
+NAMESPACE_GRAMMAR = "07fa244aba9117978f25d7128332c1b4979bd361f3c9d3aa260b69a15946a052"
 MASK = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR | inspect.CO_ITERABLE_COROUTINE
 SUPPLIERS = (
     ("RequiredWorkCoordinator", "elspeth.web.required_work", REQUIRED),

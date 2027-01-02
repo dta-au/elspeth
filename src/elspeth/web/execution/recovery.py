@@ -76,11 +76,13 @@ from elspeth.web.execution.settlement import (
     DEFERRAL_HOLDS,
     ENDED_IN_AUDIT,
     MID_READ,
+    UPDATE_REASONS,
     RecoveryDeferralCause,
     RecoveryPassOwner,
     RecoverySettlement,
     RunRecoveryDeferred,
     select_recovery_settlement,
+    stored_recovery_settlement,
     waits_for_a_secret,
 )
 from elspeth.web.landscape_access import audit_store_did_not_answer, record_of_run, store_refuses_writes
@@ -577,11 +579,8 @@ def _log_settlement_superseded(run: RunRecord, settlement: RecoverySettlement) -
 
 
 def _settled_by_recovery(run: RunRecord) -> bool:
-    """Whether recovery's own settlement wrote this terminal status.
-
-    Only the settlement writer stores ``cancellation_source='reconciler'``.
-    """
-    return run.status == "cancelled" and run.cancellation_source is CancellationSource.RECONCILER
+    """Whether recovery's own settlement wrote this terminal status."""
+    return stored_recovery_settlement(status=run.status, cancellation_source=run.cancellation_source) is not None
 
 
 def _only_closing_steps_left(run: RunRecord) -> bool:
@@ -671,7 +670,7 @@ def project_settlement(
         "rows_routed_failure": accounting.routing.routed_failure if accounting is not None else run.rows_routed_failure,
         "rows_quarantined": accounting.routing.quarantined if accounting is not None else run.rows_quarantined,
     }
-    if run.status == "pending":
+    if run.status == "pending" and settlement.source is not CancellationSource.OPERATOR:
         transaction.runs.transition_run_status(
             run_id=run.id,
             status="running",
@@ -689,13 +688,15 @@ def project_settlement(
             else None,
             **counters,
         )
-    if run.status == "cancelled" and run.cancellation_source is not None and run.cancellation_source.value == "reconciler":
+    if _settled_by_recovery(run):
         # The first pass already committed its cause. A later upgrade may
         # select a different entry; never relabel the durable user outcome.
         if run.error is None or run.recovery_required_reason is None:
             raise AuditIntegrityError("Recovered settlement has no stored cause or message")
     else:
-        transaction.runs.mark_recovery_settlement(run_id=run.id, reason=settlement.reason, message=settlement.message)
+        transaction.runs.mark_recovery_settlement(
+            run_id=run.id, reason=settlement.reason, message=settlement.message, source=settlement.source
+        )
     transaction.runs.append_terminal_run_event_once(
         run_id=run.id,
         timestamp=datetime.now(UTC),
@@ -1537,7 +1538,16 @@ class RunRecoveryCoordinator:
             # actor's. The pre-fix drift step deferred the same way.
             # A run interrupted while reading its input was settled before this
             # route; one whose sources are not complete here has not begun any.
-            settlement = select_recovery_settlement(sources_complete=None, cause=refused.reason, user_intent=False)
+            before_start = (
+                refused.reason in UPDATE_REASONS
+                and observation.status is None
+                # RunRecord requires routed and quarantined counts to be subsets of these outcomes.
+                and run.rows_processed == run.rows_succeeded == run.rows_failed == 0
+                and not await self._sessions.has_run_events(run.id)
+            )
+            settlement = select_recovery_settlement(
+                sources_complete=None, cause=refused.reason, user_intent=False, before_start=before_start
+            )
             if settlement is None:
                 if waits_for_a_secret(refused.reason):
                     raise RunRecoveryDeferred(RecoveryDeferralCause.SECRET_UNAVAILABLE) from refused
@@ -1739,7 +1749,9 @@ class RunRecoveryCoordinator:
         transferred = False
         try:
             obligation.assert_business_dispatch(lease.context)
-            run = await self._sessions.get_run(candidate.id)
+            run = await self._sessions.read_recoverable_run_record(candidate.id)
+            if run is None:
+                return
             observation = await self._observe(str(run.id))
             await run_sync_in_worker(lease.guard_external_effect)
             if observation.live_leader:

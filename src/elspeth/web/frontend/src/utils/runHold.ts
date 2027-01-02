@@ -1,4 +1,16 @@
-import type { RunHold } from "@/types/index";
+import type { RunHold, RunProgress, RunStatus } from "@/types/index";
+
+/** A socket event alone cannot say who ended the run. */
+export function runEnding(status: RunStatus | null, run?: RunProgress["cancellation"] | null) {
+  if (status !== "cancelled") return null;
+  if (run?.status !== status || run.awaitingSettlement) {
+    return { label: "Run ended", message: "Run ended." };
+  }
+  if (run.settlement === "not_started") {
+    return { label: "Not started", message: run.error ?? "Not started." };
+  }
+  return null;
+}
 
 const messages: Record<RunHold, string> = {
   storage: "Storage is unavailable. Wait, or cancel this run.",

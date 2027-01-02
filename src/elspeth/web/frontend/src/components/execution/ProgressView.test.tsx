@@ -351,6 +351,11 @@ describe("ProgressView", () => {
     // ``progress-cancelled-msg`` no longer carries a competing role.
     const region = screen.getByRole("status");
     expect(region).toHaveAttribute("aria-live", "polite");
+    expect(region).not.toHaveTextContent(/cancelled/i);
+    act(() => useExecutionStore.setState({ runs: [{
+      id: "run-1", session_id: "sess-1", status: "cancelled", settlement: null, error: null, accounting: null,
+      started_at: "2026-12-27T00:00:00Z", finished_at: "2026-12-27T00:00:01Z", composition_version: 1,
+    }] }));
     expect(region).toHaveTextContent("Pipeline execution was cancelled.");
     expect(screen.getAllByText("Pipeline execution was cancelled.")).toHaveLength(2);
   });
