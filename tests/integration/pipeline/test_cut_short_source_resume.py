@@ -92,11 +92,20 @@ class _Pipeline:
             sources={"primary": as_source(self.source_type(self.options))},
             transforms=[as_transform(transform)],
             sinks={name: as_sink(sink) for name, sink in self.sinks.items()},
+            # A spawned process has no conftest to fill in the mode of a test output, nor the catalog below.
+            sink_effect_modes=dict.fromkeys(self.sinks, "write"),
         )
 
     def run(self, stop: threading.Event | None = None) -> Any:
         config = self.config(PassTransform() if stop is None else _StopAfterTwo(stop))
-        return self.orchestrator.run(config, graph=build_production_graph(config), payload_store=self.payloads, shutdown_event=stop)
+        return self.orchestrator.run(
+            config,
+            graph=build_production_graph(config),
+            payload_store=self.payloads,
+            shutdown_event=stop,
+            openrouter_catalog_sha256="0" * 64,
+            openrouter_catalog_source="bundled",
+        )
 
     def interrupt(self) -> str:
         with pytest.raises(GracefulShutdownError) as interrupted:
