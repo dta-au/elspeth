@@ -165,7 +165,9 @@ locals {
     essential  = true
     entryPoint = ["/bin/sh", "-ceu", local.ecs_identity_wrapper, "--"]
     command    = ["web", "--host", "0.0.0.0", "--port", "8451"]
-    dependsOn  = local.service_web_depends_on
+    # The entryPoint above replaces the image's init, so ECS supplies one.
+    linuxParameters = { initProcessEnabled = true }
+    dependsOn       = local.service_web_depends_on
     portMappings = [{
       containerPort = 8451
       hostPort      = 8451

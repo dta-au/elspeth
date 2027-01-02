@@ -702,8 +702,18 @@ def test_release_dockerfile_keeps_builder_os_packages_out_of_the_runtime() -> No
     assert "COPY --from=builder /opt/venv /opt/venv" in runtime
     assert "COPY --from=builder /runtime-root/ /" in runtime
     assert "RUN " not in runtime
-    assert 'ENTRYPOINT ["/opt/venv/bin/elspeth"]' in runtime
     assert "ln -s /busybox/sh /runtime-root/usr/bin/sh" in dockerfile
+
+
+def test_release_image_passes_arguments_directly_to_the_absolute_cli() -> None:
+    runtime = _stage_instructions("runtime")
+    (entrypoint,) = [json.loads(line.removeprefix("ENTRYPOINT ")) for line in runtime if line.startswith("ENTRYPOINT ")]
+    assert entrypoint[-1] == "/opt/venv/bin/elspeth"
+    assert [line for line in runtime if line.startswith("CMD ")] == ['CMD ["--help"]']
+
+
+def test_release_image_starts_the_debian_subreaper() -> None:
+    assert 'ENTRYPOINT ["/usr/bin/tini", "-s", "--", "/opt/venv/bin/elspeth"]' in _stage_instructions("runtime")
 
 
 def test_release_dockerfile_stages_system_xml_libraries_and_notices() -> None:
