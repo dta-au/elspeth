@@ -359,3 +359,119 @@ def test_a_run_ends_although_the_limiter_never_grants_the_waiting_row(
 
     print(f"from the failed renewal to the end of the run: {outage.seconds_to_the_end:.3f} s, {type(outage.error).__name__}")
     assert outage.sends == 0
+
+
+class AwsRenewalCases:
+    @pytest.mark.parametrize("worker", [False, True], ids=["guardrail", "textract"])
+    @pytest.mark.parametrize("lose", [False, True], ids=["renew", "lose"])
+    def test_retry_wait_renews_on_the_owner_thread(self, call_url, monkeypatch, worker, lose):
+        from threading import get_ident
+
+        from elspeth.contracts import TokenInfo, TransformResult
+        from elspeth.contracts.errors import LimiterWaitInterrupted, SchedulerLeaseLostError
+        from elspeth.contracts.limiter_wait import bind_limiter_waits, exclude_limiter_waits, renew_claim_during_limiter_waits
+        from elspeth.core.landscape.database_clock import read_landscape_decision_time
+        from elspeth.core.landscape.schema import token_work_items_table
+        from elspeth.engine.batch_adapter import SharedBatchAdapter
+        from tests.fixtures.factories import make_token_info
+        from tests.fixtures.landscape import leader_coordination_token, member_token_for
+        from tests.integration.plugins.transforms.aws.test_aws_dispatch import _prepare
+        from tests.unit.core.landscape.test_call_recording import _setup
+        from tests.unit.plugins.transforms.aws.test_guardrails_client import response
+        from tests.unit.plugins.transforms.aws.test_sdk_attempts import aws_endpoint, build_sdk
+
+        held, release, stop = Event(), Event(), Event()
+        owner = get_ident()
+        trace = []
+        adapter = SharedBatchAdapter()
+        token: TokenInfo = make_token_info(token_id="tok-1", row_id="row-1")
+        waiter = adapter.register(token.token_id, "state-1")
+
+        def grant(name, weight):
+            if trace:
+                held.set()
+                return release.is_set()
+            return True
+
+        def renew():
+            if not held.is_set() or release.is_set():
+                return
+            assert owner == get_ident()
+            assert waits.holds_claim()
+            (opened,) = factory.query.get_calls("state-1")
+            assert opened.status is CallStatus.SENT
+            if lose:
+                expiry = factory.scheduler.heartbeat_lease(
+                    member_token=member, work_item_id=item, lease_owner=member.worker_id, lease_seconds=1
+                )
+                deadline = monotonic() + _PATIENCE
+                with db.read_only_connection() as conn:
+                    while read_landscape_decision_time(conn) <= expiry:
+                        assert monotonic() < deadline
+                        sleep(0.01)
+                assert factory.scheduler.recover_expired_leases(coordination_token=leader, stall_budget_seconds=0) == 1
+            factory.scheduler.heartbeat_lease(member_token=member, work_item_id=item, lease_owner=member.worker_id, lease_seconds=600)
+            with db.read_only_connection() as conn:
+                assert conn.scalar(select(token_work_items_table.c.lease_expires_at)) > initial
+            release.set()
+
+        def deliver():
+            send()
+            adapter.emit(token, TransformResult.success(token.row_data, success_reason={"action": "done"}), "state-1")
+
+        answer = {"JobId": "job-1"} if worker else response()
+        answer.pop("ResponseMetadata", None)
+        with (
+            LandscapeDB.from_url(call_url) as db,
+            aws_endpoint(["InternalServerError", answer], trace),
+            closing(build_sdk("submit" if worker else "prompt")) as sdk,
+            closing(RateLimiter("aws", requests_per_minute=2, limiter_wait_seconds=15)) as limiter,
+            renew_claim_during_limiter_waits(renew),
+            exclude_limiter_waits() as waits,
+            ThreadPoolExecutor(1) as pool,
+        ):
+            monkeypatch.setattr(limiter._limiter, "try_acquire", grant)
+            method = sdk.start_document_analysis if worker else sdk.apply_guardrail
+            if lose:
+                _setup(db=db)
+            factory, send = _prepare(db, "start_document_analysis" if worker else "apply_guardrail", method, existing=lose, limiter=limiter)
+            leader = leader_coordination_token(factory, "run-1")
+            with db.read_only_connection() as conn:
+                columns = token_work_items_table.c
+                item, initial, holder = conn.execute(select(columns.work_item_id, columns.lease_expires_at, columns.lease_owner)).one()
+            member = member_token_for(db.engine, run_id="run-1", worker_id=holder)
+            assert (member.worker_id != leader.worker_id) is lose
+            if worker:
+                future = pool.submit(bind_limiter_waits(deliver, cancellations=(stop,)))
+                try:
+                    assert held.wait(10)
+                    if lose:
+                        with pytest.raises(SchedulerLeaseLostError):
+                            waiter.wait(timeout=5, waits=waits)
+                        stop.set()
+                        with pytest.raises(LimiterWaitInterrupted):
+                            future.result(timeout=10)
+                    else:
+                        assert waiter.wait(timeout=5, waits=waits).status == "success"
+                        future.result(timeout=10)
+                finally:
+                    stop.set()
+                    release.set()
+            elif lose:
+                with pytest.raises(SchedulerLeaseLostError):
+                    send()
+            else:
+                send()
+            (call,) = factory.query.get_calls("state-1")
+            assert call.status is (CallStatus.ERROR if lose else CallStatus.SUCCESS)
+            assert trace == ["arrival"] * (1 if lose else 2)
+            assert held.is_set() and (lose or release.is_set())
+
+
+@pytest.fixture
+def call_url(tmp_path):
+    return f"sqlite:///{tmp_path / 'audit.db'}"
+
+
+class TestAwsRenewal(AwsRenewalCases):
+    pass
