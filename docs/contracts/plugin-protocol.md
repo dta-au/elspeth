@@ -270,6 +270,9 @@ _on_validation_failure: str
 on_success: str | None
 ```
 
+`source_file_hash` identifies the released plugin file. It is not proof
+against changes on the host.
+
 `declared_guaranteed_fields` is the runtime declaration surface used by the
 source boundary contract. Sources derive it from their effective
 `SchemaConfig` after any source-specific schema rewrite. For example, the text

@@ -136,6 +136,15 @@ controls on this channel are in [09](09-secure-development-lifecycle.md) and
   belong to the deployment ([03](03-shared-responsibility-matrix.md)).
 - Plugins are trusted code; their configuration is user-controlled when a
   pipeline is written in the Web Composer.
+- The installed code is the released code. ELSPETH records its own version
+  and, for each plugin, the plugin version and the file fingerprint from the
+  release. It does not compare the installed files with the release. A check
+  inside the product cannot protect itself from someone who can change the
+  product, so this protection has to come from outside it. Every assurance
+  ELSPETH gives depends on this. If the installed code is changed, none of
+  them holds, and the audit record cannot be relied on for what was or was
+  not done. The deployment protects the installed code
+  ([03](03-shared-responsibility-matrix.md)) [EV-331].
 - The identity provider authenticates people correctly and enforces MFA
   where required; ELSPETH does not read IdP group or role claims
   ([06 § 1.1](06-identity-and-access.md#11-providers)).
@@ -505,8 +514,8 @@ AWS, private directories, distinct databases); readiness reports unsafe
 governance combinations [EV-110] [EV-320] [EV-328] [EV-409] [EV-627]
 [EV-711] [EV-712].
 
-Risk reference: activate controlled risk register `R-016` when the deployment
-decision makes it applicable.
+Risk reference: activate controlled risk registers `R-016` and `R-025` when the
+deployment decision makes them applicable.
 
 ### 4.13 Operator configuration and CLI execution
 
@@ -654,6 +663,7 @@ controlled register.
 | T-035 | S, I, D, E | Gateway bearer stolen or listener exposed | 4.16 | Upstream model authority, prompts and service capacity (C, A) | Strict constant-time bearer check, bounded API and deployment ingress/rate controls | Deployment | High — one static bearer authorises use without end-user/tenant attribution | `R-022` if applicable |
 | T-036 | T, I, E | Gateway adapter/runtime compromised | 4.16 | Gateway credentials, prompts and responses (C, I) | Fixed-origin/bounded wire validation, supply-chain admission and non-root image | Residual | Critical — adapter code already executes inside the credential-bearing process | `R-023` |
 | T-037 | T, I, D, E | Crafted PDF exploits native PDFium worker | 4.17 | Service account, pipeline data and runtime (C, I, A) | Spawn/recycle, bounds, Linux rlimits, timeout/kill, temporary-output containment and measured renderer identity | Residual | Critical — process isolation does not contain native code with inherited service-account authority | `R-024` |
+| T-038 | T, R | Installed product code is changed after release | 4.12 | All product assurances, including outputs and the audit trail (C, I, A) | Signed images, digests and release metadata let the deployment verify what it installs; the running product does not check its installed files | Deployment | Critical — every assurance of the product depends on the installed code | `R-025` if applicable |
 
 ### 5.1 STRIDE coverage by surface
 
@@ -674,7 +684,7 @@ the register above gives the primary consequence and controls.
 | 4.9 Information and observability | Identity-bearing surfaces are covered at 4.1 | Endpoints are read-only; no separate tampering path | Endpoints make no user-attributed decision; no separate path | T-025 | T-026 covers shared web capacity | Endpoints grant no additional authority; no separate path |
 | 4.10 Resource exhaustion | Not applicable to the availability-only surface | Not applicable to the availability-only surface | Not applicable to the availability-only surface | Not applicable to the availability-only surface | T-015, T-026 | Not applicable to the availability-only surface |
 | 4.11 Supply chain and build | T-027 (artefact identity) | T-027 | T-027 (provenance) | Disclosure is a consequence of T-027, not a separate supply-chain path | T-027 | T-027 |
-| 4.12 Deployment hardening | T-028 | T-028 | Deployment records provide attribution; T-028 covers loss of that control | T-028 | T-028 | T-028 |
+| 4.12 Deployment hardening | T-028 | T-028, T-038 | Deployment records provide attribution; T-028 and T-038 cover loss of that control | T-028 | T-028 | T-028 |
 | 4.13 Operator configuration and CLI | Operator/change identity is a deployment control; T-034 covers substitution | T-034 | T-034 covers provenance loss; runtime audit records effects | T-034 | T-026 covers shared capacity; malicious effects are T-034 | T-034 |
 | 4.14 Email verification and share capabilities | T-030, T-031 | Signature/token integrity controls are part of T-030/T-031 | Access/auth events attribute observed use but do not bind the intended recipient | T-030, T-031 | T-026 covers shared web capacity | T-031 |
 | 4.15 Standalone Composer MCP | Host OS identity is the authority boundary; T-032 covers misplaced authority | T-032, T-033 | T-033 | T-032, T-033 | T-032 | T-032 |
@@ -742,6 +752,7 @@ controlled register and reconcile them as required by
 | Secret wiring allowlist entries that send a secret to a network destination, and their origin pins | — | DEPLOYMENT-TODO: |
 | `http.allowed_origins` required for fetching plugins in the web policy | yes / no | DEPLOYMENT-TODO: |
 | Network ingress, egress and TLS controls inherited from the platform | Control and evidence references | DEPLOYMENT-TODO: |
+| Protection of the installed code | Host and image access, file rights or read-only image, change control, monitoring and personnel requirements | DEPLOYMENT-TODO: |
 | Who can reach `/api/system/status`, `/api/ready` and `/metrics` | — | DEPLOYMENT-TODO: |
 | MCP servers deployed, and to whom they are exposed | — | DEPLOYMENT-TODO: |
 | Composer MCP host/provider, dedicated process identity, single-tenant scratch custody and cross-process exclusion | — | DEPLOYMENT-TODO: |
