@@ -136,6 +136,10 @@ stays in the commit history.
   names, media types and page ranges of the Azure steps. In a Dataverse lookup
   such a value fails its row. In YAML, a text block written with `|` ends with
   a line break; write these values on one line.
+- **Replay gives back each accepted row as it was read.** Its fields keep their
+  order and its numbers their form: `1.0` stays `1.0`. Before, such a number came
+  back as `1`, and the replay could stop. A source column named `_repr` no longer
+  stops it either.
 - A source column whose name starts with an underscore, or with a digit such as
   `2024`, can be declared with a type under `fixed` and `flexible`. In 0.8.22
   such a source rejected every row or dropped the type.
