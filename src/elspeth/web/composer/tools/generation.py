@@ -3609,23 +3609,13 @@ def _gate_evaluation_failure_text(
                     "example schema.mode='fixed' or 'flexible' with schema.fields including <field>: int, then "
                     "re-run preview_pipeline.",
                 )
-            if field is not None and field.startswith("_"):
-                declaration = (
-                    f"A schema cannot declare {field!r}, because the name starts with an underscore. Give the column another name in "
-                    "the source's field_mapping, read that name in the condition, and declare it with an explicit numeric type in "
-                    "schema.fields under schema.mode='fixed' or 'flexible', then re-run preview_pipeline. "
-                )
-            else:
-                declaration = (
-                    "Patch the source schema to declare the compared field with an explicit numeric "
-                    "type, for example schema.mode='fixed' or 'flexible' with schema.fields including "
-                    f"{field + ': int' if field is not None else '<field>: int'}, then re-run preview_pipeline. "
-                )
             return (
                 f"{subject} mixes incompatible types. Observed CSV "
                 "source values are strings unless the source schema declares explicit field types. "
                 f"{_GATE_EVALUATION_WITHHELD_NOTE}",
-                f"{declaration}"
+                "Patch the source schema to declare the compared field with an explicit numeric "
+                "type, for example schema.mode='fixed' or 'flexible' with schema.fields including "
+                f"{field + ': int' if field is not None else '<field>: int'}, then re-run preview_pipeline. "
                 "If the field is meant to stay text, the incompatibility is elsewhere in the condition: check "
                 "the operand and argument types of each comparison, function call and index in it, and correct "
                 "the one that mixes types.",

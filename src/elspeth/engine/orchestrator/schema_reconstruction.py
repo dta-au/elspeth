@@ -6,6 +6,7 @@ import re
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 
+from elspeth.contracts.data import RowField, create_row_model
 from elspeth.contracts.errors import AuditIntegrityError
 
 if TYPE_CHECKING:
@@ -97,7 +98,7 @@ def _create_schema_model(
                 f"Resume failed: Object schema with fields {sorted(properties)} has unsupported additionalProperties value: {additional!r}."
             )
         config = {"extra": "allow" if additional else "forbid"}
-    field_definitions: dict[str, Any] = {}
+    field_definitions: dict[str, RowField] = {}
 
     for field_name, raw_field_info in properties.items():
         field_info = cast(Mapping[str, object], raw_field_info)
@@ -108,9 +109,9 @@ def _create_schema_model(
             create_model=create_model,
             schema_base=schema_base,
         )
-        field_definitions[field_name] = (field_type, ... if field_name in required_fields else None)
+        field_definitions[field_name] = RowField(field_type, ... if field_name in required_fields else None)
 
-    return cast(type, create_model(model_name, __base__=schema_base, __config__=config, **field_definitions))
+    return create_row_model(model_name, base=schema_base, module=__name__, config=config, fields=field_definitions, factory=create_model)
 
 
 def _model_name_for_field(field_name: str) -> str:

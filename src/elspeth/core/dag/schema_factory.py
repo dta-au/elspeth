@@ -9,11 +9,12 @@ not graph topology.
 from __future__ import annotations
 
 import itertools
-from typing import Any, Literal
+from typing import Literal
 
-from pydantic import ConfigDict, create_model
+from pydantic import ConfigDict
 
 from elspeth.contracts import PluginSchema
+from elspeth.contracts.data import RowField, create_row_model
 from elspeth.contracts.schema import FIELD_TYPE_MAP, SchemaConfig
 from elspeth.core.dag.models import GraphValidationError
 
@@ -49,7 +50,7 @@ def build_coalesce_schema(
             component_type="coalesce",
         )
 
-    field_definitions: dict[str, Any] = {}
+    field_definitions: dict[str, RowField] = {}
     for fd in schema_config.fields:
         # Unguarded on purpose. Every FieldDefinition.parse path checks
         # SUPPORTED_TYPES membership before construction and set(FIELD_TYPE_MAP)
@@ -65,16 +66,16 @@ def build_coalesce_schema(
         can_be_none = fd.nullable or not fd.required
         field_type = python_type | None if can_be_none else python_type
         if fd.required:
-            field_definitions[fd.name] = (field_type, ...)
+            field_definitions[fd.name] = RowField(field_type, ...)
         else:
-            field_definitions[fd.name] = (field_type, None)
+            field_definitions[fd.name] = RowField(field_type, None)
 
     extra_mode: Literal["allow", "ignore", "forbid"] = "allow" if schema_config.mode == "flexible" else "forbid"
 
-    return create_model(
+    return create_row_model(
         f"_CoalesceUnionSchema_{counter}",
-        __base__=PluginSchema,
-        __module__=__name__,
-        __config__=ConfigDict(extra=extra_mode, strict=True),
-        **field_definitions,
+        base=PluginSchema,
+        module=__name__,
+        config=ConfigDict(extra=extra_mode, strict=True),
+        fields=field_definitions,
     )

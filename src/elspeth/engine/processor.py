@@ -3036,7 +3036,7 @@ class RowProcessor:
             # this wraps a whole fenced transaction.
             raise non_canonical_source_row_violation(
                 producer=f"Source {effective_source_plugin.name!r}" if effective_source_plugin is not None else "Source",
-                declared_fields=(effective_source_plugin.output_schema.model_fields if effective_source_plugin is not None else ()),
+                declared_fields=(effective_source_plugin.output_schema.row_fields if effective_source_plugin is not None else ()),
                 row=pipeline_row,
                 source_row_index=source_row_index,
                 exc=exc,
