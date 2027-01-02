@@ -73,6 +73,12 @@ class RecoveryDeferralCause(StrEnum):
     VISIT_FAILED = "visit_failed"
 
 
+class RecoveryPassOwner:
+    """Marks the observations of one recovery pass; compared by identity only."""
+
+    __slots__ = ()
+
+
 DEFERRAL_HOLDS: Mapping[RecoveryDeferralCause, RunHold | None] = MappingProxyType(
     {
         RecoveryDeferralCause.AUDIT_STORE_UNANSWERED: "storage",

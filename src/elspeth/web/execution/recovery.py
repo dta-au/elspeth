@@ -77,6 +77,7 @@ from elspeth.web.execution.settlement import (
     ENDED_IN_AUDIT,
     MID_READ,
     RecoveryDeferralCause,
+    RecoveryPassOwner,
     RecoverySettlement,
     RunRecoveryDeferred,
     select_recovery_settlement,
@@ -833,7 +834,7 @@ class RunRecoveryCoordinator:
         # Every run that recovery left as it is, and why: found by the pass
         # in progress, and as logged so far.
         self._found_on_hold: dict[str, RunOnHold] = {}
-        self._start_owner = object()
+        self._start_owner = RecoveryPassOwner()
         self._on_hold: dict[str, RunOnHold] = {}
         # For each run this process handed over for continuation: the leader
         # epoch observed at the last hand-over and how many hand-overs in a
@@ -906,7 +907,7 @@ class RunRecoveryCoordinator:
             owner_instance_id=self._sessions.session_operation_owner_instance_id,
         )
         # Read before the list: a run that a worker leaves open from here on is not forgotten by this pass.
-        self._start_owner = object()
+        self._start_owner = RecoveryPassOwner()
         left_open = self._execution.get_left_open_runs()
         try:
             listed = await self._sessions.list_recoverable_run_records()
