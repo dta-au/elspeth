@@ -64,6 +64,7 @@ class RowRecord(TypedDict):
     run_id: str
     source_node_id: str
     row_index: int
+    source_read_ordinal: int
     source_row_index: int
     ingest_sequence: int
     source_data_hash: str
@@ -420,7 +421,7 @@ class PerformanceReport(TypedDict):
 class ValidationErrorGroup(TypedDict):
     """Validation error group by source plugin."""
 
-    source_plugin: str | None
+    source_plugin: str
     schema_mode: ValidationErrorSchemaMode
     count: int
 
@@ -438,7 +439,7 @@ class TransformErrorGroup(TypedDict):
 
 
 class ValidationNodeGroup(ValidationErrorGroup):
-    node_id: str | None
+    node_id: str
 
 
 class TransformNodeGroup(TransformErrorGroup):
@@ -597,7 +598,8 @@ class ValidationErrorDetail(TypedDict):
     error: str
     row_id: str | None
     destination: str
-    node_id: str | None
+    node_id: str
+    source_error_ordinal: int
     row_hash: str
     row_data: dict[str, Any] | None
     schema_mode: ValidationErrorSchemaMode
@@ -691,7 +693,9 @@ class FailureTransformError(TypedDict):
 class FailureValidationError(TypedDict):
     """A validation error in failure context."""
 
-    plugin: str | None
+    node_id: str
+    source_error_ordinal: int
+    plugin: str
     row_hash: str | None
     sample_data: dict[str, Any] | None
 
@@ -783,6 +787,8 @@ class ContractViolationRecord(TypedDict):
     """A single contract violation."""
 
     error_id: str
+    node_id: str
+    source_error_ordinal: int
     violation_type: ContractViolationTypeValue
     normalized_field_name: str | None
     original_field_name: str | None

@@ -536,7 +536,8 @@ def _optional_enum_in_check(column_name: str, enum_type: type[StrEnum]) -> str:
 #   58 → The work journal records insertion order across claims and lease recovery.
 #   59 → Secret accesses have a committed begin and exactly one terminal settlement.
 #        Calls record the admitted request, its effect and the time of settlement.
-SQLITE_SCHEMA_EPOCH = 59
+#   60 → Source rows and validation errors carry durable order within the input.
+SQLITE_SCHEMA_EPOCH = 60
 
 schema_identity_table = create_schema_identity_table(metadata)
 
@@ -1118,6 +1119,7 @@ run_sources_table = Table(
     Column("lifecycle_state", String(32), nullable=False),
     # The refusal that says why a source stopped before the end of its input.
     Column("cut_short_error_id", String(32), ForeignKey("validation_errors.error_id")),
+    Column("input_content_hash", String(64)),
     Column("config_hash", String(64), nullable=False),
     Column("schema_json", Text),
     Column("schema_contract_json", Text),
@@ -1134,10 +1136,12 @@ run_sources_table = Table(
         name="ck_run_sources_lifecycle_state",
     ),
     CheckConstraint(
-        f"(lifecycle_state = '{RunSourceLifecycleState.CUT_SHORT}') = (cut_short_error_id IS NOT NULL)",
+        f"lifecycle_state = '{RunSourceLifecycleState.INTERRUPTED}' OR "
+        f"((lifecycle_state = '{RunSourceLifecycleState.CUT_SHORT}') = (cut_short_error_id IS NOT NULL))",
         name="ck_run_sources_cut_short_error",
     ),
     CheckConstraint(_LowerHex64Check("config_hash"), name="ck_run_sources_config_hash_hex"),
+    CheckConstraint(_OptionalLowerHex64Check("input_content_hash"), name="ck_run_sources_input_content_hash_hex"),
     CheckConstraint(_OptionalLowerHex32Check("schema_contract_hash"), name="ck_run_sources_schema_contract_hash_hex"),
     ForeignKeyConstraint(["source_node_id", "run_id"], ["nodes.node_id", "nodes.run_id"]),
 )
@@ -1251,6 +1255,7 @@ rows_table = Table(
     Column("source_node_id", String(NODE_ID_COLUMN_LENGTH), nullable=False),
     Column("row_index", Integer),
     Column("source_row_index", Integer, nullable=False),
+    Column("source_read_ordinal", Integer, nullable=False),
     Column("ingest_sequence", Integer, nullable=False),
     Column("source_data_hash", String(64), nullable=False),
     Column("source_data_ref", String(256)),
@@ -1259,6 +1264,7 @@ rows_table = Table(
     UniqueConstraint("row_id", "run_id"),
     UniqueConstraint("run_id", "source_node_id", "source_row_index"),
     UniqueConstraint("run_id", "ingest_sequence"),
+    CheckConstraint("source_read_ordinal >= 0", name="ck_rows_source_read_ordinal"),
     CheckConstraint(_LowerHex64Check("source_data_hash"), name="ck_rows_source_data_hash_hex"),
     # Composite FK to nodes (node_id, run_id)
     ForeignKeyConstraint(["source_node_id", "run_id"], ["nodes.node_id", "nodes.run_id"]),
@@ -3378,7 +3384,8 @@ validation_errors_table = Table(
     metadata,
     Column("error_id", String(32), primary_key=True),
     Column("run_id", String(64), ForeignKey("runs.run_id"), nullable=False),
-    Column("node_id", String(NODE_ID_COLUMN_LENGTH)),  # Source node where validation failed (nullable)
+    Column("node_id", String(NODE_ID_COLUMN_LENGTH), nullable=False),
+    Column("source_error_ordinal", Integer, nullable=False),
     Column("row_id", String(64)),  # Persisted quarantine row when one exists
     Column("row_hash", String(64), nullable=False),
     Column("row_data_json", Text),  # Store the row for debugging
@@ -3393,7 +3400,6 @@ validation_errors_table = Table(
     Column("normalized_field_name", String(256)),  # "amount_usd" for code reference
     Column("expected_type", String(32)),  # "int", "str", etc.
     Column("actual_type", String(32)),  # Type of actual value
-    # Composite FK to nodes (node_id, run_id) - nullable node_id supported
     ForeignKeyConstraint(
         ["node_id", "run_id"],
         ["nodes.node_id", "nodes.run_id"],
@@ -3404,9 +3410,12 @@ validation_errors_table = Table(
         ["rows.row_id", "rows.run_id"],
         ondelete="RESTRICT",
     ),
+    CheckConstraint("source_error_ordinal >= 0", name="ck_validation_errors_source_error_ordinal"),
     CheckConstraint(_LowerHex64Check("row_hash"), name="ck_validation_errors_row_hash_hex"),
 )
 
+SOURCE_ERROR_ORDER = (validation_errors_table.c.node_id, validation_errors_table.c.source_error_ordinal)
+Index("uq_validation_errors_source_ordinal", validation_errors_table.c.run_id, *SOURCE_ERROR_ORDER, unique=True)
 Index("ix_validation_errors_run", validation_errors_table.c.run_id)
 Index("ix_validation_errors_node", validation_errors_table.c.node_id)
 Index("ix_validation_errors_run_row", validation_errors_table.c.run_id, validation_errors_table.c.row_id)

@@ -249,6 +249,7 @@ class Row:
     # source_row_index) / (run_id, ingest_sequence) unique constraints. Typed
     # `int` (not `int | None`) to match the require_int guard and NOT NULL column;
     # ordered before the genuinely-optional source_data_ref.
+    source_read_ordinal: int
     source_row_index: int
     ingest_sequence: int
     source_data_ref: str | None = None  # None when payload stored inline
@@ -257,6 +258,7 @@ class Row:
     def __post_init__(self) -> None:
         """Validate int fields - Tier 1 crash on invalid types."""
         require_int(self.row_index, "row_index", min_value=0)
+        require_int(self.source_read_ordinal, "source_read_ordinal", min_value=0)
         require_int(self.source_row_index, "source_row_index", min_value=0)
         require_int(self.ingest_sequence, "ingest_sequence", min_value=0)
 
@@ -1485,11 +1487,14 @@ class RowLineage:
     # source_row_index) / (run_id, ingest_sequence) unique constraints, so they
     # are never None on a DB read. Typed `int` (not `int | None`) so the type
     # matches the require_int guard below and the NOT NULL column.
+    source_read_ordinal: int
     source_row_index: int
     ingest_sequence: int
+    source_repr: str | None = None
 
     def __post_init__(self) -> None:
         require_int(self.row_index, "row_index", min_value=0)
+        require_int(self.source_read_ordinal, "source_read_ordinal", min_value=0)
         require_int(self.source_row_index, "source_row_index", min_value=0)
         require_int(self.ingest_sequence, "ingest_sequence", min_value=0)
         freeze_fields(self, "source_data")
@@ -1535,7 +1540,8 @@ class ValidationErrorRecord:
 
     error_id: str
     run_id: str
-    node_id: str | None
+    node_id: str
+    source_error_ordinal: int
     row_hash: str
     error: str
     schema_mode: ValidationErrorSchemaMode
@@ -1548,6 +1554,11 @@ class ValidationErrorRecord:
     normalized_field_name: str | None = None  # Code name e.g. "amount_usd"
     expected_type: str | None = None  # e.g. "int", "str"
     actual_type: str | None = None  # Type of actual value
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.node_id, str) or not self.node_id:
+            raise ValueError("Validation error requires a source node_id")
+        require_int(self.source_error_ordinal, "source_error_ordinal", min_value=0)
 
 
 @dataclass(frozen=True, slots=True)

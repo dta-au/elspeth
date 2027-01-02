@@ -20,7 +20,7 @@ from elspeth.core.landscape.scheduler.work_items import ready_work_item_values
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import group_losses_table, group_records_table, rows_table, token_work_items_table, tokens_table
 from tests.fixtures.audit_hashing import fake_sha256
-from tests.fixtures.landscape import RecorderSetup, landscape_database_now, register_test_node
+from tests.fixtures.landscape import RecorderSetup, landscape_database_now, recorded_read_ordinal, register_test_node
 
 CLAIM_INDEX = {TokenWorkStatus.READY: "ix_token_work_items_ready", TokenWorkStatus.PENDING_SINK: "ix_token_work_items_pending_sink"}
 
@@ -81,6 +81,7 @@ def seed_waiting_items(
                     "row_index": row,
                     "source_row_index": row,
                     "ingest_sequence": row,
+                    "source_read_ordinal": recorded_read_ordinal(),
                     "source_data_hash": fake_sha256(f"row-{row}"),
                     "created_at": now,
                 }

@@ -111,6 +111,10 @@ def kill_writer(url: str, run_id: str, stop: str, *, replay: bool = False) -> No
     context = multiprocessing.get_context("spawn")
     parent, child = context.Pipe()
     process = context.Process(target=_writer, args=(url, run_id, stop, child, replay))
+    _kill_at_barrier(process, parent, child, stop)
+
+
+def _kill_at_barrier(process: multiprocessing.process.BaseProcess, parent: Connection, child: Connection, stop: str) -> None:
     process.start()
     child.close()
     try:
@@ -123,6 +127,46 @@ def kill_writer(url: str, run_id: str, stop: str, *, replay: bool = False) -> No
         process.join(30)
         parent.close()
     assert process.exitcode == -signal.SIGKILL
+
+
+def _delivery_fault(root: Path, pipe: Connection) -> None:
+    from tests.integration.pipeline.test_cut_short_source_resume import _Pipeline
+
+    pipeline = _Pipeline(root, "csv", "discard")
+    run_id = pipeline.interrupt()
+
+    def before_stamp(_policy, error: BaseException, _sources, **kwargs) -> None:
+        assert isinstance(error, FrameworkBugError)
+        pipe.send("before_stamp")
+        pipe.recv()
+
+    with (
+        patch("elspeth.engine.processor.run_boundary_checks", side_effect=FrameworkBugError("delivery fault")),
+        patch("elspeth.engine.orchestrator.resume.leaves_run_for_successor", before_stamp),
+    ):
+        pipeline.resume(run_id)
+
+
+@pytest.mark.timing_sensitive
+def test_cut_short_delivery_fault_before_run_stamp(tmp_path: Path) -> None:
+    from elspeth.core.checkpoint.recovery import check_source_lifecycle_resumable
+    from elspeth.core.landscape.schema import runs_table, validation_errors_table
+    from elspeth.web.execution.accounting import load_run_accounting_from_db
+
+    root = tmp_path / "run"
+    context = multiprocessing.get_context("spawn")
+    parent, child = context.Pipe()
+    _kill_at_barrier(context.Process(target=_delivery_fault, args=(root, child)), parent, child, "before_stamp")
+    with LandscapeDB.from_url(f"sqlite:///{root / 'audit.db'}", create_tables=False) as db:
+        with db.connection() as conn:
+            run_id, status = conn.execute(select(runs_table.c.run_id, runs_table.c.status)).one()
+            assert status == RunStatus.RUNNING.value
+            refusal = conn.execute(select(validation_errors_table)).one()
+            assert conn.scalar(select(run_sources_table.c.cut_short_error_id)) == refusal.error_id
+        assert check_source_lifecycle_resumable(db, run_id).incomplete_sources == {"primary": "interrupted"}
+        (stop,) = make_factory(db).run_status_projection.sources_cut_short(run_id)
+        assert stop.reason == refusal.error
+        assert load_run_accounting_from_db(db, landscape_run_id=run_id).sources_cut_short == [stop.sentence]
 
 
 def check_failure_death(url: str, stop: str) -> None:

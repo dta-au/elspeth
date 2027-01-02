@@ -29,13 +29,14 @@ from elspeth.contracts.engine import CollectorSuccessVerdict
 from elspeth.contracts.enums import FrameKind, NodeStateStatus, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError, RunLeadershipLostError
 from elspeth.contracts.freeze import require_int
+from elspeth.contracts.hashing import _normalize_frozen_and_reject_non_finite, declared_json
 from elspeth.contracts.identity import LineageFrame, innermost_own_frame, pop_fork_frame, truncate_at_closer_frame
 from elspeth.contracts.payload_dependencies import DependencyManifest
 from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.payload_store import EphemeralPayloadStore, PayloadNotFoundError
 from elspeth.contracts.scheduler import TokenWorkItem, TokenWorkStatus
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
-from elspeth.core.canonical import canonical_json, stable_hash
+from elspeth.core.canonical import normalize_for_canonical, stable_hash
 from elspeth.core.checkpoint.serialization import checkpoint_dumps, checkpoint_loads
 from elspeth.core.ids import generate_id
 from elspeth.core.landscape._database_ops import DatabaseOps
@@ -532,6 +533,7 @@ class RowTokenRepository:
         row_index: int,
         data: Mapping[str, object],
         *,
+        source_read_ordinal: int,
         source_row_index: int | None,
         ingest_sequence: int | None,
         row_id: str | None,
@@ -576,13 +578,12 @@ class RowTokenRepository:
         # Landscape owns payload persistence - serialize and store if configured
         final_payload_ref: str | None = None
         if self._payload_store is not None:
-            # Canonical JSON handles pandas/numpy/Decimal/datetime types.
-            # For quarantined data, fall back to json.dumps(repr()) if
-            # canonical serialization fails on non-canonical values.
+            # Both encodings use the same domain normalization as the semantic hash.
             if quarantined:
                 payload_bytes = canonical_or_recorded_repr_payload(data).encode("utf-8")
             else:
-                payload_bytes = canonical_json(data).encode("utf-8")
+                normalized = _normalize_frozen_and_reject_non_finite(normalize_for_canonical(data))
+                payload_bytes = declared_json(normalized).encode("utf-8")
             if store is not None:
                 dependencies = DependencyManifest() if quarantined else _row_dependencies(store, data, node_id=source_node_id)
                 refused = partial(_refused_envelope, (source_node_id, source_row_index, ingest_sequence), data_hash)
@@ -606,6 +607,7 @@ class RowTokenRepository:
             run_id=run_id,
             source_node_id=source_node_id,
             row_index=row_index,
+            source_read_ordinal=source_read_ordinal,
             source_row_index=source_row_index,
             ingest_sequence=ingest_sequence,
             source_data_hash=data_hash,
@@ -624,6 +626,7 @@ class RowTokenRepository:
             "run_id": row.run_id,
             "source_node_id": row.source_node_id,
             "row_index": row.row_index,
+            "source_read_ordinal": row.source_read_ordinal,
             "source_row_index": row.source_row_index,
             "ingest_sequence": row.ingest_sequence,
             "source_data_hash": row.source_data_hash,
@@ -638,6 +641,7 @@ class RowTokenRepository:
         row_index: int,
         data: Mapping[str, object],
         *,
+        source_read_ordinal: int,
         source_row_index: int | None = None,
         ingest_sequence: int | None = None,
         row_id: str | None = None,
@@ -656,6 +660,7 @@ class RowTokenRepository:
                 source_node_id,
                 row_index,
                 data,
+                source_read_ordinal=source_read_ordinal,
                 source_row_index=source_row_index,
                 ingest_sequence=ingest_sequence,
                 row_id=row_id,
@@ -748,6 +753,7 @@ class RowTokenRepository:
                         source.run_id == run_id,
                         source.row_id == row.row_id,
                         source.source_node_id == row.source_node_id,
+                        source.source_read_ordinal == row.source_read_ordinal,
                         source.source_data_ref == row.source_data_ref,
                         source.source_data_hash == prepared.source_hash,
                     )

@@ -31,6 +31,7 @@ from elspeth.contracts.sink_effects import SinkEffectMemberCandidate
 from elspeth.core.checkpoint import CheckpointManager
 from elspeth.core.landscape.execution.sink_effect_identity import resolve_sink_effect_members
 from elspeth.core.landscape.schema import RunSourceLifecycleState, operations_table, runs_table, token_outcomes_table
+from tests.fixtures import landscape
 from tests.fixtures.landscape import RecorderSetup, leader_coordination_token, make_recorder_with_run, register_test_node
 from tests.unit.core.landscape.test_sink_effect_reservation import _pipeline_request
 
@@ -53,7 +54,7 @@ def _setup_run_with_tokens(
     setup = make_recorder_with_run(run_id="run-adr038", leader_worker_id=_LEADER_WORKER_ID)
     refusal = None
     if lifecycle_state is RunSourceLifecycleState.CUT_SHORT:
-        refusal = setup.factory.data_flow.record_validation_error(
+        refusal = landscape.SourceErrors(setup.factory.data_flow).record(
             coordination_token=setup.coordination_token,
             node_id=setup.source_node_id,
             row_data={"line": 3},

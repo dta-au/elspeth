@@ -44,7 +44,7 @@ from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import nodes_table, rows_table, runs_table, tokens_table
 from tests.fixtures.audit_hashing import fake_sha256
-from tests.fixtures.landscape import insert_crashed_leader_seat, leader_token_for
+from tests.fixtures.landscape import insert_crashed_leader_seat, leader_token_for, recorded_read_ordinal
 from tests.helpers.checkpoint import create_checkpoint
 from tests.strategies.json import json_primitives
 
@@ -176,6 +176,7 @@ def setup_checkpoint_prerequisites(
                 row_index=0,
                 source_row_index=0,
                 ingest_sequence=0,
+                source_read_ordinal=recorded_read_ordinal(),
                 source_data_hash=fake_sha256("data-hash"),
                 created_at=now,
             )

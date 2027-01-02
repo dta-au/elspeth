@@ -45,6 +45,7 @@ from elspeth.core.landscape.model_loaders import (
     ValidationErrorLoader,
 )
 from elspeth.core.landscape.schema import (
+    SOURCE_ERROR_ORDER,
     artifacts_table,
     auth_events_table,
     batch_members_table,
@@ -305,9 +306,7 @@ class ConnectionBoundExportReadModel:
 
     def get_validation_errors_for_run(self, run_id: str) -> list[Any]:
         rows = self._connection.execute(
-            select(validation_errors_table)
-            .where(validation_errors_table.c.run_id == run_id)
-            .order_by(validation_errors_table.c.created_at, validation_errors_table.c.error_id)
+            select(validation_errors_table).where(validation_errors_table.c.run_id == run_id).order_by(*SOURCE_ERROR_ORDER)
         ).fetchall()
         return [self._validation_error_loader.load(row) for row in rows]
 

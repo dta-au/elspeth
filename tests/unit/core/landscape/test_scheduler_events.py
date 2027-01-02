@@ -47,6 +47,7 @@ from tests.fixtures.landscape import (
     leader_coordination_token,
     make_recorder_with_run,
     on_fresh_database_second,
+    recorded_read_ordinal,
     register_test_node,
 )
 
@@ -1454,6 +1455,7 @@ def test_pending_sink_batch_terminalization_records_per_token_events() -> None:
                 row_index=1,
                 source_row_index=1,
                 ingest_sequence=1,
+                source_read_ordinal=recorded_read_ordinal(),
                 source_data_hash=fake_sha256("hash-row-2"),
                 created_at=now,
             )
@@ -2458,6 +2460,7 @@ def _insert_scheduler_prerequisites(engine: Tier1Engine, *, now: datetime, leade
                 row_index=0,
                 source_row_index=0,
                 ingest_sequence=0,
+                source_read_ordinal=recorded_read_ordinal(),
                 source_data_hash=fake_sha256("hash-row-1"),
                 created_at=now,
             )
@@ -2542,6 +2545,7 @@ def _insert_foreign_scheduler_prerequisites(engine: Tier1Engine, *, now: datetim
                 row_index=0,
                 source_row_index=0,
                 ingest_sequence=0,
+                source_read_ordinal=recorded_read_ordinal(),
                 source_data_hash=fake_sha256("hash-row-foreign"),
                 created_at=now,
             )
@@ -2587,6 +2591,7 @@ def _insert_second_scheduler_token(engine: Tier1Engine, *, now: datetime) -> Non
                 row_index=1,
                 source_row_index=1,
                 ingest_sequence=1,
+                source_read_ordinal=recorded_read_ordinal(),
                 source_data_hash=fake_sha256("hash-row-2"),
                 created_at=now,
             )

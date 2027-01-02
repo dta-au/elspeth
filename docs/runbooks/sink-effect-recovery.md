@@ -2,7 +2,7 @@
 
 Use this runbook when a run has durable sink debt, an effect lease expired, or
 an external call may have completed without its response reaching ELSPETH. It
-applies to Landscape schema epoch 59 and the `sink-effect-v1` protocol.
+applies to Landscape schema epoch 60 and the `sink-effect-v1` protocol.
 Keep the payload store with its Landscape database for recovery.
 Recovery refuses to retry delivery if the decision and the original
 scheduler event disagree. A limiter refusal with
@@ -10,7 +10,7 @@ scheduler event disagree. A limiter refusal with
 It tells you nothing about an earlier attempt.
 Use the coordinator's reconciliation decision for the effect.
 
-This release accepts only `audit-export-v4`. The
+This release accepts only `audit-export-v5`. The
 [schema compatibility runbook](staging-session-db-recreation.md) authorizes no
 automatic migration, reset, restamping or downgrade.
 

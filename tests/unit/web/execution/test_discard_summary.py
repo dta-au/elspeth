@@ -11,6 +11,7 @@ from elspeth.contracts.enums import TerminalOutcome, TerminalPath
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import transform_errors_table, validation_errors_table
 from elspeth.web.execution.discard_summary import load_discard_summaries_from_db
+from tests.fixtures import landscape
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.landscape import RecorderSetup, claim_test_work_item, leader_member_token, make_recorder_with_run, register_test_node
 
@@ -329,6 +330,7 @@ def test_discard_summary_carries_stage_attribution_for_validation_and_transform_
             [
                 {
                     "error_id": "verr_discard_1",
+                    "source_error_ordinal": landscape.recorded_error_ordinals()[0],
                     "run_id": setup.run_id,
                     "node_id": setup.source_node_id,
                     "row_id": row.row_id,
@@ -341,6 +343,7 @@ def test_discard_summary_carries_stage_attribution_for_validation_and_transform_
                 },
                 {
                     "error_id": "verr_discard_2",
+                    "source_error_ordinal": landscape.recorded_error_ordinals()[1],
                     "run_id": setup.run_id,
                     "node_id": setup.source_node_id,
                     "row_id": row.row_id,

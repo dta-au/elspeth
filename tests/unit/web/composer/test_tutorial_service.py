@@ -33,7 +33,7 @@ from elspeth.web.composer.tutorial_service import (
 from elspeth.web.config import WebSettings
 from elspeth.web.sessions.protocol import RunRecord, SessionRunStatus
 from tests.fixtures.audit_hashing import fake_sha256
-from tests.fixtures.landscape import leader_coordination_token, make_factory, make_landscape_db
+from tests.fixtures.landscape import SourceErrors, leader_coordination_token, make_factory, make_landscape_db
 from tests.helpers.session_fences import RecordingSessionOperationAuthority
 
 
@@ -922,7 +922,7 @@ def test_count_discarded_rows_counts_only_discard_destination() -> None:
         schema_config=SchemaConfig.from_dict({"mode": "observed"}),
     )
     for i in range(2):
-        factory.data_flow.record_validation_error(
+        SourceErrors(factory.data_flow).record(
             coordination_token=coordination,
             node_id="source-0",
             row_data={"i": i},
@@ -931,7 +931,7 @@ def test_count_discarded_rows_counts_only_discard_destination() -> None:
             destination="discard",
         )
     # A quarantined-to-a-sink row must NOT be counted as discarded.
-    factory.data_flow.record_validation_error(
+    SourceErrors(factory.data_flow).record(
         coordination_token=coordination,
         node_id="source-0",
         row_data={"i": 99},

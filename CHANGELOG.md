@@ -65,7 +65,9 @@ stays in the commit history.
    them. A run of a pipeline refused under 8 or 9 cannot be resumed unchanged.
 10. Provision a new Sessions database for the Web (epoch 90). An earlier one is
     refused, and there is no migration. Save your pipelines and uploaded files
-    outside the application first. The Landscape database stays at epoch 59.
+    outside the application first. Provision a new Landscape audit database and
+    an empty payload directory. ELSPETH refuses an earlier audit database
+    and leaves it unchanged.
 11. Rename every output and every connection between steps that is called
     `discard`. The name is refused now; as a destination it always drops the
     row. Branches of a fork, a coalesce or a row union may keep it.
@@ -86,6 +88,12 @@ stays in the commit history.
     row, the run can't be resumed, also with `snapshot_for_resume: true`.
     Start it again. A run whose input was not read to its end is never
     recorded as completed.
+16. The Landscape database now uses epoch 60 and ELSPETH refuses earlier
+    databases without changing them.
+    Audit exports use format `audit-export-v5`. The portable records file is
+    `audit_records.v5.jsonl`. If your settings name
+    `landscape.export.serialization_version`, set it to `audit-export-v5`
+    or remove the setting to use the default.
 
 ### Fixed
 

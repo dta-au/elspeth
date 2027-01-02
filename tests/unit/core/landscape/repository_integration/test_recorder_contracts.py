@@ -7,7 +7,7 @@ for storing and retrieving schema contracts in the audit trail.
 
 from __future__ import annotations
 
-from tests.fixtures.landscape import leader_coordination_token
+from tests.fixtures.landscape import SourceErrors, leader_coordination_token
 
 from elspeth.contracts import (
     ContractAuditRecord,
@@ -443,7 +443,7 @@ class TestRecordValidationErrorWithContract:
             actual_value="not_a_number",
         )
 
-        error_id = factory.data_flow.record_validation_error(
+        error_id = SourceErrors(factory.data_flow).record(
             coordination_token=leader_coordination_token(factory, run.run_id),
             node_id="source_1",
             row_data={"amount": "not_a_number"},
@@ -498,7 +498,7 @@ class TestRecordValidationErrorWithContract:
             original_name="Customer ID",
         )
 
-        error_id = factory.data_flow.record_validation_error(
+        error_id = SourceErrors(factory.data_flow).record(
             coordination_token=leader_coordination_token(factory, run.run_id),
             node_id="source_1",
             row_data={},
@@ -547,7 +547,7 @@ class TestRecordValidationErrorWithContract:
             sequence=0,
         )
 
-        error_id = factory.data_flow.record_validation_error(
+        error_id = SourceErrors(factory.data_flow).record(
             coordination_token=leader_coordination_token(factory, run.run_id),
             node_id="source_1",
             row_data={"bad": "data"},

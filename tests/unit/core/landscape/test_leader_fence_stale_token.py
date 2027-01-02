@@ -112,7 +112,14 @@ from elspeth.core.landscape.schema import (
     tokens_table,
 )
 from tests.fixtures.audit_hashing import fake_sha256
-from tests.fixtures.landscape import expire_lease, leader_coordination_token, make_landscape_db, make_recorder_with_run, register_test_node
+from tests.fixtures.landscape import (
+    expire_lease,
+    leader_coordination_token,
+    make_landscape_db,
+    make_recorder_with_run,
+    recorded_read_ordinal,
+    register_test_node,
+)
 from tests.helpers.run_coordination import register_run_leader
 from tests.unit.core.landscape.test_run_source_integrity import _record_end, _refusal
 from tests.unit.core.landscape.test_sink_effect_reservation import _pipeline_members, _pipeline_request
@@ -464,6 +471,7 @@ def _seed_row_and_token(db: LandscapeDB, *, sequence: int) -> tuple[str, str]:
                 row_index=sequence,
                 source_row_index=sequence,
                 ingest_sequence=sequence,
+                source_read_ordinal=recorded_read_ordinal(),
                 source_data_hash=fake_sha256(f"hash-{row_id}"),
                 created_at=NOW,
             )
@@ -581,6 +589,7 @@ def _seed_other_run_expired_lease(db: LandscapeDB, repo: TokenSchedulerRepositor
                 row_index=0,
                 source_row_index=0,
                 ingest_sequence=0,
+                source_read_ordinal=recorded_read_ordinal(),
                 source_data_hash=fake_sha256("hash-other-run"),
                 created_at=NOW,
             )
@@ -1253,6 +1262,7 @@ class TestStaleTokenFenceRefusals:
             repo.ingest_row_with_initial_claim(
                 coordination_token=token,
                 source=SourceIngestSpec(
+                    source_read_ordinal=recorded_read_ordinal(),
                     source_node_id=SOURCE_NODE_ID,
                     row_index=0,
                     data={"id": 1},

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -13,6 +14,7 @@ from elspeth.core.canonical import stable_hash
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.data_flow.serialization import record_transform_reason
 from elspeth.core.landscape.factory import RecorderFactory
+from tests.fixtures import landscape
 from tests.fixtures.landscape import leader_coordination_token, make_factory, make_landscape_db, make_recorder_with_run, register_test_node
 
 _DYNAMIC_SCHEMA = SchemaConfig.from_dict({"mode": "observed"})
@@ -65,12 +67,49 @@ def _claim_transform_work(
     )
 
 
+def test_validation_sequence_spans_contracts_and_continuation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from sqlalchemy.exc import IntegrityError
+
+    from elspeth.contracts.plugin_context import PluginContext
+    from elspeth.core.landscape.schema import validation_errors_table as errors
+    from elspeth.engine.processor import RowProcessor
+    from tests.integration.pipeline.test_cut_short_source_resume import _Pipeline
+
+    pipeline = _Pipeline(tmp_path / "run", "csv", "discard")
+    with pipeline.db as db:
+        run_id = pipeline.interrupt()
+        repo = RecorderFactory(db).data_flow
+        (prefix,) = repo.get_validation_errors_for_run(run_id)
+        process = RowProcessor.process_row
+
+        def deliver(processor, *, ctx: PluginContext, **kwargs):
+            if kwargs["row_index"] == 2:
+                assert ctx.node_id == prefix.node_id
+                for writer in (ctx, ctx.for_contract(None)):
+                    writer.record_validation_error({}, "bad", "fixed", "discard")
+            return process(processor, ctx=ctx, **kwargs)
+
+        monkeypatch.setattr(RowProcessor, "process_row", deliver)
+        pipeline.resume(run_id)
+        records = repo.get_validation_errors_for_run(run_id)
+        assert records[0].error_id == prefix.error_id
+        assert [e.source_error_ordinal for e in records] == [0, 1, 2]
+        last = errors.c.error_id == records[-1].error_id
+        for invalid in (None, -1, records[0].source_error_ordinal):
+            with pytest.raises(IntegrityError), db.write_connection() as conn:
+                conn.execute(errors.update().where(last).values(source_error_ordinal=invalid))
+        with db.write_connection() as conn:
+            conn.execute(errors.delete().where(errors.c.error_id == records[1].error_id))
+        with pytest.raises(AuditIntegrityError, match="source error sequence"):
+            repo.errors.source_error_counts(run_id)
+
+
 class TestRecordValidationError:
     """Tests for DataFlowRepository.record_validation_error."""
 
     def test_returns_error_id_with_verr_prefix(self):
         _db, factory = _setup()
-        error_id = factory.data_flow.record_validation_error(
+        error_id = landscape.SourceErrors(factory.data_flow).record(
             coordination_token=leader_coordination_token(factory, "run-1"),
             node_id="source-0",
             row_data={"name": "alice", "age": 30},
@@ -83,7 +122,7 @@ class TestRecordValidationError:
     def test_unlinked_error_roundtrip_via_run(self):
         _db, factory = _setup()
         row_data = {"name": "alice", "age": 30}
-        error_id = factory.data_flow.record_validation_error(
+        error_id = landscape.SourceErrors(factory.data_flow).record(
             coordination_token=leader_coordination_token(factory, "run-1"),
             node_id="source-0",
             row_data=row_data,
@@ -110,7 +149,7 @@ class TestRecordValidationError:
     def test_stores_row_data_as_json(self):
         _db, factory = _setup()
         row_data = {"x": 1, "y": "hello"}
-        factory.data_flow.record_validation_error(
+        landscape.SourceErrors(factory.data_flow).record(
             coordination_token=leader_coordination_token(factory, "run-1"),
             node_id="source-0",
             row_data=row_data,
@@ -127,7 +166,7 @@ class TestRecordValidationError:
     def test_multiple_errors_for_same_row(self):
         _db, factory = _setup()
         row_data = {"name": "bob"}
-        factory.data_flow.record_validation_error(
+        landscape.SourceErrors(factory.data_flow).record(
             coordination_token=leader_coordination_token(factory, "run-1"),
             node_id="source-0",
             row_data=row_data,
@@ -135,7 +174,7 @@ class TestRecordValidationError:
             schema_mode="strict",
             destination="quarantine",
         )
-        factory.data_flow.record_validation_error(
+        landscape.SourceErrors(factory.data_flow).record(
             coordination_token=leader_coordination_token(factory, "run-1"),
             node_id="source-0",
             row_data=row_data,
@@ -151,7 +190,7 @@ class TestRecordValidationError:
     def test_unique_error_ids_per_call(self):
         _db, factory = _setup()
         row_data = {"k": "v"}
-        id1 = factory.data_flow.record_validation_error(
+        id1 = landscape.SourceErrors(factory.data_flow).record(
             coordination_token=leader_coordination_token(factory, "run-1"),
             node_id="source-0",
             row_data=row_data,
@@ -159,7 +198,7 @@ class TestRecordValidationError:
             schema_mode="observed",
             destination="quarantine",
         )
-        id2 = factory.data_flow.record_validation_error(
+        id2 = landscape.SourceErrors(factory.data_flow).record(
             coordination_token=leader_coordination_token(factory, "run-1"),
             node_id="source-0",
             row_data=row_data,
@@ -186,7 +225,7 @@ class TestRecordValidationError:
             actual_type=str,
             actual_value="not_a_number",
         )
-        error_id = factory.data_flow.record_validation_error(
+        error_id = landscape.SourceErrors(factory.data_flow).record(
             coordination_token=leader_coordination_token(factory, "run-1"),
             node_id="source-0",
             row_data=row_data,
@@ -212,7 +251,7 @@ class TestRecordValidationError:
 
         db, factory = _setup()
         row_data = {"a": 1}
-        error_id = factory.data_flow.record_validation_error(
+        error_id = landscape.SourceErrors(factory.data_flow).record(
             coordination_token=leader_coordination_token(factory, "run-1"),
             node_id="source-0",
             row_data=row_data,
@@ -255,7 +294,7 @@ class TestRecordValidationError:
         )
 
         with pytest.raises(AuditIntegrityError, match="cross-run contamination"):
-            factory.data_flow.record_validation_error(
+            landscape.SourceErrors(factory.data_flow).record(
                 coordination_token=leader_coordination_token(factory, "run-B"),
                 node_id="source-0",
                 row_id="row-A",
@@ -299,6 +338,7 @@ class TestRecordValidationError:
         with pytest.raises(SAIntegrityError), db.write_connection() as conn:
             conn.execute(
                 validation_errors_table.insert().values(
+                    source_error_ordinal=landscape.recorded_error_ordinals()[0],
                     error_id="verr_crossrun",
                     run_id="run-B",
                     node_id="source-0",
@@ -319,7 +359,7 @@ class TestRecordValidationErrorNonCanonicalData:
     def test_nan_in_row_data(self):
         _db, factory = _setup()
         row_data = {"value": float("nan")}
-        error_id = factory.data_flow.record_validation_error(
+        error_id = landscape.SourceErrors(factory.data_flow).record(
             coordination_token=leader_coordination_token(factory, "run-1"),
             node_id="source-0",
             row_data=row_data,
@@ -339,7 +379,7 @@ class TestRecordValidationErrorNonCanonicalData:
     def test_infinity_in_row_data(self):
         _db, factory = _setup()
         row_data = {"value": float("inf")}
-        error_id = factory.data_flow.record_validation_error(
+        error_id = landscape.SourceErrors(factory.data_flow).record(
             coordination_token=leader_coordination_token(factory, "run-1"),
             node_id="source-0",
             row_data=row_data,
@@ -355,7 +395,7 @@ class TestRecordValidationErrorNonCanonicalData:
     def test_negative_infinity_in_row_data(self):
         _db, factory = _setup()
         row_data = {"value": float("-inf")}
-        error_id = factory.data_flow.record_validation_error(
+        error_id = landscape.SourceErrors(factory.data_flow).record(
             coordination_token=leader_coordination_token(factory, "run-1"),
             node_id="source-0",
             row_data=row_data,
@@ -370,7 +410,7 @@ class TestRecordValidationErrorNonCanonicalData:
     def test_list_as_row_data(self):
         _db, factory = _setup()
         row_data = [1, 2, 3]
-        error_id = factory.data_flow.record_validation_error(
+        error_id = landscape.SourceErrors(factory.data_flow).record(
             coordination_token=leader_coordination_token(factory, "run-1"),
             node_id="source-0",
             row_data=row_data,
@@ -386,7 +426,7 @@ class TestRecordValidationErrorNonCanonicalData:
     def test_string_as_row_data(self):
         _db, factory = _setup()
         row_data = "not a dict at all"
-        error_id = factory.data_flow.record_validation_error(
+        error_id = landscape.SourceErrors(factory.data_flow).record(
             coordination_token=leader_coordination_token(factory, "run-1"),
             node_id="source-0",
             row_data=row_data,
@@ -400,7 +440,7 @@ class TestRecordValidationErrorNonCanonicalData:
 
     def test_none_as_row_data(self):
         _db, factory = _setup()
-        error_id = factory.data_flow.record_validation_error(
+        error_id = landscape.SourceErrors(factory.data_flow).record(
             coordination_token=leader_coordination_token(factory, "run-1"),
             node_id="source-0",
             row_data=None,
@@ -550,7 +590,7 @@ class TestGetValidationErrorsForRow:
     def test_returns_only_errors_matching_run_and_row(self):
         _db, factory, _work = _setup_with_token()
         row_data = {"name": "test"}
-        factory.data_flow.record_validation_error(
+        landscape.SourceErrors(factory.data_flow).record(
             row_id="row-1",
             coordination_token=leader_coordination_token(factory, "run-1"),
             node_id="source-0",
@@ -567,7 +607,7 @@ class TestGetValidationErrorsForRow:
 
     def test_empty_for_unknown_row(self):
         _db, factory = _setup()
-        factory.data_flow.record_validation_error(
+        landscape.SourceErrors(factory.data_flow).record(
             coordination_token=leader_coordination_token(factory, "run-1"),
             node_id="source-0",
             row_data={"exists": True},
@@ -604,7 +644,7 @@ class TestGetValidationErrorsForRow:
             schema_config=_DYNAMIC_SCHEMA,
         )
         row_data = {"shared": "data"}
-        factory.data_flow.record_validation_error(
+        landscape.SourceErrors(factory.data_flow).record(
             coordination_token=leader_coordination_token(factory, "run-1"),
             node_id="source-0",
             row_data=row_data,
@@ -612,7 +652,7 @@ class TestGetValidationErrorsForRow:
             schema_mode="strict",
             destination="quarantine",
         )
-        factory.data_flow.record_validation_error(
+        landscape.SourceErrors(factory.data_flow).record(
             coordination_token=leader_coordination_token(factory, "run-2"),
             node_id="source-0",
             row_data=row_data,
@@ -638,7 +678,7 @@ class TestGetValidationErrorsForRun:
 
     def test_returns_all_errors_for_run(self):
         _db, factory = _setup()
-        factory.data_flow.record_validation_error(
+        landscape.SourceErrors(factory.data_flow).record(
             coordination_token=leader_coordination_token(factory, "run-1"),
             node_id="source-0",
             row_data={"a": 1},
@@ -646,7 +686,7 @@ class TestGetValidationErrorsForRun:
             schema_mode="strict",
             destination="quarantine",
         )
-        factory.data_flow.record_validation_error(
+        landscape.SourceErrors(factory.data_flow).record(
             coordination_token=leader_coordination_token(factory, "run-1"),
             node_id="source-0",
             row_data={"b": 2},
@@ -654,7 +694,7 @@ class TestGetValidationErrorsForRun:
             schema_mode="strict",
             destination="quarantine",
         )
-        factory.data_flow.record_validation_error(
+        landscape.SourceErrors(factory.data_flow).record(
             coordination_token=leader_coordination_token(factory, "run-1"),
             node_id="source-0",
             row_data={"c": 3},
@@ -695,7 +735,7 @@ class TestGetValidationErrorsForRun:
             node_id="source-0",
             schema_config=_DYNAMIC_SCHEMA,
         )
-        factory.data_flow.record_validation_error(
+        landscape.SourceErrors(factory.data_flow).record(
             coordination_token=leader_coordination_token(factory, "run-1"),
             node_id="source-0",
             row_data={"x": 1},
@@ -703,7 +743,7 @@ class TestGetValidationErrorsForRun:
             schema_mode="strict",
             destination="quarantine",
         )
-        factory.data_flow.record_validation_error(
+        landscape.SourceErrors(factory.data_flow).record(
             coordination_token=leader_coordination_token(factory, "run-2"),
             node_id="source-0",
             row_data={"y": 2},
@@ -718,10 +758,15 @@ class TestGetValidationErrorsForRun:
         assert len(run2_errors) == 1
         assert run2_errors[0].error == "run-2 error"
 
-    def test_ordered_by_created_at(self):
+    @pytest.mark.parametrize("days", [(1, 2, 3, 4, 5), (5, 4, 3, 2, 1), (1, 1, 1, 1, 1)])
+    def test_ordered_by_source_error_ordinal(self, days, monkeypatch):
+        from datetime import UTC, datetime
+
         _db, factory = _setup()
+        stamps = iter(datetime(2026, 1, day, tzinfo=UTC) for day in days)
+        monkeypatch.setattr("elspeth.core.landscape.data_flow.errors.now", lambda: next(stamps))
         for i in range(5):
-            factory.data_flow.record_validation_error(
+            landscape.SourceErrors(factory.data_flow).record(
                 coordination_token=leader_coordination_token(factory, "run-1"),
                 node_id="source-0",
                 row_data={f"field_{i}": i},
@@ -731,8 +776,7 @@ class TestGetValidationErrorsForRun:
             )
         errors = factory.data_flow.get_validation_errors_for_run("run-1")
         assert len(errors) == 5
-        timestamps = [e.created_at for e in errors]
-        assert timestamps == sorted(timestamps)
+        assert [(e.source_error_ordinal, e.error) for e in errors] == [(i, f"error {i}") for i in range(5)]
 
 
 class TestGetTransformErrorsForToken:

@@ -43,6 +43,7 @@ from tests.fixtures.landscape import (
     landscape_database_now,
     leader_coordination_token,
     member_token_for,
+    recorded_read_ordinal,
 )
 
 _SchedulerTransition = Literal["blocked", "terminal", "failed"]
@@ -508,6 +509,7 @@ def test_run_sources_and_source_scoped_rows_are_schema_enforced() -> None:
                 source_node_id="source_a",
                 source_row_index=0,
                 ingest_sequence=0,
+                source_read_ordinal=recorded_read_ordinal(),
                 source_data_hash=fake_sha256("hash-a"),
                 created_at=now,
             )
@@ -519,6 +521,7 @@ def test_run_sources_and_source_scoped_rows_are_schema_enforced() -> None:
                 source_node_id="source_b",
                 source_row_index=0,
                 ingest_sequence=1,
+                source_read_ordinal=recorded_read_ordinal(),
                 source_data_hash=fake_sha256("hash-b"),
                 created_at=now,
             )
@@ -2125,6 +2128,7 @@ def _insert_scheduler_owner_records(
                         row_index=ingest_sequence,
                         source_row_index=ingest_sequence,
                         ingest_sequence=ingest_sequence,
+                        source_read_ordinal=recorded_read_ordinal(),
                         source_data_hash=fake_sha256(f"hash-{row_id}"),
                         created_at=now,
                     )

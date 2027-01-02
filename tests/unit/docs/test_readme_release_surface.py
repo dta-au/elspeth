@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from elspeth.contracts.audit_export import AUDIT_EXPORT_PORTABLE_RECORDS_NAME, AUDIT_EXPORT_SERIALIZATION_VERSION
 from elspeth.contracts.credential_material import CREDENTIAL_DETECTOR_VERSION
 from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH
 from elspeth.web.sessions.models import SESSION_SCHEMA_EPOCH
@@ -55,13 +56,26 @@ def test_readme_upgrading_section_states_the_standing_policy() -> None:
 
 
 def test_readme_operational_cutover_states_the_live_schema_epochs() -> None:
+    text = _upgrade_notes(_readme_text(), "0.8.23 (unreleased)")
+    assert "](CHANGELOG.md#0823-unreleased)" in text
+    assert "Finish or abandon interrupted runs" in text
+    assert "Export pipelines and save uploaded files with the old application before upgrading" in text
+    assert "Preserve that installation with its databases and files." in text
+    assert "Earlier stores are refused. There is no migration." in text
+    assert f"Provision a fresh Landscape database (epoch {SQLITE_SCHEMA_EPOCH}) and an empty payload folder" in text
+    assert f"For the Web, also provision a fresh Sessions store (epoch {SESSION_SCHEMA_EPOCH})" in text
+    assert f"Audit exports use `{AUDIT_EXPORT_SERIALIZATION_VERSION}`" in text
+    assert f"The portable records file is `{AUDIT_EXPORT_PORTABLE_RECORDS_NAME}`" in text
+
+
+def test_readme_0822_cutover_keeps_its_own_epochs() -> None:
     text = _upgrade_notes(_readme_text(), "0.8.22")
     assert "](CHANGELOG.md#0822---2027-01-02)" in text
     assert "Finish or abandon interrupted runs" in text
     assert "Export pipelines and save uploaded files with the old application before upgrading" in text
     assert "Preserve that installation with its databases and files." in text
-    assert f"Provision a fresh Landscape database (epoch {SQLITE_SCHEMA_EPOCH}) and an empty payload folder" in text
-    assert f"For the Web, also provision a fresh Sessions store (epoch {SESSION_SCHEMA_EPOCH})" in text
+    assert "Provision a fresh Landscape database (epoch 59) and an empty payload folder" in text
+    assert "For the Web, also provision a fresh Sessions store (epoch 90)" in text
     assert "Earlier stores are refused. There is no migration." in text
 
 
@@ -69,7 +83,7 @@ def test_current_schema_details_stay_in_the_operator_references() -> None:
     # The README lists actions. Keep the schema history pinned where it is explained.
     staging = (REPO_ROOT / "docs/runbooks/staging-session-db-recreation.md").read_text(encoding="utf-8")
     current = _section(
-        staging, f"\n## Current Cutover: 0.8.22 candidate (session epoch {SESSION_SCHEMA_EPOCH}, Landscape epoch {SQLITE_SCHEMA_EPOCH})\n"
+        staging, f"\n## Current Cutover: 0.8.23 candidate (session epoch {SESSION_SCHEMA_EPOCH}, Landscape epoch {SQLITE_SCHEMA_EPOCH})\n"
     )
     assert f"Sessions epoch {SESSION_SCHEMA_EPOCH} preserves declaration order in Composer results and prompt inputs" in current
     assert "distinguishes automatic source decisions from user answers" in current
@@ -78,7 +92,8 @@ def test_current_schema_details_stay_in_the_operator_references() -> None:
     architecture = " ".join((REPO_ROOT / "docs/architecture/landscape.md").read_text(encoding="utf-8").split())
     assert "Sessions records the current version separately from unfinished Composer edits" in architecture
     assert "Epoch 58 records the order in which a step emits siblings." in architecture
-    assert f"Epoch {SQLITE_SCHEMA_EPOCH} records each declared secret access." in architecture
+    assert "Epoch 59 records each declared secret access." in architecture
+    assert f"Epoch {SQLITE_SCHEMA_EPOCH} records which reading of a source produced each row" in architecture
 
 
 def test_readme_current_release_covers_the_last_published_upgrade() -> None:

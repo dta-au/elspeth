@@ -39,7 +39,14 @@ from elspeth.core.landscape.schema import (
 )
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_store import FilesystemPayloadStore
-from tests.fixtures.landscape import RecorderSetup, claim_test_work_item, make_factory, make_recorder_with_run, register_test_node
+from tests.fixtures.landscape import (
+    RecorderSetup,
+    claim_test_work_item,
+    make_factory,
+    make_recorder_with_run,
+    recorded_read_ordinal,
+    register_test_node,
+)
 from tests.fixtures.run_payload_admission import active_run_payload
 
 _CONTRACT = SchemaContract(mode="OBSERVED", fields=(), locked=True)
@@ -504,7 +511,7 @@ def test_database_silent_insert_refusal_rolls_back_entire_opener(opener_setup: R
     row_data = PipelineRow(data, _CONTRACT)
     row, parent, claim = scheduler.ingest_row_with_initial_claim(
         coordination_token=setup.coordination_token,
-        source=SourceIngestSpec(setup.source_node_id, 0, 0, 0, "row", "parent", data),
+        source=SourceIngestSpec(setup.source_node_id, recorded_read_ordinal(), 0, 0, 0, "row", "parent", data),
         data_flow=setup.data_flow,
         execution=setup.execution,
         node_id="gate" if verb == "fork" else "transform",

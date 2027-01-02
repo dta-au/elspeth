@@ -157,6 +157,7 @@ from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.results import FailureInfo, failed_barrier_group_results
 from elspeth.contracts.scheduler import (
     FINISHED_IN_CLAIM_PAIRS,
+    FIRST_SOURCE_READ,
     GROUP_FAILED_REASON,
     BarrierEmission,
     BarrierTerminalOutcomeSpec,
@@ -2795,6 +2796,7 @@ class RowProcessor:
         _row, _token_record, scheduled = self._scheduler.ingest_row_with_initial_claim(
             coordination_token=coordination_token,
             source=SourceIngestSpec(
+                source_read_ordinal=FIRST_SOURCE_READ,
                 source_node_id=str(source_node_id),
                 row_index=row_index,
                 data=item.token.row_data.to_dict(),
@@ -2964,6 +2966,7 @@ class RowProcessor:
                 self._record_source_boundary_failure(
                     token=token,
                     source=SourceIngestSpec(
+                        source_read_ordinal=FIRST_SOURCE_READ,
                         source_node_id=str(effective_source_node_id),
                         row_index=row_index,
                         source_row_index=source_row_index,

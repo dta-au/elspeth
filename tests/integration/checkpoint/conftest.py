@@ -39,7 +39,7 @@ from elspeth.core.landscape.schema import (
     tokens_table,
 )
 from elspeth.core.payload_store import FilesystemPayloadStore
-from tests.fixtures.landscape import insert_crashed_leader_seat, leader_token_for
+from tests.fixtures.landscape import insert_crashed_leader_seat, leader_token_for, recorded_read_ordinal
 from tests.helpers.checkpoint import checkpoint_draft
 
 
@@ -178,6 +178,7 @@ def run_with_checkpoint_and_payloads(
                     row_index=i,
                     source_row_index=i,
                     ingest_sequence=i,
+                    source_read_ordinal=recorded_read_ordinal(),
                     source_data_hash=f"hash{i}",
                     source_data_ref=payload_ref,
                     created_at=now,

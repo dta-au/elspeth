@@ -47,7 +47,7 @@ from elspeth.core.landscape.schema import (
 from elspeth.core.quarantine_storable import storable_quarantine_row
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine.tokens import ingest_source_quarantine, quarantine_pipeline_row
-from tests.fixtures.landscape import leader_token_for, make_factory, make_landscape_db
+from tests.fixtures.landscape import leader_token_for, make_factory, make_landscape_db, recorded_read_ordinal
 
 _SCHEMA = SchemaConfig.from_dict({"mode": "observed"})
 _TABLES = (rows_table, tokens_table, node_states_table, routing_events_table, token_work_items_table, scheduler_events_table)
@@ -218,6 +218,7 @@ def _ingest_through_the_repository_verb(h: _Harness, raw_row: object, *, leader:
     h.factory.scheduler.ingest_quarantine_row_with_pending_sink(
         coordination_token=leader,
         source=SourceIngestSpec(
+            source_read_ordinal=recorded_read_ordinal(),
             source_node_id="source",
             row_index=0,
             data=row.to_dict(),
@@ -384,6 +385,7 @@ def _hold_accepted_row(h: _Harness) -> str:
     h.factory.scheduler.ingest_row_with_initial_claim(
         coordination_token=h.leader,
         source=SourceIngestSpec(
+            source_read_ordinal=recorded_read_ordinal(),
             source_node_id="source",
             row_index=1,
             data=data,

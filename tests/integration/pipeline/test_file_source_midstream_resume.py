@@ -124,7 +124,6 @@ def test_sealed_source_boundary_failure_stops_continuation(tmp_path: Path, obser
 
 @pytest.mark.parametrize("cut_short", [False, True])
 def test_fault_delivering_a_stored_row_on_resume(tmp_path: Path, cut_short: bool) -> None:
-    from elspeth.contracts import RunStatus
     from elspeth.core.landscape.schema import node_states_table, tokens_table
     from tests.integration.pipeline.test_cut_short_source_resume import _Pipeline
 
@@ -150,18 +149,13 @@ def test_fault_delivering_a_stored_row_on_resume(tmp_path: Path, cut_short: bool
             pytest.raises(FrameworkBugError, match="delivery fault"),
         ):
             pipeline.resume(run_id)
-        expected = "cut_short" if cut_short else "interrupted"
+        expected = "interrupted"
         assert pipeline.lifecycle() == expected
         assert list(decision.call_args.args[2].values()) == [expected]
         gate = check_source_lifecycle_resumable(db, run_id)
-        assert gate.check.can_resume is cut_short
+        assert not gate.check.can_resume
         if cut_short:
             assert original is not None and refusal() == original
-            result = pipeline.resume(run_id)
-            assert result.status is RunStatus.COMPLETED_WITH_FAILURES
-            assert pipeline.named in result.sources_cut_short[0].reason
-            assert pipeline.lifecycle() == "cut_short" and refusal() == original
-            assert [row["query"] for row in pipeline.sinks["output"].results] == ["Alpha", "Beta", "Delta"]
         with db.connection() as conn:
             fault = conn.execute(
                 select(rows_table.c.row_index, node_states_table.c.status, token_outcomes_table.c.path)

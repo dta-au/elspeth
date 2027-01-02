@@ -16,6 +16,7 @@ from elspeth.core.landscape.source_lifecycle import incomplete_sources
 from elspeth.engine.clock import MockClock
 from elspeth.engine.orchestrator.unanswered_ending import leaves_run_for_successor
 from tests.e2e.recovery.harness import _T0, _run_to_interrupted_checkpoint
+from tests.fixtures.landscape import recorded_error_ordinals
 
 
 def test_the_resume_gate_the_abandonment_sweep_and_this_ending_agree_on_complete_sources(tmp_path: Path) -> None:
@@ -27,11 +28,17 @@ def test_the_resume_gate_the_abandonment_sweep_and_this_ending_agree_on_complete
     refusal = {"error_id": "verr_agreement", "run_id": crashed.run_id, "row_hash": "0" * 64, "error": "the rest cannot be read"}
     with crashed.db.engine.begin() as conn:
         conn.execute(
-            insert(validation_errors_table).values(**refusal, schema_mode="parse", destination="discard", created_at=datetime.now(UTC))
+            insert(validation_errors_table).values(
+                **refusal,
+                node_id=crashed.source_node_id,
+                source_error_ordinal=recorded_error_ordinals()[0],
+                schema_mode="parse",
+                destination="discard",
+                created_at=datetime.now(UTC),
+            )
         )
 
     for state in RunSourceLifecycleState:
-        # Only a source that was cut short, and every such source, names the refusal that says why.
         error_id = "verr_agreement" if state is RunSourceLifecycleState.CUT_SHORT else None
         recorded = {"lifecycle_state": state.value, "cut_short_error_id": error_id}
         with crashed.db.engine.begin() as conn:

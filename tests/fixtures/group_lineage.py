@@ -34,7 +34,7 @@ from elspeth.core.landscape.schema import (
     tokens_table,
 )
 from tests.fixtures.audit_hashing import fake_sha256
-from tests.fixtures.landscape import leader_token_for, make_landscape_db
+from tests.fixtures.landscape import leader_token_for, make_landscape_db, recorded_read_ordinal
 
 RUN_ID = "run-group-lineage-1"
 NOW = datetime(2026, 8, 21, 12, 0, 0, tzinfo=UTC)
@@ -98,6 +98,7 @@ def seed_run(db: LandscapeDB, *, status: RunStatus = RunStatus.FAILED) -> None:
                 row_index=0,
                 source_row_index=0,
                 ingest_sequence=0,
+                source_read_ordinal=recorded_read_ordinal(),
                 source_data_hash=fake_sha256("hash-row-1"),
                 created_at=NOW,
             )

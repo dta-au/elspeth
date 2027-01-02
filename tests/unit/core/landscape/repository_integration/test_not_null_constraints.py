@@ -13,6 +13,7 @@ import pytest
 from sqlalchemy import insert, select
 from sqlalchemy.exc import IntegrityError
 from tests.fixtures.audit_hashing import fake_sha256
+from tests.fixtures.landscape import recorded_read_ordinal
 
 from elspeth.contracts import Determinism, NodeType, RunStatus
 from elspeth.contracts.payload_identity import PayloadRunMode
@@ -124,6 +125,7 @@ class TestSchemaNotNullConstraints:
                     row_index=0,
                     source_row_index=0,
                     ingest_sequence=0,
+                    source_read_ordinal=recorded_read_ordinal(),
                     source_data_hash=fake_sha256("test_hash"),
                     created_at=now,
                 )

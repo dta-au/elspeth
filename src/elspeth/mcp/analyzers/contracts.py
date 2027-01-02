@@ -198,7 +198,7 @@ def list_contract_violations(
     """
     from sqlalchemy import func, select
 
-    from elspeth.core.landscape.schema import validation_errors_table
+    from elspeth.core.landscape.schema import SOURCE_ERROR_ORDER, validation_errors_table
 
     run = factory.run_lifecycle.get_run(run_id)
     if run is None:
@@ -219,6 +219,8 @@ def list_contract_violations(
         query = (
             select(
                 validation_errors_table.c.error_id,
+                validation_errors_table.c.node_id,
+                validation_errors_table.c.source_error_ordinal,
                 validation_errors_table.c.violation_type,
                 validation_errors_table.c.normalized_field_name,
                 validation_errors_table.c.original_field_name,
@@ -230,7 +232,7 @@ def list_contract_violations(
                 validation_errors_table.c.created_at,
             )
             .where((validation_errors_table.c.run_id == run_id) & (validation_errors_table.c.violation_type.isnot(None)))
-            .order_by(validation_errors_table.c.created_at.desc())
+            .order_by(*SOURCE_ERROR_ORDER)
             .limit(limit)
         )
         rows = conn.execute(query).fetchall()
@@ -238,6 +240,8 @@ def list_contract_violations(
     violations = [
         {
             "error_id": row.error_id,
+            "node_id": row.node_id,
+            "source_error_ordinal": row.source_error_ordinal,
             "violation_type": row.violation_type,
             "normalized_field_name": row.normalized_field_name,
             "original_field_name": row.original_field_name,

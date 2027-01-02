@@ -74,7 +74,7 @@ from tests.fixtures.base_classes import (
     as_transform,
 )
 from tests.fixtures.factories import wire_transforms
-from tests.fixtures.landscape import insert_crashed_leader_seat, leader_coordination_token, make_factory
+from tests.fixtures.landscape import insert_crashed_leader_seat, leader_coordination_token, make_factory, recorded_read_ordinal
 from tests.helpers.checkpoint import create_checkpoint, current_run_manifest_json
 
 # ---------------------------------------------------------------------------
@@ -910,6 +910,7 @@ class TestCheckpointRecovery:
                     row_index=0,
                     source_row_index=0,
                     ingest_sequence=0,
+                    source_read_ordinal=recorded_read_ordinal(),
                     source_data_hash=fake_sha256("hash-0"),
                     created_at=now,
                 )

@@ -187,7 +187,6 @@ def probe_session_schema(bind: Engine | Connection) -> SchemaState:
 def probe_landscape_schema(bind: Engine | Connection) -> SchemaState:
     return {
         LandscapeSchemaShape.EMPTY: SchemaState.MISSING,
-        LandscapeSchemaShape.INCOMPLETE: SchemaState.PARTIAL,
         LandscapeSchemaShape.MATCHES: SchemaState.CURRENT,
         LandscapeSchemaShape.FOREIGN: SchemaState.STALE,
         LandscapeSchemaShape.DIVERGENT: SchemaState.STALE,

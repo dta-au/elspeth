@@ -13,7 +13,13 @@ from elspeth.contracts.scheduler import SourceIngestSpec, TokenWorkItem
 from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
 from elspeth.core.landscape.scheduler.work_items import item_from_mapping
 from elspeth.core.landscape.schema import node_states_table, rows_table, scheduler_events_table, token_work_items_table, tokens_table
-from tests.fixtures.landscape import RecorderSetup, leader_coordination_token, make_recorder_with_run, register_test_node
+from tests.fixtures.landscape import (
+    RecorderSetup,
+    leader_coordination_token,
+    make_recorder_with_run,
+    recorded_read_ordinal,
+    register_test_node,
+)
 
 
 @pytest.fixture
@@ -28,6 +34,7 @@ def setup() -> Iterator[RecorderSetup]:
 
 def _source(setup: RecorderSetup) -> SourceIngestSpec:
     return SourceIngestSpec(
+        source_read_ordinal=recorded_read_ordinal(),
         source_node_id=setup.source_node_id,
         row_index=0,
         source_row_index=0,

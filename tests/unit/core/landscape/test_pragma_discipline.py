@@ -58,7 +58,7 @@ from elspeth.core.landscape.schema import (
     tokens_table,
 )
 from tests.fixtures.audit_hashing import fake_sha256
-from tests.fixtures.landscape import landscape_database_now
+from tests.fixtures.landscape import landscape_database_now, recorded_read_ordinal
 from tests.fixtures.sqlite_sync import PlantedSQLiteConnections, assert_planted
 from tests.fixtures.sqlite_sync import plant_sqlite_normal_sync as plant_sqlite_normal_sync
 
@@ -119,6 +119,7 @@ def _insert_run_node_row_token(db: LandscapeDB, *, now: datetime) -> None:
                 row_index=0,
                 source_row_index=0,
                 ingest_sequence=0,
+                source_read_ordinal=recorded_read_ordinal(),
                 source_data_hash=fake_sha256("hash-row-1"),
                 created_at=now,
             )

@@ -96,12 +96,15 @@ def test_changelog_preserves_historical_epochs_and_documents_current_compatibili
     assert "The last published version was 0.8.19" in current_text
     assert "[0.8.20](#0820---2026-12-01) and [0.8.21](#0821---2026-12-28)" in current_text
     assert "Runs cannot be continued across the upgrade" in current_text
-    assert f"Provision a new Landscape database (epoch {SQLITE_SCHEMA_EPOCH}), an empty payload directory" in current_text
+    assert "Provision a new Landscape database (epoch 59), an empty payload directory" in current_text
     assert "for the Web, a new Sessions database (epoch 89)" in current_text
     # The next release brings the number of this tree.
     next_release = " ".join(changelog.split("\n## 0.8.23 ", maxsplit=1)[1].split("\n## ", maxsplit=1)[0].split())
     assert f"Provision a new Sessions database for the Web (epoch {SESSION_SCHEMA_EPOCH})" in next_release
-    assert f"The Landscape database stays at epoch {SQLITE_SCHEMA_EPOCH}" in next_release
+    assert (
+        f"The Landscape database now uses epoch {SQLITE_SCHEMA_EPOCH} and ELSPETH refuses earlier databases without changing them."
+        in next_release
+    )
     assert "Earlier stores are refused, and there is no migration" in current_text
     assert "`declared_order` on states, `is_unfinished` on versions, `omitted_ids` on reviews and `model_wait`" in current_text
 
@@ -342,11 +345,11 @@ def test_get_started_has_runnable_cli_and_complete_composer_paths() -> None:
     soup = _soup("get-started.html")
     assert len(soup.select(f'[data-release="{CURRENT_VERSION}"]')) == 1
     [candidate] = soup.select('[data-release="0.8.22"]')
-    assert (
+    assert candidate.get_text(" ", strip=True) == (
         "Before upgrading to 0.8.22, finish or abandon open runs, export pipelines and save uploaded files. "
         "Preserve the old installation and its files. Provision a fresh Sessions store at epoch 89, "
-        f"a fresh Landscape database at epoch {SQLITE_SCHEMA_EPOCH} and an empty payload folder together. There is no migration."
-    ) == candidate.get_text(" ", strip=True)
+        "a fresh Landscape database at epoch 59 and an empty payload folder together. There is no migration."
+    )
     current = soup.select('[data-release="0.8.21"]')
     assert len(current) == 1
     current_text = current[0].get_text(" ", strip=True)

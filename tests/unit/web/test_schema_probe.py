@@ -284,7 +284,7 @@ def test_session_foreign_partial_and_current_states() -> None:
 
 
 @pytest.mark.parametrize("object_name", ["auth_events", "run_attributions", "ix_tokens_run_id"])
-def test_landscape_additive_gap_is_partial_and_initializer_preserves_it(object_name: str) -> None:
+def test_landscape_missing_object_is_stale_and_initializer_preserves_it(object_name: str) -> None:
     engine = create_engine("sqlite:///:memory:")
     init_landscape_schema(engine)
     with engine.begin() as conn:
@@ -292,10 +292,10 @@ def test_landscape_additive_gap_is_partial_and_initializer_preserves_it(object_n
         conn.exec_driver_sql(f"DROP {kind} {object_name}")
     with engine.connect() as conn:
         before = conn.exec_driver_sql("SELECT type, name, sql FROM sqlite_master ORDER BY name").all()
-    assert probe_landscape_schema(engine) is SchemaState.PARTIAL
+    assert probe_landscape_schema(engine) is SchemaState.STALE
     with pytest.raises(SchemaCompatibilityError, match="Preserve this store unchanged"):
         init_landscape_schema(engine)
-    assert probe_landscape_schema(engine) is SchemaState.PARTIAL
+    assert probe_landscape_schema(engine) is SchemaState.STALE
     with engine.connect() as conn:
         assert conn.exec_driver_sql("SELECT type, name, sql FROM sqlite_master ORDER BY name").all() == before
     engine.dispose()

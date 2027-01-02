@@ -1,12 +1,7 @@
 """Landscape audit trail exporter.
 
-Exports complete audit data for a run in a format suitable for
-compliance review and legal inquiry.
-
-Export records are SELF-CONTAINED: they include the full resolved
-configuration, not just hashes. This allows third-party auditors to
-understand exactly what configuration drove each decision without
-requiring access to the original database.
+Enclave reviewers can inspect the full resolved configuration and the
+recorded decisions for a run without the original database.
 """
 
 import hashlib
@@ -854,6 +849,7 @@ class LandscapeExporter:
                 "run_id": run_id,
                 "operation_id": operation.operation_id,
                 "node_id": operation.node_id,
+                "occurrence_index": operation.occurrence_index,
                 "operation_type": operation.operation_type,
                 "sink_effect_id": operation.sink_effect_id,
                 "status": operation.status,
@@ -878,7 +874,6 @@ class LandscapeExporter:
         yield from self._iter_sink_effect_records(run_id)
 
         # Source validation and transform error audit evidence.
-        # Repository getters provide deterministic created_at ordering.
         # Raw-row minimization (elspeth-384184c6ab): row_data_json is
         # redacted to None unless the operator opted in — row_hash remains
         # for correlation back to the audit DB, matching the hash/ref
@@ -889,6 +884,7 @@ class LandscapeExporter:
                 "run_id": run_id,
                 "error_id": validation_error.error_id,
                 "node_id": validation_error.node_id,
+                "source_error_ordinal": validation_error.source_error_ordinal,
                 "row_id": validation_error.row_id,
                 "row_hash": validation_error.row_hash,
                 "row_data_json": validation_error.row_data_json if self._include_raw_error_rows else None,
@@ -1076,6 +1072,7 @@ class LandscapeExporter:
                 "run_id": run_id,
                 "row_id": row.row_id,
                 "row_index": row.row_index,
+                "source_read_ordinal": row.source_read_ordinal,
                 "source_row_index": row.source_row_index,
                 "ingest_sequence": row.ingest_sequence,
                 "source_node_id": row.source_node_id,

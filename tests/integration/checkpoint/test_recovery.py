@@ -31,7 +31,13 @@ from elspeth.core.checkpoint import CheckpointManager
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.database import LandscapeDB
 from tests.fixtures.audit_hashing import fake_sha256
-from tests.fixtures.landscape import insert_crashed_leader_seat, leader_coordination_token, leader_token_for, make_factory
+from tests.fixtures.landscape import (
+    insert_crashed_leader_seat,
+    leader_coordination_token,
+    leader_token_for,
+    make_factory,
+    recorded_read_ordinal,
+)
 from tests.helpers.checkpoint import create_checkpoint, current_run_manifest_json
 
 
@@ -334,6 +340,7 @@ class TestCheckpointRecoveryIntegration:
                         row_index=i,
                         source_row_index=i,
                         ingest_sequence=i,
+                        source_read_ordinal=recorded_read_ordinal(),
                         source_data_hash=fake_sha256(f"hash{i}"),
                         created_at=now,
                     )

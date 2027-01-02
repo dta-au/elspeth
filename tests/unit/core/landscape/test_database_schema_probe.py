@@ -74,26 +74,27 @@ def test_full_metadata_matches(engine: Engine) -> None:
 
 
 @pytest.mark.parametrize("table_name", ["auth_events", "run_attributions"])
-def test_missing_additive_table_is_incomplete(engine: Engine, table_name: str) -> None:
+def test_missing_required_table_is_divergent(engine: Engine, table_name: str) -> None:
     _create_full(engine)
     with engine.begin() as conn:
         conn.exec_driver_sql(f"DROP TABLE {table_name}")
-    assert probe_schema_shape(engine) is LandscapeSchemaShape.INCOMPLETE
+    assert probe_schema_shape(engine) is LandscapeSchemaShape.DIVERGENT
 
 
-def test_missing_additive_index_is_incomplete(engine: Engine) -> None:
+@pytest.mark.parametrize("index", ["ix_tokens_run_id", "uq_validation_errors_source_ordinal"])
+def test_missing_required_index_is_divergent(engine: Engine, index: str) -> None:
     _create_full(engine)
     with engine.begin() as conn:
-        conn.exec_driver_sql("DROP INDEX ix_tokens_run_id")
-    assert probe_schema_shape(engine) is LandscapeSchemaShape.INCOMPLETE
+        conn.exec_driver_sql(f"DROP INDEX {index}")
+    assert probe_schema_shape(engine) is LandscapeSchemaShape.DIVERGENT
 
 
-def test_additive_index_name_on_wrong_table_does_not_satisfy_tokens(engine: Engine) -> None:
+def test_required_index_name_on_wrong_table_does_not_satisfy_tokens(engine: Engine) -> None:
     _create_full(engine)
     with engine.begin() as conn:
         conn.exec_driver_sql("DROP INDEX ix_tokens_run_id")
         conn.exec_driver_sql("CREATE INDEX ix_tokens_run_id ON rows (row_id)")
-    assert probe_schema_shape(engine) is LandscapeSchemaShape.INCOMPLETE
+    assert probe_schema_shape(engine) is LandscapeSchemaShape.DIVERGENT
 
 
 def test_bare_run_coordination_event_primary_key_is_divergent(engine: Engine) -> None:
@@ -137,6 +138,41 @@ def test_autoincrement_in_sql_comment_does_not_prove_table_shape(engine: Engine,
     assert probe_schema_shape(engine) is LandscapeSchemaShape.DIVERGENT
 
 
+@pytest.mark.parametrize(
+    ("table", "declared", "replacement"),
+    [
+        ("rows", "source_read_ordinal INTEGER NOT NULL", "source_read_ordinal INTEGER"),
+        ("rows", "source_read_ordinal INTEGER NOT NULL", "source_read_ordinal INTEGER DEFAULT 0 NOT NULL"),
+        (
+            "rows",
+            "ck_rows_source_read_ordinal CHECK (source_read_ordinal >= 0)",
+            "ck_rows_source_read_ordinal CHECK (source_read_ordinal > 0)",
+        ),
+        ("rows", "CONSTRAINT ck_rows_source_read_ordinal CHECK (source_read_ordinal >= 0),", ""),
+        ("run_sources", "input_content_hash VARCHAR(64)", "input_content_hash VARCHAR(63)"),
+        ("validation_errors", "source_error_ordinal INTEGER NOT NULL", "source_error_ordinal INTEGER"),
+    ],
+)
+def test_source_definition_drift_is_refused(engine: Engine, table: str, declared: str, replacement: str) -> None:
+    _create_full(engine)
+    with engine.begin() as conn:
+        ddl = conn.exec_driver_sql("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)).scalar_one()
+        assert ddl.count(declared) == 1
+        conn.exec_driver_sql(f"DROP TABLE {table}")
+        conn.exec_driver_sql(ddl.replace(declared, replacement))
+        for index in metadata.tables[table].indexes:
+            index.create(conn)
+    assert probe_schema_shape(engine) is LandscapeSchemaShape.DIVERGENT
+
+
+@pytest.mark.parametrize("table, column", [("rows", "source_read_ordinal"), ("run_sources", "input_content_hash")])
+def test_source_column_is_required(engine: Engine, table: str, column: str) -> None:
+    _create_full(engine)
+    with engine.begin() as conn:
+        conn.exec_driver_sql(f"ALTER TABLE {table} RENAME COLUMN {column} TO other_column")
+    assert probe_schema_shape(engine) is LandscapeSchemaShape.DIVERGENT
+
+
 def test_missing_core_table_is_divergent(engine: Engine) -> None:
     _create_full(engine)
     with engine.begin() as conn:
@@ -144,7 +180,7 @@ def test_missing_core_table_is_divergent(engine: Engine) -> None:
     assert probe_schema_shape(engine) is LandscapeSchemaShape.DIVERGENT
 
 
-def test_additive_gap_plus_surviving_shape_error_is_divergent(engine: Engine) -> None:
+def test_missing_table_plus_surviving_shape_error_is_divergent(engine: Engine) -> None:
     _create_full(engine)
     with engine.begin() as conn:
         conn.exec_driver_sql("DROP TABLE auth_events")

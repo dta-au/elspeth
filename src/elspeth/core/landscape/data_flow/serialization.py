@@ -163,11 +163,11 @@ def canonical_or_recorded_repr_payload(data: Any) -> str:
 
     Tier-3 boundary for the payload store. ``data`` is quarantined external
     data that may contain non-canonical values. Returns canonical JSON when
-    possible, otherwise an explicit ``{"_repr": repr(data)}`` sentinel that
+    possible, otherwise a tagged pair ``["_repr", repr(data)]`` that
     the query repository recognizes on read-back — the absence of a canonical
     payload is recorded, never fabricated or swallowed.
     """
     try:
         return canonical_json(data)
     except (ValueError, TypeError):
-        return json.dumps({"_repr": repr(data)}, allow_nan=False)
+        return json.dumps(["_repr", repr(data)], allow_nan=False)

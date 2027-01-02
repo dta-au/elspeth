@@ -24,6 +24,7 @@ from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads
+from elspeth.contracts.sink_effects import AUDIT_EXPORT_SERIALIZATION_VERSION as AUDIT_EXPORT_SERIALIZATION_VERSION
 from elspeth.contracts.sink_effects import AuditExportFormat, AuditExportSigningMode
 
 if TYPE_CHECKING:
@@ -31,11 +32,10 @@ if TYPE_CHECKING:
 
 AUDIT_EXPORT_DERIVATION_VERSION: Final = "audit-export-derivation-v1"
 AUDIT_EXPORT_COMPARTMENT_EXPORTER_VERSION: Final = "landscape-exporter-auth-v2"
-AUDIT_EXPORT_SERIALIZATION_VERSION: Final = "audit-export-v4"
 AUDIT_EXPORT_MANIFEST_SCHEMA: Final = "elspeth.audit-export-manifest.v2"
 AUDIT_EXPORT_DIRECTORY_BUNDLE_SCHEMA: Final = "elspeth.audit-export-directory-bundle.v1"
 AUDIT_EXPORT_DELIVERED_MANIFEST_NAME: Final = "audit_manifest.v2.json"
-AUDIT_EXPORT_PORTABLE_RECORDS_NAME: Final = "audit_records.v4.jsonl"
+AUDIT_EXPORT_PORTABLE_RECORDS_NAME: Final = "audit_records.v5.jsonl"
 AUDIT_EXPORT_MAX_DELIVERED_FILES: Final = 96
 AUDIT_EXPORT_MAX_DELIVERED_BYTES: Final = 1024 * 1024 * 1024 * 1024
 AUDIT_EXPORT_MAX_CHUNKS: Final = 100_000

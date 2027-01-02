@@ -15,7 +15,6 @@ from sqlalchemy.engine.interfaces import CacheStats
 from sqlalchemy.pool import StaticPool
 
 from elspeth.core.index_use import checked_only, fix_index_order, rows_in
-from elspeth.core.landscape.database import create_additive_indexes
 from elspeth.core.landscape.schema import metadata as landscape_metadata
 from elspeth.web.sessions.models import metadata as session_metadata
 
@@ -49,17 +48,6 @@ def test_a_new_store_creates_the_indexes_of_a_table_in_name_order(metadata: Meta
 
     assert max(len(names) for names in created.values()) > 5, "no table is left whose order could differ"
     assert created == _in_name_order(metadata)
-
-
-def test_missing_indexes_are_added_in_name_order() -> None:
-    engine = _memory()
-    landscape_metadata.create_all(engine)
-    added = ["ix_token_lineage_frames_group_kind", "ix_token_lineage_frames_group_member_token"]
-    with engine.begin() as conn:
-        for name in added:
-            conn.exec_driver_sql(f"DROP INDEX {name}")
-        create_additive_indexes(conn)
-        assert _created(conn)["token_lineage_frames"] == added
 
 
 WORK = Table("work", MetaData(), Column("run", String), Column("token", String), Column("part", Integer))

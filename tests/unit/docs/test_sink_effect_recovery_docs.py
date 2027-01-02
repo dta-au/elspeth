@@ -97,7 +97,7 @@ def test_configuration_uses_current_landscape_schema_epoch() -> None:
 
 def test_export_reference_and_replay_example_use_the_current_wire_format() -> None:
     default, _description = _export_setting_rows()["serialization_version"]
-    assert default == f"`{AUDIT_EXPORT_SERIALIZATION_VERSION}`" == "`audit-export-v4`"
+    assert default == f"`{AUDIT_EXPORT_SERIALIZATION_VERSION}`" == "`audit-export-v5`"
     assert LandscapeExportSettings().serialization_version == AUDIT_EXPORT_SERIALIZATION_VERSION
     reference = CONFIGURATION.read_text(encoding="utf-8")
     assert f"`{AUDIT_EXPORT_PORTABLE_RECORDS_NAME}`" in reference

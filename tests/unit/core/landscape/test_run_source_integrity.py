@@ -15,7 +15,7 @@ from elspeth.contracts.schema_contract import FieldContract, SchemaContract
 from elspeth.contracts.source_end import SourceCutShort
 from elspeth.core.landscape.schema import nodes_table, run_sources_table, runs_table, validation_errors_table
 from tests.fixtures.audit_hashing import fake_sha256
-from tests.fixtures.landscape import RecorderSetup, make_recorder_with_run, register_test_node
+from tests.fixtures.landscape import RecorderSetup, SourceErrors, make_recorder_with_run, register_test_node
 
 
 @pytest.fixture
@@ -312,7 +312,7 @@ def test_source_metadata_cannot_bind_missing_or_non_source_node(recorder_setup: 
 
 
 def _refusal(setup: RecorderSetup, error: str) -> str:
-    return setup.data_flow.record_validation_error(
+    return SourceErrors(setup.data_flow).record(
         coordination_token=setup.coordination_token,
         node_id=setup.source_node_id,
         row_data={"error": error},
@@ -344,11 +344,13 @@ def test_the_reason_is_the_refusal_that_the_source_named(recorder_setup: Recorde
 
     _record_end(recorder_setup, "cut_short", last)
 
+    errors = recorder_setup.data_flow.get_validation_errors_for_run(recorder_setup.run_id)
+    assert [(e.error_id, e.source_error_ordinal) for e in errors] == [(first, 0), (last, 1)]
     projection = recorder_setup.factory.run_status_projection
     assert projection.sources_cut_short(recorder_setup.run_id) == (SourceCutShort(source_name="orders", reason="a quote is open"),)
 
 
-@pytest.mark.parametrize("state", ["ready", "loading", "exhausted", "interrupted"])
+@pytest.mark.parametrize("state", ["ready", "loading", "exhausted"])
 def test_only_a_source_that_was_cut_short_names_a_refusal(recorder_setup: RecorderSetup, state: str) -> None:
     refusal = _refusal(recorder_setup, "a quote is open")
     with pytest.raises(AuditIntegrityError, match="only a source that was cut short"):
@@ -360,7 +362,7 @@ def test_only_a_source_that_was_cut_short_names_a_refusal(recorder_setup: Record
 
 def test_a_refusal_of_another_source_is_no_reason(recorder_setup: RecorderSetup) -> None:
     register_test_node(recorder_setup.data_flow, recorder_setup.run_id, "source-1", node_type=NodeType.SOURCE)
-    foreign = recorder_setup.data_flow.record_validation_error(
+    foreign = SourceErrors(recorder_setup.data_flow).record(
         coordination_token=recorder_setup.coordination_token,
         node_id="source-1",
         row_data={"line": 3},
@@ -384,8 +386,11 @@ def test_the_store_refuses_a_state_and_a_refusal_that_do_not_fit(recorder_setup:
 def test_a_refusal_that_moved_to_another_source_is_a_damaged_store(recorder_setup: RecorderSetup) -> None:
     refusal = _refusal(recorder_setup, "a quote is open")
     _record_end(recorder_setup, "cut_short", refusal)
-    with recorder_setup.db.write_connection() as conn:
+    with pytest.raises(IntegrityError), recorder_setup.db.write_connection() as conn:
         conn.execute(update(validation_errors_table).values(node_id=None))
+    register_test_node(recorder_setup.data_flow, recorder_setup.run_id, "source-1", node_type=NodeType.SOURCE)
+    with recorder_setup.db.write_connection() as conn:
+        conn.execute(update(validation_errors_table).values(node_id="source-1"))
 
     with pytest.raises(AuditIntegrityError, match="cut short without a recorded reason"):
         recorder_setup.factory.run_status_projection.sources_cut_short(recorder_setup.run_id)

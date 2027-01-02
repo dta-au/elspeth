@@ -90,7 +90,7 @@ from tests.e2e.recovery.harness import (
     _run_workers,
     _usurp_seat,
 )
-from tests.fixtures.landscape import expire_leader_seat, leader_token_for, member_token_for
+from tests.fixtures.landscape import expire_leader_seat, leader_token_for, member_token_for, recorded_read_ordinal
 from tests.helpers.checkpoint import create_checkpoint
 
 WORKER_OLD = "worker-old"
@@ -604,6 +604,7 @@ class TestSuspendedWinnerFences:
 
         def source_for(row_id: str, token_id: str) -> SourceIngestSpec:
             return SourceIngestSpec(
+                source_read_ordinal=recorded_read_ordinal(),
                 source_node_id=crashed.source_node_id,
                 row_index=contested_sequence,
                 data={"id": 10},

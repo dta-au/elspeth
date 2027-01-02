@@ -167,7 +167,7 @@ def canonical_json_loads(
 
 
 def declared_json(document: object) -> str:
-    """Write a document that is read back as a pipeline, every mapping in the order it is given.
+    """Write a normalized source row or pipeline with each mapping in the order supplied.
 
     ``canonical_json`` sorts keys and is for hashes and comparisons. The order in
     which a pipeline declares its sources and branches decides what it computes,

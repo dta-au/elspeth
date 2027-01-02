@@ -152,8 +152,6 @@ def _demo_metadata(
 def _sqlite_issues(
     expected: MetaData,
     actual: MetaData,
-    *,
-    allowed_missing_index_names: frozenset[str] = frozenset(),
 ) -> tuple[SchemaShapeIssue, ...]:
     engine = create_engine("sqlite:///:memory:")
     actual.create_all(engine)
@@ -162,7 +160,6 @@ def _sqlite_issues(
         expected,
         dialect=engine.dialect,
         present_tables=frozenset({"demo"}),
-        allowed_missing_index_names=allowed_missing_index_names,
     )
 
 
@@ -279,27 +276,9 @@ def test_collector_tolerates_additional_ordinary_nonunique_index() -> None:
     assert _sqlite_issues(_demo_metadata(), _demo_metadata(extra_ordinary_index=True)) == ()
 
 
-def test_collector_allows_named_index_to_be_missing_only_when_explicitly_allowed() -> None:
-    actual = _demo_metadata(omit_ordinary_index=True)
-
-    rejected = _sqlite_issues(_demo_metadata(), actual)
-    accepted = _sqlite_issues(
-        _demo_metadata(),
-        actual,
-        allowed_missing_index_names=frozenset({"ix_demo_label_status"}),
-    )
-
-    assert any("ix_demo_label_status" in issue.subject for issue in rejected)
-    assert accepted == ()
-
-
-def test_allowed_index_name_still_requires_full_shape_when_present() -> None:
-    issues = _sqlite_issues(
-        _demo_metadata(),
-        _demo_metadata("index_order"),
-        allowed_missing_index_names=frozenset({"ix_demo_label_status"}),
-    )
-
+@pytest.mark.parametrize("actual", [_demo_metadata(omit_ordinary_index=True), _demo_metadata("index_order")])
+def test_collector_requires_index_presence_and_definition(actual: MetaData) -> None:
+    issues = _sqlite_issues(_demo_metadata(), actual)
     assert any("ix_demo_label_status" in issue.subject for issue in issues)
 
 

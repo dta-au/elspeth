@@ -150,6 +150,7 @@ class OperationExportRecord(TypedDict):
     run_id: str
     operation_id: str
     node_id: str
+    occurrence_index: int | None
     operation_type: str
     sink_effect_id: str | None
     status: str
@@ -174,7 +175,8 @@ class ValidationErrorExportRecord(TypedDict):
     record_type: Literal["validation_error"]
     run_id: str
     error_id: str
-    node_id: str | None
+    node_id: str
+    source_error_ordinal: int
     row_id: str | None
     row_hash: str
     row_data_json: str | None
@@ -260,6 +262,7 @@ class RowExportRecord(TypedDict):
     run_id: str
     row_id: str
     row_index: int
+    source_read_ordinal: int
     source_row_index: int
     ingest_sequence: int
     source_node_id: str

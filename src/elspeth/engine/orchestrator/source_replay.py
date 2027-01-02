@@ -36,6 +36,7 @@ from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.payload_dependencies import PublishedRef
 from elspeth.contracts.payload_store import IntegrityError, PayloadNotFoundError
 from elspeth.contracts.row_data import RowDataState
+from elspeth.contracts.scheduler import is_current_source_read
 from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.contracts.secret_scrub import scrub_text_for_audit
 from elspeth.contracts.source_end import SourceNotReadToEndError, SourceReading, SourceStop
@@ -83,9 +84,10 @@ class AuditedSource:
         freeze_fields(self, "field_resolution")
 
 
-def _validation_signature(error: ValidationErrorRecord) -> tuple[str | None, ...]:
+def _validation_signature(error: ValidationErrorRecord) -> tuple[int | str | None, ...]:
     """Compare retained decisions independently of run-local IDs and timestamps."""
     return (
+        error.source_error_ordinal,
         error.row_hash,
         error.row_data_json,
         error.error,
@@ -509,7 +511,10 @@ def prepare_audited_sources(
             if error.row_id in quarantine_errors_by_row:
                 raise AuditIntegrityError(f"Source replay row {error.row_id}: ambiguous quarantine validation evidence")
             quarantine_errors_by_row[error.row_id] = error
-        errors_by_source[node_name[error.node_id]].append(error)
+        prefix = errors_by_source[node_name[error.node_id]]
+        if error.source_error_ordinal != len(prefix):
+            raise AuditIntegrityError(f"Source replay validation error {error.error_id}: invalid source error sequence")
+        prefix.append(error)
     linked_quarantine_rows: set[str] = set()
     for page in (
         rows for batch in factory.query.iter_rows_for_run(replay_from) for rows in itertools.batched(batch, SOURCE_PAGE, strict=False)
@@ -519,6 +524,8 @@ def prepare_audited_sources(
             for row in page:
                 if row.source_node_id not in node_name:
                     raise AuditIntegrityError(f"Source replay row {row.row_id}: undeclared source node {row.source_node_id}")
+                if not is_current_source_read(row.source_read_ordinal):
+                    raise AuditIntegrityError(f"Source replay row {row.row_id}: invalid source reading")
                 row_source_name = node_name[row.source_node_id]
                 payload = factory.query.get_row_data(row.row_id)
                 if payload.state is not RowDataState.AVAILABLE or payload.data is None:

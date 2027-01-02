@@ -654,13 +654,12 @@ def collect_metadata_shape_issues(
     *,
     dialect: Dialect,
     present_tables: AbstractSet[str],
-    allowed_missing_index_names: AbstractSet[str] = frozenset(),
 ) -> tuple[SchemaShapeIssue, ...]:
     """Collect every reflected-schema difference for ``present_tables``.
 
     The caller owns the table-set policy.  This function compares the complete
     declared shape of each named table while tolerating only additional
-    ordinary non-unique indexes and explicitly allowed missing indexes.
+    ordinary non-unique indexes.
     """
 
     issues: list[SchemaShapeIssue] = []
@@ -693,7 +692,6 @@ def collect_metadata_shape_issues(
             table,
             dialect,
             text_builtin_proof=text_builtin_proof,
-            allowed_missing_index_names=allowed_missing_index_names,
         )
     return tuple(issues)
 
@@ -1271,7 +1269,6 @@ def _collect_index_issues(
     dialect: Dialect,
     *,
     text_builtin_proof: _TextBuiltinProof,
-    allowed_missing_index_names: AbstractSet[str],
 ) -> None:
     expected_unique: dict[str, _IndexShape] = {}
     expected_ordinary: dict[str, _IndexShape] = {}
@@ -1324,7 +1321,6 @@ def _collect_index_issues(
         "unique index",
         expected_unique,
         actual_unique,
-        allowed_missing_index_names,
         dialect,
         text_builtin_proof,
     )
@@ -1334,7 +1330,6 @@ def _collect_index_issues(
         "index",
         expected_ordinary,
         actual_ordinary,
-        allowed_missing_index_names,
         dialect,
         text_builtin_proof,
     )
@@ -1347,15 +1342,13 @@ def _compare_expected_indexes(
     label: str,
     expected: Mapping[str, _IndexShape],
     actual: Mapping[str, _IndexShape],
-    allowed_missing_index_names: AbstractSet[str],
     dialect: Dialect,
     text_builtin_proof: _TextBuiltinProof,
 ) -> None:
     table_name = table.name
     for name in sorted(expected):
         if name not in actual:
-            if name not in allowed_missing_index_names:
-                issues.append(SchemaShapeIssue(f"{table_name}.{name} {label} mismatch", expected[name], None))
+            issues.append(SchemaShapeIssue(f"{table_name}.{name} {label} mismatch", expected[name], None))
             continue
         expected_shape = expected[name]
         actual_shape = actual[name]
