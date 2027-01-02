@@ -1,0 +1,27 @@
+{
+  "scanner": "aquasec/trivy@sha256:be1190afcb28352bfddc4ddeb71470835d16462af68d310f9f4bca710961a41e",
+  "database_age_hours": {"mention": 36, "refuse": 96},
+  "controls": [
+    {
+      "family": "alpine",
+      "release": "3.24",
+      "list": "alpine-3.24.cdx.json",
+      "must_find": {
+        "sqlite-libs": ["CVE-2026-119373", "CVE-2026-119374", "CVE-2026-119379"],
+        "urllib3": ["CVE-2026-97687"]
+      }
+    },
+    {
+      "family": "alpine",
+      "release": "3.25",
+      "list": "alpine-3.25.cdx.json",
+      "must_find": {"busybox": ["CVE-2026-124747"]}
+    },
+    {
+      "family": "debian",
+      "release": "13",
+      "list": "debian-13.cdx.json",
+      "must_find": {"libc6": ["CVE-2026-136270"]}
+    }
+  ]
+}
