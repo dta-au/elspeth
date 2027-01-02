@@ -1137,7 +1137,8 @@ run_sources_table = Table(
     ),
     CheckConstraint(
         f"lifecycle_state = '{RunSourceLifecycleState.INTERRUPTED}' OR "
-        f"((lifecycle_state = '{RunSourceLifecycleState.CUT_SHORT}') = (cut_short_error_id IS NOT NULL))",
+        f"(lifecycle_state = '{RunSourceLifecycleState.CUT_SHORT}' AND cut_short_error_id IS NOT NULL) OR "
+        f"(lifecycle_state <> '{RunSourceLifecycleState.CUT_SHORT}' AND cut_short_error_id IS NULL)",
         name="ck_run_sources_cut_short_error",
     ),
     CheckConstraint(_LowerHex64Check("config_hash"), name="ck_run_sources_config_hash_hex"),

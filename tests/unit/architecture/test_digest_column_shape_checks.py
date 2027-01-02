@@ -148,7 +148,7 @@ _INVENTORY: dict[tuple[str, str], dict[str, str]] = {
     ("landscape", "sidecar_journal_receipts"): {"payload_sha256": "hex64"},
     ("landscape", "routing_events"): {"reason_hash": "hex64"},
     ("landscape", "rows"): {"source_data_hash": "hex64"},
-    ("landscape", "run_sources"): {"config_hash": "hex64", "schema_contract_hash": "hex32"},
+    ("landscape", "run_sources"): {"input_content_hash": "hex64", "config_hash": "hex64", "schema_contract_hash": "hex32"},
     ("landscape", "run_prompt_inputs"): {"content_sha256": "hex64", "effective_artifact_hash": "hex64"},
     ("landscape", "run_start_admissions"): {"subject_hash": "hex64"},
     ("landscape", "run_web_plugin_policy"): {

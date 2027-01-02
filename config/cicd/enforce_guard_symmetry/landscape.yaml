@@ -17,7 +17,7 @@ per_file_rules:
   - pattern: "core/landscape/model_loaders.py"
     rules: [GS1]
     reason: >-
-      17 loaders where __post_init__ validation fires during load(),
+      18 findings for 17 loaders where __post_init__ validation fires during load(),
       providing read-side coverage without explicit AuditIntegrityError.
       Lifecycle: RunLoader delegates the explicit AuditIntegrityError guard
       to validate_run_lifecycle_row().
@@ -27,6 +27,8 @@ per_file_rules:
       Effect ledger: SinkEffectStreamLoader, SinkEffectLoader,
       SinkEffectMemberLoader, AuditExportSnapshotChunkLoader,
       SinkEffectExportSnapshotAssociationLoader, SinkEffectAttemptLoader.
-      Plugin: ValidationErrorLoader (pairs with validation.py, not audit.py).
+      Counted twice: ValidationErrorLoader, once for the record it builds
+      (ValidationErrorRecord in audit.py, which checks its source node and
+      position) and once for the plugin class of the same name in validation.py.
     expires: null
-    max_hits: 17
+    max_hits: 18
