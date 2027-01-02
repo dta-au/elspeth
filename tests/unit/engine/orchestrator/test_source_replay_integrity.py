@@ -272,6 +272,7 @@ def test_quarantine_header_contract_must_describe_original_row_keys(original: ob
         ("row-hash", "quarantine payload hash mismatch"),
         ("missing-validation", "ambiguous _raw quarantine payload"),
         ("duplicate-validation", "ambiguous quarantine validation evidence"),
+        ("validation-position", "invalid source error sequence"),
         ("missing-validation-payload", "payload or linkage is invalid"),
         ("divergent-validation", "quarantine payload disagrees with validation evidence"),
     ],
@@ -307,6 +308,8 @@ def test_quarantine_admission_requires_one_complete_original_decision(corruption
         factory.data_flow.get_validation_errors_for_run.return_value.append(
             replace(error, error_id="error-2", source_error_ordinal=recorded_error_ordinals()[1])
         )
+    elif corruption == "validation-position":
+        factory.data_flow.get_validation_errors_for_run.return_value = [replace(error, source_error_ordinal=recorded_error_ordinals()[1])]
     elif corruption == "missing-validation-payload":
         factory.data_flow.get_validation_errors_for_run.return_value = [replace(error, row_data_json=None)]
     else:

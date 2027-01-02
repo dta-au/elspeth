@@ -154,8 +154,12 @@ def test_fault_delivering_a_stored_row_on_resume(tmp_path: Path, cut_short: bool
         assert list(decision.call_args.args[2].values()) == [expected]
         gate = check_source_lifecycle_resumable(db, run_id)
         assert not gate.check.can_resume
+        reported = RecorderFactory.read_only(db).run_status_projection.sources_cut_short(run_id)
         if cut_short:
             assert original is not None and refusal() == original
+            assert [source.source_name for source in reported] == ["primary"]
+        else:
+            assert reported == ()
         with db.connection() as conn:
             fault = conn.execute(
                 select(rows_table.c.row_index, node_states_table.c.status, token_outcomes_table.c.path)
