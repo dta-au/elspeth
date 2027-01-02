@@ -262,6 +262,8 @@ stays in the commit history.
   still has its earlier file.
 - **Where you add a file, the page says what happens to it:** the AI assistant may
   read some or all of your files to help you build the pipeline.
+- Release leads can compare the published images and the next ones with the
+  public advisory database: `python3 scripts/scan_image_advisories.py --help`.
 
 ---
 
