@@ -249,6 +249,8 @@ stays in the commit history.
   prompt shield too. A shield reads text fields only.
 - After a run or a resume, the CLI names each local output that got no rows and
   still has its earlier file.
+- **Where you add a file, the page says what happens to it:** the AI assistant may
+  read some or all of your files to help you build the pipeline.
 
 ---
 
