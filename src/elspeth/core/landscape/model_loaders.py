@@ -61,7 +61,7 @@ from elspeth.contracts.enums import (
     TriggerType,
 )
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.hashing import canonical_json_loads
+from elspeth.contracts.hashing import canonical_json_loads, stable_hash
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.scheduler import SchedulerEvent, SchedulerEventType, TokenWorkStatus
 from elspeth.contracts.sink_effects import (
@@ -76,6 +76,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectRole,
     SinkEffectState,
 )
+from elspeth.core.landscape.errors import LandscapeRecordError
 
 _COMPLETED_AT_REQUIRED_RUN_STATUSES = frozenset(
     {
@@ -796,13 +797,45 @@ class SinkEffectExportSnapshotAssociationLoader:
         )
 
 
+def sink_effect_attempt_id(
+    *, effect_id: str, member_ordinal: int | None, generation: int, action: str, request_hash: str, ordinal: int
+) -> str:
+    """Bind the request to its position within the effect."""
+    return stable_hash(
+        {
+            "action": action,
+            "effect_id": effect_id,
+            "generation": generation,
+            "member_ordinal": member_ordinal,
+            "ordinal": ordinal,
+            "request_hash": request_hash,
+            "schema": "sink-effect-attempt-v2",
+        }
+    )
+
+
 class SinkEffectAttemptLoader:
     """Strict row decoder for external effect attempts."""
 
+    @staticmethod
+    def require_identity[*Columns](row: SARow[tuple[*Columns]]) -> None:
+        expected = sink_effect_attempt_id(
+            effect_id=row.effect_id,
+            member_ordinal=row.member_ordinal,
+            generation=row.generation,
+            action=row.action,
+            request_hash=row.request_hash,
+            ordinal=row.attempt_ordinal,
+        )
+        if row.attempt_id != expected:
+            raise LandscapeRecordError("sink effect attempt is stored for another request or ordinal")
+
     def load(self, row: SARow[Any]) -> SinkEffectAttempt:
+        self.require_identity(row)
         return SinkEffectAttempt(
             attempt_id=row.attempt_id,
             effect_id=row.effect_id,
+            attempt_ordinal=row.attempt_ordinal,
             member_ordinal=row.member_ordinal,
             generation=row.generation,
             action=SinkEffectAttemptAction(row.action),

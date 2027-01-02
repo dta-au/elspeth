@@ -238,7 +238,7 @@ def test_absent_attempt_refuses_without_mutation(db_factory, method):
     assert _durable_state(db) == before
 
 
-@pytest.mark.parametrize("change", ["effect_scope", "unreturned", "wrong_action", "wrong_evidence", "wrong_owner", "expired"])
+@pytest.mark.parametrize("change", ["effect_scope", "unreturned", "wrong_action", "wrong_evidence", "wrong_owner", "expired", "ordinal"])
 def test_member_completion_requires_exact_return_and_live_lease(db_factory, change):
     db, factory = db_factory
     effect, _members, lease = _prepared(factory, count=1)
@@ -260,6 +260,9 @@ def test_member_completion_requires_exact_return_and_live_lease(db_factory, chan
         )
     if change == "wrong_evidence":
         result = replace(result, evidence={"receipt": "impostor"})
+    if change == "ordinal":
+        with db.write_connection() as conn:
+            conn.execute(update(sink_effect_attempts_table).values(attempt_ordinal=7))
     if change == "wrong_owner":
         lease = replace(lease, owner="other-worker")
     if change == "expired":
@@ -268,6 +271,7 @@ def test_member_completion_requires_exact_return_and_live_lease(db_factory, chan
     before = _durable_state(db)
     message = {
         "effect_scope": "member-scoped",
+        "ordinal": "request or ordinal",
         "unreturned": "returned member",
         "wrong_action": "returned member",
         "wrong_evidence": "differs from",
@@ -534,6 +538,7 @@ def test_a_reopened_plan_leaves_a_reserved_effect_and_every_attempt(db_factory):
     ("change", "message"),
     [
         ("no_reconciliation", "requires a reconciliation"),
+        ("ordinal", "request or ordinal"),
         ("open_commit", "open or returned commit"),
         ("returned_commit", "open or returned commit"),
         ("other_owner", "owning execution lease"),
@@ -547,6 +552,9 @@ def test_a_plan_is_not_reopened_without_proof_and_authority(db_factory, change, 
     token = leader_coordination_token(factory, effect.run_id)
     if change != "no_reconciliation":
         _reconciled(factory, effect, lease)
+    if change == "ordinal":
+        with db.write_connection() as conn:
+            conn.execute(update(sink_effect_attempts_table).values(attempt_ordinal=7))
     if change in {"open_commit", "returned_commit"}:
         attempt = _attempt(factory, effect, lease, member_ordinal=None)
         if change == "returned_commit":

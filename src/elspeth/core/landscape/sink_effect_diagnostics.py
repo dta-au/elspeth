@@ -51,7 +51,7 @@ def load_sink_effect_recovery_history(db: LandscapeDB, effect_id: str) -> SinkEf
         attempt_rows = conn.execute(
             select(sink_effect_attempts_table)
             .where(sink_effect_attempts_table.c.effect_id == effect_id)
-            .order_by(sink_effect_attempts_table.c.started_at, sink_effect_attempts_table.c.attempt_id)
+            .order_by(sink_effect_attempts_table.c.attempt_ordinal)
         ).fetchall()
 
     effect = SinkEffectLoader().load(effect_row)
@@ -79,17 +79,17 @@ def load_sink_effect_recovery_history(db: LandscapeDB, effect_id: str) -> SinkEf
             if m.prepared_disposition != "diverted"
             and (None in contradictions or (m.member_state is SinkEffectState.IN_FLIGHT and m.ordinal in contradictions))
         )
-    if uncertain_ordinals:
+    if effect.state is SinkEffectState.FINALIZED:
+        guidance = "The effect is finalized; use the exact artifact and publication evidence recorded here."
+    elif uncertain_ordinals:
         guidance = (
             "Do not retry publication speculatively. A person must check the uncertain rows at the target. "
             f"A resume checks the target again and keeps confirmed writes. Without proof, resuming cannot finish this write. {_REPAIR}"
         )
-    elif response_lost_attempts or effect.state.value == "in_flight":
+    elif response_lost_attempts or effect.state is SinkEffectState.IN_FLIGHT:
         guidance = (
             "Do not retry publication speculatively. Acquire recovery authority and reconcile the durable plan against the target first."
         )
-    elif effect.state.value == "finalized":
-        guidance = "The effect is finalized; use the exact artifact and publication evidence recorded here."
     else:
         guidance = "Continue the reserved effect through inspection, immutable planning, and fenced commit."
 
@@ -97,9 +97,7 @@ def load_sink_effect_recovery_history(db: LandscapeDB, effect_id: str) -> SinkEf
         effect=sink_effect_to_export_record(effect),
         members=tuple(sink_effect_member_to_export_record(member) for member in members),
         uncertain_member_ordinals=uncertain_ordinals,
-        attempts=tuple(
-            sink_effect_attempt_to_export_record(effect.run_id, attempt, attempt_index=index) for index, attempt in enumerate(attempts)
-        ),
+        attempts=tuple(sink_effect_attempt_to_export_record(effect.run_id, attempt) for attempt in attempts),
         member_progress=MappingProxyType(member_progress),
         response_lost_attempts=response_lost_attempts,
         operator_guidance=guidance,
@@ -236,7 +234,7 @@ def _contradicted_members(conn: Connection, effect_id: str) -> Generator[tuple[i
             members.member_state == SinkEffectState.IN_FLIGHT.value,
             members.prepared_disposition.is_distinct_from("diverted"),
         )
-        .order_by(members.ordinal)
+        .order_by(members.ordinal, attempts.attempt_ordinal)
     )
     with conn.execute(query.execution_options(yield_per=64)) as result:
         for row in result:
@@ -263,17 +261,21 @@ def recover_uncertain_writes(db: LandscapeDB, effects: Iterable[SinkEffect]) -> 
                 history = (
                     select(sink_effect_attempts_table)
                     .where(attempts.effect_id == effect_id, attempts.member_ordinal == ordinal)
-                    .order_by(attempts.started_at, attempts.attempt_id)
+                    .order_by(attempts.attempt_ordinal)
                 )
                 with conn.execute(history.execution_options(yield_per=64)) as result_rows:
                     return attempt_reference((SinkEffectAttemptLoader().load(row) for row in result_rows), check_id)
 
-            query = select(sink_effect_attempts_table).where(
-                attempts.effect_id == effect.effect_id,
-                attempts.action == SinkEffectAttemptAction.RECONCILE.value,
-                attempts.state == SinkEffectAttemptState.RETURNED.value,
-                attempts.request_hash == reconcile_request_hash(plan),
-                attempts.member_ordinal.is_(None),
+            query = (
+                select(sink_effect_attempts_table)
+                .where(
+                    attempts.effect_id == effect.effect_id,
+                    attempts.action == SinkEffectAttemptAction.RECONCILE.value,
+                    attempts.state == SinkEffectAttemptState.RETURNED.value,
+                    attempts.request_hash == reconcile_request_hash(plan),
+                    attempts.member_ordinal.is_(None),
+                )
+                .order_by(attempts.attempt_ordinal)
             )
             with conn.execute(query.execution_options(yield_per=64)) as result:
                 whole = next(

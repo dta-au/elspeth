@@ -537,19 +537,12 @@ def _optional_enum_in_check(column_name: str, enum_type: type[StrEnum]) -> str:
 #   59 → Secret accesses have a committed begin and exactly one terminal settlement.
 #        Calls record the admitted request, its effect and the time of settlement.
 #   60 → Source rows and validation errors carry durable order within the input.
-SQLITE_SCHEMA_EPOCH = 60
+SQLITE_SCHEMA_EPOCH = 61
 
 schema_identity_table = create_schema_identity_table(metadata)
 
-# === Payload ledger ===
 
-
-class PayloadProvisioningState(StrEnum):
-    PENDING = "PENDING"
-    READY = "READY"
-
-
-def _payload_text_storage(column: str, width: int | None = None, *, nullable: bool = False) -> CheckConstraint:
+def _payload_text_storage(column: str, width: int | None = None, *, nullable: bool = False, name: str | None = None) -> CheckConstraint:
     """Enforce PostgreSQL text storage and character bounds on SQLite."""
     # SQLite length and GLOB stop at NUL. PostgreSQL text excludes NUL.
     predicate = f"typeof({column}) = 'text' AND instr({column}, char(0)) = 0"
@@ -557,7 +550,46 @@ def _payload_text_storage(column: str, width: int | None = None, *, nullable: bo
         predicate += f" AND length({column}) <= {width}"
     if nullable:
         predicate = f"{column} IS NULL OR ({predicate})"
-    return CheckConstraint(predicate, name=f"ck_payload_{column}_storage").ddl_if(dialect="sqlite")
+    return CheckConstraint(predicate, name=name or f"ck_payload_{column}_storage").ddl_if(dialect="sqlite")
+
+
+system_state_table = Table(
+    "system_state",
+    metadata,
+    Column("singleton_id", Integer, primary_key=True, autoincrement=False),
+    Column("generation", Integer, nullable=False),
+    Column("closed_at", DateTime(timezone=True)),
+    Column("maintenance_id", String(64)),
+    Column("changed_at", DateTime(timezone=True), nullable=False),
+    Column("changed_by", String(255)),
+    Column("note", String(500)),
+    CheckConstraint("singleton_id = 1", name="ck_system_state_singleton"),
+    CheckConstraint("generation >= 0", name="ck_system_state_generation"),
+    CheckConstraint("typeof(generation) = 'integer'", name="ck_system_state_generation_type").ddl_if(dialect="sqlite"),
+    _payload_text_storage("maintenance_id", 64, nullable=True, name="ck_system_state_maintenance_id_storage"),
+    _payload_text_storage("changed_by", 255, nullable=True, name="ck_system_state_changed_by_storage"),
+    _payload_text_storage("note", 500, nullable=True, name="ck_system_state_note_storage"),
+)
+# Match the installation reader's str.strip() on both databases.
+_SPACE_CODES = (*range(9, 14), *range(28, 33), 133, 160, 5760, *range(8192, 8203), 8232, 8233, 8239, 8287, 12288)
+for _field in ("maintenance_id", "changed_by"):
+    for _backend, _trimmed in (
+        ("sqlite", f"trim({_field}, char({', '.join(map(str, _SPACE_CODES))}))"),
+        ("postgresql", f"btrim({_field}, '{''.join(map(chr, _SPACE_CODES))}')"),
+    ):
+        system_state_table.append_constraint(
+            CheckConstraint(f"{_field} IS NULL OR length({_trimmed}) > 0", name=f"ck_system_state_{_field}_nonblank").ddl_if(
+                dialect=_backend
+            )
+        )
+
+
+# === Payload ledger ===
+
+
+class PayloadProvisioningState(StrEnum):
+    PENDING = "PENDING"
+    READY = "READY"
 
 
 # One immutable identity per Landscape. Each physical root has its own
@@ -2717,6 +2749,7 @@ sink_effect_attempts_table = Table(
     metadata,
     Column("attempt_id", String(64), primary_key=True),
     Column("effect_id", String(64), nullable=False),
+    Column("attempt_ordinal", Integer, nullable=False),
     Column("member_ordinal", Integer),
     Column("generation", Integer, nullable=False),
     Column("action", String(16), nullable=False),
@@ -2728,6 +2761,8 @@ sink_effect_attempts_table = Table(
     Column("started_at", DateTime(timezone=True), nullable=False),
     Column("completed_at", DateTime(timezone=True)),
     Column("latency_ms", Float),
+    CheckConstraint("attempt_ordinal >= 0", name="ck_sink_effect_attempts_ordinal"),
+    CheckConstraint("typeof(attempt_ordinal) = 'integer'", name="ck_sink_effect_attempts_ordinal_type").ddl_if(dialect="sqlite"),
     CheckConstraint("generation >= 0", name="ck_sink_effect_attempts_generation"),
     CheckConstraint("action IN ('inspect','commit','reconcile')", name="ck_sink_effect_attempts_action"),
     CheckConstraint("state IN ('intent','returned','response_lost','error')", name="ck_sink_effect_attempts_state"),
@@ -2736,7 +2771,15 @@ sink_effect_attempts_table = Table(
     ForeignKeyConstraint(["effect_id"], ["sink_effects.effect_id"]),
     ForeignKeyConstraint(["effect_id", "member_ordinal"], ["sink_effect_members.effect_id", "sink_effect_members.ordinal"]),
 )
-Index("ix_sink_effect_attempts_effect", sink_effect_attempts_table.c.effect_id, sink_effect_attempts_table.c.started_at)
+Index("uq_sink_effect_attempt_ordinal", sink_effect_attempts_table.c.effect_id, sink_effect_attempts_table.c.attempt_ordinal, unique=True)
+# Keep the predicate visible to the planner even for a prepared statement.
+sink_effect_intent_clause = sink_effect_attempts_table.c.state == literal("intent", literal_execute=True)
+_live_index(
+    "ix_sink_effect_open_request",
+    sink_effect_attempts_table,
+    ("effect_id", "member_ordinal", "request_hash", "generation", "action"),
+    sink_effect_intent_clause,
+)
 
 sink_effect_streams_table.append_constraint(
     ForeignKeyConstraint(["tail_effect_id", "stream_id"], ["sink_effects.effect_id", "sink_effects.stream_id"])

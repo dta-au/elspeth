@@ -3292,22 +3292,22 @@ Keep the original table name in sink settings. In artifact locations,
 `db+quoted://sales%402026@sqlite:///out.db`. Decode the table component
 once for `db+quoted://`. The artifact metadata retains the original name.
 
-### Landscape schema epoch 60
+### Landscape schema epoch 61
 
-Epoch 60 records which reading of a source produced each row
+Landscape records which reading of a source produced each row
 (`rows.source_read_ordinal`). It records each refused record's position
 among refusals from that source (`validation_errors.source_error_ordinal`).
 Both counts start at zero. The stored text of an accepted row keeps its
 field order and number forms such as `5.0` and `-0.0`.
 
-Epoch 59 records call effects and settlement times in `calls`. An admitted
+Landscape records call effects and settlement times in `calls`. An admitted
 request has status `sent` until a `success` or `error` sets `settled_at`.
 Work item insertion order is recorded in `token_work_items.creation_seq`.
 Workers use it to claim eligible siblings at the same step in emission order,
 including after a retry. See [scheduler ordering](../architecture/adr/026-durable-token-scheduler.md#identity-and-ordering)
 for the effect of concurrent workers on count windows.
 
-Epoch 59 records declared secret accesses in `secret_resolutions`. A row is
+Landscape records declared secret accesses in `secret_resolutions`. A row is
 inserted with `outcome = 'pending'` and settled once as `success` or `failure`.
 Web commits the pending row before access. A command-line process retains
 value-free access metadata and commits its completed rows together when its
@@ -3315,36 +3315,33 @@ ordinary Landscape lifecycle opens the store. An access made before run
 creation carries its occurrence identity and can be linked to the run later.
 A pending row has no terminal meaning.
 
-Epoch 57 records each run's payload mode and, for runs with a payload
+Landscape records each run's payload mode and, for runs with a payload
 store, its namespace and inputs. The [payload ledger](../architecture/landscape.md)
 records file use and refusals. For Web, provision a fresh Sessions store
-at epoch 90 alongside Landscape epoch 60 and the new payload folder. The Sessions
+at epoch 90 alongside Landscape epoch 61 and the new payload folder. The Sessions
 store records the current pipeline version separately from history and records
 credential findings with detector version 4.
 
-Epoch 56 adds the state `cut_short` to `run_sources.lifecycle_state`, for a
-source that was [not read to its end](#when-a-source-is-not-read-to-its-end),
-and the column `run_sources.cut_short_error_id`, which names the validation
-error that says why.
-It replaces `loaded`, which no run recorded.
+For a source that was [not read to its end](#when-a-source-is-not-read-to-its-end),
+`run_sources.lifecycle_state` is `cut_short` and `run_sources.cut_short_error_id`
+names the validation error that says why.
 
-Epoch 55 added `node_states.claim_first_attempt`.
+`node_states.claim_first_attempt` identifies the first attempt of a claim.
 
-Epoch 54 records the decision that routed a failed row to a sink. The
+Landscape records the decision that routed a failed row to a sink. The
 scheduler stores the decision kind, reference and, for a transform error,
 the state ID of the attempt in `token_work_items`. Recovery checks this
-evidence before it retries delivery. Earlier stores lack these references.
+evidence before it retries delivery.
 Waiting work items are indexed in claim order and held rows in intake order.
 Groups without members and losses that no leader has replayed have an index. A
 store without these indexes is refused; start with a fresh store.
 
-Epoch 53 introduced the payload ledger. A Landscape database and its payload
-store form a pair. For a fresh installation choose an empty payload
-directory, including when the previous installation used the default
-`.elspeth/payloads`. A populated directory without a matching store
+The payload ledger binds a Landscape database to its payload
+store. For a fresh installation choose an empty payload
+directory. A populated directory without a matching store
 identity cannot be reused.
 
-The [rate limit policy](#rate-limit-settings) introduced in epoch 52 remains
+The [rate limit policy](#rate-limit-settings) is stored
 in `runs.rate_limit_policy_json`, separate from `settings_json` and `config_hash`.
 This required field captures the policy in force at run start, including for
 Web runs where the operator supplies it. The policy records `enabled`, the
@@ -3360,12 +3357,10 @@ before dispatch has no provider latency. A call with rate limiting disabled
 has no measured wait. Replay uses archived timings without acquiring
 capacity. Verify records fresh timings for live calls.
 
-This release refuses earlier Landscape stores.
-Preserve each database, its payload store and its compatible application.
-Provision an explicitly new, object-free target for a fresh installation.
-There is no in-place upgrade.
-Do not delete, recreate, restamp or downgrade an existing store, or roll an
-older application back over an epoch-60 store. PostgreSQL schema-owner and
+ELSPETH refuses noncurrent Landscape stores unchanged.
+Preserve each database together with its payload store.
+Provision an object-free target for a fresh installation.
+PostgreSQL schema-owner and
 runtime/DML roles remain separate.
 
 #### Earlier Landscape schema epochs (26 to 51)
@@ -3554,7 +3549,7 @@ The run record includes `run_mode` (`live`, `replay` or
 when linked to a source call and null otherwise. CSV uses empty cells for nulls.
 Record signatures cover these fields. Both kinds of call contain nullable `latency_ms`
 and `limiter_wait_ms` fields. Their meanings match the [Landscape
-columns](#landscape-schema-epoch-60). The `sink_effect_stream` record has no
+columns](#landscape-schema-epoch-61). The `sink_effect_stream` record has no
 `role` field. The `sink_effect` and `sink_effect_member` records have it. These
 differences change record hashes.
 Use the earlier application to finish pending exports and verify archived
@@ -3853,7 +3848,7 @@ Rate limits apply per-service across all uses in a pipeline. For example, if you
 The CLI announces the defaults and service count at run start when rate
 limiting is enabled. JSON mode includes a bounded `rate_limit_policy`
 summary in the `run_started` event.
-See [Landscape](#landscape-schema-epoch-60) for the complete policy.
+See [Landscape](#landscape-schema-epoch-61) for the complete policy.
 
 The request timeout covers the provider call. Waiting for capacity can
 extend wall time beyond that timeout. A run shutdown interrupts a pending
@@ -4346,7 +4341,7 @@ because unread source rows may exist. In that case, start a fresh run. See
 
 Configure storage for large binary payloads. When upgrading to 0.8.23,
 provision a new payload directory with the [new Landscape
-database](#landscape-schema-epoch-60). Preserve the old pair together.
+database](#landscape-schema-epoch-61). Preserve each pair together.
 
 A payload directory belongs to one Landscape database. ELSPETH refuses it with
 any other database, and refuses a new database on the directory of a deleted one.

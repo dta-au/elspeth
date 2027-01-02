@@ -397,15 +397,14 @@ class SinkEffectRepository:
         return tuple(self._member_loader.load(row) for row in rows)
 
     def get_attempts_for_run(self, run_id: str) -> tuple[SinkEffectAttempt, ...]:
-        """Return every call witness in stable per-effect call order."""
+        """Return attempts in the order each effect recorded its intents."""
         rows = self._ops.execute_fetchall(
             select(sink_effect_attempts_table)
             .join(sink_effects_table, sink_effect_attempts_table.c.effect_id == sink_effects_table.c.effect_id)
             .where(sink_effects_table.c.run_id == run_id)
             .order_by(
                 sink_effect_attempts_table.c.effect_id,
-                sink_effect_attempts_table.c.started_at,
-                sink_effect_attempts_table.c.attempt_id,
+                sink_effect_attempts_table.c.attempt_ordinal,
             )
         )
         return tuple(self._attempt_loader.load(row) for row in rows)

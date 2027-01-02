@@ -6,9 +6,8 @@ import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 
-from elspeth.core.landscape.database import LandscapeSchemaShape, probe_schema_shape
-from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH, metadata, schema_identity_table
-from elspeth.core.schema_identity import insert_schema_identity
+from elspeth.core.landscape.database import LandscapeSchemaShape, probe_schema_shape, stamp_landscape_identity
+from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH, metadata
 
 
 @pytest.fixture
@@ -22,12 +21,7 @@ def _create_full(engine: Engine) -> None:
     metadata.create_all(engine)
     with engine.begin() as connection:
         connection.exec_driver_sql(f"PRAGMA user_version = {SQLITE_SCHEMA_EPOCH}")
-        insert_schema_identity(
-            connection,
-            schema_identity_table,
-            store_kind="landscape",
-            schema_epoch=SQLITE_SCHEMA_EPOCH,
-        )
+        stamp_landscape_identity(connection)
 
 
 def test_zero_user_tables_are_empty(engine: Engine) -> None:

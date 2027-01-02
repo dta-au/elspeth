@@ -191,10 +191,7 @@ def _capture_interrupted_s6_state(
                     sink_effect_attempts_table.c.state,
                 )
                 .where(sink_effect_attempts_table.c.effect_id == context.interrupted_effect.effect_id)
-                .order_by(
-                    sink_effect_attempts_table.c.started_at,
-                    sink_effect_attempts_table.c.attempt_id,
-                )
+                .order_by(sink_effect_attempts_table.c.attempt_ordinal)
             ).mappings()
         )
 

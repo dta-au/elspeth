@@ -174,7 +174,7 @@ def _attempts(root: Path) -> list[tuple[str, str]]:
                 (row.action, row.state)
                 for row in conn.execute(
                     select(sink_effect_attempts_table.c.action, sink_effect_attempts_table.c.state).order_by(
-                        sink_effect_attempts_table.c.started_at
+                        sink_effect_attempts_table.c.effect_id, sink_effect_attempts_table.c.attempt_ordinal
                     )
                 )
             ]

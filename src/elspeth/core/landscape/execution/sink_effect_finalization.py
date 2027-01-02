@@ -55,6 +55,7 @@ from elspeth.core.landscape.model_loaders import (
     ArtifactLoader,
     NodeStateLoader,
     RoutingEventLoader,
+    SinkEffectAttemptLoader,
     SinkEffectLoader,
     TokenOutcomeLoader,
 )
@@ -661,6 +662,7 @@ class SinkEffectFinalization:
         )
         if attempt.action != expected_action:
             raise LandscapeRecordError("finalization attempt action disagrees with publication evidence kind")
+        SinkEffectAttemptLoader.require_identity(attempt)
         if attempt.member_ordinal is not None:
             # Member-scoped winner: the group partition is derived from the
             # durable per-member dispositions (already validated when each
@@ -822,6 +824,7 @@ class SinkEffectFinalization:
             or attempt.state != SinkEffectAttemptState.RETURNED.value
         ):
             raise LandscapeRecordError("finalized retry attempt/evidence differs from the durable winner")
+        SinkEffectAttemptLoader.require_identity(attempt)
         if attempt.member_ordinal is not None:
             # As in the first finalization: one member's record names its own
             # row, not the group partition, which _validate_partition checks.

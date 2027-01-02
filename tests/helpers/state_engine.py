@@ -50,6 +50,8 @@ EXCLUDED_STATE_ENGINE_TABLES: tuple[str, ...] = (
     "sidecar_journal_outbox",
     # A receipt acknowledges an entire journal batch at one destination.
     "sidecar_journal_receipts",
+    # One row for the installation, owned by no run.
+    "system_state",
 )
 
 # Explicit inventory: adding a run-owned table is a deliberate test-harness

@@ -11,6 +11,7 @@ import sqlite3
 import threading
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
+from datetime import datetime
 from enum import Enum
 from functools import partial
 from pathlib import Path
@@ -20,7 +21,7 @@ from typing import Any, Literal, NewType, Self, cast
 from urllib.parse import quote
 from weakref import WeakKeyDictionary
 
-from sqlalchemy import Connection, create_engine, event, text
+from sqlalchemy import Connection, String, create_engine, event, select, text
 from sqlalchemy.engine import URL, Engine
 from sqlalchemy.engine.reflection import Inspector
 from sqlalchemy.exc import DBAPIError, OperationalError
@@ -32,11 +33,12 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.contracts.url import SQLITE_CONNECT_PARAMS, SQLiteArguments, _scrub_database_query, require_sqlite_filename
 from elspeth.core.landscape.connection_keepalive import keep_connections_alive
+from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.held_locks import HeldLockWait, report_ended_waits_as_stops
 from elspeth.core.landscape.journal import LandscapeJournal
 from elspeth.core.landscape.lease_deadlines import install_deadline_guard
 from elspeth.core.landscape.refused_sessions import report_refused_sessions
-from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH, metadata, schema_identity_table
+from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH, metadata, schema_identity_table, system_state_table
 from elspeth.core.landscape.server_lock_waits import let_a_run_name_its_sessions
 from elspeth.core.landscape.transaction_ownership import install_transaction_ownership
 from elspeth.core.schema_identity import (
@@ -106,6 +108,37 @@ def _create_landscape_tables(bind: Engine | Connection, *, checkfirst: bool = Tr
         finally:
             for constraint, rule in original_rules:
                 constraint._create_rule = rule
+
+
+def stamp_landscape_identity(conn: Connection) -> None:
+    """Create both singletons in the initializer's transaction."""
+    insert_schema_identity(conn, schema_identity_table, store_kind="landscape", schema_epoch=SQLITE_SCHEMA_EPOCH)
+    conn.execute(system_state_table.insert().values(singleton_id=1, generation=0, changed_at=read_landscape_decision_time(conn)))
+
+
+def _valid_system_state(conn: Connection) -> bool:
+    c = system_state_table.c
+    result = conn.execute(select(c.singleton_id, c.generation, c.changed_at, c.closed_at, c.maintenance_id, c.changed_by, c.note).limit(2))
+    try:
+        rows = result.all()
+    except (TypeError, ValueError):
+        # SQLite converts the timestamp when the driver row is materialized.
+        return False
+    if len(rows) != 1:
+        return False
+    row = rows[0]
+    if row.singleton_id != 1 or type(row.generation) is not int or row.generation < 0 or type(row.changed_at) is not datetime:
+        return False
+    if row.closed_at is not None and type(row.closed_at) is not datetime:
+        return False
+    for column in (c.maintenance_id, c.changed_by, c.note):
+        assert isinstance(column.type, String) and column.type.length is not None
+        value = row._mapping[column]
+        if value is not None and (
+            type(value) is not str or "\x00" in value or len(value) > column.type.length or (column is not c.note and not value.strip())
+        ):
+            return False
+    return True
 
 
 _JOURNAL_WORKER_SUFFIX_RE = re.compile(r"[0-9a-f]+")
@@ -787,6 +820,7 @@ _PAYLOAD_LEDGER_TABLES = (
 )
 _REQUIRED_COLUMNS += tuple((name, column.name) for name in _PAYLOAD_LEDGER_TABLES for column in metadata.tables[name].columns)
 _REQUIRED_COLUMNS += tuple(("secret_resolutions", column.name) for column in metadata.tables["secret_resolutions"].columns)
+_REQUIRED_COLUMNS += tuple(("system_state", column.name) for column in system_state_table.columns)
 
 # Required foreign keys for audit integrity (Tier 1 trust).
 # Format: (table_name, column_name, referenced_table)
@@ -922,6 +956,10 @@ _REQUIRED_COMPOSITE_FOREIGN_KEYS: tuple[tuple[str, tuple[str, ...], str, tuple[s
 # Required check constraints for audit integrity.
 # Format: (table_name, constraint_name)
 _REQUIRED_CHECK_CONSTRAINTS: tuple[tuple[str, str], ...] = (
+    ("system_state", "ck_system_state_singleton"),
+    ("system_state", "ck_system_state_generation"),
+    ("system_state", "ck_system_state_maintenance_id_nonblank"),
+    ("system_state", "ck_system_state_changed_by_nonblank"),
     ("payload_store_identity", "ck_payload_store_singleton"),
     ("runs", "ck_runs_payload_mode"),
     ("runs", "ck_runs_payload_admission"),
@@ -998,6 +1036,7 @@ _REQUIRED_CHECK_CONSTRAINTS: tuple[tuple[str, str], ...] = (
     ("sink_effect_members", "ck_sink_effect_members_state"),
     ("sink_effect_export_snapshots", "ck_sink_effect_export_snapshots_input_kind"),
     ("sink_effect_export_snapshots", "ck_sink_effect_export_snapshots_slot"),
+    ("sink_effect_attempts", "ck_sink_effect_attempts_ordinal"),
     ("sink_effect_attempts", "ck_sink_effect_attempts_generation"),
     ("sink_effect_attempts", "ck_sink_effect_attempts_action"),
     ("sink_effect_attempts", "ck_sink_effect_attempts_state"),
@@ -1092,6 +1131,8 @@ _REQUIRED_INDEXES: tuple[tuple[str, str], ...] = (
     ("operations", "uq_operations_occurrence"),
     ("sink_effect_streams", "uq_sink_effect_stream_output"),
     ("sink_effect_members", "uq_sink_effect_member_binding"),
+    ("sink_effect_attempts", "uq_sink_effect_attempt_ordinal"),
+    ("sink_effect_attempts", "ix_sink_effect_open_request"),
     ("audit_export_snapshots", "uq_audit_export_snapshots_registry_key"),
     ("audit_export_snapshots", "ix_audit_export_snapshots_registry_key_hash"),
     ("audit_export_snapshot_chunks", "uq_audit_export_snapshot_chunks_terminal"),
@@ -1243,13 +1284,9 @@ def probe_schema_shape(bind: Engine | Connection) -> LandscapeSchemaShape:
     if existing != expected or collect_metadata_shape_issues(inspector, metadata, dialect=bind.dialect, present_tables=existing):
         return LandscapeSchemaShape.DIVERGENT
 
-    if isinstance(bind, Engine):
-        with bind.connect() as connection:
-            missing_triggers = _collect_missing_triggers(connection)
-    else:
-        missing_triggers = _collect_missing_triggers(bind)
-    if missing_triggers:
-        return LandscapeSchemaShape.DIVERGENT
+    with bind.connect() if isinstance(bind, Engine) else nullcontext(bind) as connection:
+        if _collect_missing_triggers(connection) or not _valid_system_state(connection):
+            return LandscapeSchemaShape.DIVERGENT
 
     return LandscapeSchemaShape.MATCHES
 
@@ -1693,12 +1730,7 @@ class LandscapeDB:
         with begin_write(self.engine) as conn:
             rows = read_schema_identities(conn, schema_identity_table)
             if not rows:
-                insert_schema_identity(
-                    conn,
-                    schema_identity_table,
-                    store_kind="landscape",
-                    schema_epoch=SQLITE_SCHEMA_EPOCH,
-                )
+                stamp_landscape_identity(conn)
                 return
             mismatch = schema_identity_mismatch(rows, store_kind="landscape", schema_epoch=SQLITE_SCHEMA_EPOCH)
         if mismatch is not None:
@@ -1708,12 +1740,7 @@ class LandscapeDB:
             )
 
     def _get_sqlite_schema_epoch(self) -> int:
-        """Return SQLite schema epoch from PRAGMA user_version.
-
-        Uses SQLite's built-in schema version slot as a lightweight marker for
-        intentional pre-1.0 schema breaks. ELSPETH does not migrate between
-        these epochs in place before 1.0.
-        """
+        """Return SQLite schema epoch from PRAGMA user_version."""
         if not self.connection_string.startswith("sqlite"):
             return 0
 
@@ -1769,9 +1796,6 @@ class LandscapeDB:
             SchemaCompatibilityError: If database is missing required schema
                 elements, or if an encrypted database is opened without the
                 correct passphrase.
-
-        Pre-1.0 callers validate only the current schema. Older schema epochs
-        are recreate boundaries, not inputs to an in-place migration.
         """
         from sqlalchemy import inspect
         from sqlalchemy.exc import OperationalError
@@ -1937,6 +1961,8 @@ class LandscapeDB:
         if should_validate_triggers:
             with self.engine.connect() as connection:
                 missing_triggers = _collect_missing_triggers(connection)
+                if not shape_issues and not has_named_schema_issues and not _valid_system_state(connection):
+                    raise SchemaCompatibilityError("Invalid Landscape system_state singleton. Preserve this store unchanged.")
 
         if shape_issues or has_named_schema_issues or missing_triggers:
             error_parts = []
@@ -1986,7 +2012,7 @@ class LandscapeDB:
 
             raise SchemaCompatibilityError(
                 "Landscape database schema is outdated.\n\n" + "\n".join(error_parts) + "\n\n"
-                "Pre-1.0 schemas are not migrated in place. Preserve this store unchanged\n"
+                "Preserve this store unchanged\n"
                 "and configure an explicitly new Landscape database.\n\n"
                 f"Database: {self._database_descriptor()}"
             )

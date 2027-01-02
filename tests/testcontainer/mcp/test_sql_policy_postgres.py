@@ -323,6 +323,23 @@ def test_direct_facade_refuses_before_caller_execution(reader_url: str, sql: str
         analyzer.close()
 
 
+def test_installation_state_is_outside_query_scope(reader_url: str, policy_connection: Connection) -> None:
+    assert policy_connection.exec_driver_sql("SELECT singleton_id, generation FROM system_state").all() == [(1, 0)]
+    analyzer = LandscapeAnalyzer(reader_url)
+    try:
+        assert analyzer.query("SELECT run_id FROM runs WHERE run_id='sql-policy-control'") == [{"run_id": "sql-policy-control"}]
+        sql = "SELECT generation FROM public.system_state"
+        with pytest.raises(SQLPolicyError):
+            admit_postgres_sql(sql, None, frozenset(metadata.tables))
+        with pytest.raises(SQLPolicyError):
+            analyzer.query(sql)
+        with pytest.raises(SQLPolicyError):
+            admit_postgres_sql("SELECT btrim(run_id, ' ') FROM runs", None, frozenset(metadata.tables))
+        assert "system_state" not in analyzer.describe_schema()["tables"]
+    finally:
+        analyzer.close()
+
+
 def test_native_direct_parameters_keep_existing_value_contract(reader_url: str) -> None:
     analyzer = LandscapeAnalyzer(reader_url)
     try:

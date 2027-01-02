@@ -11,9 +11,8 @@ from sqlalchemy.exc import OperationalError
 
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.url import SQLiteFilenameError
-from elspeth.core.landscape.database import LandscapeDB, SchemaCompatibilityError
-from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH, metadata, schema_identity_table
-from elspeth.core.schema_identity import insert_schema_identity
+from elspeth.core.landscape.database import LandscapeDB, SchemaCompatibilityError, stamp_landscape_identity
+from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH, metadata
 from elspeth.web.auth.local import LocalAuthStorageSecurityError, validate_existing_local_auth_store
 from elspeth.web.auth.local_schema import AUTH_SCHEMA_STATEMENTS, LocalAuthSchemaError
 from elspeth.web.config import WebSettings
@@ -85,7 +84,7 @@ def _incomplete_landscape(path, kind):
     engine = create_engine(_url(path))
     metadata.create_all(engine)
     with engine.begin() as conn:
-        insert_schema_identity(conn, schema_identity_table, store_kind="landscape", schema_epoch=SQLITE_SCHEMA_EPOCH)
+        stamp_landscape_identity(conn)
         conn.exec_driver_sql(f"PRAGMA user_version = {SQLITE_SCHEMA_EPOCH}")
         conn.execute(
             text(

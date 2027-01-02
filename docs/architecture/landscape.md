@@ -16,8 +16,12 @@ Landscape subsystem.
 
 [`schema.py`](../../src/elspeth/core/landscape/schema.py) owns the SQLAlchemy
 metadata, constraints, indexes, and `SQLITE_SCHEMA_EPOCH`. ELSPETH 0.8.23
-requires Landscape epoch 60 and Sessions epoch 90. Startup accepts an empty
-unstamped target or the exact current schema. Epoch 60 records which reading
+requires Landscape epoch 61 and Sessions epoch 90. Startup accepts an empty
+unstamped target or the exact current schema. A fresh Landscape has one
+`system_state` row at generation zero. A null `closed_at` means open.
+The row is excluded from audit exports and MCP queries.
+
+Epoch 61 records which reading
 of a source produced each row and the order of refusals within each source.
 The stored text of an accepted row keeps field order and number forms.
 
@@ -48,7 +52,7 @@ Epoch 52 added the run's effective policy in
 `calls.latency_ms`. Epoch 51 added `run_prompt_inputs`, which records the approved prompt
 file identity and content hash a Web run admitted, written in the same
 transaction as the run's `runs` row (with a foreign key to it) and before any
-provider call; epoch 50 added durable provider-attempt identity on run calls.
+provider call. Epoch 50 added durable provider-attempt identity on run calls.
 The [schema compatibility runbook](../runbooks/staging-session-db-recreation.md)
 requires preserving incompatible stores and provisioning explicitly new compatible
 targets. It also retains earlier cutovers as historical reference and covers
@@ -181,8 +185,11 @@ RESERVED -> PREPARED -> IN_FLIGHT -> FINALIZED
   outcome evidence. Failsink members retain the exact primary effect that
   produced them.
 - `sink_effect_attempts` records inspect, commit, and reconcile intent before
-  the adapter call, then records returned, response-lost, or error state. The
-  evidence of a response-lost attempt can name a cause: `result_refused` (the
+  the adapter call, then records returned, response-lost, or error state.
+  Each effect numbers its attempts from zero in `attempt_ordinal`. A reused
+  intent keeps its number through dispatch and settlement. Exports preserve
+  that number in `attempt_index`. Timestamps record when the work happened.
+  The evidence of a response-lost attempt can name a cause: `result_refused` (the
   returned result was refused, with the type of the refusal), `error_answers`
   (every request of the write got an HTTP error answer, with the ordered list
   of statuses) or `not_sent` (the client reported that no part of the request

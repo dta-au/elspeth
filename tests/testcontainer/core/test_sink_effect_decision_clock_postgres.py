@@ -13,13 +13,16 @@ from sqlalchemy import event, select
 from sqlalchemy.engine import Connection
 from tests.fixtures.landscape import expire_sink_effect_lease, leader_coordination_token, make_factory
 from tests.helpers.postgres_target import postgres_test_target
+from tests.testcontainer.core.test_sink_effect_lock_order_postgres import _assert_backend_blocked_by, _observe_fence_attempt
 from tests.unit.core.landscape.test_sink_call_dispatch import assert_sink_dispatch
+from tests.unit.core.landscape.test_sink_effect_attempt_numbers import _request as attempt_request
 from tests.unit.core.landscape.test_sink_effect_finalization import _prepared, _request
 from tests.unit.core.landscape.test_sink_effect_lifecycle import _claim, _plan, _reserved
 
 from elspeth.contracts.sink_effects import SinkEffectLease
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapeRecordError
+from elspeth.core.landscape.execution.sink_effect_lifecycle import _open_or_next_attempt_on
 from elspeth.core.landscape.schema import artifacts_table, sink_effects_table
 
 pytestmark = pytest.mark.testcontainer
@@ -38,6 +41,64 @@ def db() -> Iterator[LandscapeDB]:
 @pytest.mark.parametrize("lost", [True, False])
 def test_postgres_sink_dispatch(db: LandscapeDB, lost: bool) -> None:
     assert_sink_dispatch(db, lost=lost)
+
+
+def test_competing_postgres_writers(db: LandscapeDB, monkeypatch: pytest.MonkeyPatch) -> None:
+    factory = make_factory(db)
+    effect, _, lease = _prepared(factory)
+    token = leader_coordination_token(factory, effect.run_id)
+    repo = factory.execution.sink_effects
+    request = attempt_request(effect, lease)
+    with LandscapeDB.from_url(db.connection_string) as peer, ThreadPoolExecutor(max_workers=1) as pool:
+        other = make_factory(peer).execution.sink_effects
+        with _observe_fence_attempt(peer) as (waiting, backend), monkeypatch.context() as hooks:
+
+            def compete(pid: int, effect_id: str) -> None:
+                assert effect_id == effect.effect_id
+                competitors.append(pool.submit(other.begin_attempt, attempt_request(effect, lease, member=1), coordination_token=token))
+                assert waiting.wait(10)
+                _assert_backend_blocked_by(db, waiter=backend["pid"], blocker=pid)
+
+            competitors = []
+            hooks.setattr(repo._lifecycle, "_after_effect_lock", compete)
+            first = repo.begin_attempt(request, coordination_token=token)
+        (future,) = competitors
+        second = future.result()
+    assert (first.attempt_ordinal, second.attempt_ordinal) == (0, 1)
+    assert repo.get_attempts(effect.effect_id) == (first, second)
+    reused, _ = _after_target_wait(db, effect.effect_id, lambda: repo.begin_attempt(request, coordination_token=token))
+    assert reused == first
+
+
+def test_postgres_attempt_allocation_plan(db: LandscapeDB) -> None:
+    factory = make_factory(db)
+    effect, _, lease = _prepared(factory, count=10_000)
+    repo = factory.execution.sink_effects
+    token = leader_coordination_token(factory, effect.run_id)
+    repo.heartbeat_lease(effect.effect_id, owner=lease.owner, generation=lease.generation, ttl=timedelta(hours=1), coordination_token=token)
+    for member in range(10_000):
+        request = attempt_request(effect, lease, member=member)
+        attempt = repo.begin_attempt(request, coordination_token=token)
+        if member < 9_000:
+            repo.mark_response_lost(attempt.attempt_id, coordination_token=token)
+
+    statements = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        statements.append((statement, parameters))
+
+    with db.write_connection() as conn:
+        conn.exec_driver_sql("ANALYZE sink_effect_attempts")
+        event.listen(conn, "before_cursor_execute", capture)
+        assert _open_or_next_attempt_on(conn, request) == (10_000, attempt)
+        event.remove(conn, "before_cursor_execute", capture)
+        ((sql, parameters),) = statements
+        plan = conn.exec_driver_sql("EXPLAIN (FORMAT JSON) " + sql, parameters).scalar_one()[0]["Plan"]
+    nodes = [plan]
+    for node in nodes:
+        nodes.extend(node.get("Plans", ()))
+    assert {"uq_sink_effect_attempt_ordinal", "ix_sink_effect_open_request"} <= {node.get("Index Name") for node in nodes}, plan
+    assert all(node["Node Type"] != "Seq Scan" for node in nodes), plan
 
 
 def _after_target_wait[T](

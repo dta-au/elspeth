@@ -2659,6 +2659,7 @@ OTHER_TEXT: dict[str, tuple[str, ...]] = {
     "payload_imports": ("import_id", "grant_id", "destination_id", "manifest_hash"),
     "sidecar_journal_outbox": ("journal_owner", "batch_id", "records_json"),
     "sidecar_journal_receipts": ("journal_owner", "batch_id", "payload_sha256"),
+    "system_state": ("maintenance_id", "changed_by", "note"),
     "runs": (
         "run_id",
         "config_hash",

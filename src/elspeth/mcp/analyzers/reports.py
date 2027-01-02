@@ -724,10 +724,14 @@ def describe_schema(db: LandscapeDB, factory: AnalyzerRepositories) -> SchemaDes
     """
     from sqlalchemy import inspect
 
+    from elspeth.mcp.sql_policy import in_query_scope
+
     inspector = inspect(db.engine)
     tables = {}
 
     for table_name in inspector.get_table_names():
+        if not in_query_scope(table_name):
+            continue
         columns = []
         for col in inspector.get_columns(table_name):
             columns.append(

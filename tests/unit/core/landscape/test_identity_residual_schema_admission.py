@@ -5,9 +5,8 @@ from pathlib import Path
 import pytest
 from sqlalchemy import CheckConstraint, MetaData, create_engine, inspect
 
-from elspeth.core.landscape.database import LandscapeDB, SchemaCompatibilityError
-from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH, metadata, schema_identity_table
-from elspeth.core.schema_identity import insert_schema_identity
+from elspeth.core.landscape.database import LandscapeDB, SchemaCompatibilityError, stamp_landscape_identity
+from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH, metadata
 from tests.fixtures.schema_mutations import copy_metadata_for_mutation
 
 
@@ -18,7 +17,7 @@ def _create_stamped_database(path: Path, declarations: MetaData) -> str:
         declarations.create_all(engine)
         with engine.begin() as connection:
             connection.exec_driver_sql(f"PRAGMA user_version = {SQLITE_SCHEMA_EPOCH}")
-            insert_schema_identity(connection, schema_identity_table, store_kind="landscape", schema_epoch=SQLITE_SCHEMA_EPOCH)
+            stamp_landscape_identity(connection)
     finally:
         engine.dispose()
     return url

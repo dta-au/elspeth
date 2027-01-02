@@ -7,18 +7,17 @@ migration and sets no expiry for the preservation policy.
 
 Use the [upgrade notes](../../CHANGELOG.md#0823-unreleased) for the release change.
 
-## Current Cutover: 0.8.23 candidate (session epoch 90, Landscape epoch 60)
+## Current Cutover: 0.8.23 candidate (session epoch 90, Landscape epoch 61)
 
 Sessions epoch 90 preserves declaration order in Composer results and prompt
 inputs and distinguishes automatic source decisions from user answers.
 It retains the published pipeline version and uses credential detector version 4.
 The prompt shield review card for an unshielded model step is tied to its
 inputs. If the input path changes, review the decision again.
-Earlier Sessions stores are refused at startup.
 
-Finish pending exports and imports with the earlier application. Preserve
-it with its databases and files. Provision a new epoch-90 Sessions store,
-epoch-60 Landscape database and empty payload directory together.
+Finish pending exports and imports before shutdown. Preserve the installation
+with its databases and files. Provision a new epoch-90 Sessions store,
+epoch-61 Landscape database and empty payload directory together.
 
 Before importing an exported pipeline, check each inline LLM prompt, including
 system and query prompts. Public YAML contains the rendered wording of approved
@@ -38,11 +37,9 @@ or fork your own session. You can share a review for reading. If the
 rendered prompt exceeds the import limit, bind the text file before
 publishing to the library or sharing a copy intended for import.
 
-There is no migration. Reissue review links in version 3.
-Drain and isolate old and new deployments.
+Reissue review links in version 3. Drain and isolate deployments.
 They must not share either store, and compatibility keys do not automatically
 evict existing replicas.
-A run interrupted before upgrading cannot be resumed after it.
 Existing compatible stores
 may reopen after exact schema admission. Unsupported stores remain unchanged;
 a matching epoch number alone does not establish compatible table, column,
@@ -53,8 +50,7 @@ Keep existing/user stores and their SQLite sidecars in place. Configure an
 explicitly new database target when a fresh store is needed, keeping the
 existing session, Landscape, authentication, blob, and payload data intact.
 Creation is allowed only for an object-free, unstamped target. PostgreSQL
-requires an empty, supported target namespace. This is not an upgrade of the
-preserved store, and it does not make predecessor rows readable by this code.
+requires an empty, supported target namespace.
 
 Stop every worker and reader before a restore. Restore the database, matching
 payload store and grant state from one verified backup set. Keep all replicas
@@ -69,8 +65,7 @@ Read-only probes must observe committed WAL content: do not use `immutable=1`
 for a live store, because a main-file-only observation can miss that content.
 
 Local sign-in checks the schema of `auth.db` independently and refuses
-an unsupported store without changing it. ELSPETH 0.8.22 accepts an `auth.db`
-written by 0.8.19 or 0.8.21. Before the first start, place a copy from the
+an unsupported store without changing it. Before the first start, place a copy from the
 backup in the new data directory with owner-only access. Keep the original
 with its application. If the copy is refused, create the accounts again.
 
@@ -88,9 +83,9 @@ Do not open registration or remove token policies to get around this.
    separately. If unset, their respective defaults are `sessions.db` and
    `runs/audit.db` under `ELSPETH_WEB__DATA_DIR` (by default `data` in the
    service’s working directory).
-2. Finish interrupted runs and export pipelines with the original installation
+2. Finish interrupted runs and export pipelines
    before shutdown. Stop all clients and back up both databases, payloads,
-   change journals and Web data together. Keep them with the old application.
+   change journals and Web data together. Keep them with their application.
    The Sessions database contains any saved user secrets. Anyone with a copy
    and the matching `secret_key` can decrypt them. Restrict access to the
    database, its sidecars and its backups. Decide how long to keep the
@@ -98,7 +93,7 @@ Do not open registration or remove token policies to get around this.
    If the installation has admitted users, follow the
    [identity export steps](identity-workflow-cutover.md#export-the-people-from-the-stopped-old-store)
    while it is stopped.
-   Use Sessions 90 and Landscape 60 on fresh targets.
+   Use Sessions 90 and Landscape 61 on fresh targets.
    Choose a new Web data directory and a separate empty or absent payload
    directory per Landscape. For [managed SQLite](../../deploy/linux-systemd/README.md)
    enrol with database files and sidecars absent before writes, account setup or startup.
@@ -112,11 +107,11 @@ Do not open registration or remove token policies to get around this.
 
 ```bash
 sqlite3 -readonly "$DB_PATH" 'PRAGMA user_version;'         # expect 90 (== SESSION_SCHEMA_EPOCH)
-sqlite3 -readonly "$LANDSCAPE_PATH" 'PRAGMA user_version;'  # expect 60 (== SQLITE_SCHEMA_EPOCH)
+sqlite3 -readonly "$LANDSCAPE_PATH" 'PRAGMA user_version;'  # expect 61 (== SQLITE_SCHEMA_EPOCH)
 ```
 
 These epoch probes supplement exact shape admission; they do not replace it.
-Record the session-epoch-90/Landscape-epoch-60 result for the candidate. On a
+Record the session-epoch-90/Landscape-epoch-61 result for the candidate. On a
 mismatch, preserve both stores and refuse candidate startup against them.
 After authorized startup, test sign-in and permission to make chargeable
 calls separately. Check that required user secrets have been
@@ -127,9 +122,7 @@ run the pipeline, inspect its recorded audit story and finish the tutorial.
 Check that the pipeline opens in Composer. Do not reset an existing user's
 tutorial or data to perform this verification. If verification fails, keep
 traffic stopped and preserve the stores and logs for diagnosis.
-To return, stop the new installation and start the earlier application with
-its own configuration, databases, payloads and Web data. Work done in the new
-installation stays there. Never open the new stores with the earlier application.
+Keep each installation with its own configuration, databases, payloads and Web data.
 
 ### Daily token limits
 

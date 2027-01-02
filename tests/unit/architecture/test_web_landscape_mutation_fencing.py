@@ -11244,7 +11244,7 @@ _reserve_SINK_OWNER_DIGESTS = {
     # Reviewed: first_publication reads the first finalized publication of a stream and writes nothing.
     # Reviewed: an admitted attempt can be recorded at its first send, and a late answer names its attempt; the lifecycle owner checks both.
     # The repository shares a bounded history of verified uniform paths across publications.
-    "SinkEffectRepository": "541e73ad00660d088c134dc5dc36081aa1b3ae41129884299ae73b446da648cf",
+    "SinkEffectRepository": "3e0f4bf657bffd273ccfad13dcc9c2cddb22d6fdc9ab19f961cc65566b2130da",
     # Reviewed: origins are read, and token and state rows locked, a page at a time in ascending ID order. The checks stay.
     # The read of the open states finds them by token ID and only checks the run.
     "SinkEffectReservation": "d71007d23a46fb5d92e8428f98e95cd94abe3f625bb792d9213f6313d916c94b",

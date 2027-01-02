@@ -998,14 +998,8 @@ class LandscapeExporter:
         for member in self._read_model.get_sink_effect_members_for_run(run_id):
             yield sink_effect_member_to_export_record(member)
 
-        current_effect_id: str | None = None
-        attempt_index = 0
         for attempt in self._read_model.get_sink_effect_attempts_for_run(run_id):
-            if attempt.effect_id != current_effect_id:
-                current_effect_id = attempt.effect_id
-                attempt_index = 0
-            yield sink_effect_attempt_to_export_record(run_id, attempt, attempt_index=attempt_index)
-            attempt_index += 1
+            yield sink_effect_attempt_to_export_record(run_id, attempt)
 
     def _iter_row_batch_records(self, run_id: str, row_batch: list[Row]) -> Iterator[ExportRecord]:
         """Yield row-family records for one bounded batch of rows.

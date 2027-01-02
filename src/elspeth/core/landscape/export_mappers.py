@@ -183,19 +183,14 @@ def sink_effect_member_to_export_record(member: SinkEffectMemberRecord) -> SinkE
     }
 
 
-def sink_effect_attempt_to_export_record(
-    run_id: str,
-    attempt: SinkEffectAttempt,
-    *,
-    attempt_index: int,
-) -> SinkEffectAttemptExportRecord:
+def sink_effect_attempt_to_export_record(run_id: str, attempt: SinkEffectAttempt) -> SinkEffectAttemptExportRecord:
     """Project an ordered call witness while omitting raw provider evidence."""
     return {
         "record_type": "sink_effect_attempt",
         "run_id": run_id,
         "attempt_id": attempt.attempt_id,
         "effect_id": attempt.effect_id,
-        "attempt_index": attempt_index,
+        "attempt_index": attempt.attempt_ordinal,
         "member_ordinal": attempt.member_ordinal,
         "generation": attempt.generation,
         "action": attempt.action.value,

@@ -518,7 +518,7 @@ workers are operator-spawned.
 
 ### Inspect coordination state
 
-Three tables carry the run's coordination state (Landscape epoch 60):
+Three tables carry the run's coordination state (Landscape epoch 61):
 
 **The leader seat (`run_coordination`)** — exactly one row per run. The seat
 is **live** for admission if it has a leader and `leader_heartbeat_expires_at >= now`:

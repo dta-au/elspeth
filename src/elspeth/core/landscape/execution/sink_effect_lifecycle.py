@@ -5,11 +5,10 @@ from __future__ import annotations
 import re
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from itertools import count
 from typing import Any, Final, cast
 from weakref import WeakValueDictionary
 
-from sqlalchemy import ColumnElement, Row, bindparam, exists, func, select
+from sqlalchemy import ColumnElement, Row, bindparam, exists, func, literal, null, select
 from sqlalchemy.engine import Connection
 
 from elspeth.contracts import CallStatus, CallType
@@ -49,12 +48,13 @@ from elspeth.core.landscape.execution.sink_effect_attempt_results import (
 from elspeth.core.landscape.execution.sink_effect_chain import published_before
 from elspeth.core.landscape.execution.sink_effect_identity import EMPTY_TARGET_JSON
 from elspeth.core.landscape.lease_deadlines import DeadlineKey, DeadlineKind, record_issued_deadline
-from elspeth.core.landscape.model_loaders import SinkEffectAttemptLoader, SinkEffectLoader
+from elspeth.core.landscape.model_loaders import SinkEffectAttemptLoader, SinkEffectLoader, sink_effect_attempt_id
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
 from elspeth.core.landscape.schema import (
     calls_table,
     operations_table,
     sink_effect_attempts_table,
+    sink_effect_intent_clause,
     sink_effect_members_table,
     sink_effect_streams_table,
     sink_effects_table,
@@ -139,48 +139,41 @@ def _plan_json(plan: SinkEffectPlan) -> str:
     )
 
 
-def _attempt_id(request: SinkEffectAttemptRequest, *, ordinal: int) -> str:
-    """The id of attempt number ``ordinal`` of this request, counted from 0 for each request."""
-    return stable_hash(
-        {
-            "action": request.action.value,
-            "effect_id": request.effect_id,
-            "generation": request.generation,
-            "member_ordinal": request.member_ordinal,
-            "ordinal": ordinal,
-            "request_hash": request.request_hash,
-            "schema": "sink-effect-attempt-v1",
-        }
+def _open_or_next_attempt_on(conn: Connection, request: SinkEffectAttemptRequest) -> tuple[int, SinkEffectAttempt | None]:
+    """Read the effect tail and this request's open intent under the effect lock."""
+    c = sink_effect_attempts_table.c
+    effect = select(sink_effect_attempts_table).where(c.effect_id == request.effect_id)
+    # The previous result can contain a partition of every member. Only its identity is needed.
+    identity = (c.attempt_id, c.effect_id, c.attempt_ordinal, c.member_ordinal, c.generation, c.action, c.request_hash)
+    last = effect.with_only_columns(*identity).order_by(c.attempt_ordinal.desc()).limit(1).subquery()
+    pending = (
+        effect.where(
+            sink_effect_intent_clause,
+            c.member_ordinal == request.member_ordinal,
+            c.request_hash == request.request_hash,
+            c.generation == request.generation,
+            c.action == request.action.value,
+        )
+        .limit(2)
+        .subquery()
     )
-
-
-def _open_or_next_attempt_on(conn: Connection, request: SinkEffectAttemptRequest) -> tuple[str, Row[Any] | None]:
-    """The attempt of ``request`` that is still open with its id, or the id of its next one.
-
-    The caller holds the effect's row lock. An attempt is added only when none
-    of its request is open, and none is deleted, so the numbers have no gap and
-    the open one is the last. Each number is one lookup by primary key. The
-    generation is part of the request, so the lookups do not grow with the
-    attempts of other members or earlier generations.
-    """
-    for ordinal in count():
-        attempt_id = _attempt_id(request, ordinal=ordinal)
-        row = conn.execute(select(sink_effect_attempts_table).where(sink_effect_attempts_table.c.attempt_id == attempt_id)).fetchone()
-        if row is None:
-            return attempt_id, None
-        stored = (row.effect_id, row.member_ordinal, row.generation, row.action, row.request_hash, row.call_kind)
-        if stored != (
-            request.effect_id,
-            request.member_ordinal,
-            request.generation,
-            request.action.value,
-            request.request_hash,
-            request.call_kind.value,
-        ):
-            raise LandscapeRecordError(f"sink effect attempt {attempt_id} is stored for another request than its id names")
-        if row.state == SinkEffectAttemptState.INTENT.value:
-            return attempt_id, row
-    raise AssertionError("unreachable: the numbers do not end")
+    tail_fields = (last.c[field.name] if field.name in last.c else null() for field in c)
+    lookup = select(pending, literal(True).label("matching")).union_all(select(*tail_fields, literal(False)))
+    next_ordinal = 0
+    intent = None
+    loader = SinkEffectAttemptLoader()
+    for row in conn.execute(lookup):
+        if row.matching:
+            attempt = loader.load(row)
+            if intent is not None:
+                raise LandscapeRecordError("sink effect request has multiple open attempts")
+            if attempt.call_kind != request.call_kind.value:
+                raise LandscapeRecordError(f"sink effect attempt {attempt.attempt_id} is stored for another request")
+            intent = attempt
+        else:
+            loader.require_identity(row)
+            next_ordinal = row.attempt_ordinal + 1
+    return next_ordinal, intent
 
 
 # The exact refusal type names a RESULT_REFUSED attempt may record: the two
@@ -416,14 +409,13 @@ class SinkEffectLifecycle:
                     )
                     .order_by(
                         sink_effect_attempts_table.c.generation.desc(),
-                        sink_effect_attempts_table.c.completed_at.desc(),
-                        sink_effect_attempts_table.c.attempt_id.desc(),
+                        sink_effect_attempts_table.c.attempt_ordinal.desc(),
                     )
                     .limit(1)
                 ).fetchone()
                 if attempt is None:
                     raise LandscapeRecordError("inspected sink effect plan requires a returned inspect attempt")
-                inspection_attempt_id = str(attempt.attempt_id)
+                inspection_attempt_id = self._attempt_loader.load(attempt).attempt_id
 
             timestamp = now()
             updated = conn.execute(
@@ -530,22 +522,25 @@ class SinkEffectLifecycle:
                 raise LandscapeRecordError("only the first pipeline write of a chain can be planned again")
             if row.state != SinkEffectState.IN_FLIGHT.value or row.lease_owner != lease.owner or int(row.generation) != lease.generation:
                 raise LandscapeRecordError("sink effect plan reopening requires the owning execution lease")
-            attempts = conn.execute(
-                select(
-                    sink_effect_attempts_table.c.state, sink_effect_attempts_table.c.action, sink_effect_attempts_table.c.generation
-                ).where(sink_effect_attempts_table.c.effect_id == effect_id)
-            ).fetchall()
-            if any(
-                attempt.state == SinkEffectAttemptState.INTENT.value
-                or (attempt.action, attempt.state) == (SinkEffectAttemptAction.COMMIT.value, SinkEffectAttemptState.RETURNED.value)
-                for attempt in attempts
-            ):
-                raise LandscapeRecordError("sink effect with an open or returned commit cannot be planned again")
-            if not any(
-                (attempt.action, attempt.state, attempt.generation)
-                == (SinkEffectAttemptAction.RECONCILE.value, SinkEffectAttemptState.RETURNED.value, lease.generation)
-                for attempt in attempts
-            ):
+            c = sink_effect_attempts_table.c
+            history = select(
+                c.attempt_id, c.effect_id, c.attempt_ordinal, c.member_ordinal, c.generation, c.action, c.request_hash, c.state
+            ).where(c.effect_id == effect_id)
+            reconciled = False
+            with conn.execute(history.execution_options(yield_per=64)) as attempts:
+                for attempt in attempts:
+                    if attempt.state == SinkEffectAttemptState.INTENT.value or (
+                        attempt.action == SinkEffectAttemptAction.COMMIT.value and attempt.state == SinkEffectAttemptState.RETURNED.value
+                    ):
+                        raise LandscapeRecordError("sink effect with an open or returned commit cannot be planned again")
+                    if (attempt.action, attempt.state, attempt.generation) == (
+                        SinkEffectAttemptAction.RECONCILE.value,
+                        SinkEffectAttemptState.RETURNED.value,
+                        lease.generation,
+                    ):
+                        self._attempt_loader.require_identity(attempt)
+                        reconciled = True
+            if not reconciled:
                 raise LandscapeRecordError("sink effect plan reopening requires a reconciliation under the same lease")
             conn.execute(
                 sink_effects_table.update()
@@ -853,15 +848,24 @@ class SinkEffectLifecycle:
                 operation = self._lock_operation(conn, request.effect_id)
                 if request.require_first_commit and _delivery_begun(conn, request.effect_id, request.member_ordinal):
                     raise SinkDeliveryAlreadyBegun("sink delivery already has a commit attempt")
-                attempt_id, existing_intent = _open_or_next_attempt_on(conn, request)
+                ordinal, existing_intent = _open_or_next_attempt_on(conn, request)
                 if existing_intent is not None:
                     if effect.input_kind == SinkEffectInputKind.PIPELINE_MEMBERS.value:
                         require_sink_members_on(conn, run_id=effect.run_id, effect_id=request.effect_id, ordinal=request.member_ordinal)
-                    return self._attempt_loader.load(existing_intent)
+                    return existing_intent
+                attempt_id = sink_effect_attempt_id(
+                    effect_id=request.effect_id,
+                    member_ordinal=request.member_ordinal,
+                    generation=request.generation,
+                    action=request.action.value,
+                    request_hash=request.request_hash,
+                    ordinal=ordinal,
+                )
                 timestamp = now()
                 conn.execute(
                     sink_effect_attempts_table.insert().values(
                         attempt_id=attempt_id,
+                        attempt_ordinal=ordinal,
                         effect_id=request.effect_id,
                         member_ordinal=request.member_ordinal,
                         generation=request.generation,
@@ -911,7 +915,7 @@ class SinkEffectLifecycle:
             rows = conn.execute(
                 select(sink_effect_attempts_table)
                 .where(sink_effect_attempts_table.c.effect_id == effect_id)
-                .order_by(sink_effect_attempts_table.c.started_at, sink_effect_attempts_table.c.attempt_id)
+                .order_by(sink_effect_attempts_table.c.attempt_ordinal)
             ).fetchall()
         return tuple(self._attempt_loader.load(row) for row in rows)
 
@@ -1135,6 +1139,7 @@ class SinkEffectLifecycle:
                 raise LandscapeRecordError("member result does not match a returned member attempt")
             if attempt.generation > lease.generation:
                 raise LandscapeRecordError("member result has impossible future generation")
+            self._attempt_loader.require_identity(attempt)
             if attempt.evidence_json != encoded_result:
                 raise LandscapeRecordError("member result differs from the durable returned attempt")
             member = conn.execute(

@@ -63,11 +63,9 @@ stays in the commit history.
 9. In the same Web pipelines, a model step whose later question reads an
    earlier answer is refused. Make two model steps and put the check between
    them. A run of a pipeline refused under 8 or 9 cannot be resumed unchanged.
-10. Provision a new Sessions database for the Web (epoch 90). An earlier one is
-    refused, and there is no migration. Save your pipelines and uploaded files
-    outside the application first. Provision a new Landscape audit database and
-    an empty payload directory. ELSPETH refuses an earlier audit database
-    and leaves it unchanged.
+10. For the Web, save your pipelines and uploaded files outside the
+    application first. Provision a fresh Sessions database (epoch 90)
+    alongside the audit database and payload directory in step 18.
 11. Rename every output and every connection between steps that is called
     `discard`. The name is refused now; as a destination it always drops the
     row. Branches of a fork, a coalesce or a row union may keep it.
@@ -97,13 +95,17 @@ stays in the commit history.
     once with 143, as it does outside one. If your platform sets its own
     entrypoint, switch on its init process, for example `initProcessEnabled`
     on ECS.
-18. The Landscape database now uses epoch 60 and ELSPETH refuses earlier
-    databases without changing them.
+18. Provision one fresh Landscape audit database (epoch 61) and an empty
+    payload directory. ELSPETH refuses noncurrent stores unchanged.
+    Use `source_read_ordinal` to identify the reading that produced a row
+    and `source_error_ordinal` to order validation errors within a source.
+    Use `attempt_index` to order attempts within each output effect, even
+    in a filtered export.
     Audit exports use format `audit-export-v5`. The portable records file is
     `audit_records.v5.jsonl`. If your settings name
     `landscape.export.serialization_version`, set it to `audit-export-v5`
-    or remove the setting to use the default. Before you upgrade, finish
-    pending exports and verify archived bundles with the earlier version.
+    or remove the setting to use the default. Finish pending exports and
+    verify archived bundles before upgrading.
 
 ### Fixed
 

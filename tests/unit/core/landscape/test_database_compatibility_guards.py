@@ -18,9 +18,8 @@ import elspeth.core.landscape.database as database_module
 from elspeth.contracts.database_url import parse_database_url
 from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
-from elspeth.core.landscape.database import LandscapeDB, SchemaCompatibilityError
-from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH, metadata, runs_table, schema_identity_table, token_work_items_table
-from elspeth.core.schema_identity import insert_schema_identity
+from elspeth.core.landscape.database import LandscapeDB, SchemaCompatibilityError, stamp_landscape_identity
+from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH, metadata, runs_table, token_work_items_table
 
 
 def _make_instance(url: str) -> LandscapeDB:
@@ -36,12 +35,7 @@ def _make_instance(url: str) -> LandscapeDB:
 
 def _stamp_current_landscape_identity(engine: Engine) -> None:
     with engine.begin() as connection:
-        insert_schema_identity(
-            connection,
-            schema_identity_table,
-            store_kind="landscape",
-            schema_epoch=SQLITE_SCHEMA_EPOCH,
-        )
+        stamp_landscape_identity(connection)
 
 
 class _InspectorFake:
@@ -598,7 +592,7 @@ class TestSchemaCompatibilityGuards:
         msg = str(exc_info.value)
         assert "token_work_items.lineage_path_json" in msg
         assert "Landscape database schema is outdated" in msg
-        assert "Pre-1.0 schemas are not migrated in place" in msg
+        assert "Preserve this store unchanged" in msg
         instance.close()
 
     @pytest.mark.parametrize("column_name", ["token_id", "row_id", "ingest_sequence", "attempt"])
@@ -977,9 +971,9 @@ class TestSchemaCompatibilityGuards:
         msg = str(exc_info.value)
         assert "Landscape database schema is outdated." in msg
         assert "Missing tables:" in msg
-        assert "Pre-1.0 schemas are not migrated in place" in msg
         assert "Preserve this store unchanged" in msg
         assert "configure an explicitly new Landscape database" in msg
+        assert set(inspect(instance.engine).get_table_names()) == {"runs"}
         assert f"Database: sqlite:///{db_path}" in msg
         instance.close()
 
@@ -1083,7 +1077,7 @@ class TestSchemaCompatibilityGuards:
 
         msg = str(exc_info.value)
         assert "Missing columns: tokens.expand_group_id" in msg
-        assert "Pre-1.0 schemas are not migrated in place" in msg
+        assert "Preserve this store unchanged" in msg
         instance.close()
 
     def test_validate_schema_reports_missing_required_foreign_keys(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1110,7 +1104,7 @@ class TestSchemaCompatibilityGuards:
         assert "Missing foreign keys:" in msg
         assert "transform_errors.token_id" in msg
         assert "tokens" in msg
-        assert "Pre-1.0 schemas are not migrated in place" in msg
+        assert "Preserve this store unchanged" in msg
         instance.close()
 
     def test_validate_schema_rejects_stale_single_column_foreign_keys_for_run_scoped_error_tables(
@@ -1251,7 +1245,7 @@ class TestSchemaCompatibilityGuards:
         msg = str(exc_info.value)
         assert "Missing check constraints:" in msg
         assert "runs.ck_nonexistent_constraint" in msg
-        assert "Pre-1.0 schemas are not migrated in place" in msg
+        assert "Preserve this store unchanged" in msg
         instance.close()
 
     def test_missing_index_raises_compatibility_error(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1274,7 +1268,7 @@ class TestSchemaCompatibilityGuards:
         msg = str(exc_info.value)
         assert "Missing indexes:" in msg
         assert "runs.ix_nonexistent_index" in msg
-        assert "Pre-1.0 schemas are not migrated in place" in msg
+        assert "Preserve this store unchanged" in msg
         instance.close()
 
     def test_validate_schema_rejects_stale_preflight_results_shape(self, tmp_path: Path) -> None:
@@ -1568,7 +1562,7 @@ class TestJournalPathGuards:
             LandscapeDB.from_url(url, create_tables=False, read_only=True)
 
         assert str(raised.value).endswith(
-            "\n\nPre-1.0 schemas are not migrated in place. Preserve this store unchanged\n"
+            "\n\nPreserve this store unchanged\n"
             "and configure an explicitly new Landscape database.\n\n"
             f"Database: sqlite:///file:{quote(str(db_path), safe='/:')}?mode=ro&uri=true"
         )

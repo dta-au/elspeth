@@ -1217,6 +1217,7 @@ class SinkEffectAttempt:
 
     attempt_id: str
     effect_id: str
+    attempt_ordinal: int
     member_ordinal: int | None
     generation: int
     action: SinkEffectAttemptAction
@@ -1231,6 +1232,7 @@ class SinkEffectAttempt:
 
     def __post_init__(self) -> None:
         _validate_hash(self.attempt_id, "attempt_id")
+        require_int(self.attempt_ordinal, "attempt_ordinal", min_value=0)
         _validate_hash(self.effect_id, "effect_id")
         _validate_hash(self.request_hash, "request_hash")
         _validate_hash(self.evidence_hash, "evidence_hash", optional=True)
