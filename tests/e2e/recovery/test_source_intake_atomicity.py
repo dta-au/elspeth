@@ -14,6 +14,7 @@ from sqlalchemy import Insert, Update, event, select
 
 from elspeth.contracts import ContractAuditRecord, RunStatus
 from elspeth.contracts.errors import FrameworkBugError
+from elspeth.contracts.plugin_protocols import SourceProtocol
 from elspeth.contracts.types import NodeID
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import (
@@ -26,6 +27,7 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
     tokens_table,
 )
+from elspeth.engine.orchestrator.ports import TelemetryManagerProtocol
 from elspeth.engine.orchestrator.source_iteration import SourceIterationDriver
 from elspeth.engine.orchestrator.source_replay import AuditedSource
 from tests.fixtures.audit_hashing import fake_sha256
@@ -83,13 +85,13 @@ def _writer(url: str, run_id: str, stop: str, pipe: Connection, replay: bool) ->
     event.listen(db.engine, "after_execute", written)
     if stop in CONTRACT_STOPS:
         candidate = _make_contract()
-        source = Mock()
+        source = Mock(spec=SourceProtocol)
         source.get_schema_contract.return_value = candidate
         audited = AuditedSource("orders", "source-0", (), candidate, "{}", None, None) if replay else None
         with patch.object(db.engine.dialect, "do_commit", committing):
             SourceIterationDriver._record_source_contract(factory, NodeID("source-0"), ctx, source, audited, leader)
         raise AssertionError("contract publication returned before barrier")
-    telemetry = Mock()
+    telemetry = Mock(spec=TelemetryManagerProtocol)
     processor = _make_processor(factory, run_id=run_id, source_plugin=ListSource([]), telemetry_manager=telemetry)
     notify = processor._emit_token_completed
 

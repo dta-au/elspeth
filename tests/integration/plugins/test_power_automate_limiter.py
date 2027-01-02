@@ -41,7 +41,14 @@ def test_limiter_refusal_preserves_operation_and_member_evidence(
     if reason in ("store", "lease"):
         loss = SessionStoreWaitEnded() if reason == "store" else SessionOperationFenceLost(FenceLossReason.LEASE_EXPIRED)
         init = RateLimitRegistry.__init__
-        acquire = Mock(side_effect=[RunCallDecision(True, None)] * len(sent) + [loss])
+        granted = iter([RunCallDecision(True, None)] * len(sent))
+
+        def count_call(service: str, limit: int) -> RunCallDecision:
+            for decision in granted:
+                return decision
+            raise loss
+
+        acquire = Mock(wraps=count_call)
         monkeypatch.setattr(RateLimitRegistry, "__init__", lambda registry, config: init(registry, config, counter=acquire))
         with flow.transport():
             result = invoke(tmp_path, settings)
