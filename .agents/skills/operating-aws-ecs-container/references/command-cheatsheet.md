@@ -269,6 +269,7 @@ jq --arg container "$WEB_CONTAINER_NAME" \
     )
   | (.containerDefinitions[] | select(.name == $container)) |= (
       .image = $image
+      | .linuxParameters.initProcessEnabled = true
       | setenv("ELSPETH_WEB__OPERATOR_TELEMETRY_RELEASE"; $sha)
       | setenv_if_present("ELSPETH_WEB__OPERATOR_TELEMETRY_TASK_DEFINITION_FAMILY"; $family)
       | setenv_if_present("ELSPETH_WEB__OPERATOR_TELEMETRY_TASK_DEFINITION_REVISION"; $revision)

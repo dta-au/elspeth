@@ -89,6 +89,11 @@ stays in the commit history.
 16. A Web run that an update overtook before it began is stored as `cancelled`
     with `settlement: not_started` and the cancellation source `operator`. A
     program that reads runs through the API must know these two values.
+17. A Web container that is stopped in the normal way now ends with exit code
+    143 (ended by the stop signal) instead of 0. Change any monitoring that
+    expects 0. In a container, a second stop signal now ends a pipeline run at
+    once with 143, as it does outside one. If your platform sets its own entrypoint, switch on its init
+    process, for example `initProcessEnabled` on ECS.
 
 ### Fixed
 
@@ -103,6 +108,9 @@ stays in the commit history.
   cancelled it.
 - With several servers, a run that one of them set aside after an uncertain
   write is no longer cancelled by another.
+- The container image starts ELSPETH under `tini`, a small init process that
+  passes signals on and cleans up ended child processes. The AWS package
+  switches on the platform's own init process for the Web container.
 - **A failed source row and its unfinished input are recorded together.** If an
   error in ELSPETH itself stops a run while it hands over a source row, the
   audit record says that the input was interrupted. Before, it could say that
