@@ -155,6 +155,11 @@ describe("RunOutcomeNotice", () => {
       seedOutcome({ runId: "run-1", status: "cancelled", sessionId: "sess-1" });
     });
 
+    expect(statusRegion()).not.toHaveTextContent(/cancelled/i);
+    act(() => useExecutionStore.setState({ runs: [{
+      id: "run-1", session_id: "sess-1", status: "cancelled", settlement: null, error: null, accounting: null,
+      started_at: "2026-12-27T00:00:00Z", finished_at: "2026-12-27T00:00:01Z", composition_version: 1,
+    }] }));
     expect(statusRegion()).toHaveTextContent("Pipeline execution was cancelled.");
     expect(assertiveRegions(container)).toHaveLength(0);
     expect(visualBanner()).toHaveClass("alert-banner--warning");

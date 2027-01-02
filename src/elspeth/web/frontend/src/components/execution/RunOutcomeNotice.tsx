@@ -82,6 +82,7 @@ import { Button } from "@/components/ui";
 import { useExecutionStore } from "@/stores/executionStore";
 import { dispatchArtifactViewIntent } from "@/lib/composer-events";
 import { terminalRunPhrase } from "./runTerminalPhrases";
+import { runEnding } from "@/utils/runHold";
 import { isTerminalRunStatus, type RunStatus } from "@/types/index";
 
 /** Toast copy per terminal status; null for non-terminal statuses, which the
@@ -117,12 +118,14 @@ export function RunOutcomeNotice(): JSX.Element {
   );
   const bannerRef = useRef<HTMLDivElement | null>(null);
 
-  const settledRun = runs.find((run) => run.id === lastRunOutcome?.runId);
+  const reply = useExecutionStore((s) => s.activeRunId === lastRunOutcome?.runId ? s.progress?.cancellation : undefined);
+  const settledRun = runs.find((run) => run.id === lastRunOutcome?.runId) ?? reply;
   const message = lastRunOutcome === null
     ? null
-    : lastRunOutcome.status === "cancelled" && settledRun?.settlement != null && settledRun.error
+    : runEnding(lastRunOutcome.status, settledRun)?.message ??
+      (lastRunOutcome.status === "cancelled" && settledRun?.settlement != null && settledRun.error
       ? settledRun.error
-      : outcomeMessage(lastRunOutcome.status);
+      : outcomeMessage(lastRunOutcome.status));
 
   // Acknowledging unmounts the visual banner. If focus is inside it at that
   // moment (keyboard Dismiss / View run), the browser would reset focus

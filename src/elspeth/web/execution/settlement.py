@@ -6,7 +6,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Literal
 
 from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.errors import AuditIntegrityError, WriteLockHeldError
@@ -15,10 +14,11 @@ from elspeth.core.payload_ledger.binding import PayloadBindingError, PayloadIden
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
 from elspeth.core.payload_ledger.files import PayloadUnavailableError
 from elspeth.core.payload_ledger.provisioning import PayloadProvisioningError, PayloadRootPopulatedError, PayloadRootUnreadableError
-from elspeth.web.coordination.contracts import RecoveryRequiredReason, RunSagaState
+from elspeth.web.coordination.contracts import CancellationSource, RecoveryRequiredReason, RunSagaState
 from elspeth.web.execution.envelope import EnvelopeRecoveryReason
 from elspeth.web.execution.retained_inputs import RetainedInputStoreAway
 from elspeth.web.execution.schemas import RunHold as RunHold
+from elspeth.web.execution.schemas import SettlementGate
 from elspeth.web.sessions.protocol import SESSION_TERMINAL_RUN_STATUS_VALUES, RunRecord
 
 
@@ -140,6 +140,7 @@ class RecoverySettlementKind(StrEnum):
 
 WRITTEN_AGAIN = "Rows that were already written stay in the output, and a new run writes them again."
 NOTHING_WRITTEN = "No rows were written to the output."
+UPDATE_REASONS = (EnvelopeRecoveryReason.IMPLEMENTATION_CHANGED, EnvelopeRecoveryReason.DEPLOYMENT_CHANGED)
 
 
 @dataclass(frozen=True)
@@ -148,6 +149,7 @@ class RecoverySettlement:
     reason: RecoveryRequiredReason
     message: str
     abandon_running: bool
+    source: CancellationSource = CancellationSource.RECONCILER
 
     def told_with(self, *, rows_written: bool) -> RecoverySettlement:
         """This settlement with what its user finds in the output; every message asks for a new run, which starts from the beginning."""
@@ -349,7 +351,9 @@ _RECOVERY_DECISIONS: Mapping[DriftCause, RecoverySettlement | RecoveryWait] = Ma
 )
 
 
-def select_recovery_settlement(*, sources_complete: bool | None, cause: DriftCause | None, user_intent: bool) -> RecoverySettlement | None:
+def select_recovery_settlement(
+    *, sources_complete: bool | None, cause: DriftCause | None, user_intent: bool, before_start: bool = False
+) -> RecoverySettlement | None:
     """Apply mid-read precedence; a cause without an ending selects none."""
     if user_intent:
         return None
@@ -358,6 +362,13 @@ def select_recovery_settlement(*, sources_complete: bool | None, cause: DriftCau
     if cause is None:
         return None
     decision = _RECOVERY_DECISIONS[cause]
+    if before_start and cause in UPDATE_REASONS and isinstance(decision, RecoverySettlement):
+        return replace(
+            decision,
+            message="Not started. ELSPETH was updated before this run began, and nothing was processed. Start it again.",
+            source=CancellationSource.OPERATOR,
+            abandon_running=False,
+        )
     return decision if isinstance(decision, RecoverySettlement) else None
 
 
@@ -366,19 +377,13 @@ def waits_for_a_secret(cause: DriftCause) -> bool:
     return _RECOVERY_DECISIONS[cause] is RecoveryWait.FOR_THE_SECRET
 
 
-SettlementGate = Literal["stopped_by_system"]
 STOPPED_BY_SYSTEM: SettlementGate = "stopped_by_system"
 
 
 def stored_recovery_settlement(*, status: str, cancellation_source: str | None) -> SettlementGate | None:
-    """Whether recovery settled this run; its stored ``error`` says why.
-
-    One gate value, not a per-reason type: ``recovery_required_reason`` cannot
-    tell a mid-read interruption from an unavailable retained input (both store
-    ``incomplete_source``), so a typed value derived from it could contradict
-    the message. Typed per-reason values need their own column (deferred).
-    Only the settlement writer stores ``cancellation_source='reconciler'``.
-    """
-    if status == "cancelled" and cancellation_source == "reconciler":
+    """The stored source selects the presentation and the stored error explains it."""
+    if status == "cancelled" and cancellation_source == CancellationSource.OPERATOR:
+        return "not_started"
+    if status == "cancelled" and cancellation_source == CancellationSource.RECONCILER:
         return STOPPED_BY_SYSTEM
     return None

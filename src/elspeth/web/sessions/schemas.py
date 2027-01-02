@@ -48,6 +48,7 @@ from elspeth.web.execution.schemas import (
     RunAccounting,
     RunAccountingCorruption,
     RunHold,
+    SettlementGate,
     check_discard_summary_reconciliation,
 )
 from elspeth.web.interpretation_state import DecisionFactName
@@ -619,8 +620,7 @@ class RunResponse(_StrictResponse):
     # visible — and visibly corrupt — while healthy runs keep theirs.
     accounting_corruption: RunAccountingCorruption | None = None
     error: str | None = None
-    # One gate value: recovery settled the run and ``error`` says why.
-    settlement: Literal["stopped_by_system"] | None = None
+    settlement: SettlementGate | None = None
     hold: RunHold | None = None
     cancel_requested: bool = False
     started_at: datetime

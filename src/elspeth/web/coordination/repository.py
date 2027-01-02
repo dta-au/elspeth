@@ -93,6 +93,7 @@ from elspeth.web.coordination.composer_operation_authority import (
 from elspeth.web.coordination.contracts import (
     ArchiveDeleteReconciliation,
     ArchiveManifestRelation,
+    CancellationSource,
     CloseReleaseOutcome,
     FenceLossReason,
     RecoveryRequiredReason,
@@ -2300,8 +2301,8 @@ class _RepositoryRunMutations:
             return False
         raise SessionDerivedCustodyError
 
-    def mark_recovery_settlement(self, *, run_id: UUID, reason: RecoveryRequiredReason, message: str) -> None:
-        """Attach the audited recovery cause to a reconciler-cancelled run."""
+    def mark_recovery_settlement(self, *, run_id: UUID, reason: RecoveryRequiredReason, message: str, source: CancellationSource) -> None:
+        """Attach the audited recovery cause to a cancelled run."""
         state = self.__state
         state._require_active()
         self._require_execute()
@@ -2310,7 +2311,10 @@ class _RepositoryRunMutations:
             raise TypeError("reason must be an exact RecoveryRequiredReason")
         if type(message) is not str or not message:
             raise TypeError("message must be a non-empty exact string")
-        result = _resolve_mutation_connection(state._connection_token).execute(
+        if type(source) is not CancellationSource or source not in (CancellationSource.OPERATOR, CancellationSource.RECONCILER):
+            raise TypeError("source must be a recovery cancellation source")
+        first = runs_table.c.cancellation_source.is_(None)
+        statement = (
             update(runs_table)
             .where(
                 runs_table.c.id == str(run_id),
@@ -2318,11 +2322,14 @@ class _RepositoryRunMutations:
                 runs_table.c.status == "cancelled",
                 runs_table.c.cancel_requested_at.is_(None),
                 runs_table.c.error.is_(None) | (runs_table.c.error == message),
-                runs_table.c.cancellation_source.is_(None)
-                | ((runs_table.c.cancellation_source == "reconciler") & (runs_table.c.recovery_required_reason == reason.value)),
+                first | ((runs_table.c.cancellation_source == source.value) & (runs_table.c.recovery_required_reason == reason.value)),
             )
-            .values(cancellation_source="reconciler", recovery_required_reason=reason.value, error=message)
+            .values(cancellation_source=source.value, recovery_required_reason=reason.value, error=message)
         )
+        if source is CancellationSource.OPERATOR:
+            # Keep the unbegun run discoverable until output finalization commits.
+            statement = statement.values(saga_state=case((first, RunSagaState.CANCEL_PENDING.value), else_=runs_table.c.saga_state))
+        result = _resolve_mutation_connection(state._connection_token).execute(statement)
         if result.rowcount != 1:
             raise SessionDerivedCustodyError
 

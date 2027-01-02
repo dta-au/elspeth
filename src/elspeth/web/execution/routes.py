@@ -1631,7 +1631,7 @@ def create_execution_router() -> APIRouter:
         request: Request,
         user: Annotated[UserIdentity, Depends(require_pipeline_user)],
         service: ExecutionService = Depends(_get_execution_service),  # noqa: B008
-    ) -> dict[str, str | bool]:
+    ) -> dict[str, str | bool | None]:
         """Cancel a run. Idempotent on terminal runs. 409 when the request is stored and a damaged record keeps it waiting."""
         await _verify_run_ownership(run_id, user, request)
         try:
@@ -1650,7 +1650,10 @@ def create_execution_router() -> APIRouter:
             raise _run_not_found_http() from None
         except (ValidationError, _RunStatusIntegrityError) as exc:
             raise _run_integrity_http(exc) from exc
-        return {"status": status.status, "cancel_requested": status.cancel_requested}
+        reply: dict[str, str | bool | None] = {"status": status.status, "cancel_requested": status.cancel_requested}
+        if status.status == "cancelled":
+            reply.update(settlement=status.settlement, error=status.error)
+        return reply
 
     @router.get(
         "/api/runs/{run_id}/results",

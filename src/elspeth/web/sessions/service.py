@@ -9052,6 +9052,16 @@ class SessionServiceImpl:
             ),
         )
 
+    async def has_run_events(self, run_id: UUID) -> bool:
+        """Check for recorded work without replaying the run."""
+
+        def _sync() -> bool:
+            with self._engine.connect() as conn:
+                query = select(run_events_table.c.id).where(run_events_table.c.run_id == str(run_id)).limit(1)
+                return conn.execute(query).first() is not None
+
+        return cast(bool, await self._run_sync(_sync))
+
     async def list_run_events(self, run_id: UUID) -> list[RunEventRecord]:
         """List persisted run events in durable insertion order."""
         rid = str(run_id)

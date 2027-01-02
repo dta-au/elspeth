@@ -126,7 +126,7 @@ async def test_live_seat_defers_and_dispatch_transfers_only_on_acceptance(
     run = await actual_sessions.get_run(run_id)
     sessions = Mock(spec=SessionServiceImpl)
     sessions.list_recoverable_run_records = AsyncMock(spec=SessionServiceImpl.list_recoverable_run_records, return_value=(run,))
-    sessions.get_run = AsyncMock(spec=SessionServiceImpl.get_run, return_value=run)
+    sessions.read_recoverable_run_record = AsyncMock(spec=SessionServiceImpl.read_recoverable_run_record, return_value=run)
     sessions.session_operation_authority = observed.authority
     sessions.session_operation_owner_instance_id = "recoverer"
     sessions.session_operation_lease_seconds = 30
@@ -492,7 +492,7 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
     from elspeth.web.execution import service as service_module
     from elspeth.web.execution.envelope import EnvelopeRecoveryReason, ExecutionEnvelopeRefused, RunExecutionInput
     from elspeth.web.execution.recovery import RunRecoveryCoordinator
-    from elspeth.web.execution.settlement import BUILD_CHANGED_IMPLEMENTATION, MID_READ
+    from elspeth.web.execution.settlement import MID_READ
     from elspeth.web.sessions.protocol import (
         RunStartPermitRecord,
         SessionOperationAuthority,
@@ -528,7 +528,8 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
     run = await actual_sessions.get_run(run_id)
     sessions = Mock(spec=SessionServiceImpl)
     sessions.list_recoverable_run_records = AsyncMock(spec=SessionServiceImpl.list_recoverable_run_records, return_value=(run,))
-    sessions.get_run = AsyncMock(spec=SessionServiceImpl.get_run, return_value=run)
+    sessions.read_recoverable_run_record = AsyncMock(spec=SessionServiceImpl.read_recoverable_run_record, return_value=run)
+    sessions.has_run_events = AsyncMock(spec=SessionServiceImpl.has_run_events, return_value=False)
     sessions.get_run_execution_input = AsyncMock(spec=SessionServiceImpl.get_run_execution_input, return_value=Mock(spec=RunExecutionInput))
     sessions.session_operation_authority = observed.authority
     sessions.session_operation_owner_instance_id = "recoverer"
@@ -647,7 +648,9 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
             assert writes == []
         if route in {"admitted-drift", "governance-on-drift"}:
             settle.assert_awaited_once()
-            assert settle.await_args.args[3] is BUILD_CHANGED_IMPLEMENTATION
+            decision = settle.await_args.args[3]
+            assert decision.reason is RecoveryRequiredReason.IMPLEMENTATION_DRIFT
+            assert decision.message == "Not started. ELSPETH was updated before this run began, and nothing was processed. Start it again."
         elif route == "mid-read":
             settle.assert_awaited_once()
             assert settle.await_args.args[3] is MID_READ
