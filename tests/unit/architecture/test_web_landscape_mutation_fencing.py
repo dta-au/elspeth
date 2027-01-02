@@ -11216,7 +11216,7 @@ def _reserve_local_owner_call_receipts(units):
 
 
 _reserve_SINK_OWNER_DIGESTS = {
-    "RecorderFactory": "d352f6b584213b95e54b12b9648fad48d4d78ce3e1c11854a33691a1b6afabd9",
+    "RecorderFactory": "b316e5d75a8e68d9cedd9571ec5f4245979c1b6a7819ac0413b88ad694ece4ce",
     # Reviewed: get_group_member_keys reads the same rows and checks each stored key's type. No sink effect use changed.
     # Reviewed: the two reads that find a recorded aggregation receipt moved into _aggregation_receipt_is_recorded,
     # which complete_aggregation_result and _probe_existing_aggregation_receipt both call. No sink effect use changed.

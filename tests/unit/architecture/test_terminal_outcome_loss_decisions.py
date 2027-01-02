@@ -75,7 +75,11 @@ _REVIEWED = {
         "the members arrived at the collector, or are an aggregation's; no aggregation runs inside a bound group"
     ),
     ("engine/processor.py", "_record_group_member_terminals", "record_token_outcome_leader"): "the members arrived at their closer",
-    ("engine/processor.py", "_record_source_boundary_failure", "record_token_outcome_leader"): "a source row belongs to no group",
+    (
+        "core/landscape/data_flow_repository.py",
+        "record_source_boundary_failure",
+        "record_token_outcome_on",
+    ): "a source row belongs to no group",
     ("engine/executors/sink.py", "_record_boundary_failure_outcomes", "record_token_outcome_leader"): (
         "the claim that handed the row to the sink recorded any loss"
     ),

@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import select, tuple_
 from sqlalchemy.engine import Connection
 from sqlalchemy.engine import Row as SQLAlchemyRow
+from sqlalchemy.exc import SQLAlchemyError
 
 from elspeth.contracts import (
     AggregationParentDisposition,
@@ -38,12 +39,14 @@ from elspeth.contracts import (
     ValidationErrorRecord,
 )
 from elspeth.contracts.audit import TokenRef, ValidationErrorSchemaMode
-from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
+from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.engine import CoalesceParentCompletion, CommittedCollect
 from elspeth.contracts.enums import TerminalOutcome, TerminalPath
+from elspeth.contracts.errors import AuditIntegrityError, ExecutionError
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.scheduler import GroupLossSpec, SourceIngestSpec, TokenWorkItem
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
+from elspeth.core.ids import generate_id
 from elspeth.core.landscape._database_ops import DatabaseOps
 from elspeth.core.landscape.data_flow import (
     ErrorAuditRepository,
@@ -59,6 +62,7 @@ from elspeth.core.landscape.data_flow.serialization import (
     canonical_or_recorded_repr_payload,
 )
 from elspeth.core.landscape.data_flow.tokens import PreparedSourceRow
+from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.model_loaders import (
     EdgeLoader,
     NodeLoader,
@@ -66,8 +70,10 @@ from elspeth.core.landscape.model_loaders import (
     TransformErrorLoader,
     ValidationErrorLoader,
 )
+from elspeth.core.landscape.payload_fencing import leader_payload_preparation
 from elspeth.core.landscape.ports import LandscapeConnectionProvider
-from elspeth.core.landscape.schema import token_lineage_frames_table
+from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
+from elspeth.core.landscape.schema import RunSourceLifecycleState, run_sources_table, token_lineage_frames_table
 
 if TYPE_CHECKING:
     from elspeth.contracts.engine import CollectorSuccessVerdict
@@ -113,6 +119,7 @@ class DataFlowRepository:
         self._db = db
         self._ops = ops
         self._payload_store = payload_store
+        self._node_states = node_state_repository
         self.ownership = RowTokenOwnership(ops)
         self.outcomes = TokenOutcomeRepository(db, ops, token_outcome_loader=token_outcome_loader, ownership=self.ownership)
         self.tokens = RowTokenRepository(
@@ -193,6 +200,72 @@ class DataFlowRepository:
     @staticmethod
     def _row_insert_values(row: Row) -> dict[str, object]:
         return RowTokenRepository._row_insert_values(row)
+
+    def record_source_boundary_failure(
+        self,
+        *,
+        coordination_token: CoordinationToken,
+        source: SourceIngestSpec,
+        ref: TokenRef,
+        input_hash: str,
+        error_hash: str,
+        context_json: str | None,
+        error: ExecutionError,
+    ) -> bool:
+        """Commit the failed step and terminal token, returning whether the source was interrupted.
+
+        A cut-short source retains its refusal and remains eligible for continuation.
+        """
+        if self._node_states is None:
+            raise AuditIntegrityError("Source failure recording requires a node state repository")
+        if ref.run_id != coordination_token.run_id or ref.token_id != source.token_id:
+            raise AuditIntegrityError("Source failure reference does not match the leader and source token")
+        verb = "record_source_boundary_failure"
+        with leader_payload_preparation(self._db.engine, coordination_token=coordination_token, verb=verb):
+            prepared = self.prepare_source_row(coordination_token=coordination_token, source=source)
+        try:
+            with fenced_leader_transaction(
+                self._db.engine, token=coordination_token, window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, verb=verb
+            ) as conn:
+                row, token = self.insert_row_with_token_on(conn, coordination_token=coordination_token, prepared=prepared)
+                if row.row_id != source.row_id or token.row_id != row.row_id or token.token_id != source.token_id:
+                    raise AuditIntegrityError("Source failure publication changed the allocated identities")
+                try:
+                    self.outcomes.record_token_outcome_on(
+                        ref, TerminalOutcome.FAILURE, TerminalPath.UNROUTED, conn=conn, error_hash=error_hash, context_json=context_json
+                    )
+                except LandscapeRecordError as exc:
+                    raise LandscapeRecordError(
+                        f"Failed to record {error.exception_type} FAILED outcome for token {token.token_id!r} on source boundary: {exc}"
+                    ) from exc
+                try:
+                    self._node_states.record_failed_source_state_on(
+                        conn,
+                        coordination_token=coordination_token,
+                        token_id=token.token_id,
+                        source_node_id=source.source_node_id,
+                        state_id=generate_id(),
+                        input_hash=input_hash,
+                        error=error,
+                    )
+                except LandscapeRecordError as exc:
+                    raise LandscapeRecordError(
+                        f"Failed to record FAILED source node state for token {token.token_id!r} on source boundary: {exc}"
+                    ) from exc
+                columns = run_sources_table.c
+                key = (columns.run_id == coordination_token.run_id) & (columns.source_node_id == source.source_node_id)
+                interrupted = conn.execute(
+                    run_sources_table.update()
+                    .where(
+                        key, columns.lifecycle_state.in_((RunSourceLifecycleState.LOADING.value, RunSourceLifecycleState.EXHAUSTED.value))
+                    )
+                    .values(lifecycle_state=RunSourceLifecycleState.INTERRUPTED.value)
+                ).rowcount
+                if not interrupted and conn.scalar(select(columns.lifecycle_state).where(key)) != RunSourceLifecycleState.CUT_SHORT.value:
+                    raise AuditIntegrityError(f"Expected a delivering source for node {source.source_node_id!r}")
+        except SQLAlchemyError as exc:
+            raise LandscapeRecordError(f"Source failure transaction failed: {type(exc).__name__}") from exc
+        return bool(interrupted)
 
     def create_row_with_token(
         self,

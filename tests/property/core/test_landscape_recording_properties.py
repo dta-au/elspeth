@@ -469,6 +469,7 @@ class TestSchemaContractRoundTripProperties:
 
             assert set(records) == {source_node_id}
             restored = records[source_node_id].schema_contract
+            assert factory.data_flow.get_node_contracts(run.run_id, source_node_id) == (None, restored)
             assert restored.mode == "FIXED"
             assert len(restored.fields) == 1
             assert restored.fields[0].normalized_name == field_name
@@ -518,6 +519,7 @@ class TestSchemaContractRoundTripProperties:
             records = factory.run_lifecycle.get_run_source_resume_records(run.run_id)
 
             restored = records[source_node_id].schema_contract
+            assert factory.data_flow.get_node_contracts(run.run_id, source_node_id) == (None, restored)
             assert len(restored.fields) == n_fields
             restored_names = {f.normalized_name for f in restored.fields}
             for name in names:

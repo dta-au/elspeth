@@ -70,6 +70,7 @@ from elspeth.core.landscape.run_coordination_repository import (
 )
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository, RunStartAdmissionState
 from elspeth.core.landscape.schema import (
+    SOURCE_DELIVERS_NO_MORE_STATES,
     RunSourceLifecycleState,
     calls_table,
     checkpoints_table,
@@ -102,6 +103,7 @@ if TYPE_CHECKING:
     from datetime import datetime
 
     from elspeth.contracts.schema_contract import SchemaContract
+    from elspeth.core.landscape.data_flow.graph import GraphAuditRepository
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,7 +256,8 @@ class RunLifecycleRepository:
     secret resolutions, export status, and reproducibility grading.
     """
 
-    def __init__(self, db: LandscapeDB, ops: DatabaseOps, run_loader: RunLoader) -> None:
+    def __init__(self, db: LandscapeDB, ops: DatabaseOps, run_loader: RunLoader, *, graph: GraphAuditRepository | None = None) -> None:
+        self._graph = graph
         self._db = db
         self._ops = ops
         self._run_loader = run_loader
@@ -1057,7 +1060,11 @@ class RunLifecycleRepository:
         undecided_tokens = select(tokens_table.c.token_id).where(tokens_table.c.run_id == run_id).where(~token_decided_clause())
         # The SUCCESS quiescence arms ride in the SAME statement as the stamp;
         # ``where()`` with no clauses is a no-op for the FAILED/INTERRUPTED arm.
-        quiescence_clauses = [~residual_work_exists, ~undecided_tokens.exists()] if is_success_status else []
+        unfinished = select(run_sources_table.c.source_name, run_sources_table.c.lifecycle_state).where(
+            run_sources_table.c.run_id == run_id,
+            run_sources_table.c.lifecycle_state.not_in(SOURCE_DELIVERS_NO_MORE_STATES),
+        )
+        quiescence_clauses = [~residual_work_exists, ~undecided_tokens.exists(), ~unfinished.exists()] if is_success_status else []
         state_llm_calls = (
             select(func.count())
             .select_from(calls_table.join(node_states_table, calls_table.c.state_id == node_states_table.c.state_id))
@@ -1093,14 +1100,26 @@ class RunLifecycleRepository:
                     "cannot be stamped successful over an unquiesced journal (ADR-030 §D)."
                 )
             undecided_count = conn.execute(select(func.count()).select_from(undecided_tokens.subquery())).scalar_one()
-            first_undecided = conn.execute(undecided_tokens.order_by(tokens_table.c.token_id).limit(10)).scalars().all()
-            raise OrchestrationInvariantError(
-                f"Cannot complete run {run_id} as {status.value!r}: {undecided_count} token(s) have no completed "
-                f"terminal outcome (first 10: {list(first_undecided)!r}). A run cannot be stamped successful while "
-                "a row has not reached a recorded outcome. A token whose claim died mid-row (a FAILED work item) is "
-                "returned to READY and re-driven by `elspeth resume`; a token with no scheduler work at all cannot "
-                "be re-driven and resume refuses it."
-            )
+            if undecided_count:
+                first_undecided = conn.execute(undecided_tokens.order_by(tokens_table.c.token_id).limit(10)).scalars().all()
+                raise OrchestrationInvariantError(
+                    f"Cannot complete run {run_id} as {status.value!r}: {undecided_count} token(s) have no completed "
+                    f"terminal outcome (first 10: {list(first_undecided)!r}). A run cannot be stamped successful while "
+                    "a row has not reached a recorded outcome. A token whose claim died mid-row (a FAILED work item) is "
+                    "returned to READY and re-driven by `elspeth resume`; a token with no scheduler work at all cannot "
+                    "be re-driven and resume refuses it."
+                )
+            sources = conn.execute(unfinished.order_by(run_sources_table.c.source_name).limit(11)).all()
+            if sources:
+                total = (
+                    len(sources)
+                    if len(sources) <= 10
+                    else conn.execute(select(func.count()).select_from(unfinished.subquery())).scalar_one()
+                )
+                raise OrchestrationInvariantError(
+                    f"Cannot complete run {run_id} as {status.value!r}: {total} unfinished source(s) (first 10: {sources[:10]!r})."
+                )
+            raise OrchestrationInvariantError(f"Cannot complete run {run_id} as {status.value!r}: unexplained stamp refusal.")
 
         # ADR-038 fate decision: the terminal stamp above succeeded, so the
         # run is now immutably dead and its resumability facts are frozen.
@@ -1581,66 +1600,75 @@ class RunLifecycleRepository:
         processing can fail. Missing rows or mismatched existing contracts are
         audit corruption, not resume-time data quality issues.
         """
-        audit_record = ContractAuditRecord.from_contract(schema_contract)
-        schema_contract_json = audit_record.to_json()
-        schema_contract_hash = schema_contract.version_hash()
-        run_id = coordination_token.run_id
-
+        if self._graph is None:
+            raise AuditIntegrityError("Source contract publication requires the graph repository")
+        record = ContractAuditRecord.from_contract(schema_contract)
         with fenced_leader_transaction(
             self._db.engine,
             token=coordination_token,
             window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
             verb="update_run_source_contract",
         ) as conn:
-            result = conn.execute(
-                run_sources_table.update()
-                .where(run_sources_table.c.run_id == coordination_token.run_id)
-                .where(run_sources_table.c.source_node_id == source_node_id)
-                .where(run_sources_table.c.schema_contract_json.is_(None))
-                .values(
-                    schema_contract_json=schema_contract_json,
-                    schema_contract_hash=schema_contract_hash,
-                    recorded_at=now(),
-                )
+            self._update_run_source_contract_on(conn, coordination_token=coordination_token, source_node_id=source_node_id, record=record)
+            self._graph.update_node_output_contract_on(
+                conn, source_node_id, schema_contract, run_id=coordination_token.run_id, first_source_contract=True
             )
-            if result.rowcount == 1:
-                return
 
-            existing = conn.execute(
-                select(
-                    run_sources_table.c.schema_contract_json,
-                    run_sources_table.c.schema_contract_hash,
-                )
-                .where(run_sources_table.c.run_id == coordination_token.run_id)
-                .where(run_sources_table.c.source_node_id == source_node_id)
-            ).fetchone()
-            if existing is None:
-                raise AuditIntegrityError(
-                    f"Cannot update source schema contract for run {run_id} source_node_id={source_node_id!r}: "
-                    "run_sources row does not exist."
-                )
-            if existing.schema_contract_json is None:
-                raise AuditIntegrityError(
-                    f"Cannot update source schema contract for run {run_id} source_node_id={source_node_id!r}: "
-                    "contract JSON is NULL but conditional update affected no rows."
-                )
-            if existing.schema_contract_hash is None:
-                raise AuditIntegrityError(
-                    f"Cannot update source schema contract for run {run_id} source_node_id={source_node_id!r}: "
-                    "existing contract JSON has no hash."
-                )
-            existing_contract = ContractAuditRecord.from_json(existing.schema_contract_json).to_schema_contract()
-            existing_hash = existing_contract.version_hash()
-            if existing_hash != existing.schema_contract_hash:
-                raise AuditIntegrityError(
-                    f"Existing source schema contract hash mismatch for run {run_id} source_node_id={source_node_id!r}: "
-                    f"stored={existing.schema_contract_hash}, recomputed={existing_hash}."
-                )
-            if existing.schema_contract_hash != schema_contract_hash:
-                raise AuditIntegrityError(
-                    f"Cannot overwrite source schema contract for run {run_id} source_node_id={source_node_id!r}: "
-                    f"existing={existing.schema_contract_hash}, new={schema_contract_hash}."
-                )
+    @staticmethod
+    def _update_run_source_contract_on(
+        conn: Connection, *, coordination_token: CoordinationToken, source_node_id: str, record: ContractAuditRecord
+    ) -> None:
+        run_id = coordination_token.run_id
+        schema_contract_hash = record.version_hash
+        result = conn.execute(
+            run_sources_table.update()
+            .where(run_sources_table.c.run_id == coordination_token.run_id)
+            .where(run_sources_table.c.source_node_id == source_node_id)
+            .where(run_sources_table.c.schema_contract_json.is_(None))
+            .where(run_sources_table.c.schema_contract_hash.is_(None))
+            .values(
+                schema_contract_json=record.to_json(),
+                schema_contract_hash=schema_contract_hash,
+                recorded_at=now(),
+            )
+        )
+        if result.rowcount == 1:
+            return
+
+        existing = conn.execute(
+            select(
+                run_sources_table.c.schema_contract_json,
+                run_sources_table.c.schema_contract_hash,
+            )
+            .where(run_sources_table.c.run_id == coordination_token.run_id)
+            .where(run_sources_table.c.source_node_id == source_node_id)
+        ).fetchone()
+        if existing is None:
+            raise AuditIntegrityError(
+                f"Cannot update source schema contract for run {run_id} source_node_id={source_node_id!r}: run_sources row does not exist."
+            )
+        if existing.schema_contract_json is None:
+            raise AuditIntegrityError(
+                f"Cannot update source schema contract for run {run_id} source_node_id={source_node_id!r}: "
+                "contract JSON is NULL but conditional update affected no rows."
+            )
+        if existing.schema_contract_hash is None:
+            raise AuditIntegrityError(
+                f"Cannot update source schema contract for run {run_id} source_node_id={source_node_id!r}: "
+                "existing contract JSON has no hash."
+            )
+        existing_contract = ContractAuditRecord.from_json(existing.schema_contract_json).to_schema_contract()
+        existing_hash = existing_contract.version_hash()
+        if existing_hash != existing.schema_contract_hash:
+            raise AuditIntegrityError(
+                f"Existing source schema contract hash mismatch for run {run_id} source_node_id={source_node_id!r}: "
+                f"stored={existing.schema_contract_hash}, recomputed={existing_hash}."
+            )
+        if existing.schema_contract_hash != schema_contract_hash:
+            raise AuditIntegrityError(
+                f"Cannot overwrite source schema contract for run {run_id} source_node_id={source_node_id!r}: "
+                f"existing={existing.schema_contract_hash}, new={schema_contract_hash}."
+            )
 
     def get_run_source_resume_records(self, run_id: str) -> dict[str, RunSourceResumeRecord]:
         """Return per-source schema and contract records for resume.

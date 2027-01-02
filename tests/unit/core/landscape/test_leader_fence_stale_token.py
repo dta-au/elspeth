@@ -41,9 +41,18 @@ from typing import Any
 import pytest
 from sqlalchemy import event, insert, select, update
 
-from elspeth.contracts import CallType, CheckpointDraft, ExportStatus, NodeType, RunStatus, TerminalOutcome, TerminalPath
+from elspeth.contracts import (
+    CallType,
+    CheckpointDraft,
+    ExportStatus,
+    NodeType,
+    ReproducibilityGrade,
+    RunStatus,
+    TerminalOutcome,
+    TerminalPath,
+)
 from elspeth.contracts.audit import SecretAuditActivity, SecretDeclaration
-from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipLost, WorkerMembershipToken
+from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipLost, WorkerMembershipToken, mint_worker_id
 from elspeth.contracts.errors import (
     AuditIntegrityError,
     OrchestrationInvariantError,
@@ -103,8 +112,9 @@ from elspeth.core.landscape.schema import (
     tokens_table,
 )
 from tests.fixtures.audit_hashing import fake_sha256
-from tests.fixtures.landscape import expire_lease, leader_coordination_token, make_landscape_db
+from tests.fixtures.landscape import expire_lease, leader_coordination_token, make_landscape_db, make_recorder_with_run, register_test_node
 from tests.helpers.run_coordination import register_run_leader
+from tests.unit.core.landscape.test_run_source_integrity import _record_end, _refusal
 from tests.unit.core.landscape.test_sink_effect_reservation import _pipeline_members, _pipeline_request
 
 RUN_ID = "run-fence-1"
@@ -166,6 +176,89 @@ def token(db: LandscapeDB) -> CoordinationToken:
                 )
             )
     return register_run_leader(RunCoordinationRepository(db.engine), run_id=RUN_ID, worker_id=WORKER, window_seconds=80.0)
+
+
+SUCCESS_STAMPS = (RunStatus.EMPTY, RunStatus.COMPLETED, RunStatus.COMPLETED_WITH_FAILURES)
+
+
+def check_unfinished_source(db: LandscapeDB, status: RunStatus, state: str) -> None:
+    setup = make_recorder_with_run(db=db, source_node_id="a")
+    run_id = setup.run_id
+    _record_end(setup, "exhausted", None)
+    register_test_node(setup.data_flow, run_id, "b", node_type=NodeType.SOURCE)
+    setup.run_lifecycle.record_run_source(
+        source_node_id="b",
+        source_name="returns",
+        plugin_name="csv",
+        config_hash=fake_sha256("csv"),
+        lifecycle_state=state,
+        coordination_token=setup.coordination_token,
+    )
+    run = setup.run_lifecycle.get_run(run_id)
+    assert run is not None
+    RunCoordinationRepository(db.engine).admit_follower(
+        run_id=run_id, worker_id=mint_worker_id(run_id), config_hash=run.config_hash, window_seconds=80.0
+    )
+
+    def image() -> tuple[object, ...]:
+        with db.engine.connect() as conn:
+            return tuple(
+                conn.execute(select(table).where(table.c.run_id == run_id).order_by(*table.primary_key.columns)).all()
+                for table in (runs_table, run_workers_table, run_coordination_events_table)
+            )
+
+    before = image()
+    with pytest.raises(OrchestrationInvariantError, match=f"unfinished.*returns.*{state}"):
+        setup.run_lifecycle.complete_run(
+            status, coordination_token=setup.coordination_token, reproducibility_grade=ReproducibilityGrade.FULL_REPRODUCIBLE
+        )
+    assert image() == before
+
+
+@pytest.mark.parametrize("status", SUCCESS_STAMPS)
+@pytest.mark.parametrize("state", ["ready", "loading", "interrupted"])
+def test_unfinished_source_refuses_success(db: LandscapeDB, status: RunStatus, state: str) -> None:
+    check_unfinished_source(db, status, state)
+
+
+@pytest.mark.parametrize("state", [None, "exhausted", "cut_short"])
+def test_success_checks_only_registered_sources_of_this_run(db: LandscapeDB, state: str | None) -> None:
+    _record_end(make_recorder_with_run(db=db), "loading", None)
+    setup = make_recorder_with_run(db=db)
+    if state is not None:
+        _record_end(setup, state, _refusal(setup, "early end") if state == "cut_short" else None)
+    status = RunStatus.COMPLETED_WITH_FAILURES if state == "cut_short" else RunStatus.EMPTY
+    assert setup.run_lifecycle.complete_run(status, coordination_token=setup.coordination_token).status == status
+
+
+@pytest.mark.parametrize("status", [RunStatus.FAILED, RunStatus.INTERRUPTED])
+def test_unfinished_source_allows_unsuccessful_end(db: LandscapeDB, status: RunStatus) -> None:
+    setup = make_recorder_with_run(db=db)
+    _record_end(setup, "loading", None)
+    assert setup.run_lifecycle.complete_run(status, coordination_token=setup.coordination_token).status == status
+
+
+def test_completion_refusal_precedence(db: LandscapeDB) -> None:
+    setup = make_recorder_with_run(db=db)
+    _record_end(setup, "loading", None)
+    owner = setup.coordination_token
+    row, token = setup.data_flow.create_row_with_token(
+        setup.source_node_id, 0, {"id": 1}, source_row_index=0, ingest_sequence=0, coordination_token=owner
+    )
+    with pytest.raises(OrchestrationInvariantError, match="no completed terminal outcome"):
+        setup.run_lifecycle.complete_run(RunStatus.COMPLETED, coordination_token=owner)
+    register_test_node(setup.data_flow, setup.run_id, NODE_ID)
+    TokenSchedulerRepository(db.engine).enqueue_ready(
+        member_token=owner.membership,
+        token_id=token.token_id,
+        row_id=row.row_id,
+        node_id=NODE_ID,
+        step_index=1,
+        ingest_sequence=0,
+        row_payload_json=_payload_json(),
+    )
+    with pytest.raises(OrchestrationInvariantError, match="residual scheduler work"):
+        setup.run_lifecycle.complete_run(RunStatus.COMPLETED, coordination_token=owner)
 
 
 def _bump_epoch(db: LandscapeDB) -> None:

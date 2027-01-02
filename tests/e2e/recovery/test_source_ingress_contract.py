@@ -17,6 +17,7 @@ import pytest
 from elspeth.contracts import NodeStateStatus, RunStatus, SourceRow, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import SourceGuaranteedFieldsViolation
 from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkStatus
+from elspeth.core.checkpoint.recovery import check_source_lifecycle_resumable
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
@@ -88,6 +89,7 @@ def _run_image(
             payload_store=payload_store,
             run_id=run_id,
         )
+        assert check_source_lifecycle_resumable(db, run_id).check.can_resume
         return capture_state_engine_image(db, run_id=run_id), result.status
     finally:
         db.close()
@@ -188,7 +190,7 @@ def test_yielded_row_boundary_failure_records_audit_without_scheduler_admission(
         (TerminalOutcome.FAILURE.value, TerminalPath.UNROUTED.value, 1)
     ]
     assert [(row["operation_type"], row["status"]) for row in image.tables["operations"]] == [("source_load", "failed")]
-    assert image.tables["run_sources"][0]["lifecycle_state"] == "loading"
+    assert image.tables["run_sources"][0]["lifecycle_state"] == "interrupted"
     assert image.tables["runs"][0]["status"] == RunStatus.FAILED.value
 
 
@@ -223,6 +225,33 @@ def test_pre_row_source_failure_records_operation_without_row_token_or_scheduler
     ]
     assert image.tables["run_sources"][0]["lifecycle_state"] == "loading"
     assert image.tables["runs"][0]["status"] == RunStatus.FAILED.value
+
+
+def test_failure_at_quarantine_output_keeps_source_exhausted(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    from elspeth.contracts.errors import PluginContractViolation
+    from elspeth.engine.executors.sink import SinkExecutor
+
+    config = PipelineConfig(
+        sources={"primary": as_source(_QuarantineSource())},
+        transforms=[],
+        sinks={name: as_sink(CollectSink(name)) for name in ("output", "quarantine")},
+    )
+    run_id = "quarantine-output"
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}") as db:
+        with (
+            patch.object(SinkExecutor, "_require_fields_at_commit", side_effect=PluginContractViolation("output fault")),
+            pytest.raises(PluginContractViolation, match="output fault"),
+        ):
+            Orchestrator(db).run(
+                config, graph=build_production_graph(config), payload_store=FilesystemPayloadStore(tmp_path / "payloads"), run_id=run_id
+            )
+        image = capture_state_engine_image(db, run_id=run_id)
+        assert [row["path"] for row in image.tables["token_outcomes"]] == ["unrouted"]
+        assert [row["mode"] for row in image.tables["routing_events"]] == ["divert"]
+        assert image.tables["run_sources"][0]["lifecycle_state"] == "exhausted"
+        assert check_source_lifecycle_resumable(db, run_id).check.can_resume
 
 
 def test_quarantined_source_row_records_diversion_through_a_durable_sink_handoff(tmp_path: Path) -> None:
