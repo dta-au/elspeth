@@ -17,8 +17,11 @@ import concurrent.futures
 import contextlib
 import hashlib
 import json
+import shutil
 import sys
+import tempfile
 import threading
+import weakref
 from collections.abc import Callable, Coroutine, Iterator, Mapping
 from concurrent.futures import Future
 from dataclasses import replace
@@ -155,7 +158,10 @@ class _WebSettingsStub:
         self.deployment_state_mode = "sqlite-single"
         self.workflow_governance = "off"
         self.compartment_id: str | None = None
-        self.landscape_url = "sqlite:///test_audit.db"
+        # An own folder: a file in the current folder outlives the run, and the next schema refuses it.
+        folder = tempfile.mkdtemp(prefix="web-settings-")
+        weakref.finalize(self, shutil.rmtree, folder, ignore_errors=True)
+        self.landscape_url = f"sqlite:///{folder}/audit.db"
         self.payload_store_path = Path("/tmp/test_payloads")
         self.landscape_passphrase = None
         self.data_dir: str | Path = "/tmp/data"
