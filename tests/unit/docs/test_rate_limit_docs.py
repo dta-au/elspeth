@@ -1,11 +1,14 @@
 """Verify published rate limit examples against the settings used at runtime."""
 
+from inspect import getfile
 from pathlib import Path
 
 import pytest
 import yaml
 
 from elspeth.core.config import RateLimitSettings
+from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
+from elspeth.plugins.transforms import aws
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -40,3 +43,19 @@ def test_rate_limit_example_resolves_each_service_setting_independently() -> Non
 )
 def test_rate_limit_snippet_is_valid_pipeline_configuration(path: str, marker: str) -> None:
     assert _example(path, marker).enabled
+
+
+def test_aws_service_table_covers_registered_transforms() -> None:
+    directory = Path(aws.__file__).parent
+    plugins = {cls.name for cls in get_shared_plugin_manager().get_transforms() if Path(getfile(cls)).is_relative_to(directory)}
+    assert plugins == {
+        "aws_bedrock_content_safety",
+        "aws_bedrock_prompt_shield",
+        "aws_textract_inline_analysis",
+        "aws_textract_document_analysis",
+    }
+    text = (ROOT / "docs/reference/configuration.md").read_text(encoding="utf-8")
+    table = text.split("\n### Built-in Service Names\n")[1].split("\n\n| Service Name | Used By | Description |\n")[1].split("\n\n")[0]
+    rows = [tuple(cell.strip() for cell in line.split("|")[1:3]) for line in table.splitlines()[1:]]
+    for name in plugins:
+        assert rows.count((f"`{name}`", f"`{name}`")) == 1

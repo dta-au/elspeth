@@ -5,11 +5,10 @@ from __future__ import annotations
 import hashlib
 import hmac
 import re
-import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 import structlog
 
@@ -25,6 +24,7 @@ from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.canonical import stable_hash
 from elspeth.plugins.infrastructure.clients.base import AuditedClientBase, CallTiming, TelemetryEmitCallback
+from elspeth.plugins.transforms.aws._sdk_attempts import AttemptHooks, RepeatStopped, after_settlement, sdk_error_types
 from elspeth.plugins.transforms.aws.replay_sdk import DeferredAWSClient, require_replay_fields
 from elspeth.plugins.transforms.safety_utils import MAX_SAFETY_TEXT_PART_CHARS
 
@@ -84,35 +84,6 @@ _READ_TIMEOUT_SECONDS = 15
 # botocore's standard mode pauses at most 20 s before each retry.
 _MAX_RETRY_PAUSE_SECONDS = 20
 LONGEST_GUARDRAIL_CALL_SECONDS = SDK_TOTAL_MAX_ATTEMPTS * (_CONNECT_TIMEOUT_SECONDS + _READ_TIMEOUT_SECONDS + _MAX_RETRY_PAUSE_SECONDS)
-
-
-class _SendAttempts(threading.local):
-    """Per-thread count of started botocore HTTP attempts for the in-flight call.
-
-    botocore's standard retry handler retries transport failures inside one
-    SDK call and the exception carries no attempt count, so the audited
-    figure for a terminal transport failure comes from counting
-    ``before-send`` events. The class attribute is the per-thread initial
-    value, so the slot exists on every thread before its first event fires.
-    """
-
-    count: int = 0
-
-
-_send_attempts = _SendAttempts()
-
-
-def _record_send_attempt(**_: Any) -> None:
-    """Count one started HTTP attempt; registered on botocore's before-send event."""
-    _send_attempts.count += 1
-
-
-def _reset_send_attempts() -> None:
-    _send_attempts.count = 0
-
-
-def _observed_send_attempts() -> int:
-    return max(1, _send_attempts.count)
 
 
 class GuardrailResponseError(ValueError):
@@ -483,6 +454,9 @@ def _provider_error(error: Exception, *, observed_attempts: int) -> tuple[bool, 
     return retryable, attempts
 
 
+_hooks = AttemptHooks(_provider_error)
+
+
 class BedrockGuardrailsClient(AuditedClientBase):
     """Single-retry-owner ApplyGuardrail client with audit-first telemetry."""
 
@@ -792,14 +766,14 @@ class BedrockGuardrailsClient(AuditedClientBase):
         terminal_error: Exception | None = None
         attempts = 1
         pending = None
+        invocation = _hooks.invocation(self._limiter)
         try:
             self._acquire_rate_limit(timing=timing)
-            _reset_send_attempts()
             send = self._sdk_client.apply_guardrail
             pending = self._begin_call(
                 call_index=call_index, call_type=CallType.HTTP, request_data=request_payload, effect_class=CallEffect.PAID
             )
-            with timing.provider_call():
+            with invocation.provider_call(timing):
                 response = send(
                     guardrailIdentifier=self._guardrail_identifier,
                     guardrailVersion=self._guardrail_version,
@@ -858,8 +832,8 @@ class BedrockGuardrailsClient(AuditedClientBase):
             error_payload = RawCallPayload({"type": "malformed_response", "retryable": False})
             decision = None
         except _bedrock_provider_exception_types() as error:
-            retryable, attempts = _provider_error(error, observed_attempts=_observed_send_attempts())
-            terminal_error = GuardrailServiceError(retryable=retryable)
+            retryable, attempts = invocation.failure(error)
+            terminal_error = after_settlement(error, GuardrailServiceError(retryable=retryable))
             response_payload = RawCallPayload({"operation": "apply_guardrail", "status": "service_error", "attempts": attempts})
             call_status = CallStatus.ERROR
             error_payload = RawCallPayload({"type": "service_error", "retryable": retryable})
@@ -888,10 +862,8 @@ class BedrockGuardrailsClient(AuditedClientBase):
 
 
 def _bedrock_provider_exception_types() -> tuple[type[Exception], ...]:
-    """Declared botocore failures raised by Bedrock Runtime operations."""
-    from botocore.exceptions import BotoCoreError, ClientError
-
-    return (BotoCoreError, ClientError)
+    """Failures settled with the outcome of a Bedrock Runtime attempt."""
+    return (*sdk_error_types(), RepeatStopped)
 
 
 def build_bedrock_runtime_client(region: str) -> BedrockRuntimeClient:
@@ -908,5 +880,5 @@ def build_bedrock_runtime_client(region: str) -> BedrockRuntimeClient:
             read_timeout=_READ_TIMEOUT_SECONDS,
         ),
     )
-    client.meta.events.register("before-send.bedrock-runtime", _record_send_attempt)
+    _hooks.register(client.meta.events.register, "bedrock-runtime")
     return cast("BedrockRuntimeClient", client)
