@@ -359,6 +359,11 @@ stores only once, for this release.
 - When a run is replayed, a number such as `1.0` in a column that the source
   schema does not declare comes back as `1`. If that changes an output, replay
   stops with exit code 4. Declare the column as `float`.
+- The release image carries eight High or Critical advisories in Debian 13
+  packages (libxml2 and glibc) for which Debian 13 has no fixed version yet.
+  ELSPETH does not use the affected parts. `.trivyignore.yaml` lists each
+  one with the reason, and the exceptions expire on 28 February 2027. If you
+  build your own image, take the fixed packages when Debian releases them.
 - Promises that this release does not meet yet are marked
   "Not yet met in 0.8.22" where they stand in the documents.
 

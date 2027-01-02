@@ -2,36 +2,91 @@
 # .github/workflows/build-push.yaml. The gateway image scans do not use this
 # file, and the pip-audit gates take no exceptions.
 #
-# Both entries are unfixed High findings in Debian 13's OpenSSL package
-# (libssl3t64), which the distroless runtime base image carries. Debian marks
-# them "affected" with no fixed package. Each entry is scoped to the exact
-# package version, on every architecture, and expires: a base image that moves
-# libssl3t64 to another version, or the expiry date, returns the scan to
-# failing. Remove the file once a fixed package is in the pinned base image.
+# Every entry is an unfixed High or Critical finding in a Debian 13 package of
+# the image: libc6 from the distroless runtime base, libxml2 from the
+# Dockerfile's builder stage. Debian marks them "affected" with no fixed
+# package in Debian 13. Each entry is scoped to the exact package version, on
+# every architecture, and expires: another version of the package, or the
+# expiry date, returns the scan to failing. Remove an entry once the image
+# carries a fixed package.
 #
-# Why they do not reach ELSPETH: both are denial-of-service defects in
-# OpenSSL's QUIC implementation. Measured on the 0.8.18 amd64 image:
-#   - no executable or shared library in the image declares a dependency on
-#     the system libssl.so.3 or libcrypto.so.3 other than OpenSSL's own files
-#     (readelf NEEDED; this does not see a library opened with dlopen);
-#   - the bundled CPython uses its own statically linked OpenSSL, and its ssl
-#     module exposes no QUIC interface;
-#   - no QUIC or HTTP/3 package is in uv.lock.
+# libxml2: lxml is built against it, and web_scrape reads web pages through
+# its HTML parser only. One defect is in the libxml2 Python bindings. The
+# other six are in the XML internal document type parser, DTD validation,
+# XInclude, XPointer, output buffers and the qualified-name dictionary.
+# Measured on the 0.8.22 amd64 image:
+#   - with a trap on the start of every function in the library, more than
+#     60,000 test documents, among them pages with document types, entities
+#     and XInclude elements, were parsed the way web_scrape does it. None
+#     entered a function that contains one of the six defects. A control for
+#     each of those functions set off its trap;
+#   - the Python bindings are not installed;
+#   - only lxml, libxslt and libexslt declare a dependency on libxml2.so.2
+#     (readelf NEEDED; this does not see a library opened with dlopen).
+# The arm64 image has the same Debian packages in the same versions. The trap
+# measurement was not repeated there.
+#
+# glibc (libc6): the defect needs a CP1255 locale. The image contains no
+# glibc locale files and sets no locale.
 
 vulnerabilities:
-  - id: CVE-2026-107494
+  - id: CVE-2026-6653
     purls:
-      - "pkg:deb/debian/libssl3t64@3.5.9-1~deb13u1"
+      - "pkg:deb/debian/libxml2@2.12.7+dfsg+really2.9.14-2.1+deb13u3"
     statement: >-
-      Denial of service through unbounded QUIC frame queueing in OpenSSL.
-      Debian 13 status affected, no fixed package. Nothing in the image links
-      the system libssl, and ELSPETH uses no QUIC.
+      Debian 13 status affected, no fixed package. Use after free in the XML
+      internal DTD subset parser. ELSPETH parses web pages with the HTML
+      parser, which does not use it.
     expired_at: 2027-02-28
-  - id: CVE-2026-124709
+  - id: CVE-2026-74860
     purls:
-      - "pkg:deb/debian/libssl3t64@3.5.9-1~deb13u1"
+      - "pkg:deb/debian/libxml2@2.12.7+dfsg+really2.9.14-2.1+deb13u3"
     statement: >-
-      Denial of service through a memory leak in OpenSSL QUIC stream
-      handling. Debian 13 status affected, no fixed package. Nothing in the
-      image links the system libssl, and ELSPETH uses no QUIC.
+      Debian 13 status affected, no fixed package. Double free in the
+      libxml2 Python bindings, which are a separate Debian package. The
+      image does not contain them.
+    expired_at: 2027-02-28
+  - id: CVE-2026-86138
+    purls:
+      - "pkg:deb/debian/libxml2@2.12.7+dfsg+really2.9.14-2.1+deb13u3"
+    statement: >-
+      Debian 13 status affected, no fixed package. Overflow when libxml2
+      stores a qualified name of about 1 GiB. The HTML parser route does not
+      use that function.
+    expired_at: 2027-02-28
+  - id: CVE-2026-86140
+    purls:
+      - "pkg:deb/debian/libxml2@2.12.7+dfsg+really2.9.14-2.1+deb13u3"
+    statement: >-
+      Debian 13 status affected, no fixed package. Stack buffer overflow in DTD
+      validation. ELSPETH validates no document against a DTD.
+    expired_at: 2027-02-28
+  - id: CVE-2026-86142
+    purls:
+      - "pkg:deb/debian/libxml2@2.12.7+dfsg+really2.9.14-2.1+deb13u3"
+    statement: >-
+      Debian 13 status affected, no fixed package. Overflow for an XPointer
+      expression over 2 GiB. ELSPETH evaluates no XPointer.
+    expired_at: 2027-02-28
+  - id: CVE-2026-86143
+    purls:
+      - "pkg:deb/debian/libxml2@2.12.7+dfsg+really2.9.14-2.1+deb13u3"
+    statement: >-
+      Debian 13 status affected, no fixed package. Integer overflow in the
+      output buffers. ELSPETH writes no document through libxml2.
+    expired_at: 2027-02-28
+  - id: CVE-2026-86144
+    purls:
+      - "pkg:deb/debian/libxml2@2.12.7+dfsg+really2.9.14-2.1+deb13u3"
+    statement: >-
+      Debian 13 status affected, no fixed package. XInclude processing drops
+      parser options. ELSPETH processes no XInclude.
+    expired_at: 2027-02-28
+  - id: CVE-2026-146838
+    purls:
+      - "pkg:deb/debian/libc6@2.41-12+deb13u6"
+    statement: >-
+      Debian 13 status affected, no fixed package. Buffer size too small for
+      character conversion in a CP1255 locale. The image contains no such
+      locale.
     expired_at: 2027-02-28
