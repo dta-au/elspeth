@@ -81,6 +81,11 @@ stays in the commit history.
 
 ### Fixed
 
+- **A Web run that waits says why.** When a run can't go on at the moment, its
+  page and the run list say so: storage is unavailable, a key it needs is
+  missing, or it waits. If a run can't continue at all, the page says that you
+  can cancel it and start again. The same reason appears when such a run keeps
+  you from starting another.
 - **Text you were still writing comes back after an expired sign-in.** In the
   same tab, for up to 30 minutes, and only for the same person: a message, a
   prompt file, pasted YAML, an answer on a card, an edited earlier message, the
