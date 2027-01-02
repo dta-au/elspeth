@@ -158,6 +158,8 @@ def register_run_routes(router: APIRouter) -> None:
                     accounting_corruption=accounting_corruption,
                     error=run.error,
                     settlement=stored_recovery_settlement(status=run.status, cancellation_source=run.cancellation_source),
+                    hold=request.app.state.execution_service.run_hold(run) if accounting_corruption is None else None,
+                    cancel_requested=run.cancel_requested_at is not None and run.status not in SESSION_TERMINAL_RUN_STATUS_VALUES,
                     started_at=run.started_at,
                     finished_at=run.finished_at,
                     composition_version=version,

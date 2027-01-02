@@ -1,5 +1,6 @@
 import { canonicalUuid, operationKind, validateComposerRecoveryBody, decodeComposerOperationAck, decodeComposerOperationSnapshot, decodeComposerOperationFailurePage, decodeCompositionProposal } from "./composerOperationDecoder";
 import { keyedRunId } from "@/utils/executionKeys";
+import { isRunHold } from "@/utils/runHold";
 import { formatBytes } from "@/utils/bytes";
 import { authFetch, currentAuthGeneration, getPageToken, isCurrentAuthGeneration, responseOwnsCredential } from "./authSession";
 import { BLOB_LIST_MAX_FILES, BLOB_LIST_PAGE_SIZE, BlobListTruncatedError } from "./blobListing";
@@ -625,6 +626,14 @@ function buildApiError(status: number, errorBody: unknown, statusText: string, s
         snapshotHeader ??
         nestedSnapshotFingerprint,
     };
+    if (status === 409 && errorType === "run_already_active") {
+      const hold = ownField(errorBody, "hold");
+      const run_id = ownField(errorBody, "run_id");
+      const cancel_requested = ownField(errorBody, "cancel_requested");
+      if ((hold === null || isRunHold(hold)) && typeof run_id === "string" && typeof cancel_requested === "boolean") {
+        error.active_run = { run_id, hold, cancel_requested };
+      }
+    }
     return error;
 }
 

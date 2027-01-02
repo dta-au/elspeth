@@ -702,6 +702,9 @@ class _LiveRuns:
     def get_live_run_ids(self):
         return self._live
 
+    def publish_run_holds(self, holds, kept, start_owner):
+        self.holds = holds
+
     async def release_ended_run_leases(self, authority, *, owner_instance_id):
         return 0
 

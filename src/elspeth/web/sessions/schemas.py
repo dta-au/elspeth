@@ -47,6 +47,7 @@ from elspeth.web.execution.schemas import (
     DiscardSummary,
     RunAccounting,
     RunAccountingCorruption,
+    RunHold,
     check_discard_summary_reconciliation,
 )
 from elspeth.web.interpretation_state import DecisionFactName
@@ -620,6 +621,8 @@ class RunResponse(_StrictResponse):
     error: str | None = None
     # One gate value: recovery settled the run and ``error`` says why.
     settlement: Literal["stopped_by_system"] | None = None
+    hold: RunHold | None = None
+    cancel_requested: bool = False
     started_at: datetime
     finished_at: datetime | None = None
     composition_version: int

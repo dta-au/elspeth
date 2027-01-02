@@ -456,6 +456,7 @@ async def test_a_begun_run_is_resumed_once_its_payload_folder_can_be_used_again(
             await _until(lambda: len(passes) > _PASSES and len(attempts) > HANDOVERS_AT_ONE_EPOCH_LIMIT + 1)
             assert (await ended(app, queued)).status == "cancelled"
             waiting = await app.state.session_service.get_run(run.id)
+            await _until(lambda: app.state.execution_service.run_hold(waiting) == "waiting")
             reports = Counter(entry["event"] for entry in logs if entry["log_level"] in {"warning", "error"} and "run_id" in entry)
             assert (waiting.status, len(calls)) == ("running", 0)
             assert reports == {"run_worker_ended_early": 1, "run_worker_failure_left_to_recovery": 1}
@@ -467,6 +468,7 @@ async def test_a_begun_run_is_resumed_once_its_payload_folder_can_be_used_again(
             else:
                 folder.chmod(mode)
             final = await ended(app, run)
+            assert app.state.execution_service.run_hold(final) is None
     assert (final.status, len(calls)) == ("completed", 1)
 
 

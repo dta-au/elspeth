@@ -1258,6 +1258,9 @@ class RunDiagnosticsEvaluationResponse(_StrictResponse):
     working_view: RunDiagnosticsWorkingView
 
 
+RunHold = Literal["storage", "access", "waiting", "cannot_continue"]
+
+
 class RunStatusResponse(_StrictResponse):
     """REST response for run status queries."""
 
@@ -1270,6 +1273,7 @@ class RunStatusResponse(_StrictResponse):
     error: str | None
     # One gate value: recovery settled the run and ``error`` says why.
     settlement: Literal["stopped_by_system"] | None = None
+    hold: RunHold | None = None
     landscape_run_id: str | None
     discard_summary: DiscardSummary | None = None
     cancel_requested: bool = False
