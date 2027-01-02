@@ -740,6 +740,7 @@ export const RUN_STATUS_VALUES = [
   "cancelled",
 ] as const;
 export type RunStatus = (typeof RUN_STATUS_VALUES)[number];
+export type RunHold = "storage" | "access" | "waiting" | "cannot_continue";
 
 export const TERMINAL_RUN_STATUS_VALUES = [
   "completed",
@@ -859,6 +860,7 @@ export interface RunAccountingCorruption {
  * Landscape accounting projection yet.
  */
 export interface Run {
+  hold?: RunHold | null;
   resume_notice?: string | null;
   id: string;
   session_id: string;
@@ -1279,6 +1281,7 @@ export interface MissingRequiredControl {
  * status code, then falls back to detail text.
  */
 export interface ApiError {
+  active_run?: { run_id: string; hold: RunHold | null; cancel_requested: boolean };
   status: number;
   detail: string;
   error_type?: string;

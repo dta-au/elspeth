@@ -164,10 +164,12 @@ function buildValidationComponentNames(
 }
 
 interface ComponentNavigationProps {
+  announceError?: boolean;
   onSelectComponent?: (componentId: string) => void;
 }
 
 export function SideRailValidationBanner({
+  announceError = true,
   onSelectComponent,
 }: ComponentNavigationProps = {}): JSX.Element | null {
   const compositionState = useSessionStore((s) => s.compositionState);
@@ -207,7 +209,7 @@ export function SideRailValidationBanner({
     <div className="side-rail-validation-banner">
       {error && (
         <div
-          role="alert"
+          role={announceError ? "alert" : undefined}
           className="validation-banner validation-banner-fail side-rail-error-banner"
         >
           {error}

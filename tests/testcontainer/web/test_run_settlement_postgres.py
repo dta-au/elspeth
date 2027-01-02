@@ -68,6 +68,7 @@ from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMet
 from elspeth.web.coordination.contracts import RecoveryRequiredReason, SessionOperationKind
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.coordination.run_cancellation_authority import RepositoryRunCancellationAuthority
+from elspeth.web.execution.recovery import RunRecoveryCoordinator
 from elspeth.web.execution.settlement import NOTHING_WRITTEN, WRITTEN_AGAIN
 from elspeth.web.schema_probe import SchemaState, init_landscape_schema, init_session_schema, probe_landscape_schema, probe_session_schema
 from elspeth.web.sessions.engine import create_session_engine
@@ -639,6 +640,27 @@ def test_hard_kill_before_a_settings_change_settles_and_frees_slot(
     assert status == 200 and body["settlement"] == "stopped_by_system" and body["error"] == _told(harness, message)
     status, _ = _request(harness, pipe, "execute", session_id)
     assert status == 202
+
+
+def _waiting_successor(*args) -> None:
+    with patch.object(RunRecoveryCoordinator, "_observe", side_effect=RuntimeError()):
+        _successor_process(*args)
+
+
+def test_recovery_hold_is_local_and_cannot_prevent_a_peer_from_completing(harness: _Harness) -> None:
+    _, run_id = _start_prepared(harness)
+    first, pipe = harness.spawn(_waiting_successor)
+    harness.receive(pipe, "serving")
+    status, body = _request(harness, pipe, "get", run_id)
+    assert status == 200 and body["hold"] == "waiting"
+    assert harness.landscape_view(run_id)["rows"] == 0
+    second, peer = _successor(harness, changed=False)
+    assert harness.wait_for_saga(run_id, "terminal").status == "completed"
+    for channel in (pipe, peer):
+        status, body = _request(harness, channel, "get", run_id)
+        assert status == 200 and body["status"] == "completed" and body["hold"] is None
+    harness.stop(first, pipe, hard=False)
+    harness.stop(second, peer, hard=False)
 
 
 def test_prepared_admission_restarts_after_owner_kill(harness: _Harness) -> None:

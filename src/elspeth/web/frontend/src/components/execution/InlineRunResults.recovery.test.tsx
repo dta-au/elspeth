@@ -1,6 +1,9 @@
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "@/api/client";
+import { ExecuteButton } from "@/components/sidebar/ExecuteButton";
+import { ChecksView } from "@/components/workspace/ChecksView";
+import { REQUEST_ARTIFACT_VIEW_EVENT } from "@/lib/composer-events";
 import { connectToRun, type WebSocketCallbacks } from "@/api/websocket";
 import { useExecutionStore } from "@/stores/executionStore";
 import { useSessionStore } from "@/stores/sessionStore";
@@ -8,6 +11,7 @@ import type { Run, RunAccounting } from "@/types/index";
 import { InlineRunResults } from "./InlineRunResults";
 
 vi.mock("@/api/websocket", () => ({ connectToRun: vi.fn(() => ({ close: vi.fn() })) }));
+vi.mock("@/components/audit/AuditReadinessPanel", () => ({ AuditReadinessPanel: () => null }));
 vi.mock("@/components/inspector/RunOutputsPanel", () => ({ RunOutputsPanel: () => null }));
 vi.mock("@/hooks/useNarrativeMode", () => ({ useNarrativeMode: () => ({ narrativeMode: false }) }));
 
@@ -78,6 +82,132 @@ describe("final run counts", () => {
     store().reset();
     vi.restoreAllMocks();
     vi.useRealTimers();
+  });
+
+  const holds = [
+    ["storage", false, "Storage is unavailable. Wait, or cancel this run."],
+    ["access", false, "A key this run needs is not available at the moment. If you removed it, put the same key back under API keys & secrets. Otherwise wait, or cancel this run."],
+    ["waiting", false, "This run is waiting. Wait, or cancel it."],
+    ["cannot_continue", false, "This run cannot continue. Cancel it and start again. Rows that were already written stay in the output."],
+    ["storage", true, "Your cancellation is saved. Wait for it to finish."],
+  ] as const;
+
+  it.each(holds)("shows %s on reload, in history and at another start (cancelling %s)", async (hold, cancel_requested, message) => {
+    const held = { ...run, hold, cancel_requested };
+    vi.spyOn(api, "fetchRuns").mockResolvedValue([held]);
+    render(<InlineRunResults />);
+    await advance(0);
+    expect(screen.getByRole("status")).toHaveTextContent(message);
+    expect(screen.getByText(message)).toBeVisible();
+    if (!cancel_requested) expect(screen.getByRole("button", { name: "Cancel pipeline execution" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Runs (1)" }));
+    expect(within(screen.getByRole("dialog")).getByText(message)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Close runs" }));
+    const error = api.apiErrorFromBody(409, {
+      error_type: "run_already_active", run_id: run.id, detail: "Already running", hold, cancel_requested,
+    });
+    vi.spyOn(api, "executePipeline").mockRejectedValue(error);
+    await act(async () => { await store().execute("s1"); });
+    expect(screen.getByRole("status")).toHaveTextContent(message);
+    expect(store().error).toBeNull();
+    cleanup();
+    store().reset();
+    vi.mocked(api.fetchRuns).mockRejectedValueOnce(new Error("History unavailable"));
+    await store().execute("s1");
+    expect(store().error).toBe(message);
+    vi.mocked(api.fetchRuns).mockResolvedValue([{ ...run, status: "cancelled", hold: null }]);
+    await act(async () => { await store().loadRuns("s1"); });
+    expect(store().error).toBeNull();
+  });
+
+  it.each(["storage", null] as const)("follows an unattached conflict with hold %s through a change and completion", async (hold) => {
+    const reads = vi.spyOn(api, "fetchRuns").mockResolvedValue([{ ...run, hold }]);
+    vi.spyOn(api, "executePipeline").mockRejectedValue(api.apiErrorFromBody(409, {
+      error_type: "run_already_active", run_id: run.id, detail: "Already running", hold, cancel_requested: false,
+    }));
+    const request = vi.fn();
+    window.addEventListener(REQUEST_ARTIFACT_VIEW_EVENT, request);
+    try {
+      expect(store().activeRunId).toBeNull();
+      expect(await store().execute("s1")).toBeNull();
+      await advance(0);
+      expect(store().activeRunId).toBe(run.id);
+      expect(request.mock.calls[0][0].detail).toEqual({ tab: "run", focusMode: false, sessionId: "s1" });
+      render(<><ExecuteButton /><InlineRunResults /></>);
+      await advance(0);
+      expect(connectToRun).toHaveBeenCalledTimes(1);
+      if (hold) expect(screen.getByText(holds[0][2])).toBeVisible();
+      reads.mockClear().mockResolvedValue([{ ...run, hold: "waiting" }]);
+      await advance(3000);
+      expect(reads).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText(holds[0][2])).not.toBeInTheDocument();
+      expect(screen.getByRole("status")).toHaveTextContent(holds[2][2]);
+      reads.mockResolvedValue([{ ...run, status: "cancelled", hold: null, accounting }]);
+      await advance(3000);
+      expect(screen.queryByText(holds[2][2])).not.toBeInTheDocument();
+      expect(store().progress?.status).toBe("cancelled");
+      expect(store().error).toBeNull();
+    } finally {
+      window.removeEventListener(REQUEST_ARTIFACT_VIEW_EVENT, request);
+    }
+  });
+
+  it("retries an unavailable conflict history on the Run tab's live poll", async () => {
+    let finishEarlier!: (runs: Run[]) => void;
+    const earlier = new Promise<Run[]>((resolve) => { finishEarlier = resolve; });
+    const reads = vi.spyOn(api, "fetchRuns").mockReturnValueOnce(earlier)
+      .mockRejectedValue(new Error("History unavailable"));
+    const previous = store().loadRuns("s1");
+    vi.spyOn(api, "executePipeline").mockRejectedValue(api.apiErrorFromBody(409, {
+      error_type: "run_already_active", run_id: run.id, hold: "storage", cancel_requested: false,
+    }));
+    await store().execute("s1");
+    finishEarlier([]);
+    expect(await previous).toBe("stale");
+    render(<InlineRunResults showEmptyState />);
+    await advance(0);
+    expect(store().error).toBe(holds[0][2]);
+    reads.mockResolvedValue([{ ...run, hold: "storage" }]);
+    await advance(3000);
+    expect(store().activeRunId).toBe(run.id);
+    expect(store().error).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent(holds[0][2]);
+  });
+
+  it("announces the shared error once while Checks and Run are both available", () => {
+    useExecutionStore.setState({ error: holds[0][2] });
+    render(<><ExecuteButton /><ChecksView runAvailable /></>);
+    expect(screen.getAllByText(holds[0][2])).toHaveLength(2);
+    expect(screen.getByRole("alert")).toHaveTextContent(holds[0][2]);
+  });
+
+  it("announces each change once and replaces the hold when work ends", async () => {
+    const { reads } = await follow();
+    const region = screen.getByRole("status");
+    const spoken: string[] = [];
+    const observer = new MutationObserver(() => spoken.push(region.textContent ?? ""));
+    observer.observe(region, { childList: true, characterData: true, subtree: true });
+    for (const [hold, cancel_requested, message] of holds) {
+      reads.mockResolvedValue([{ ...run, hold, cancel_requested }]);
+      for (let i = 0; i < 2; i++) await act(async () => { await store().loadRuns("s1"); });
+      expect(screen.getByRole("status")).toBe(region);
+      expect(region).toHaveTextContent(message);
+    }
+    observer.disconnect();
+    expect(spoken).toEqual(holds.map(([, , message]) => message));
+    reads.mockResolvedValue([{ ...run, status: "cancelled", hold: null }]);
+    await act(async () => { await store().loadRuns("s1"); });
+    expect(region).toHaveTextContent("Pipeline execution was cancelled.");
+    expect(screen.queryByText(holds[4][2])).not.toBeInTheDocument();
+  });
+
+  it("explains a held run even before this tab attaches", async () => {
+    useExecutionStore.setState({ runs: [{ ...run, hold: "access" }] });
+    vi.spyOn(api, "fetchRuns").mockRejectedValue(new Error("History unavailable"));
+    render(<InlineRunResults />);
+    await advance(0);
+    expect(store().activeRunId).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent(holds[1][2]);
   });
 
   it.each(["failed", "cancelled", "REST"] as const)("recovers a lost list read after %s", async (how) => {

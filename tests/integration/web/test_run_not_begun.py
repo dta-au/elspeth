@@ -18,7 +18,7 @@ from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
 from elspeth.web import app as app_module
 from elspeth.web.coordination.lifecycle import SessionStoreWaitEnded
-from elspeth.web.execution import service
+from elspeth.web.execution import service, settlement
 from elspeth.web.execution.recovery import RunRecoveryCoordinator
 from elspeth.web.execution.settlement import RecoveryDeferralCause
 from elspeth.web.landscape_access import read_audit_run_status
@@ -118,6 +118,7 @@ async def test_only_a_periodic_pass_retries_an_unrecorded_start(
             assert (await sessions.get_run(run.id)).status == "running"
             assert await sessions.list_run_events(run.id) == []
             if fault == "full":
+                await outcome._check_hold(app, run, "storage")
                 for attempt in (2, 3):
                     await coordinator.recover()
                     await asyncio.wait_for(worker_finished.get(), 60)
@@ -232,6 +233,11 @@ async def test_a_cancel_beside_a_refused_first_write_needs_no_periodic_pass(
                 await recovery_passes[0].recover(early=True)
                 await outcome._released(app, run.id)
             assert (await app.state.session_service.get_run(run.id)).status == "running"
+            await outcome._check_hold(app, run, "storage", cancelling=True)
+            cancelling = await app.state.session_service.get_run(run.id)
+            assert settlement.hold_that_applies(cancelling, "access") is None
+            assert settlement.hold_that_applies(cancelling, "waiting") is None
+            assert settlement.hold_that_applies(cancelling, "cannot_continue") is None
             # One attempt per pass that was asked for: a refusal asks for no pass itself.
             asked_by_the_worker = 1
             assert len(refusals) <= 1 + asked_by_the_worker + 3

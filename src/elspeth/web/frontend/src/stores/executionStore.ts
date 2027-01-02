@@ -38,10 +38,12 @@ import { damagedRunMessage, isLiveRunStatus, isTerminalRunStatus } from "@/types
 import * as api from "@/api/client";
 import { currentAuthGeneration, isCurrentAuthGeneration } from "@/api/authSession";
 import { connectToRun, type WebSocketConnection } from "@/api/websocket";
+import { dispatchArtifactViewIntent } from "@/lib/composer-events";
 import { useAuthStore } from "./authStore";
 import { useBlobStore } from "./blobStore";
 import { useInterpretationEventsStore } from "./interpretationEventsStore";
 import { useSessionStore } from "./sessionStore";
+import { runHoldMessage } from "@/utils/runHold";
 import { composerCustodyScope } from "./composerOperationCustody";
 import { executionStorageKey, keyedRunId, reconcileExecutionKeys, retainExecutionKey, retireExecutionKey } from "@/utils/executionKeys";
 
@@ -132,6 +134,8 @@ interface ExecutionState {
   wsStreamEnded: boolean;
   error: string | null;
   uncertainLaunch: { runId: string; sessionId: string; message: string } | null;
+  /** The active run's reply until this tab can read its history. */
+  holdConflict: { sessionId: string; message: string } | null;
   /** Last exact-state approval refusal from execute; also shown beside readiness. */
   pendingApproval: string | null;
   /**
@@ -464,6 +468,7 @@ function applyRunEvent(
         ? {
             ...r,
             status: newProgress.status,
+            hold: null,
             cancel_requested: false,
             accounting,
             accounting_corruption: accounting ? null : r.accounting_corruption,
@@ -522,7 +527,7 @@ function mergeRunListRows(
       if (current && isTerminalRunStatus(current.status)) return current;
       if (activeTerminalStatus) {
         return {
-          ...run, status: activeTerminalStatus, cancel_requested: false,
+          ...run, status: activeTerminalStatus, cancel_requested: false, hold: null,
           accounting: state.progress?.accounting ?? null, discard_summary: null,
         };
       }
@@ -568,6 +573,11 @@ function projectRunList(
   );
   const pending = state.uncertainLaunch;
   const history: Partial<ExecutionState> = { runs };
+  const conflict = state.holdConflict;
+  if (conflict) {
+    history.holdConflict = null;
+    if (state.error === conflict.message) history.error = null;
+  }
   if (pending && incoming.some(run => run.id === pending.runId && run.session_id === pending.sessionId)) {
     history.uncertainLaunch = null;
     if (state.error === pending.message) history.error = null;
@@ -804,6 +814,7 @@ const initialExecutionState = {
   wsStreamEnded: false,
   error: null as string | null,
   uncertainLaunch: null,
+  holdConflict: null,
   pendingApproval: null as string | null,
   lastRunOutcome: null as RunOutcome | null,
   runDisclosureAckBySession: {} as Record<string, boolean>,
@@ -901,7 +912,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
         return null;
       }
     }
-    set({ isExecuting: true, error: null, uncertainLaunch: null, pendingApproval: null });
+    set({ isExecuting: true, error: null, uncertainLaunch: null, holdConflict: null, pendingApproval: null });
     try {
       const { run_id } =
         fanoutAck === undefined && secretAck === undefined && stateId === undefined
@@ -1013,9 +1024,12 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
       const unknownOutcome = executionKey
         ? "Could not confirm whether the run started. Retry this revision in this tab to recover the run."
         : "Could not confirm whether the run started. Check Run history before you run it again.";
+      const alreadyActive = apiErr.status === 409 && apiErr.error_type === "run_already_active";
+      const active = alreadyActive ? apiErr.active_run : undefined;
+      const hold = runHoldMessage(active?.hold, active?.cancel_requested);
       const message =
-        apiErr.status === 409 && apiErr.error_type === "run_already_active"
-          ? get().runs.flatMap((run) => run.session_id === sessionId ? damagedRunMessage(run) ?? [] : [])[0]
+        alreadyActive
+          ? hold ?? get().runs.flatMap((run) => run.session_id === sessionId ? damagedRunMessage(run) ?? [] : [])[0]
             ?? "A run is already in progress for this pipeline."
           : apiErr.status >= 500 || apiErr.status === 408
             ? [apiErr.detail, unknownOutcome].filter(Boolean).join(" ")
@@ -1027,6 +1041,21 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
         // History already confirmed admission while the POST was outstanding.
         set({ isExecuting: false, error: null });
         return runId;
+      }
+      if (active) {
+        // A refusal never confirms a launch. Follow the existing run through
+        // the Run tab's normal history, socket attachment and refresh cycle.
+        // A list started before this reply may still predate the run.
+        runListAppliedSeq = runListReadSeq;
+        const pending = get().activeRunId !== active.run_id;
+        set({
+          isExecuting: false,
+          error: pending ? message : null,
+          holdConflict: pending ? { sessionId, message } : null,
+        });
+        dispatchArtifactViewIntent({ tab: "run", focusMode: false, sessionId });
+        void get().loadRuns(sessionId);
+        return null;
       }
       set({
         isExecuting: false,
@@ -1364,7 +1393,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
             run.id === runId
               ? {
                   ...run,
-                  ...(isTerminal ? { accounting: null, discard_summary: null } : {}),
+                  ...(isTerminal ? { accounting: null, discard_summary: null, hold: null } : {}),
                   status: result.status,
                   cancel_requested: result.cancel_requested,
                 }

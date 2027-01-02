@@ -65,6 +65,7 @@ from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.tool_argument_schemas import ENVELOPE_KEY, ENVELOPE_TOOL
 from elspeth.web.composer.tools._dispatch import _TOOL_SCHEMA_BY_NAME, WIRE_KEYWORD_ALLOWLIST, get_tool_definitions
 from elspeth.web.composer.tools.strict_profile import StrictViolationKind, check_openai_strict
+from elspeth.web.schema_patterns import SchemaValidator
 
 __all__ = [
     "OPENAI_STRICT_LIMITS",
@@ -905,7 +906,7 @@ def stamp_planner_terminal(definition: FunctionTool, dialect: ToolContractDialec
 # arguments to exactly the schema the provider was given.
 _WIRE_VALIDATORS: Final[Mapping[ToolContractDialect, Mapping[str, Draft202012Validator]]] = MappingProxyType(
     {
-        dialect: MappingProxyType({name: Draft202012Validator(tool.thawed_function()["parameters"]) for name, tool in tools.items()})
+        dialect: MappingProxyType({name: SchemaValidator(tool.thawed_function()["parameters"]) for name, tool in tools.items()})
         for dialect, tools in _WIRE_TOOL_DEFS.items()
     }
 )

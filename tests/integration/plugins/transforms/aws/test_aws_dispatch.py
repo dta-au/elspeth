@@ -1,23 +1,38 @@
 """Exercise the AWS SDK boundary against a durable Landscape."""
 
 import json
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 from botocore.exceptions import ClientError, NoCredentialsError
-from sqlalchemy import select
 from tests.e2e.recovery.harness import spawn_database_process_with_pause
-from tests.fixtures.landscape import expire_lease, leader_coordination_token, make_factory, member_token_for, register_test_worker
+from tests.fixtures.landscape import (
+    expire_lease,
+    leader_coordination_token,
+    leader_token_for,
+    make_factory,
+    member_token_for,
+    register_test_worker,
+)
+from tests.fixtures.payload_members import _claimed_item, _writers
 from tests.unit.core.landscape.test_call_recording import _claim_state, _setup
 from tests.unit.plugins.transforms.aws import test_guardrails_client as guard
 from tests.unit.plugins.transforms.aws import test_textract_bucket_region as bucket
 from tests.unit.plugins.transforms.aws import test_textract_client as doc
 from tests.unit.plugins.transforms.aws import test_textract_inline_client as inline
+from tests.unit.plugins.transforms.aws.test_sdk_attempts import aws_endpoint, build_sdk
 
+from elspeth.contracts import RunMode
 from elspeth.contracts.audit import NodeAttempt
+from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.row_data import CallDataState
 from elspeth.core.landscape import LandscapeDB
-from elspeth.core.landscape.schema import token_work_items_table
+from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
+from elspeth.core.payload_ledger.member import member_payload_store
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
+from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
 from elspeth.plugins.transforms.aws.guardrails_client import GuardrailServiceError
 from elspeth.plugins.transforms.aws.replay_sdk import DeferredAWSClient
 
@@ -33,7 +48,7 @@ _OPERATIONS = pytest.mark.parametrize(
 )
 
 
-def _prepare(db, operation, receive, *, existing=False, deferred=False):
+def _prepare(db, operation, receive, *, existing=False, deferred=False, limiter=None):
     factory = make_factory(db) if existing else _setup(db=db)[1]
     if existing:
         register_test_worker(db, run_id="run-1", worker_id="sender")
@@ -41,6 +56,10 @@ def _prepare(db, operation, receive, *, existing=False, deferred=False):
     else:
         member = leader_coordination_token(factory, "run-1").membership
     item = _claim_state(factory, "state-1", member_token=member)
+    return factory, _sender(factory, member, item, operation, receive, deferred=deferred, limiter=limiter)
+
+
+def _sender(factory, member, item, operation, receive, *, deferred=False, limiter=None):
     sdk = DeferredAWSClient(receive) if deferred else Mock(spec_set=[operation], **{operation + ".side_effect": receive})
     if operation == "analyze_document":
         client = inline._client(sdk)[0]
@@ -52,8 +71,11 @@ def _prepare(db, operation, receive, *, existing=False, deferred=False):
     else:
         client = doc._client(sdk)[0]
     client._execution = factory.execution
+    client._run_id = member.run_id
     client._member_token = member
     client._work_item = item
+    if limiter is not None:
+        client._limiter = limiter
 
     def send():
         if operation == "start_document_analysis":
@@ -66,43 +88,95 @@ def _prepare(db, operation, receive, *, existing=False, deferred=False):
             return client.apply_guardrail(text="text", source="INPUT", required_filters=guard.PROMPT_FILTERS)
         return client.verify_bucket_region("documents")
 
-    return factory, send
+    return send
 
 
-def _stop(db, pause, operation):
-    _, send = _prepare(db, operation, lambda **kwargs: pause(), existing=True)
+def _stop(db, pause, operation, binding, member, item):
+    store = member_payload_store(db, binding=binding, member_token=member)
+    factory = make_factory(db, payload_store=store)
+    send = _sender(factory, member, item, operation, lambda **kwargs: pause())
     send()
+
+
+def _stop_during_repeat(db, pause, operation, binding, member, item):
+    arrivals = []
+
+    def acquire():
+        if arrivals:
+            assert arrivals == ["arrival"]
+            pause()
+
+    with aws_endpoint(["InternalServerError"], arrivals), closing(build_sdk("submit")) as sdk:
+        store = member_payload_store(db, binding=binding, member_token=member)
+        factory = make_factory(db, payload_store=store)
+        send = _sender(factory, member, item, operation, sdk.start_document_analysis, limiter=SimpleNamespace(acquire=acquire))
+        send()
+
+
+@pytest.mark.timing_sensitive
+def test_killed_retry_wait_is_required_until_a_new_claim_begins(tmp_path):
+    _check_killed_send(tmp_path, "start_document_analysis", "paid", _stop_during_repeat)
 
 
 @_OPERATIONS
 def test_killed_send_is_named_on_resume(tmp_path, operation, effect):
+    _check_killed_send(tmp_path, operation, effect, _stop)
+
+
+def _check_killed_send(tmp_path, operation, effect, stop):
     url = f"sqlite:///{tmp_path / 'audit.db'}"
     with LandscapeDB.from_url(url) as db:
-        _setup(db=db)
-    with spawn_database_process_with_pause(database_url=url, seam=operation, action=_stop, action_args=(operation,)) as child:
+        store, writer, member = _writers(db, tmp_path)
+        item = _claimed_item(store, member)
+        factory = make_factory(db, payload_store=writer)
+        factory.execution.begin_node_state(
+            item.token_id,
+            item.node_id,
+            item.step_index,
+            factory.scheduler.deserialize_row_payload(item.row_payload_json).to_dict(),
+            member_token=member,
+            state_id="state-1",
+        )
+    args = (operation, store.binding, member, item)
+    with spawn_database_process_with_pause(database_url=url, seam=operation, action=stop, action_args=args) as child:
         child.wait_until_ready(timeout=45)
         child.kill()
         assert child.wait_for_exit(timeout=20).was_killed
     with LandscapeDB.from_url(url, create_tables=False) as db:
-        factory = make_factory(db)
-        (opened,) = factory.query.get_calls("state-1")
+        run_id = member.run_id
+        reader = make_factory(db, payload_store=DiagnosticPayloadStore(db, store.binding.root, run_id=run_id))
+        (opened,) = reader.query.get_calls("state-1")
         assert (opened.status.value, opened.effect_class.value, opened.settled_at) == ("sent", effect, None)
         assert opened.request_ref == opened.request_hash and opened.response_ref is None
+        assert reader.execution.get_call_request_data(opened.call_id).state is CallDataState.AVAILABLE
+        leader = leader_token_for(db, run_id)
 
-        with db.read_only_connection() as conn:
-            work_id = conn.execute(select(token_work_items_table.c.work_item_id)).scalar_one()
-        leader = leader_coordination_token(factory, "run-1")
-        expire_lease(db.engine, work_id)
+        def replay():
+            return AuditedCallModeSession(
+                reader, current_run_id=run_id, source_run_id=run_id, mode=RunMode.REPLAY, coordination_token=leader
+            )
+
+        assert opened.call_id not in reader.execution.superseded_call_ids(run_id=run_id)
+        with pytest.raises(AuditIntegrityError):
+            replay()
+        resumed = RunPayloadStore.resume(db, binding=store.binding, token=leader, dependencies=store.dependencies)
+        factory = make_factory(db, payload_store=resumed)
+        expire_lease(db.engine, item.work_item_id)
         assert factory.scheduler.recover_expired_leases(coordination_token=leader, stall_budget_seconds=0) == 1
-        register_test_worker(db, run_id="run-1", worker_id="next")
-        follower = member_token_for(db.engine, worker_id="next", run_id="run-1")
-        claimed = factory.scheduler.claim_ready(member_token=follower, lease_owner="next", lease_seconds=60)
-        assert claimed and claimed.attempt == 2
+        claimed = factory.scheduler.claim_ready(member_token=leader.membership, lease_owner=leader.worker_id, lease_seconds=60)
+        assert claimed and claimed.attempt == 2 and claimed.lease_owner != item.lease_owner
         repeat = factory.execution.begin_node_state(
-            "tok-1", "transform-1", 0, {}, member_token=follower, attempt=NodeAttempt.begins_claim(1)
+            claimed.token_id,
+            claimed.node_id,
+            claimed.step_index,
+            factory.scheduler.deserialize_row_payload(claimed.row_payload_json).to_dict(),
+            member_token=leader.membership,
+            attempt=NodeAttempt.begins_claim(1),
         )
         assert json.loads(repeat.context_before_json) == {"repeat_call_ids": [opened.call_id]}
         assert factory.query.get_calls("state-1") == [opened]
+        assert opened.call_id in reader.execution.superseded_call_ids(run_id=run_id)
+        replay().assert_complete()
 
 
 def _answer(operation):

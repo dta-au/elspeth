@@ -34,6 +34,7 @@ from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginI
 from elspeth.web.plugin_policy.profiles import LoweredPluginConfig
 from elspeth.web.plugin_policy.protection_routes import authored_protection_route_message, content_protection_shared_outputs
 from elspeth.web.provider_config_policy import web_aws_s3_endpoint_url_policy_error
+from elspeth.web.schema_patterns import SchemaValidator
 
 
 class ProfileValidationCatalog(Protocol):
@@ -81,9 +82,7 @@ def _validate_profile_option_type(
     yield from Draft202012Validator.VALIDATORS["type"](validator, expected, instance, schema)
 
 
-_ProfileOptionsValidator = cast(Callable[..., type[Draft202012Validator]], extend)(
-    Draft202012Validator, {"type": _validate_profile_option_type}
-)
+_ProfileOptionsValidator = cast(Callable[..., type[Draft202012Validator]], extend)(SchemaValidator, {"type": _validate_profile_option_type})
 
 # Profiled plugins whose operator binding is a STORAGE location rather than an
 # LLM-family provider/model/credential set — their rejection prose must speak

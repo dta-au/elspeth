@@ -103,7 +103,7 @@ if TYPE_CHECKING:
     from elspeth.web.composer.withheld_replies import WithheldReplyEnvelope
     from elspeth.web.coordination.quota_authority import ProviderAttempt, TokenUsageEntry, TokenUsageSource
     from elspeth.web.execution.envelope import RunExecutionInput
-    from elspeth.web.execution.schemas import RunEvent
+    from elspeth.web.execution.schemas import RunEvent, RunHold
     from elspeth.web.interpretation_state import StoredDecisionReviewRef
     from elspeth.web.required_work import RequiredWorkCoordinator, RequiredWorkTicket
     from elspeth.web.sessions._persist_payload import AuditMessageDraft
@@ -2094,8 +2094,11 @@ class RunAlreadyActiveError(Exception):
     HTTPException. See seam-contracts.md for the canonical error shape.
     """
 
-    def __init__(self, session_id: str) -> None:
+    def __init__(self, session_id: str, *, run_id: str | None = None, hold: RunHold | None = None, cancel_requested: bool = False) -> None:
         self.session_id = session_id
+        self.run_id = run_id
+        self.hold = hold
+        self.cancel_requested = cancel_requested
         super().__init__(f"Session {session_id} already has an active run")
 
 

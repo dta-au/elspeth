@@ -146,7 +146,7 @@ function activeArtifact(
     case "yaml":
       return <YamlView />;
     case "checks":
-      return <ChecksView validationContent={checksValidationContent} />;
+      return <ChecksView runAvailable={runAvailable} validationContent={checksValidationContent} />;
     case "run":
       return <InlineRunResults showEmptyState runAvailable={runAvailable} />;
   }

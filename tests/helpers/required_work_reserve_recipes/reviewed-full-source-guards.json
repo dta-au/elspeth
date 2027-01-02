@@ -58,7 +58,7 @@
   },
   "src/elspeth/web/sessions/protocol.py": {
     "protected_exports": [],
-    "sha256": "eac27bf14c4b06b1a00908bf54dca9f6b7a085f2f6d057fbeb1849e77cf8fa74"
+    "sha256": "ade170eaceb125c8771fe7e2bb3cc73223caef53450531bc9d6a35a60191f8ad"
   },
   "src/elspeth/web/sessions/service.py": {
     "protected_exports": [],

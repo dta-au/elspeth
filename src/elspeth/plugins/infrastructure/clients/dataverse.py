@@ -75,8 +75,8 @@ DATAVERSE_DOMAIN_ALLOWLIST = (
 # Regex for validating additional domain patterns.
 # Must target a legitimate Microsoft sovereign cloud TLD with valid hostname labels.
 _ADDITIONAL_DOMAIN_PATTERN = re.compile(
-    r"^(\*\.)?([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+"
-    r"(dynamics\.com|dynamics\.cn|microsoftdynamics\.(us|de)|appsplatform\.us)$"
+    r"(\*\.)?([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+"
+    r"(dynamics\.com|dynamics\.cn|microsoftdynamics\.(us|de)|appsplatform\.us)"
 )
 
 # Maximum consecutive empty pages before pagination terminates.
@@ -477,7 +477,7 @@ def validate_additional_domain(pattern: str) -> None:
     Raises:
         ValueError: If pattern doesn't match the safety guard regex
     """
-    if not _ADDITIONAL_DOMAIN_PATTERN.match(pattern):
+    if not _ADDITIONAL_DOMAIN_PATTERN.fullmatch(pattern):
         raise ValueError(
             f"Additional domain pattern {pattern!r} rejected: must target a Microsoft "
             f"sovereign cloud TLD (dynamics.com, dynamics.cn, microsoftdynamics.us, "

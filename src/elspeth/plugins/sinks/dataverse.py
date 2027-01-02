@@ -174,7 +174,7 @@ def _validate_dataverse_entity_set_name(value: object, *, field_name: str) -> st
 # boundary. Validate-and-reject is safe whether or not Dataverse percent-decodes
 # the bind reference; percent-encoding in an unquoted position would not be
 # (elspeth-e7d31117df).
-_SAFE_LOOKUP_BIND_VALUE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9-]+$")
+_SAFE_LOOKUP_BIND_VALUE: re.Pattern[str] = re.compile(r"[A-Za-z0-9-]+")
 _EXAMPLE_ENVIRONMENT_URL = "https://tenant.crm.dynamics.com"
 SAMPLE_CONNECTION_VALUES = frozenset({_EXAMPLE_ENVIRONMENT_URL})
 
@@ -420,7 +420,7 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
 
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:8d9b71b5bba1859f"
+    source_file_hash: str | None = "sha256:7f62363b8758b503"
     determinism = Determinism.EXTERNAL_CALL
     config_model = DataverseSinkConfig
     idempotent = True  # PATCH upsert is idempotent — safe for retries and crash recovery (engine does not yet read this flag)
@@ -629,7 +629,7 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
                     # unsafe bind value fails clearly at the boundary rather than
                     # producing an ambiguous/injectable outbound payload.
                     bind_value = str(value)
-                    if not _SAFE_LOOKUP_BIND_VALUE.match(bind_value):
+                    if not _SAFE_LOOKUP_BIND_VALUE.fullmatch(bind_value):
                         # Value-free: the value is the row's reference data;
                         # the reason names the field, the target and the rule.
                         raise _RowRefusedError(
