@@ -1917,11 +1917,16 @@ class TestProcessRowNoTransforms:
 
             event.listen(db.engine, "before_execute", refuse)
         elif point == "readback":
-            monkeypatch.setattr(states._node_state_loader, "load", Mock(side_effect=AuditIntegrityError("bad state")))
+            monkeypatch.setattr(
+                states._node_state_loader, "load", Mock(spec=states._node_state_loader.load, side_effect=AuditIntegrityError("bad state"))
+            )
         elif point == "outcome":
-            monkeypatch.setattr(factory.data_flow.outcomes, "record_token_outcome_on", Mock(side_effect=LandscapeRecordError("outcome")))
+            outcomes = factory.data_flow.outcomes
+            refused = Mock(spec=outcomes.record_token_outcome_on, side_effect=LandscapeRecordError("outcome"))
+            monkeypatch.setattr(outcomes, "record_token_outcome_on", refused)
         else:
-            monkeypatch.setattr(states, "record_failed_source_state_on", Mock(side_effect=LandscapeRecordError("state")))
+            refused = Mock(spec=states.record_failed_source_state_on, side_effect=LandscapeRecordError("state"))
+            monkeypatch.setattr(states, "record_failed_source_state_on", refused)
         with (
             patch("elspeth.engine.processor.run_boundary_checks", side_effect=FrameworkBugError("source check")),
             patch.object(processor, "_emit_token_completed") as notified,
