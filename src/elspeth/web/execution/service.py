@@ -811,7 +811,7 @@ def _run_counter(authority: RepositoryRateLimitAuthority, lease: SessionOperatio
     """Retry only the request for permission. A lost reply can spend an extra grant."""
     from elspeth.core.rate_limit.registry import combine_shutdown_events
 
-    def count(service: str, rate: int) -> RunCallDecision:
+    def ask_for_run_call(service: str, rate: int) -> RunCallDecision:
         signal: threading.Event | None = stop
         for cancellation in limiter_cancellations():
             signal = combine_shutdown_events(signal, cancellation)
@@ -835,7 +835,7 @@ def _run_counter(authority: RepositoryRateLimitAuthority, lease: SessionOperatio
             renew()
         return answer
 
-    return count
+    return ask_for_run_call
 
 
 def _lease_holds(raise_if_lost: Callable[[], None], seconds_left: Callable[[], float | None]) -> bool:
@@ -5779,7 +5779,6 @@ class ExecutionServiceImpl:
                         landscape_run_id=run_id,
                     ),
                     outcome_timestamp=provider_clock.timestamp_for_outcome,
-                    permit_failures=(SessionStoreWaitEnded, SessionOperationFenceLost),
                 ),
             )
 

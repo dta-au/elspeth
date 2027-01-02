@@ -10,7 +10,8 @@ from multiprocessing.connection import Connection
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import Engine, event, func, literal, select, text, update
+from sqlalchemy import Engine, event, func, select, text, update
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import OperationalError
 from tests.helpers.postgres_target import postgres_test_target
 
@@ -23,6 +24,7 @@ from elspeth.web.sessions.models import rate_limit_events_table as events
 
 pytestmark = pytest.mark.testcontainer
 _KEY = b"s" * 32
+_ADMISSION = rate_limit_authority._ADMIT_RUN_CALL
 
 
 @pytest.fixture(scope="module")
@@ -39,7 +41,11 @@ def database() -> Iterator[Engine]:
 
 def _at(patch: pytest.MonkeyPatch, instant: datetime) -> None:
     # PostgreSQL evaluates the same admission statement at a controlled instant.
-    patch.setattr(rate_limit_authority, "_ADMIT_RUN_CALL", rate_limit_authority._postgres_admission(literal(instant)))
+    admission = _ADMISSION.compile(dialect=postgresql.dialect(paramstyle="named"))
+    assert admission.string.count("clock_timestamp()") == 1
+    fixed = {name: value for name, value in admission.params.items() if value is not None}
+    statement = text(admission.string.replace("clock_timestamp()", ":instant")).bindparams(instant=instant, **fixed)
+    patch.setattr(rate_limit_authority, "_ADMIT_RUN_CALL", statement)
 
 
 def _receive(pipe: Connection):

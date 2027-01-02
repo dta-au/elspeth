@@ -108,7 +108,6 @@ async def test_permit_loss_leaves_an_unsent_attempt_for_reconciliation(tmp_path,
         bridge = SimpleNamespace(_session_service=sessions, _call_async=_ForbiddenAsyncBridge())
         loss = SessionStoreWaitEnded() if reason == "store" else SessionOperationFenceLost(FenceLossReason.LEASE_EXPIRED)
         governance = Mock(spec=LLMCallGovernance)
-        governance.permit_failures = (SessionStoreWaitEnded, SessionOperationFenceLost)
         governance.before_call = partial(ExecutionServiceImpl._admit_run_llm_call, bridge, run.id, owner, clock=clock)
         governance.timestamp_for_outcome = clock.timestamp_for_outcome
         governance.after_call.side_effect = SessionStoreWaitEnded()

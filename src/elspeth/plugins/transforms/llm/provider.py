@@ -37,7 +37,13 @@ from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.completion_verdict import CompletionCheck, accepts_finish_reason, completion_error
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import CallEffect
-from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, LimiterWaitInterrupted, TransformErrorCategory
+from elspeth.contracts.errors import (
+    AuditIntegrityError,
+    LimiterWaitExceeded,
+    LimiterWaitInterrupted,
+    PermitWaitLoss,
+    TransformErrorCategory,
+)
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.generation import LLMClientError, MalformedGenerationError
 from elspeth.contracts.malformed_response import (
@@ -668,7 +674,7 @@ class HTTPCompletionAudit:
     def record_wait_loss(self, exc: BaseException) -> None:
         if self.call_index is not None or self.timing.limiter_wait_ms is None:
             return
-        if self.governance is not None and isinstance(exc, self.governance.permit_failures):
+        if isinstance(exc, PermitWaitLoss):
             try:
                 self._record(UNKNOWN_TOKEN_USAGE, error=PERMIT_WAIT_ENDED)
             except Exception as failure:

@@ -24,7 +24,6 @@ class LLMCallGovernance:
     before_call: Callable[[], str]
     after_call: Callable[[str, str], None]
     outcome_timestamp: Callable[[str], datetime] | None = None
-    permit_failures: tuple[type[Exception], ...] = ()
 
     def timestamp_for_outcome(self, attempt_id: str | None) -> datetime | None:
         """Use the quota authority's clock for durable outcome chronology."""

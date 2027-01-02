@@ -90,8 +90,15 @@ stays in the commit history.
     with `settlement: not_started` and the cancellation source `operator`. A
     program that reads runs through the API must know these two values.
 17. Remove `persistence_path` from `ELSPETH_WEB__EXECUTION_RATE_LIMIT` before
-    starting Web, even if limiting is disabled. Sessions keeps one count
-    per service across all Web runs. CLI file sharing stays available.
+    starting Web, even if limiting is disabled. CLI file sharing stays available.
+18. Until now each Web run had its own allowance of calls. Now all Web runs on
+    all servers share one allowance for each service, 200 calls a minute unless
+    you set another number. If you run several pipelines at once, each gets
+    less than before. Compare the number with what your provider allows, and
+    raise `requests_per_minute` for that service in
+    `ELSPETH_WEB__EXECUTION_RATE_LIMIT` where needed. All model gateways count
+    as the one service `gateway`, and all Azure OpenAI endpoints as
+    `azure_openai`. With SQLite, Web grants at most 1,500 calls a minute in all.
 
 ### Fixed
 

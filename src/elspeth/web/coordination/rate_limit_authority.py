@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from typing import Literal, final
 from uuid import uuid4
 
-from sqlalchemy import BigInteger, ColumnElement, Connection, Engine, String, Update, bindparam, delete, func, insert, select, update
+from sqlalchemy import BigInteger, ColumnElement, Connection, Engine, String, bindparam, delete, func, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import SQLAlchemyError
@@ -95,37 +95,33 @@ def _usage(now: datetime | ColumnElement[datetime]) -> tuple[ColumnElement[int],
     )
 
 
-def _postgres_admission(clock: ColumnElement[datetime]) -> Update:
-    # One post-lock snapshot. The aggregate cannot see the sibling DELETE.
-    stamp = select(clock.label("database_now")).cte("stamp").prefix_with("MATERIALIZED")
-    now = select(stamp.c.database_now).scalar_subquery()
-    prune = delete(rate_limit_events_table).where(_event.subject_digest == _digest_param, _event.expires_at <= now).cte("prune")
-    invalid = func.count().filter(_event.expires_at != _event.occurred_at + _MINUTE)
-    live = (
-        select(_digest_param.label("subject_digest"), *_usage(now), invalid.label("invalid"))
-        .where(_event.subject_digest == _digest_param)
-        .cte("live")
+# One post-lock snapshot. The aggregate cannot see the sibling DELETE.
+_stamp = select(database_now_column("postgresql").label("database_now")).cte("stamp").prefix_with("MATERIALIZED")
+_now = select(_stamp.c.database_now).scalar_subquery()
+_prune = delete(rate_limit_events_table).where(_event.subject_digest == _digest_param, _event.expires_at <= _now).cte("prune")
+_invalid = func.count().filter(_event.expires_at != _event.occurred_at + _MINUTE)
+_live = (
+    select(_digest_param.label("subject_digest"), *_usage(_now), _invalid.label("invalid"))
+    .where(_event.subject_digest == _digest_param)
+    .add_cte(_prune)
+    .cte("live")
+)
+_grant = (
+    insert(rate_limit_events_table)
+    .from_select(
+        ["event_id", "subject_digest", "occurred_at", "expires_at"],
+        select(bindparam("event", type_=String), _digest_param, _now, _now + _MINUTE).where(_live.c.used < _rate),
     )
-    grant = (
-        insert(rate_limit_events_table)
-        .from_select(
-            ["event_id", "subject_digest", "occurred_at", "expires_at"],
-            select(bindparam("event", type_=String), _digest_param, now, now + _MINUTE).where(live.c.used < _rate),
-        )
-        .returning(_event.expires_at)
-        .cte("granted")
-    )
-    expiry = select(grant.c.expires_at).scalar_subquery()
-    return (
-        update(rate_limit_buckets_table)
-        .add_cte(prune)
-        .where(_bucket.subject_digest == live.c.subject_digest)
-        .values(request_limit=_rate, updated_at=now, expires_at=func.greatest(live.c.last_expiry, expiry))
-        .returning(_bucket.updated_at, live.c.used, live.c.first_expiry, live.c.last_expiry, live.c.invalid, expiry.is_not(None))
-    )
-
-
-_ADMIT_RUN_CALL = _postgres_admission(database_now_column("postgresql"))
+    .returning(_event.expires_at)
+    .cte("granted")
+)
+_expiry = select(_grant.c.expires_at).scalar_subquery()
+_ADMIT_RUN_CALL = (
+    update(rate_limit_buckets_table)
+    .where(_bucket.subject_digest == _live.c.subject_digest)
+    .values(request_limit=_rate, updated_at=_now, expires_at=func.greatest(_live.c.last_expiry, _expiry))
+    .returning(_bucket.updated_at, _live.c.used, _live.c.first_expiry, _live.c.last_expiry, _live.c.invalid, _expiry.is_not(None))
+)
 
 
 @final

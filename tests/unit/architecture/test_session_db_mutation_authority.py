@@ -503,6 +503,27 @@ _NAMED_AUTHORITY_SYMBOLS: tuple[AuthoritySymbol, ...] = (
         "RateLimitAuthority",
     ),
     AuthoritySymbol(
+        "src/elspeth/web/coordination/rate_limit_authority.py",
+        "RepositoryRateLimitAuthority._delete_expired",
+        "RateLimitAuthority",
+    ),
+    AuthoritySymbol(
+        "src/elspeth/web/coordination/rate_limit_authority.py",
+        "RepositoryRateLimitAuthority._run_transaction",
+        "RateLimitAuthority",
+    ),
+    AuthoritySymbol(
+        "src/elspeth/web/coordination/rate_limit_authority.py",
+        "RepositoryRateLimitAuthority.admit_run_call",
+        "RateLimitAuthority",
+    ),
+    # The PostgreSQL statements that admit_run_call executes.
+    AuthoritySymbol(
+        "src/elspeth/web/coordination/rate_limit_authority.py",
+        "<module>",
+        "RateLimitAuthority",
+    ),
+    AuthoritySymbol(
         "src/elspeth/web/coordination/repository.py",
         "_RepositoryBlobMutations._adopt_pending_run_outputs",
         "SessionBlobMutationAuthority",
@@ -1277,6 +1298,11 @@ _CONTAINED_CONNECTION_AUTHORITIES: tuple[AuthoritySymbol, ...] = (
     AuthoritySymbol(
         "src/elspeth/web/coordination/rate_limit_authority.py",
         "RepositoryRateLimitAuthority._cleanup",
+        "RateLimitAuthority",
+    ),
+    AuthoritySymbol(
+        "src/elspeth/web/coordination/rate_limit_authority.py",
+        "RepositoryRateLimitAuthority._run_transaction",
         "RateLimitAuthority",
     ),
     AuthoritySymbol(
@@ -3284,17 +3310,129 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="RepositoryRateLimitAuthority._cleanup",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="87be625dc78e1268",
+        fingerprint="bb2b2a6b67f6575b",
+        ordinal=1,
+        authority="RateLimitAuthority",
+        connection_escape=False,
+    ),
+    # Expired events go in batches. A bucket goes only when it is expired and empty.
+    WriterIdentity(
+        path="src/elspeth/web/coordination/rate_limit_authority.py",
+        symbol="RepositoryRateLimitAuthority._delete_expired",
+        table="rate_limit_buckets",
+        operation="delete",
+        fingerprint="91313cbe90c6714c",
         ordinal=1,
         authority="RateLimitAuthority",
         connection_escape=False,
     ),
     WriterIdentity(
         path="src/elspeth/web/coordination/rate_limit_authority.py",
-        symbol="RepositoryRateLimitAuthority._cleanup",
-        table="rate_limit_buckets",
+        symbol="RepositoryRateLimitAuthority._delete_expired",
+        table="rate_limit_events",
         operation="delete",
-        fingerprint="f6fd4ec9f5000035",
+        fingerprint="91313cbe90c6714c",
+        ordinal=1,
+        authority="RateLimitAuthority",
+        connection_escape=False,
+    ),
+    # One grant for a call of a run. The wrapper owns the transaction and waits only before it opens it.
+    WriterIdentity(
+        path="src/elspeth/web/coordination/rate_limit_authority.py",
+        symbol="RepositoryRateLimitAuthority._run_transaction",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="2c54ae21e1f4ecfa",
+        ordinal=1,
+        authority="RateLimitAuthority",
+        connection_escape=False,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/coordination/rate_limit_authority.py",
+        symbol="RepositoryRateLimitAuthority._run_transaction",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="14333747f5124a8a",
+        ordinal=1,
+        authority="RateLimitAuthority",
+        connection_escape=False,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/coordination/rate_limit_authority.py",
+        symbol="<module>",
+        table="rate_limit_buckets",
+        operation="upsert",
+        fingerprint="215c374d126bc929",
+        ordinal=1,
+        authority="RateLimitAuthority",
+        connection_escape=False,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/coordination/rate_limit_authority.py",
+        symbol="<module>",
+        table="rate_limit_events",
+        operation="delete",
+        fingerprint="fefdfedca84f1eeb",
+        ordinal=1,
+        authority="RateLimitAuthority",
+        connection_escape=False,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/coordination/rate_limit_authority.py",
+        symbol="<module>",
+        table="rate_limit_events",
+        operation="insert",
+        fingerprint="8f3b474b9e4cea37",
+        ordinal=1,
+        authority="RateLimitAuthority",
+        connection_escape=False,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/coordination/rate_limit_authority.py",
+        symbol="<module>",
+        table="rate_limit_buckets",
+        operation="update",
+        fingerprint="a3e1538a5b4a4ad0",
+        ordinal=1,
+        authority="RateLimitAuthority",
+        connection_escape=False,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/coordination/rate_limit_authority.py",
+        symbol="RepositoryRateLimitAuthority.admit_run_call",
+        table="rate_limit_buckets",
+        operation="insert",
+        fingerprint="194249b645eb2794",
+        ordinal=1,
+        authority="RateLimitAuthority",
+        connection_escape=False,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/coordination/rate_limit_authority.py",
+        symbol="RepositoryRateLimitAuthority.admit_run_call",
+        table="rate_limit_buckets",
+        operation="update",
+        fingerprint="194249b645eb2794",
+        ordinal=1,
+        authority="RateLimitAuthority",
+        connection_escape=False,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/coordination/rate_limit_authority.py",
+        symbol="RepositoryRateLimitAuthority.admit_run_call",
+        table="rate_limit_events",
+        operation="delete",
+        fingerprint="194249b645eb2794",
+        ordinal=1,
+        authority="RateLimitAuthority",
+        connection_escape=False,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/coordination/rate_limit_authority.py",
+        symbol="RepositoryRateLimitAuthority.admit_run_call",
+        table="rate_limit_events",
+        operation="insert",
+        fingerprint="194249b645eb2794",
         ordinal=1,
         authority="RateLimitAuthority",
         connection_escape=False,
@@ -3314,7 +3452,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="RepositoryRateLimitAuthority.admit_on_connection",
         table="rate_limit_buckets",
         operation="update",
-        fingerprint="fe14e176d18e862c",
+        fingerprint="183fa3c701fc848d",
         ordinal=1,
         authority="RateLimitAuthority",
         connection_escape=False,
@@ -6279,7 +6417,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "AuditedHTTPClient.request_ssrf_safe",
         "<sessions-write-connection>",
         "write_connection",
-        "48b7ff0c3f91bee2",
+        # A lost wait for permission after a redirect is recorded like an interruption. The dispatch is unchanged.
+        "871c95b40a99661f",
         1,
         None,
         connection_escape=True,
@@ -7102,7 +7241,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         # 6f8ac51139..e9c13618ff sets full sync on that file. Its ownership and rollback wrapper are unchanged.
         # The bucket and its cleanup worker still share this limiter-owned connection.
         # The name check before it reads the whole value.
-        "2c638d977f24e88d",
+        # The queue fields are now set by the base class, before the connection is opened.
+        "07f0477733efe034",
         1,
         None,
         connection_escape=True,
@@ -7295,8 +7435,9 @@ _REVIEWED_SQLITE_CONNECTION_CONTROLS: dict[str, tuple[str, frozenset[tuple[str, 
     # A wait for the limiter renews the row's claim between its polls. The bucket, its
     # connection and its transaction statements are unchanged.
     # A limiter name is now compared as a whole value, before the connection is opened.
+    # The queue and the wait moved to a base class that holds no connection.
     "src/elspeth/core/rate_limit/limiter.py": (
-        "7a62f8c174ad7a5c41f678fa06c397b2ec90a7f4050c23c3c94f7bd727097cd0",
+        "2af420771d11d60f75307330be518a4be55e8d2c433a778322fc2c683a178d03",
         frozenset(
             {
                 ("RateLimiter.__init__", "self._conn.execute('PRAGMA synchronous=FULL')"),
@@ -7354,8 +7495,11 @@ _IDENTITY_LIFECYCLE_REGISTRY_SHA256 = "67f72b7de915319ba67966d764851268b122c9bde
 # a scalar decision only. Changing either source withdraws this grant.
 # These pins require semantic review and adversarial runtime controls;
 # computing a new hash alone does not review a changed transfer.
+# The module now also counts the calls of runs, in transactions of its own. The received-connection
+# writer still cleans up, connects and commits nothing. It compares the policy after it deleted the
+# expired events, and takes over only a bucket that has expired and holds no live event.
 _COMPOSER_QUOTA_CALLER_SHA256 = "1010344c6aaf16b662bf556426050bce47fdf34cb0ed772ddfef567d9b534d16"
-_COMPOSER_QUOTA_MODULE_SHA256 = "1589d3e46b329b32619a87ccb9b984e5bf57b3d782d3602d2097b7fb6647c9db"
+_COMPOSER_QUOTA_MODULE_SHA256 = "1a9b72e65ff7b3e45c91a2769098ef0b9232fa5a48b32b71c0d280ca88501d04"
 _STORAGE_READ_HOP_FINGERPRINT = "2a7323eaf645d96a"
 # Creation delegates to a public validator in the same module. Bind both
 # bodies and still require the ordinary strict proof for every connection use.
