@@ -2732,7 +2732,14 @@ def _create_app(
         # must still render its error rather than fail inside the handler.
         return JSONResponse(
             status_code=409,
-            content={"detail": str(exc), "error_type": "run_already_active", "request_id": _correlation_id(request)},
+            content={
+                "detail": str(exc),
+                "error_type": "run_already_active",
+                "request_id": _correlation_id(request),
+                "run_id": exc.run_id,
+                "hold": exc.hold,
+                "cancel_requested": exc.cancel_requested,
+            },
         )
 
     # --- Secret-subsystem typed error translation ---

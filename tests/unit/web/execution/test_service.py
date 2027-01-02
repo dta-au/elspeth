@@ -78,7 +78,7 @@ from elspeth.web.blobs.protocol import (
 )
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.coordination.approval_authority import ApprovalGateInputs
-from elspeth.web.coordination.contracts import StartPermitState
+from elspeth.web.coordination.contracts import RunSagaState, StartPermitState
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.coordination.quota_authority import ProviderAttempt, TokenUsageEntry
 from elspeth.web.dependencies import create_catalog_service
@@ -201,6 +201,7 @@ def _run_record_stub(**overrides: Any) -> SimpleNamespace:
         "pipeline_yaml": None,
         "cancel_requested_at": None,
         "cancellation_source": None,
+        "saga_state": RunSagaState.DRAFT,
     }
     values.update(overrides)
     return SimpleNamespace(**values)

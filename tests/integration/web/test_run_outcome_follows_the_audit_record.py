@@ -17,6 +17,7 @@ import sqlite3
 import threading
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -45,12 +46,19 @@ from elspeth.plugins.sinks.database_sink import DatabaseSink
 from elspeth.web import app as app_module
 from elspeth.web.async_workers import AsyncWorkerAdmissionTimeoutError
 from elspeth.web.blobs.service import BlobServiceImpl, OutputStoreAway
+from elspeth.web.coordination.contracts import RecoveryRequiredReason
 from elspeth.web.coordination.lifecycle import SessionStoreWaitEnded
 from elspeth.web.execution import recovery
 from elspeth.web.execution import service as service_module
 from elspeth.web.execution.recovery import RunRecoveryCoordinator
 from elspeth.web.execution.schemas import RunEvent
-from elspeth.web.execution.settlement import CONTINUATIONS_USED_UP, NOTHING_WRITTEN, WRITTEN_AGAIN, RecoveryDeferralCause
+from elspeth.web.execution.settlement import (
+    CONTINUATIONS_USED_UP,
+    NOTHING_WRITTEN,
+    WRITTEN_AGAIN,
+    RecoveryDeferralCause,
+    RunRecoveryDeferred,
+)
 from elspeth.web.landscape_access import read_audit_run_status
 from elspeth.web.sessions.models import runs_table, session_operation_fences_table
 from elspeth.web.sessions.protocol import RunEventRecord
@@ -60,6 +68,7 @@ from tests.helpers.recovered_run_app import (
     admit_runs,
     kill_before_the_first_effect,
     kill_during_the_step,
+    lose_workers,
     recovery_app,
     request,
     retained_path,
@@ -256,10 +265,17 @@ async def test_unanswered_start_waits_for_recovery(
         await _waiting(app, run.id, closing_steps, status=status)
         shown = await request(app, "GET", f"/api/runs/{run.id}")
         assert (shown.status_code, shown.json()["status"], shown.json()["error"]) == (200, status, None)
+        assert shown.json()["hold"] == "storage"
+        if fault == "full":
+            history = await request(app, "GET", f"/api/sessions/{run.session_id}/runs")
+            assert history.json()[0]["hold"] == "storage"
+            (tmp_path / "held-history.json").write_bytes(history.content)
         if fault == "cancel":
             assert (await request(app, "POST", f"/api/runs/{run.id}/cancel")).status_code == 200
             assert (await sessions.get_run(run.id)).status == "cancelled"
             assert (await request(app, "GET", f"/api/runs/{run.id}")).json()["status"] == "cancelled"
+            assert str(run.id) not in app.state.execution_service._run_holds
+            assert (await request(app, "GET", f"/api/sessions/{run.session_id}/runs")).json()[0]["hold"] is None
             again = await request(app, "POST", f"/api/sessions/{run.session_id}/execute")
             assert again.status_code == 202, again.text
             second = UUID(again.json()["run_id"])
@@ -347,6 +363,8 @@ async def test_secret_at_first_start(
             refused = await sessions.get_run(rid)
             assert refused.saga_state.value == "recovery_required"
             assert refused.recovery_required_reason == ("incomplete_source" if fault == "damaged" else "secret_version_unavailable")
+            code, shown = await session.request("GET", f"/api/runs/{rid}")
+            assert (code, shown["hold"]) == (200, "cannot_continue")
             assert await sessions.list_recoverable_run_records() == ()
             await recovery_passes[0].recover()
             assert attempts == [rid]
@@ -354,6 +372,7 @@ async def test_secret_at_first_start(
         await _waiting(app, rid, closing_steps)
         code, shown = await session.request("GET", f"/api/runs/{rid}")
         assert (code, shown["status"], shown["error"]) == (200, "pending", None)
+        assert shown["hold"] == "access"
         _one_hold(start_logs, rid, RecoveryDeferralCause.SECRET_UNAVAILABLE)
         if fault in ("removed", "unreadable"):
             for attempt in (2, 3):
@@ -361,6 +380,10 @@ async def test_secret_at_first_start(
                 assert attempts == [rid] * attempt
                 await _waiting(app, rid, closing_steps)
                 _one_hold(start_logs, rid, RecoveryDeferralCause.SECRET_UNAVAILABLE)
+                assert (await session.request("GET", f"/api/runs/{rid}"))[1]["hold"] == "access"
+                await recovery_passes[0].recover(early=True)
+                assert attempts == [rid] * attempt
+                assert (await session.request("GET", f"/api/runs/{rid}"))[1]["hold"] == "access"
         if fault in ("removed", "cancel"):
             assert (await session.request("POST", f"/api/runs/{rid}/cancel"))[0] == 200
             assert (await sessions.get_run(rid)).status == "cancelled"
@@ -374,6 +397,136 @@ async def test_secret_at_first_start(
         else:
             await _completed_on_next_pass(app, rid, recovery_passes[0])
             assert attempts == [rid] * 4
+            assert str(rid) not in app.state.execution_service._run_holds
+            assert (await session.request("GET", f"/api/runs/{rid}"))[1]["hold"] is None
+
+
+async def _check_hold(app: Any, run: Any, expected: str | None, *, cancelling: bool = False) -> None:
+    status = await request(app, "GET", f"/api/runs/{run.id}")
+    history = await request(app, "GET", f"/api/sessions/{run.session_id}/runs")
+    conflict = await request(app, "POST", f"/api/sessions/{run.session_id}/execute")
+    assert (status.status_code, history.status_code, conflict.status_code) == (200, 200, 409)
+    assert conflict.json()["error_type"] == "run_already_active"
+    assert conflict.json()["run_id"] == str(run.id)
+    for body in (status.json(), history.json()[0], conflict.json()):
+        assert body["hold"] == expected
+        assert body["cancel_requested"] is cancelling
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_recovery_hold_on_status_history_and_active_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recovery_passes: list[RunRecoveryCoordinator]
+) -> None:
+    expected = {
+        RecoveryDeferralCause.AUDIT_STORE_UNANSWERED: "storage",
+        RecoveryDeferralCause.SESSION_STORE_UNANSWERED: "storage",
+        RecoveryDeferralCause.POOL_UNANSWERED: "storage",
+        RecoveryDeferralCause.STORE_WRITE_REFUSED: "storage",
+        RecoveryDeferralCause.FILE_STORE_UNANSWERED: "storage",
+        RecoveryDeferralCause.SESSION_LEASE_LOST: None,
+        RecoveryDeferralCause.SECRET_UNAVAILABLE: "access",
+        RecoveryDeferralCause.VISIT_FAILED: "waiting",
+    }
+    assert set(expected) == set(RecoveryDeferralCause)
+    app = recovery_app(tmp_path)
+    lose_workers(monkeypatch)
+    async with app.router.lifespan_context(app):
+        (run,) = await admit_runs(app, tmp_path, 1)
+        await _released(app, run.id)
+        coordinator = recovery_passes[0]
+
+        async def observe(run_id: str) -> recovery.RecoveryObservation:
+            assert run_id == str(run.id)
+            if cause is RecoveryDeferralCause.VISIT_FAILED:
+                raise RuntimeError
+            raise RunRecoveryDeferred(cause)
+
+        monkeypatch.setattr(coordinator, "_observe", observe)
+        for cause in RecoveryDeferralCause:
+            await coordinator.recover()
+            await _check_hold(app, run, expected[cause])
+
+        sessions = app.state.session_service
+        execution = app.state.execution_service
+        key = str(run.id)
+        for reason in RecoveryRequiredReason:
+            _, lease = await service_module.acquire_execute_lease(
+                sessions, app.state.execution_lease_release_registry, session_id=run.session_id
+            )
+            try:
+                sessions.session_operation_authority.mutate(
+                    lease.context, lambda tx, reason=reason: tx.runs.mark_recovery_required(run_id=run.id, reason=reason)
+                )
+            finally:
+                await service_module.close_execute_lease_before_transfer(lease, primary=None)
+            await _check_hold(app, run, "cannot_continue")
+        execution.set_damaged_runs({key: "ValueError"})
+        assert execution.run_hold(await sessions.get_run(run.id)) is None
+        damaged = (await request(app, "GET", f"/api/sessions/{run.session_id}/runs")).json()[0]
+        assert damaged["accounting_corruption"] and damaged["hold"] is None
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_only_a_complete_recovery_pass_replaces_the_hold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recovery_passes: list[RunRecoveryCoordinator]
+) -> None:
+    app = recovery_app(tmp_path)
+    lose_workers(monkeypatch)
+    async with app.router.lifespan_context(app):
+        (run,) = await admit_runs(app, tmp_path, 1)
+        await _released(app, run.id)
+        coordinator = recovery_passes[0]
+        sessions = app.state.session_service
+        execution = app.state.execution_service
+        key = str(run.id)
+
+        observe = coordinator._observe
+
+        async def visit(run_id: str) -> recovery.RecoveryObservation:
+            if phase == "interrupted":
+                coordinator._leave_for_next_pass(key, RunRecoveryDeferred(RecoveryDeferralCause.STORE_WRITE_REFUSED))
+                raise asyncio.CancelledError
+            if phase == "undecided":
+                return replace(await observe(run_id), live_leader=True)
+            raise RunRecoveryDeferred(RecoveryDeferralCause.SECRET_UNAVAILABLE)
+
+        monkeypatch.setattr(coordinator, "_observe", visit)
+        phase = "missing"
+        await coordinator.recover()
+        await _check_hold(app, run, "access")
+        phase = "interrupted"
+        with pytest.raises(asyncio.CancelledError):
+            await coordinator.recover()
+        await _check_hold(app, run, "access")
+        with monkeypatch.context() as patch:
+            refusal = _store_error(app.state.session_engine, tmp_path, "full")
+
+            async def refused() -> None:
+                raise refusal
+
+            patch.setattr(sessions, "list_recoverable_run_records", refused)
+            await coordinator.recover()
+        await _check_hold(app, run, "access")
+        phase = "undecided"
+        await coordinator.recover()
+        await _check_hold(app, run, "waiting")
+
+        async def list_during_start() -> tuple[()]:
+            coordinator.takeover_got_no_answer(key, RecoveryDeferralCause.STORE_WRITE_REFUSED)
+            return ()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sessions, "list_recoverable_run_records", list_during_start)
+            await coordinator.recover()
+        await _check_hold(app, run, "storage")
+        with monkeypatch.context() as patch:
+            patch.setitem(execution._shutdown_events, key, threading.Event())
+            assert execution.run_hold(run) is None
+        phase = "missing"
+        await coordinator.recover()
+        await _check_hold(app, run, "access")
 
 
 @pytest.mark.integration

@@ -219,6 +219,9 @@ class _ExecutionServiceStub:
     def get_damaged_run_ids(self) -> frozenset[str]:
         return frozenset()
 
+    def run_hold(self, run: RunRecord) -> None:
+        return None
+
 
 def _async_return(value: Any):
     async def _return_value(*_args: Any, **_kwargs: Any) -> Any:

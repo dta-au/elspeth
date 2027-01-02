@@ -19,6 +19,7 @@ import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { Button, StatusBadge } from "@/components/ui";
 import { makePhraseFor } from "@/lib/validationHumaniser";
 import { plural } from "@/utils/plural";
+import { runHoldMessage } from "@/utils/runHold";
 import {
   RUN_ACCOUNTING_CLOSURE_PHRASES,
   RUN_ACCOUNTING_GLOSSES,
@@ -191,20 +192,21 @@ export function ProgressView({ collapsed = false, announcementInAlert = false } 
   const settledRun = runs.find((run) => run.id === activeRunId);
 
   const isTerminal = isTerminalRunStatus(progress.status);
-  const cancelRequested = progress.cancel_requested === true && !isTerminal;
+  const cancelRequested = !isTerminal && (progress.cancel_requested === true || settledRun?.cancel_requested === true);
+  const hold = isTerminal ? null : runHoldMessage(settledRun?.hold, cancelRequested);
   const isPending = progress.status === "pending";
   const settlementMessage = progress.status === "cancelled" && settledRun?.status === "cancelled"
     ? settledRun.error
     : null;
   // A settlement explains the cancellation and can arrive in a later list
   // read. The discard alert can own the headline, never this explanation.
-  const statusAnnouncement = settlementMessage ??
+  const statusAnnouncement = hold ?? settlementMessage ??
     (announcementInAlert ? "" : buildStatusAnnouncement(progress, cancelRequested));
   const displayStatus = cancelRequested ? ("cancelling" as const) : progress.status;
   const progressBarLabel = isPending ? "Pipeline execution queued" : "Pipeline execution in progress";
   const announcement = (
-    <div role="status" aria-live="polite" className="sr-only">
-      <PhaseMessage key={`${activeRunId}:${displayStatus}:${settlementMessage != null}`} message={statusAnnouncement} />
+    <div role="status" aria-live="polite" className={hold && !collapsed ? "progress-ws-banner" : "sr-only"}>
+      <PhaseMessage key={`${activeRunId}:${hold ?? displayStatus}:${settlementMessage != null}`} message={statusAnnouncement} />
     </div>
   );
   // Keep the same live region when the visible controls are collapsed.

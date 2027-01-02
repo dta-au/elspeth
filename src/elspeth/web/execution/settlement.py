@@ -15,9 +15,11 @@ from elspeth.core.payload_ledger.binding import PayloadBindingError, PayloadIden
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
 from elspeth.core.payload_ledger.files import PayloadUnavailableError
 from elspeth.core.payload_ledger.provisioning import PayloadProvisioningError, PayloadRootPopulatedError, PayloadRootUnreadableError
-from elspeth.web.coordination.contracts import RecoveryRequiredReason
+from elspeth.web.coordination.contracts import RecoveryRequiredReason, RunSagaState
 from elspeth.web.execution.envelope import EnvelopeRecoveryReason
 from elspeth.web.execution.retained_inputs import RetainedInputStoreAway
+from elspeth.web.execution.schemas import RunHold as RunHold
+from elspeth.web.sessions.protocol import SESSION_TERMINAL_RUN_STATUS_VALUES, RunRecord
 
 
 def waits_for_its_repair(error: BaseException) -> bool:
@@ -55,7 +57,7 @@ def waits_for_its_repair(error: BaseException) -> bool:
 
 
 class RecoveryDeferralCause(StrEnum):
-    """Why a recovery pass left a run undecided for the next one. Logged only; never stored."""
+    """Why a recovery pass left a run undecided for the next one. Never stored."""
 
     AUDIT_STORE_UNANSWERED = "audit_store_unanswered"
     SESSION_STORE_UNANSWERED = "session_store_unanswered"
@@ -69,6 +71,31 @@ class RecoveryDeferralCause(StrEnum):
     SECRET_UNAVAILABLE = "secret_unavailable"
     # The visit itself failed. Never raised as a deferral: the pass records it for any other error of one run.
     VISIT_FAILED = "visit_failed"
+
+
+DEFERRAL_HOLDS: Mapping[RecoveryDeferralCause, RunHold | None] = MappingProxyType(
+    {
+        RecoveryDeferralCause.AUDIT_STORE_UNANSWERED: "storage",
+        RecoveryDeferralCause.SESSION_STORE_UNANSWERED: "storage",
+        RecoveryDeferralCause.POOL_UNANSWERED: "storage",
+        RecoveryDeferralCause.STORE_WRITE_REFUSED: "storage",
+        RecoveryDeferralCause.FILE_STORE_UNANSWERED: "storage",
+        RecoveryDeferralCause.SESSION_LEASE_LOST: None,
+        RecoveryDeferralCause.SECRET_UNAVAILABLE: "access",
+        RecoveryDeferralCause.VISIT_FAILED: "waiting",
+    }
+)
+
+
+def hold_that_applies(run: RunRecord, observed: RunHold | None) -> RunHold | None:
+    """Project a local observation only while it applies to the loaded run."""
+    if run.status in SESSION_TERMINAL_RUN_STATUS_VALUES:
+        return None
+    if run.cancel_requested_at is not None:
+        return "storage" if observed == "storage" else None
+    if run.saga_state is RunSagaState.RECOVERY_REQUIRED:
+        return "cannot_continue"
+    return observed
 
 
 class RunRecoveryDeferred(Exception):

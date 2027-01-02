@@ -15,8 +15,10 @@ import { useSessionStore } from "@/stores/sessionStore";
  *  a tutorial-only code path (the tab, panel, and audit surface are
  *  identical in every mount). */
 export function ChecksView({
+  runAvailable = false,
   validationContent,
 }: {
+  runAvailable?: boolean;
   validationContent?: ReactNode;
 } = {}): JSX.Element {
   const activeSessionId = useSessionStore((state) => state.activeSessionId);
@@ -40,7 +42,7 @@ export function ChecksView({
           to name this content "Validation" retired with the drawer. */}
       <section aria-label="Validation">
         {validationContent === undefined ? (
-          <SideRailValidationBanner onSelectComponent={selectComponent} />
+          <SideRailValidationBanner announceError={!runAvailable} onSelectComponent={selectComponent} />
         ) : (
           validationContent
         )}
