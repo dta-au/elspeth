@@ -12,6 +12,7 @@ import threading
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from sqlalchemy import select
@@ -19,10 +20,16 @@ from sqlalchemy import select
 from elspeth.contracts import Determinism, PipelineRow, ResumePoint
 from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
-from elspeth.contracts.errors import GracefulShutdownError, IncompleteSourceResumeError, OrchestrationInvariantError
+from elspeth.contracts.errors import (
+    FrameworkBugError,
+    GracefulShutdownError,
+    IncompleteSourceResumeError,
+    OrchestrationInvariantError,
+)
 from elspeth.contracts.source_end import SourceReading
 from elspeth.core.canonical import stable_hash
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
+from elspeth.core.checkpoint.recovery import SourceLifecycleResumeGate, check_source_lifecycle_resumable
 from elspeth.core.config import CheckpointSettings
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
@@ -31,6 +38,7 @@ from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig, source_iteration
 from elspeth.engine.orchestrator.source_replay import prepare_audited_sources
+from elspeth.engine.orchestrator.unanswered_ending import leaves_run_for_successor
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.sources.csv_source import CSVSource
@@ -38,6 +46,132 @@ from elspeth.plugins.sources.json_source import JSONSource
 from tests.fixtures.base_classes import _TestSchema, as_sink, as_source, as_transform
 from tests.fixtures.pipeline import build_production_graph
 from tests.fixtures.plugins import CollectSink
+
+
+@pytest.mark.parametrize("observation", ["preview", "entry", "refresh", "pending"])
+def test_sealed_source_boundary_failure_stops_continuation(tmp_path: Path, observation: str) -> None:
+    from elspeth.core.landscape.schema import runs_table, token_work_items_table
+    from elspeth.engine.processor import run_boundary_checks
+
+    path = tmp_path / "rows.jsonl"
+    path.write_text('{"id":1}\n{"id":2}\n')
+    source = JSONSource(
+        {"path": str(path), "schema": {"mode": "observed"}, "on_validation_failure": "discard", "snapshot_for_resume": True}
+    )
+    sink = CollectSink("output")
+    config = PipelineConfig(sources={"primary": as_source(source)}, transforms=[], sinks={"output": as_sink(sink)})
+    graph = build_production_graph(config)
+    store = FilesystemPayloadStore(tmp_path / "payloads")
+    run_id = "sealed-source"
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}") as db:
+        manager = CheckpointManager(db)
+        orchestrator = Orchestrator(
+            db=db,
+            checkpoint_manager=manager,
+            checkpoint_config=RuntimeCheckpointConfig.from_settings(CheckpointSettings(enabled=True, frequency="every_row")),
+        )
+        prior: list[SourceLifecycleResumeGate] = []
+
+        def fail(**kwargs: Any) -> None:
+            prior.append(check_source_lifecycle_resumable(db, run_id))
+            if observation == "pending":
+                if len(prior) == 1:
+                    run_boundary_checks(**kwargs)
+                    return
+                with db.connection() as conn:
+                    assert conn.execute(select(token_work_items_table.c.status)).scalar_one() == "pending_sink"
+            raise FrameworkBugError("source fault")
+
+        with (
+            patch("elspeth.engine.processor.run_boundary_checks", side_effect=fail),
+            patch("elspeth.engine.orchestrator.run_lifecycle.leaves_run_for_successor", wraps=leaves_run_for_successor) as decision,
+            pytest.raises(FrameworkBugError, match="source fault"),
+        ):
+            orchestrator.run(config, graph=graph, payload_store=store, run_id=run_id)
+        assert prior[0].check.can_resume and prior[0].lifecycle_by_source == {"primary": "exhausted"}
+        with db.connection() as conn:
+            assert conn.execute(select(runs_table.c.status)).scalar_one() == "failed"
+            assert sorted(conn.scalars(select(rows_table.c.source_row_index))) == ([0, 1] if observation == "pending" else [0])
+        recovery = RecoveryManager(db, manager)
+        if observation == "pending":
+            with db.connection() as conn:
+                assert sorted(conn.scalars(select(token_outcomes_table.c.path))) == ["abandoned", "unrouted"]
+            assert RecorderFactory(db).run_lifecycle.forecast_abandoned_token_count(run_id) == 0
+        elif observation == "preview":
+            verdict = recovery.can_resume(run_id, graph)
+            assert not verdict.can_resume and verdict.cause is ResumeRefusalCause.SOURCE_NOT_EXHAUSTED
+        else:
+            checkpoint = manager.get_latest_checkpoint(run_id)
+            assert checkpoint is not None
+            point = ResumePoint(checkpoint, checkpoint.sequence_number)
+            observations = iter(prior if observation == "refresh" else [])
+
+            def read(database: LandscapeDB, subject: str) -> SourceLifecycleResumeGate:
+                stale = next(observations, None)
+                return stale if stale is not None else check_source_lifecycle_resumable(database, subject)
+
+            with (
+                patch("elspeth.engine.orchestrator.resume.check_source_lifecycle_resumable", side_effect=read) as gate,
+                pytest.raises(IncompleteSourceResumeError) as caught,
+            ):
+                orchestrator.resume(resume_point=point, config=config, graph=graph, payload_store=store)
+            assert gate.call_count == (2 if observation == "refresh" else 1)
+            assert caught.value.source_states == {"primary": "interrupted"}
+        assert decision.call_args.args[2] == {"primary": "interrupted"}
+        assert check_source_lifecycle_resumable(db, run_id).incomplete_sources == {"primary": "interrupted"}
+        assert sink.results == []
+
+
+@pytest.mark.parametrize("cut_short", [False, True])
+def test_fault_delivering_a_stored_row_on_resume(tmp_path: Path, cut_short: bool) -> None:
+    from elspeth.contracts import RunStatus
+    from elspeth.core.landscape.schema import node_states_table, tokens_table
+    from tests.integration.pipeline.test_cut_short_source_resume import _Pipeline
+
+    pipeline = _Pipeline(tmp_path / "run", "csv", "discard")
+    with pipeline.db as db:
+        if cut_short:
+            run_id = pipeline.interrupt()
+        else:
+            pipeline.path.write_text("query\nAlpha\nBeta\nGamma\nDelta\n")
+            with pytest.raises(GracefulShutdownError) as stopped:
+                pipeline.run(threading.Event())
+            run_id = stopped.value.run_id
+            assert pipeline.lifecycle() == "exhausted"
+
+        def refusal() -> str | None:
+            with db.connection() as conn:
+                return conn.execute(select(run_sources_table.c.cut_short_error_id)).scalar_one()
+
+        original = refusal()
+        with (
+            patch("elspeth.engine.processor.run_boundary_checks", side_effect=FrameworkBugError("delivery fault")),
+            patch("elspeth.engine.orchestrator.resume.leaves_run_for_successor", wraps=leaves_run_for_successor) as decision,
+            pytest.raises(FrameworkBugError, match="delivery fault"),
+        ):
+            pipeline.resume(run_id)
+        expected = "cut_short" if cut_short else "interrupted"
+        assert pipeline.lifecycle() == expected
+        assert list(decision.call_args.args[2].values()) == [expected]
+        gate = check_source_lifecycle_resumable(db, run_id)
+        assert gate.check.can_resume is cut_short
+        if cut_short:
+            assert original is not None and refusal() == original
+            result = pipeline.resume(run_id)
+            assert result.status is RunStatus.COMPLETED_WITH_FAILURES
+            assert pipeline.named in result.sources_cut_short[0].reason
+            assert pipeline.lifecycle() == "cut_short" and refusal() == original
+            assert [row["query"] for row in pipeline.sinks["output"].results] == ["Alpha", "Beta", "Delta"]
+        with db.connection() as conn:
+            fault = conn.execute(
+                select(rows_table.c.row_index, node_states_table.c.status, token_outcomes_table.c.path)
+                .select_from(rows_table)
+                .join(tokens_table, rows_table.c.row_id == tokens_table.c.row_id)
+                .join(node_states_table, tokens_table.c.token_id == node_states_table.c.token_id)
+                .join(token_outcomes_table, tokens_table.c.token_id == token_outcomes_table.c.token_id)
+                .where(node_states_table.c.step_index == 0, token_outcomes_table.c.path == "unrouted")
+            ).one()
+            assert tuple(fault) == (2, "failed", "unrouted")
 
 
 class _StopAfterTwo(BaseTransform):

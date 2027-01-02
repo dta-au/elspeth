@@ -332,6 +332,11 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
             "route",
             "self.tokens.insert_row_with_token_on(conn, coordination_token=coordination_token, prepared=prepared)",
         ),
+        (
+            "DataFlowRepository.record_source_boundary_failure",
+            "route",
+            "self.insert_row_with_token_on(conn, coordination_token=coordination_token, prepared=prepared)",
+        ),
     ),
     "core/landscape/database.py": (
         ("LandscapeDB.__init__", "pass", "LandscapeJournal(payload_base_path=dump_to_jsonl_payload_base_path)"),

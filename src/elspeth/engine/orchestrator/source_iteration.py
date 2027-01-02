@@ -126,7 +126,8 @@ class SourceIterationDriver:
         self._span_factory = span_factory
         self._ceremony = ceremony
         self._quarantine_router = QuarantineRouter(ceremony=ceremony)
-        self._lifecycle_recorder = SourceLifecycleRecorder(ceremony=ceremony, progress=source_progress)
+        self._source_progress = source_progress if source_progress is not None else SourceReadProgress()
+        self._lifecycle_recorder = SourceLifecycleRecorder(ceremony=ceremony, progress=self._source_progress)
 
     def restore_source_iteration_context(
         self,
@@ -542,17 +543,9 @@ class SourceIterationDriver:
         audited_source: AuditedSource | None,
         coordination_token: CoordinationToken,
     ) -> bool:
-        if audited_source is None:
-            return record_schema_contract(factory, source_id, ctx, active_source=active_source, coordination_token=coordination_token)
-        contract = audited_source.schema_contract
-        if contract is None:
-            return False
-        factory.run_lifecycle.update_run_source_contract(
-            source_node_id=source_id, schema_contract=contract, coordination_token=coordination_token
+        return record_schema_contract(
+            factory, source_id, ctx, active_source=active_source, audited_source=audited_source, coordination_token=coordination_token
         )
-        factory.data_flow.update_node_output_contract(source_id, contract, member_token=coordination_token.membership)
-        ctx.contract = contract
-        return True
 
     def run_main_processing_loop(
         self,
@@ -602,6 +595,9 @@ class SourceIterationDriver:
         agg_transform_lookup = loop_ctx.agg_transform_lookup
         row_union_executor = processor.row_union_executor
 
+        def note_interrupted(_source_id: NodeID) -> None:
+            self._source_progress.note(run_id, active_source_name, RunSourceLifecycleState.INTERRUPTED)
+
         # This loop's own shutdown_event and latch are the one authority for
         # every source advance it makes; the context carries the same event to
         # code that is handed nothing else.
@@ -641,6 +637,7 @@ class SourceIterationDriver:
                 # The live read was compared with the audited one, its end included.
                 source_rows = rows_then_end(ctx.verified_sources[active_source_name])
 
+        schema_contract_recorded = False
         materialized_source = ctx.run_mode is RunMode.LIVE and active_source.config.get("snapshot_for_resume") is True
         if materialized_source:
             snapshot_store = factory.payload_store
@@ -700,6 +697,7 @@ class SourceIterationDriver:
                 # A stopped iterator must not look like EOF to the encoder.
                 # The failed operation has closed and restored attribution;
                 # retain incompleteness and use the normal leader sink handoff.
+                self._record_source_contract(factory, source_id, ctx, active_source, None, coordination_token)
                 self._lifecycle_recorder.record_run_source_lifecycle(
                     factory,
                     source_id,
@@ -725,7 +723,7 @@ class SourceIterationDriver:
                 active_source=active_source,
                 coordination_token=coordination_token,
             )
-            self._record_source_contract(factory, source_id, ctx, active_source, None, coordination_token)
+            schema_contract_recorded = self._record_source_contract(factory, source_id, ctx, active_source, None, coordination_token)
             self._lifecycle_recorder.record_source_end(
                 factory,
                 source_id,
@@ -838,13 +836,8 @@ class SourceIterationDriver:
                     source_end = SourceEnd(early.stop)
                     pending_source_item = early.last_row
 
-                # Deferred recording flags — field resolution after first iteration,
-                # schema contract after first VALID row. Always start false so
-                # source-scoped run_sources contracts are backfilled even when the
-                # legacy run-level singleton already exists.
                 field_resolution_recorded = False
                 recorded_field_resolution: tuple[Mapping[str, str], str | None] | None = None
-                schema_contract_recorded = False
 
                 # PROCESS phase
                 phase_start = time.perf_counter()
@@ -1026,6 +1019,7 @@ class SourceIterationDriver:
                             ctx=ctx,
                             source_node_id=source_id,
                             source_plugin=active_source,
+                            on_source_interrupted=note_interrupted,
                             source_on_success=active_source.on_success,
                             source_row_index=source_identity_index,
                             ingest_sequence=ingest_sequence,

@@ -257,6 +257,7 @@ _MUTATION_APIS: tuple[MutationApi, ...] = (
             "record_empty_expansion",
             "record_token_outcome",
             "record_token_outcome_leader",
+            "record_source_boundary_failure",
             "register_node",
             "register_edge",
             "update_node_output_contract",
@@ -362,7 +363,7 @@ _EXPECTED_API_CATEGORY_COUNTS = {
     "run-start-admission": 2,
     # QR (lane 5887): 17 -> 16, DataFlowRepository.create_quarantine_row_with_token leaves
     # (its rows+tokens insert and error link now compose into the scheduler's fenced ingest).
-    "data-flow": 16,
+    "data-flow": 17,
     # C4 (recorded FAILED verdict, operator ruling 2026-09-23): 19 -> 20,
     # ExecutionRepository.complete_aggregation_failure, the batch's one verdict write.
     # CODEX-R2 (elspeth-5887fb7928 R4): 20 -> 21,
@@ -722,7 +723,7 @@ def _verb_authority_scope(path: str, method: str) -> str:
 # writes its prepared associations and obligations in publication._write_staged_on.
 # The members of a source pin are inserted by pins.store_drafted_pin_on, before the namespace
 # is locked; those of a share pin still by pins._issue.
-_EXPECTED_DML_COUNT = 188
+_EXPECTED_DML_COUNT = 189
 # D8.1 (P4-D8 elspeth-43ddb79074): 6ca139a7… → 504d39e2…. Count 139 and the write set
 # unchanged; twelve construction FINGERPRINTS moved because the constructions
 # themselves were rewritten to fence first / execute once: the eleven
@@ -897,7 +898,10 @@ _EXPECTED_DML_COUNT = 188
 # Admission records fresh inputs separately from both dialects' idempotent uses.
 # Inheritance, grants, import decisions and refusals replace the holder and purge writes.
 # The canonical postgresql_insert name changes only write_uses_on (0676472a5241b806 -> f85307d995f69a81).
-_EXPECTED_DML_INVENTORY_SHA256 = "1c3c21615a3c7b7e83e733dd1357e8c1bf817a3695cd5ab34759dcf4ba78fc50"
+# record_source_boundary_failure interrupts its source in the transaction that records the failed row: one new
+# update. The node contract, the failed source step and the first source contract write on the caller's
+# connection, in their _on methods: three moved. 188 -> 189, write set unchanged.
+_EXPECTED_DML_INVENTORY_SHA256 = "728cd75d36a026091635c805e7d61d6f7e2ea1acb49d8acc551d7dc2bfa0ed75"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -1151,7 +1155,10 @@ _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
 # One method renews a sink effect's lease: 244 -> 243. Arrived 1:
 # _SinkEffectLeaseHeartbeat._renew -> heartbeat_lease. Departed 2: refresh_and_check
 # and _run, which now call it with the same coordination token. Same scan.
-_EXPECTED_CALL_COUNT = 241
+# A failed source row goes through record_source_boundary_failure in one transaction: one arrival in
+# _record_source_boundary_failure, its three separate calls depart. The first source contract is written by
+# update_run_source_contract alone, or with the run's schema contract: three more depart. 241 -> 236.
+_EXPECTED_CALL_COUNT = 236
 # Release integration retains the ACA callers and the Dataverse lifecycle
 # wrapper: six validation writes move from load() to _load_rows().
 # AGG-ERROR-EDGE: 0b7a9382… -> d82c45a5…, the one caller added above.
@@ -1210,7 +1217,7 @@ _EXPECTED_CALL_COUNT = 241
 # which the new record_source_end shares, with the same coordination token. 244 with the rows above.
 # The count of skipped blank lines moves within TextSource from load to _record_skipped_blank_lines. Still 244.
 # 6fa2d3ec... -> the value below, the arrival and the two departures at _EXPECTED_CALL_COUNT.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "508bc6062c3b64f964c616bb6d4439b24cb8173ca96164608bbdcff91f5f4609"
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "90cf68c0ebb70c03ea7fc6aad48ed5f7263b2e484624f5bc17c0c0914978fe06"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
@@ -1297,7 +1304,7 @@ _EXPECTED_PRODUCTION_CALLER_SHA256 = "508bc6062c3b64f964c616bb6d4439b24cb8173ca9
 # LedgerStore.record_file_failure.save calls record_coordination_event on the ledger's fenced connection.
 # SinkEffectLifecycle.begin_attempt has one call of _insert_call instead of two, inside the same
 # fenced transaction: d9ced9702559ad8b (ordinal 1) departs.
-_EXPECTED_SUBORDINATE_EDGE_COUNT = 189
+_EXPECTED_SUBORDINATE_EDGE_COUNT = 196
 # Export retry repair: 154 edges remain; _reserve_export -> _lock_stream moves
 # 30cdda6842ae896d -> 79fef0a1995bd81d because create excludes existing winners.
 # Measured by the gate's scanner against 49c184508: one moved, no arrivals/departures.
@@ -1348,7 +1355,9 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 189
 # archive of the base: four arrived, three departed. The same seven beside the renewals above: 273 -> 274.
 # Beside them, the two renamed callers of _insert_event_on in rejections: 9606d4e8… -> the value below.
 # Measured by the gate's scanner on the merged tree: 274 before and after.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "023234d26912716d39300930335600aae5f4849c91afc702e516aa6d035ecd10"
+# The one transaction of a failed source row and the one of a first source contract call their writers on
+# their own connection: eight arrived, one departed, 189 -> 196.
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "f9b2c0c31e19193389505e8cf9dc5f8a2b26122c4cba88daa8d2938c7612f2e1"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -1362,14 +1371,15 @@ _EXPECTED_SUBORDINATE_EDGE_SHA256 = "023234d26912716d39300930335600aae5f4849c91a
 # calls departed together with its export seat. No new callers arrived.
 _EXPECTED_COORDINATION_CALL_COUNT = 27
 _EXPECTED_COORDINATION_CALL_SHA256 = "eec68b15ed4b1d11c785f17677265dae8a79dfdb686f07a075eeb93be2183f88"
-_EXPECTED_INTERNAL_EDGE_COUNT = 94
+_EXPECTED_INTERNAL_EDGE_COUNT = 95
 # QR (lane 5887): d1af3e66… -> the value below, 92 -> 93: the internal
 # insert_row_with_token_on edge moves from DataFlowRepository.create_quarantine_row_with_token
 # (deleted) to SchedulerQueueRepository.ingest_quarantine_row_with_pending_sink, and the
 # facade edge TokenSchedulerRepository.ingest_quarantine_row_with_pending_sink -> self.queue
 # arrives (commit 1 pinned an intermediate tree without it; measured on 874fdb7c7).
 # SinkEffectRepository.reopen_plan -> SinkEffectLifecycle.reopen_plan: one arrival, 93 -> 94.
-_EXPECTED_INTERNAL_EDGE_SHA256 = "34b179f143dee5815fce80017db920a7343e6ed96cb4f2f7e747e2cf16300405"
+# DataFlowRepository.record_source_boundary_failure -> insert_row_with_token_on: one arrival, 94 -> 95.
+_EXPECTED_INTERNAL_EDGE_SHA256 = "a9f5df10762d7728f6b1abf019e821d4f6d4d67a71a4d708be17429c34f2fc1c"
 
 
 def _repo_root() -> Path:
@@ -11216,7 +11226,7 @@ def _reserve_local_owner_call_receipts(units):
 
 
 _reserve_SINK_OWNER_DIGESTS = {
-    "RecorderFactory": "d352f6b584213b95e54b12b9648fad48d4d78ce3e1c11854a33691a1b6afabd9",
+    "RecorderFactory": "b316e5d75a8e68d9cedd9571ec5f4245979c1b6a7819ac0413b88ad694ece4ce",
     # Reviewed: get_group_member_keys reads the same rows and checks each stored key's type. No sink effect use changed.
     # Reviewed: the two reads that find a recorded aggregation receipt moved into _aggregation_receipt_is_recorded,
     # which complete_aggregation_result and _probe_existing_aggregation_receipt both call. No sink effect use changed.
@@ -20687,7 +20697,8 @@ _COORDINATION_FINALIZATION_DEPENDENCIES = {
 }
 
 _COORDINATION_FINALIZATION_RECIPES[("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository.__init__")] = """
-def __init__(self, db: LandscapeDB, ops: DatabaseOps, run_loader: RunLoader) -> None:
+def __init__(self, db: LandscapeDB, ops: DatabaseOps, run_loader: RunLoader, *, graph: GraphAuditRepository | None = None) -> None:
+    self._graph = graph
     self._db = db
     self._ops = ops
     self._run_loader = run_loader
@@ -29855,7 +29866,8 @@ def test_landscape_mutation_api_inventory_is_literal_complete_and_cardinality_on
     # CODEX-R2 (elspeth-5887fb7928 R4): 92 -> 93, ExecutionRepository.complete_collector_failure.
     # QR (lane 5887): 93 unchanged — DataFlowRepository.create_quarantine_row_with_token leaves,
     # TokenSchedulerRepository.ingest_quarantine_row_with_pending_sink (the fenced quarantine ingest) arrives.
-    assert len(_MUTATION_APIS) == 95
+    # 95 -> 96: DataFlowRepository.record_source_boundary_failure, the one transaction of a failed source row.
+    assert len(_MUTATION_APIS) == 96
     assert Counter(api.category for api in _MUTATION_APIS) == Counter(_EXPECTED_API_CATEGORY_COUNTS)
     assert len({(api.path, api.symbol) for api in _MUTATION_APIS}) == len(_MUTATION_APIS)
 

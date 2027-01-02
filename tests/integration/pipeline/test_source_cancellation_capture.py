@@ -28,6 +28,7 @@ from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import (
     RunSourceLifecycleState,
+    nodes_table,
     operations_table,
     payload_uses_table,
     rows_table,
@@ -148,6 +149,19 @@ def test_source_cancellation_does_not_advance_or_seal_an_incomplete_input(
         with db.connection() as connection:
             assert connection.execute(select(runs_table.c.status)).scalar_one() == RunStatus.INTERRUPTED.value
             assert connection.execute(select(run_sources_table.c.lifecycle_state)).scalar_one() == "interrupted"
+            if snapshot and advanced:
+                source_fields = run_sources_table.c
+                node = nodes_table.c
+                saved = connection.execute(select(source_fields.schema_contract_json, source_fields.schema_contract_hash)).one()
+                assert all(saved)
+                assert (
+                    connection.execute(
+                        select(node.output_contract_json, node.output_contract_hash).join(
+                            run_sources_table, (node.run_id == source_fields.run_id) & (node.node_id == source_fields.source_node_id)
+                        )
+                    ).one()
+                    == saved
+                )
             r, u = rows_table.c, payload_uses_table.c
             rows = connection.execute(select(r.row_id, r.source_row_index, r.source_data_ref)).all()
             assert [(row.source_row_index, row.source_data_ref) for row in rows] == (

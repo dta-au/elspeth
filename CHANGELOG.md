@@ -82,7 +82,11 @@ stays in the commit history.
     the wrong type follows the source's `on_validation_failure`, and an
     optional one that is missing arrives as null, which can change the output
     and the row's hash.
-17. A Web run that an update overtook before it began is stored as `cancelled`
+15. If an error in ELSPETH itself stops a run while it hands over a source
+    row, the run can't be resumed, also with `snapshot_for_resume: true`.
+    Start it again. A run whose input was not read to its end is never
+    recorded as completed.
+16. A Web run that an update overtook before it began is stored as `cancelled`
     with `settlement: not_started` and the cancellation source `operator`. A
     program that reads runs through the API must know these two values.
 
@@ -99,6 +103,10 @@ stays in the commit history.
   cancelled it.
 - With several servers, a run that one of them set aside after an uncertain
   write is no longer cancelled by another.
+- **A failed source row and its unfinished input are recorded together.** If an
+  error in ELSPETH itself stops a run while it hands over a source row, the
+  audit record says that the input was interrupted. Before, it could say that
+  the input had been read to its end.
 - **Text you were still writing comes back after an expired sign-in.** In the
   same tab, for up to 30 minutes, and only for the same person: a message, a
   prompt file, pasted YAML, an answer on a card, an edited earlier message, the

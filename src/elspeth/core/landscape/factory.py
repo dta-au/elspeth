@@ -463,8 +463,6 @@ class RecorderFactory:
         sink_effect_member_loader = SinkEffectMemberLoader()
         sink_effect_stream_loader = SinkEffectStreamLoader()
 
-        # Composed repository for run lifecycle
-        self._run_lifecycle = RunLifecycleRepository(db, ops, run_loader)
         self._auth_audit = AuthAuditRepository(db)
 
         # Composed repository for execution recording
@@ -496,6 +494,7 @@ class RecorderFactory:
             payload_store=payload_store,
             node_state_repository=self._execution.node_states,
         )
+        self._run_lifecycle = RunLifecycleRepository(db, ops, run_loader, graph=self._data_flow.graph)
         self._barrier_restore = BarrierRestoreReadModel(
             ops,
             dialect_name=db.engine.dialect.name,

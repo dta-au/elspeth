@@ -836,7 +836,7 @@ class RecoveryManager:
         - Every minted member of every bound group is satisfiable (spec §8) —
           the same precondition ``resume()`` enforces via
           ``GroupUnsatisfiableResumeError``
-        - The stored schema contract passes integrity verification (if present)
+        - Every source has a verified contract
 
         Args:
             run_id: The run to check
@@ -873,7 +873,7 @@ class RecoveryManager:
             # sequence-0 baseline exists for every checkpointing-enabled run.
             return ResumeCheck(
                 can_resume=False,
-                reason="Run has no resume baseline (run predates run-start checkpointing or checkpointing was disabled)",
+                reason="Run has no resume baseline (checkpointing was disabled)",
                 cause=ResumeRefusalCause.CHECKPOINT_MISSING,
             )
 

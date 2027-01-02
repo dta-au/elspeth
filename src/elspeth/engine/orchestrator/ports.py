@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from elspeth.contracts import RowResult, SourceProtocol, SourceRow, TokenInfo, TransformProtocol
     from elspeth.contracts.barrier_scalars import BarrierScalars
@@ -92,6 +92,7 @@ class RowProcessingPort(Protocol):
         source_on_success: str | None = None,
         source_row_index: int,
         ingest_sequence: int,
+        on_source_interrupted: Callable[[NodeID], None] | None = None,
     ) -> list[RowResult]:
         raise NotImplementedError
 

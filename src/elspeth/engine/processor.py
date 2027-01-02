@@ -166,7 +166,7 @@ from elspeth.contracts.scheduler import (
     TokenWorkStatus,
 )
 from elspeth.contracts.secret_scrub import render_exception_for_audit
-from elspeth.core.canonical import stable_hash
+from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.checkpoint.serialization import checkpoint_dumps, checkpoint_loads
 from elspeth.core.config import AggregationSettings, GateSettings
 from elspeth.core.dag.group_bindings import CloserKind, GroupBinding, GroupBindingRegistry
@@ -2669,18 +2669,16 @@ class RowProcessor:
         self,
         *,
         token: TokenInfo,
-        source_row: SourceRow,
+        source: SourceIngestSpec,
+        input_hash: str,
         failure: _SourceBoundaryFailure,
-        source_node_id: NodeID | None = None,
+        on_source_interrupted: Callable[[NodeID], None] | None,
     ) -> None:
         """Record terminal audit evidence for a source-boundary failure.
 
-        Source boundary validation runs after token creation so the failure
-        can use the real row/token identity. Because the failure happens before
-        DAG traversal begins, the processor must record BOTH the terminal token
-        outcome and the FAILED source node state before re-raising the Tier 1
-        exception. If either audit write fails, raise ``AuditIntegrityError`` so
-        the recorder failure outranks the original failure.
+        Validation follows identity allocation and precedes durable intake.
+        Commit the row, token, terminal outcome and FAILED source state together
+        before re-raising the original exception.
 
         AuditEvidenceBase exceptions contribute structured context via
         ``to_audit_dict()``; framework/orchestration bugs are still recorded
@@ -2690,7 +2688,7 @@ class RowProcessor:
         source-boundary audit pair; telemetry failures are logged and never
         outrank the original failure or a recorder failure.
         """
-        effective_source_node_id = source_node_id or self._source_node_id
+        effective_source_node_id = source.source_node_id
         audit_context = failure.to_audit_dict() if isinstance(failure, AuditEvidenceBase) else None
         original_label = (
             "violation"
@@ -2706,49 +2704,27 @@ class RowProcessor:
         )
         error_hash = compute_error_hash(f"{type(failure).__name__}:{effective_source_node_id}")
         try:
-            self._data_flow.record_token_outcome_leader(
+            interrupted = self._data_flow.record_source_boundary_failure(
                 coordination_token=self._require_coordination_token(),
+                source=source,
+                input_hash=input_hash,
                 ref=TokenRef(token_id=token.token_id, run_id=self._run_id),
-                outcome=TerminalOutcome.FAILURE,
-                path=TerminalPath.UNROUTED,
                 error_hash=error_hash,
-                context=audit_context,
+                context_json=canonical_json(audit_context) if audit_context is not None else None,
+                error=ExecutionError(
+                    exception=str(failure),
+                    exception_type=type(failure).__name__,
+                    phase="source_boundary_check",
+                    context=audit_context,
+                ),
             )
         except LandscapeRecordError as record_failure:
             raise AuditIntegrityError(
-                f"Failed to record {type(failure).__name__} FAILED outcome for token {token.token_id!r} "
-                f"on source boundary (node={effective_source_node_id!r}). Audit trail is INCOMPLETE — "
-                f"the FAILED token outcome may be missing. Recorder failure: "
+                f"Cannot confirm source boundary record for token {token.token_id!r} (node={effective_source_node_id!r}). "
                 f"{type(record_failure).__name__}: {record_failure}. Original {original_label}: {failure!s}"
             ) from record_failure
-        try:
-            error = ExecutionError(
-                exception=str(failure),
-                exception_type=type(failure).__name__,
-                phase="source_boundary_check",
-                context=audit_context,
-            )
-            source_state = self._execution.begin_node_state(
-                token_id=token.token_id,
-                node_id=effective_source_node_id,
-                member_token=self._require_member_token(),
-                step_index=0,
-                input_data=source_row.row,
-            )
-            self._execution.complete_node_state(
-                member_token=self._require_member_token(),
-                state_id=source_state.state_id,
-                status=NodeStateStatus.FAILED,
-                duration_ms=0,
-                error=error,
-            )
-        except LandscapeRecordError as record_failure:
-            raise AuditIntegrityError(
-                f"Failed to record FAILED source node state for token {token.token_id!r} "
-                f"on source boundary (node={effective_source_node_id!r}). Audit trail is INCOMPLETE — "
-                f"the FAILED source node state may be missing. Recorder failure: "
-                f"{type(record_failure).__name__}: {record_failure}. Original {original_label}: {failure!s}"
-            ) from record_failure
+        if interrupted and on_source_interrupted is not None:
+            on_source_interrupted(NodeID(effective_source_node_id))
         with best_effort(
             "TokenCompleted telemetry after source-boundary FAILED audit",
             run_id=self._run_id,
@@ -2914,6 +2890,7 @@ class RowProcessor:
         source_node_id: NodeID | None = None,
         source_plugin: SourceProtocol | None = None,
         source_on_success: str | None = None,
+        on_source_interrupted: Callable[[NodeID], None] | None = None,
         source_row_index: int,
         ingest_sequence: int,
     ) -> list[RowResult]:
@@ -2984,24 +2961,21 @@ class RowProcessor:
                 FrameworkBugError,
                 OrchestrationInvariantError,
             ) as failure:
-                # The failed row still gets its durable rows+tokens audit
-                # record (fenced when a coordination token is held) — but
-                # never a scheduler row.
-                self._token_manager.create_initial_token(
-                    source_node_id=effective_source_node_id,
-                    row_index=row_index,
-                    source_row_index=source_row_index,
-                    ingest_sequence=ingest_sequence,
-                    source_row=source_row,
-                    row_id=token.row_id,
-                    token_id=token.token_id,
-                    coordination_token=self._require_coordination_token(),
-                )
                 self._record_source_boundary_failure(
                     token=token,
-                    source_row=source_row,
+                    source=SourceIngestSpec(
+                        source_node_id=str(effective_source_node_id),
+                        row_index=row_index,
+                        source_row_index=source_row_index,
+                        ingest_sequence=ingest_sequence,
+                        data=token.row_data.to_dict(),
+                        source_contract_json=self._source_contract_json(source_row.contract),
+                        row_id=token.row_id,
+                        token_id=token.token_id,
+                    ),
+                    input_hash=stable_hash(source_input),
                     failure=failure,
-                    source_node_id=effective_source_node_id,
+                    on_source_interrupted=on_source_interrupted,
                 )
                 raise
 
