@@ -656,8 +656,8 @@ class TestOrchestrator:
 
         Regression coverage for observed sources whose contract is unavailable
         when the source is recorded as ``loading``. The source boundary check
-        fails after the row/token have been persisted, leaving resume dependent
-        on source-scoped contract metadata rather than the legacy run singleton.
+        fails after the row and token are stored. The stored contract explains that
+        row, and the source ends as ``interrupted``: this run cannot be resumed.
         """
         source = ListSource([{"value": 1}], name="late_contract_source")
         source.declared_guaranteed_fields = frozenset({"required_field"})
@@ -693,7 +693,7 @@ class TestOrchestrator:
         assert persisted_rows, "the regression must fail after source row persistence"
         assert source_record.schema_contract_json is not None
         assert source_record.schema_contract_hash == source.get_schema_contract().version_hash()
-        assert source_record.lifecycle_state == "loading"
+        assert source_record.lifecycle_state == "interrupted"
 
     def test_source_validation_error_after_transform_is_attributed_to_source_node(self, landscape_db: LandscapeDB, payload_store) -> None:
         """Later generator-step validation errors must not inherit transform node_id."""
