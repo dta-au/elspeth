@@ -11,23 +11,16 @@ from types import TracebackType
 from typing import TYPE_CHECKING
 
 from elspeth.contracts.rate_limit import RateLimitPolicy, ServiceRateLimitPolicy
-from elspeth.core.rate_limit.limiter import RateLimiter, validate_limiter_timeout, validate_limiter_weight
+from elspeth.core.rate_limit.limiter import VALID_LIMITER_NAME, RateLimiter, validate_limiter_timeout, validate_limiter_weight
 
-# Mirror of RateLimiter's accepted-name grammar (limiter.py _VALID_NAME_PATTERN).
-_VALID_LIMITER_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 _REWRITTEN_LIMITER_PREFIX = "elspeth_rl_"
 
 
 def _sanitize_limiter_name(service_name: str) -> str:
     """Convert an arbitrary service name to a valid, INJECTIVE RateLimiter bucket name.
 
-    RateLimiter requires names matching ^[A-Za-z][A-Za-z0-9_]*$ and uses the name as
-    its persistent SQLite bucket/table key (``ratelimit_<name>``). The previous
-    sanitizer replaced every non-alphanumeric with ``_`` with no discriminator, so
-    distinct services like ``api.example`` and ``api_example`` both became
-    ``api_example`` and silently shared one persistent quota bucket (elspeth-2af4e98ee2).
+    Two services that got the same bucket name would silently share one allowance.
 
-    This is now injective and keeps existing buckets for ordinary valid names:
     - A name that already matches the grammar and does not use ELSPETH's reserved
       rewrite namespace is returned byte-identical.
     - A name that must be rewritten gets a reserved prefix, a namespace marker,
@@ -36,7 +29,7 @@ def _sanitize_limiter_name(service_name: str) -> str:
       own namespace so it cannot intentionally collide with a rewritten invalid
       service name.
     """
-    is_valid_name = _VALID_LIMITER_NAME.match(service_name) is not None
+    is_valid_name = VALID_LIMITER_NAME.fullmatch(service_name) is not None
     if is_valid_name and not service_name.startswith(_REWRITTEN_LIMITER_PREFIX):
         return service_name
 

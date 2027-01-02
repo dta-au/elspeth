@@ -94,6 +94,11 @@ stays in the commit history.
   same tab, for up to 30 minutes, and only for the same person: a message, a
   prompt file, pasted YAML, an answer on a card, an edited earlier message, the
   instructions for connecting a file. Signing out removes it. Nothing is sent by itself.
+- A line break at the end of a setting is refused where only the whole value
+  counts: Dataverse domains, and index, field, model, deployment and analyzer
+  names, media types and page ranges of the Azure steps. In a Dataverse lookup
+  such a value fails its row. In YAML, a text block written with `|` ends with
+  a line break; write these values on one line.
 - A source column whose name starts with an underscore, or with a digit such as
   `2024`, can be declared with a type under `fixed` and `flexible`. In 0.8.22
   such a source rejected every row or dropped the type.
@@ -164,8 +169,7 @@ stays in the commit history.
 - **A NUL character in a message or a session title is refused with a sentence**
   that says what to remove.
 - **Bedrock Prompt Shield and Content Safety each keep to their configured call rate.**
-  The rate counts the calls ELSPETH makes. The AWS SDK can repeat each of them
-  up to twice.
+  A repeat by the AWS library counts too.
 - **Downloaded files keep their names.**
 - **A proxy's sign-in page is no longer saved as a result** or shown as the
   preview of a file.

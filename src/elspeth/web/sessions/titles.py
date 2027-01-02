@@ -37,9 +37,9 @@ _MONTH_ABBREVIATIONS = (
 )
 
 _DEFAULT_TITLE_PATTERN = re.compile(
-    r"^Session — \d{1,2} "
+    r"Session — \d{1,2} "
     r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) "
-    r"\d{4}(?: \(\d+\))?$"
+    r"\d{4}(?: \(\d+\))?"
 )
 
 
@@ -77,7 +77,7 @@ def is_default_session_title(title: str) -> bool:
     Used by the first-message auto-titler to decide whether the session is
     still eligible for a content-derived title.
     """
-    return _DEFAULT_TITLE_PATTERN.match(title) is not None
+    return _DEFAULT_TITLE_PATTERN.fullmatch(title) is not None
 
 
 def abandoned_tutorial_session_title(when: datetime) -> str:
