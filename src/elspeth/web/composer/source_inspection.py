@@ -57,8 +57,8 @@ SOURCE_INSPECTION_INTEGRITY_ERRORS = (BlobContentMissingError, BlobIntegrityErro
 
 
 _URL_PATTERN: Final[re.Pattern[str]] = re.compile(r"\bhttps?://[^\s<>\"']+")
-_INT_PATTERN: Final[re.Pattern[str]] = re.compile(r"^-?\d+$")
-_FLOAT_PATTERN: Final[re.Pattern[str]] = re.compile(r"^-?\d+\.\d+([eE][+-]?\d+)?$|^-?\d+[eE][+-]?\d+$")
+_INT_PATTERN: Final[re.Pattern[str]] = re.compile(r"-?\d+")
+_FLOAT_PATTERN: Final[re.Pattern[str]] = re.compile(r"-?\d+\.\d+([eE][+-]?\d+)?|-?\d+[eE][+-]?\d+")
 _BOOL_LITERALS: Final[frozenset[str]] = frozenset({"true", "false", "yes", "no"})
 _REDACTED_URL_PART: Final[str] = "<redacted>"
 
@@ -594,9 +594,9 @@ def _infer_scalar_type(value: str) -> InferredType:
         return "str"
     if stripped.lower() in _BOOL_LITERALS:
         return "bool"
-    if _INT_PATTERN.match(stripped):
+    if _INT_PATTERN.fullmatch(stripped):
         return "int"
-    if _FLOAT_PATTERN.match(stripped):
+    if _FLOAT_PATTERN.fullmatch(stripped):
         return "float"
     return "str"
 

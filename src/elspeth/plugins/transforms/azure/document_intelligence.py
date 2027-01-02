@@ -206,14 +206,14 @@ class AzureDocumentIntelligenceConfig(AzureAnalyzeConfig):
     @field_validator("model_id")
     @classmethod
     def _validate_model_id(cls, v: str) -> str:
-        if not _MODEL_ID_PATTERN.match(v):
+        if not _MODEL_ID_PATTERN.fullmatch(v):
             raise ValueError(f"model_id {v!r} must match {_MODEL_ID_PATTERN.pattern} (Azure model id rules).")
         return v
 
     @field_validator("pages")
     @classmethod
     def _validate_pages(cls, v: str | None) -> str | None:
-        if v is not None and not _PAGES_PATTERN.match(v):
+        if v is not None and not _PAGES_PATTERN.fullmatch(v):
             raise ValueError(f"pages {v!r} must match {_PAGES_PATTERN.pattern} (e.g. '1-3,5').")
         return v
 
@@ -275,7 +275,7 @@ class AzureDocumentIntelligence(AzureAnalyzeTransform):
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "1.0.0"
     # Placeholder must be a sha256: literal so the hash normalizer matches it; recomputed by scripts/cicd/plugin_hash.
-    source_file_hash: str | None = "sha256:bb0846d6b80c4ff4"
+    source_file_hash: str | None = "sha256:18c40b66b6c0e22f"
     config_model = AzureDocumentIntelligenceConfig
     passes_through_input = True
     content_trust = ContentTrust.UNTRUSTED

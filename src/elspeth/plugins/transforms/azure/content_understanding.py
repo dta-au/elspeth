@@ -68,8 +68,8 @@ _ANALYZER_ID_PATTERN = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
 # Document ranges are 1-based pages, audio/video ranges integer milliseconds;
 # an open-ended ``9-`` runs to the end.
 _RANGE_PATTERN = re.compile(r"^\d+(-\d*)?(,\d+(-\d*)?)*$")
-_MIME_TYPE_PATTERN = re.compile(r"^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}/[a-z0-9][a-z0-9!#$&^_.+-]{0,127}$")
-_DEPLOYMENT_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_MIME_TYPE_PATTERN = re.compile(r"[a-z0-9][a-z0-9!#$&^_.+-]{0,63}/[a-z0-9][a-z0-9!#$&^_.+-]{0,127}")
+_DEPLOYMENT_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 _MAX_MODEL_DEPLOYMENTS = 16
 _AZURE_CONTENT_UNDERSTANDING_HOST_SUFFIXES: tuple[str, ...] = (
     ".services.ai.azure.com",
@@ -170,21 +170,21 @@ class AzureContentUnderstandingConfig(AzureAnalyzeConfig):
     @field_validator("analyzer_id")
     @classmethod
     def _validate_analyzer_id(cls, v: str) -> str:
-        if not _ANALYZER_ID_PATTERN.match(v):
+        if not _ANALYZER_ID_PATTERN.fullmatch(v):
             raise ValueError(f"analyzer_id {v!r} must match {_ANALYZER_ID_PATTERN.pattern} (Azure analyzer id rules).")
         return v
 
     @field_validator("content_range")
     @classmethod
     def _validate_content_range(cls, v: str | None) -> str | None:
-        if v is not None and not _RANGE_PATTERN.match(v):
+        if v is not None and not _RANGE_PATTERN.fullmatch(v):
             raise ValueError(f"content_range {v!r} must match {_RANGE_PATTERN.pattern} (e.g. '1-3,5,9-').")
         return v
 
     @field_validator("mime_type")
     @classmethod
     def _validate_mime_type(cls, v: str | None) -> str | None:
-        if v is not None and not _MIME_TYPE_PATTERN.match(v):
+        if v is not None and not _MIME_TYPE_PATTERN.fullmatch(v):
             raise ValueError(f"mime_type {v!r} must be a lowercase type/subtype, e.g. application/pdf.")
         return v
 
@@ -196,7 +196,7 @@ class AzureContentUnderstandingConfig(AzureAnalyzeConfig):
         bad = sorted(
             name
             for name, deployment in v.items()
-            if not _DEPLOYMENT_NAME_PATTERN.match(name) or not _DEPLOYMENT_NAME_PATTERN.match(deployment)
+            if not _DEPLOYMENT_NAME_PATTERN.fullmatch(name) or not _DEPLOYMENT_NAME_PATTERN.fullmatch(deployment)
         )
         if bad:
             raise ValueError(f"model_deployments entries must map a model name to a deployment name; invalid: {bad}.")
@@ -251,7 +251,7 @@ class AzureContentUnderstanding(AzureAnalyzeTransform):
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "1.0.0"
     # Placeholder must be a sha256: literal so the hash normalizer matches it; recomputed by scripts/cicd/plugin_hash.
-    source_file_hash: str | None = "sha256:d341adb8188b6f29"
+    source_file_hash: str | None = "sha256:9b64e852a74b2f90"
     config_model = AzureContentUnderstandingConfig
     passes_through_input = True
     content_trust = ContentTrust.UNTRUSTED

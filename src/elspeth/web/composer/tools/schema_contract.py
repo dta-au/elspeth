@@ -24,6 +24,7 @@ from elspeth.web.composer.tools._naming_disclosure import (
     _disclose_route_destination_constraints,
     _disclose_sink_name_constraints,
 )
+from elspeth.web.schema_patterns import SchemaValidator
 
 
 def assert_tool_model_key_parity(*, tool_name: str, shipped: frozenset[str], model_fields: frozenset[str]) -> None:
@@ -447,7 +448,7 @@ def canonical_set_pipeline_validator() -> Draft202012Validator:
     that copy (``error.schema`` / ``error.validator_value``), so callers must
     treat them as read-only.
     """
-    return Draft202012Validator(canonical_set_pipeline_schema())
+    return SchemaValidator(canonical_set_pipeline_schema())
 
 
 # --------------------------------------------------------------------------- #

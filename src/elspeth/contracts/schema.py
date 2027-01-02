@@ -62,7 +62,7 @@ FIELD_TYPE_MAP: dict[str, Any] = {
 #   - "user-id: int"  -> INVALID (use "user_id: int")
 #   - "data.field: str" -> INVALID (use "data_field: str")
 # This is intentional: field names map to Python attributes/dict keys
-FIELD_PATTERN = re.compile(r"^(\w+):\s*(str|int|float|bool|any)(\?)?$")
+FIELD_PATTERN = re.compile(r"(\w+):\s*(str|int|float|bool|any)(\?)?")
 
 # CLOSED LIST: only the text source has a fully deterministic observed-mode
 # output shape today. Do not extend this set without design review; broader
@@ -211,7 +211,7 @@ class FieldDefinition:
 
         # Handle string format
         spec = spec.strip()
-        match = FIELD_PATTERN.match(spec)
+        match = FIELD_PATTERN.fullmatch(spec)
 
         if not match:
             # Check if it's a type issue vs format issue

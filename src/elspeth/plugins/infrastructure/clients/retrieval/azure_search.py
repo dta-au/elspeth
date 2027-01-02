@@ -48,7 +48,7 @@ if TYPE_CHECKING:
 
 _AZURE_SEARCH_MANAGED_IDENTITY_SUFFIX = ".search.windows.net"
 _AZURE_SEARCH_TOKEN_SCOPE = "https://search.azure.com/.default"
-_AZURE_FIELD_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+_AZURE_FIELD_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
 _SKIP_ID_MAX_BYTES = 256
 
 AzureSearchAuthMode = Literal["api_key", "managed_identity"]
@@ -157,7 +157,7 @@ class AzureSearchProviderConfig(BaseModel):
     @field_validator("content_field", "id_field", "title_field", "url_field", "vector_field")
     @classmethod
     def validate_field_name(cls, v: str | None, info: ValidationInfo) -> str | None:
-        if v is not None and not _AZURE_FIELD_NAME.match(v):
+        if v is not None and not _AZURE_FIELD_NAME.fullmatch(v):
             raise ValueError(f"{info.field_name} must be an Azure AI Search field name (letters, digits, underscores), got {v!r}")
         return v
 
@@ -168,7 +168,7 @@ class AzureSearchProviderConfig(BaseModel):
             if not v:
                 raise ValueError("select must name at least one field when set")
             for name in v:
-                if not _AZURE_FIELD_NAME.match(name):
+                if not _AZURE_FIELD_NAME.fullmatch(name):
                     raise ValueError(f"select entries must be Azure AI Search field names, got {name!r}")
         return v
 
@@ -205,7 +205,7 @@ class AzureSearchProviderConfig(BaseModel):
     @field_validator("index")
     @classmethod
     def validate_index_name(cls, v: str) -> str:
-        if not re.match(r"^[a-zA-Z0-9][a-zA-Z0-9_-]*$", v):
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", v):
             raise ValueError(
                 f"index must contain only alphanumeric characters, hyphens, and underscores (and start with alphanumeric), got {v!r}."
             )
@@ -214,7 +214,7 @@ class AzureSearchProviderConfig(BaseModel):
     @field_validator("api_version")
     @classmethod
     def validate_api_version(cls, v: str) -> str:
-        if not re.match(r"^\d{4}-\d{2}-\d{2}(-preview)?$", v):
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}(-preview)?", v):
             raise ValueError(f"api_version must match YYYY-MM-DD or YYYY-MM-DD-preview format, got {v!r}")
         return v
 
