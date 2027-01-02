@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from elspeth.contracts.schema_contract import SchemaContract
     from elspeth.core.dag import ExecutionGraph
     from elspeth.core.landscape.factory import RecorderFactory
+    from elspeth.engine.orchestrator.source_replay import AuditedSource
     from elspeth.engine.orchestrator.types import PipelineConfig
 
 
@@ -228,31 +229,24 @@ def record_schema_contract(
     *,
     active_source: SourceProtocol,
     coordination_token: CoordinationToken,
+    audited_source: AuditedSource | None = None,
 ) -> bool:
     """Record source schema contract if available.
 
-    Called once per run — on the first VALID row (quarantined rows don't
-    trigger contract population) or post-loop for runs with no valid rows
-    (empty input or all-quarantined).
+    Publish the first contract for this source before processing a valid
+    row, at snapshot capture or at the end of a read without valid rows.
 
     Returns:
         True if schema contract was recorded, False otherwise.
     """
-    schema_contract = active_source.get_schema_contract()
+    schema_contract = active_source.get_schema_contract() if audited_source is None else audited_source.schema_contract
     if schema_contract is None:
         return False
 
-    # Update source-scoped resume metadata before row processing can fail.
-    # Per ADR-025 §3 Decision 5 (G6), ``run_sources.schema_contract_json`` is
-    # the single authoritative writer/reader for resume contracts. Do not also
-    # write the legacy run-level singleton surface.
     factory.run_lifecycle.update_run_source_contract(
         source_node_id=source_id,
         schema_contract=schema_contract,
         coordination_token=coordination_token,
     )
-    # Update source node's output_contract (was NULL at registration)
-    factory.data_flow.update_node_output_contract(source_id, schema_contract, member_token=coordination_token.membership)
-    # Make contract available to transforms via context
     ctx.contract = schema_contract
     return True

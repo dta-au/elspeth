@@ -9,7 +9,7 @@ from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AuditIntegrityError, WriteLockHeldError
 from elspeth.contracts.payload_identity import PayloadLedgerError
 from elspeth.core.payload_ledger.files import MissingPayloadError
-from elspeth.web.coordination.contracts import RecoveryRequiredReason
+from elspeth.web.coordination.contracts import CancellationSource, RecoveryRequiredReason
 from elspeth.web.execution.envelope import EnvelopeRecoveryReason
 from elspeth.web.execution.recovery import RecoveryObservation, should_settle_mid_read
 from elspeth.web.execution.retained_inputs import RetainedInputStoreAway
@@ -90,11 +90,11 @@ def test_each_drift_cause_keeps_its_stored_reason(
     cause: EnvelopeRecoveryReason | ResumeRefusalCause, reason: RecoveryRequiredReason, kind: RecoverySettlementKind
 ) -> None:
     complete = select_recovery_settlement(sources_complete=True, cause=cause, user_intent=False)
-    queued = select_recovery_settlement(sources_complete=None, cause=cause, user_intent=False)
+    prepared = select_recovery_settlement(sources_complete=None, cause=cause, user_intent=False)
     mid_read = select_recovery_settlement(sources_complete=False, cause=cause, user_intent=False)
     assert complete is not None and complete.kind is kind
     assert complete.reason is reason and complete.abandon_running
-    assert queued is complete
+    assert prepared is complete
     assert mid_read is MID_READ
     assert mid_read.kind is RecoverySettlementKind.INTERRUPTED_MID_READ
     assert mid_read.reason is RecoveryRequiredReason.INCOMPLETE_SOURCE
@@ -186,19 +186,36 @@ def test_non_drift_and_user_intent_keep_mid_read_precedence() -> None:
     assert select_recovery_settlement(sources_complete=False, cause=None, user_intent=False) is MID_READ
 
 
+@pytest.mark.parametrize("cause", list(EnvelopeRecoveryReason))
+def test_only_an_update_before_start_changes_the_ending(cause: EnvelopeRecoveryReason) -> None:
+    begun = select_recovery_settlement(sources_complete=None, cause=cause, user_intent=False)
+    queued = select_recovery_settlement(sources_complete=None, cause=cause, user_intent=False, before_start=True)
+    assert select_recovery_settlement(sources_complete=None, cause=cause, user_intent=True, before_start=True) is None
+    if cause not in (EnvelopeRecoveryReason.IMPLEMENTATION_CHANGED, EnvelopeRecoveryReason.DEPLOYMENT_CHANGED):
+        assert queued is begun
+        return
+    assert begun is (BUILD_CHANGED_IMPLEMENTATION if cause is EnvelopeRecoveryReason.IMPLEMENTATION_CHANGED else BUILD_CHANGED_GENERATION)
+    assert begun.source is CancellationSource.RECONCILER
+    assert queued is not None and queued.source is CancellationSource.OPERATOR
+    assert queued.reason is begun.reason and not queued.abandon_running
+    assert queued.message == "Not started. ELSPETH was updated before this run began, and nothing was processed. Start it again."
+
+
 @pytest.mark.parametrize(
     ("status", "source", "expected"),
     [
         ("cancelled", "reconciler", "stopped_by_system"),
         ("cancelled", "user", None),
-        ("cancelled", "operator", None),
+        ("cancelled", "operator", "not_started"),
+        ("running", "operator", None),
+        ("failed", "operator", None),
         ("cancelled", "shutdown", None),
         ("cancelled", None, None),
         ("running", "reconciler", None),
         ("failed", "reconciler", None),
     ],
 )
-def test_response_settlement_is_one_gate_for_reconciler_cancellation(status: str, source: str | None, expected: str | None) -> None:
+def test_response_settlement_requires_the_right_terminal_status_and_source(status: str, source: str | None, expected: str | None) -> None:
     assert stored_recovery_settlement(status=status, cancellation_source=source) == expected
 
 

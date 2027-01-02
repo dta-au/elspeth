@@ -92,7 +92,7 @@ from elspeth.core.landscape.group_settlement import GroupSettlementReads
 from elspeth.core.landscape.held_locks import START_STOPS, LockWaitStopped, RunLockWaits, limit_waits
 from elspeth.core.landscape.run_lifecycle_repository import _IMMUTABLE_SUCCESS_RUN_STATUSES
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionState
-from elspeth.core.landscape.schema import rows_table, run_start_admissions_table, runs_table
+from elspeth.core.landscape.schema import RunSourceLifecycleState, rows_table, run_start_admissions_table, runs_table
 from elspeth.core.landscape.source_lifecycle import incomplete_sources as incomplete_source_states
 from elspeth.core.payload_ledger.arbitration import repeat_while_held
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
@@ -1240,6 +1240,11 @@ class ResumeCoordinator:
             lock_waits.end()
             raise
         resume_start_time = time.perf_counter()
+        source_states = dict(state.source_lifecycle_by_source)
+
+        def note_interrupted(source_id: NodeID) -> None:
+            source_states[source_id] = RunSourceLifecycleState.INTERRUPTED.value
+
         finalization = RunFinalization()
         left_for_successor = False
         resume_failure_counter_baseline: ExecutionCounters | None = None
@@ -1404,6 +1409,7 @@ class ResumeCoordinator:
                 check_coordination_latch=check_combined_coordination_latch,
                 stop_cause=active_cause,
                 source_snapshot_rows=snapshot_rows,
+                on_source_interrupted=note_interrupted,
                 next_ingest_sequence=next_ingest_sequence,
                 baseline_rows_processed=None if resume_failure_counter_baseline is None else resume_failure_counter_baseline.rows_processed,
             )
@@ -1471,13 +1477,12 @@ class ResumeCoordinator:
             if finalization.status is RunStatus.RUNNING:
                 # An ending is about to be recorded. The caller is asked once
                 # more first. Then an audit database that gave no answer may
-                # leave the run for a successor (unanswered_ending.py). The
-                # states were read at the takeover: a resume opens no source.
+                # leave the run for a successor (unanswered_ending.py).
                 caller_authority.ask_before_stamp(pending)
                 left_for_successor = leaves_run_for_successor(
                     store_unanswered,
                     pending,
-                    state.source_lifecycle_by_source,
+                    source_states,
                     run_id=run_id,
                     heartbeat_failure=finalization.heartbeat_failure(_heartbeat),
                 )
@@ -1554,6 +1559,7 @@ class ResumeCoordinator:
         check_coordination_latch: Callable[[], None] | None,
         stop_cause: Callable[[], StopCause] | None,
         source_snapshot_rows: tuple[tuple[str, NodeID, int, SourceRow], ...] = (),
+        on_source_interrupted: Callable[[NodeID], None] | None = None,
         next_ingest_sequence: int = 0,
         baseline_rows_processed: int | None = None,
     ) -> RunResult:
@@ -1714,6 +1720,7 @@ class ResumeCoordinator:
                             ctx=run_ctx.ctx,
                             source_node_id=source_id,
                             source_plugin=active_source,
+                            on_source_interrupted=on_source_interrupted,
                             source_on_success=active_source.on_success,
                             source_row_index=source_row.source_row_index,
                             ingest_sequence=next_ingest_sequence,

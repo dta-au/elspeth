@@ -47,7 +47,7 @@ def _sessions(run: Mock) -> Mock:
     sessions.unsettled_run_token_usage = AsyncMock(
         spec=SessionServiceImpl.unsettled_run_token_usage, side_effect=lambda **kwargs: kwargs["entries"]
     )
-    sessions.get_run = AsyncMock(spec=SessionServiceImpl.get_run, return_value=run)
+    sessions.read_recoverable_run_record = AsyncMock(spec=SessionServiceImpl.read_recoverable_run_record, return_value=run)
     sessions.session_operation_authority = Mock(spec=SessionOperationAuthority)
     sessions.session_operation_owner_instance_id = "recoverer"
     sessions.session_operation_lease_seconds = 30

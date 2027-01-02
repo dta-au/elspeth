@@ -581,13 +581,35 @@ class NodeStateRepository:
         ``input_data`` is Tier-3 external data (it failed source validation), so
         it takes the quarantined hashing fallback.
         """
-        require_leader_fence_on(
+        return self.record_failed_source_state_on(
             conn,
-            token=coordination_token,
-            window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
-            verb="record_failed_source_quarantine_state_on",
+            token_id=token_id,
+            source_node_id=source_node_id,
+            input_hash=canonical_or_recorded_hash(input_data),
+            error=error,
+            coordination_token=coordination_token,
+            state_id=state_id,
         )
-        input_hash = canonical_or_recorded_hash(input_data)
+
+    def record_failed_source_state_on(
+        self,
+        conn: Connection,
+        *,
+        token_id: str,
+        source_node_id: str,
+        input_hash: str,
+        error: ExecutionError,
+        coordination_token: CoordinationToken,
+        state_id: str,
+    ) -> NodeStateFailed:
+        """Insert and verify the failed source step on the intake owner's connection."""
+        require_leader_fence_on(
+            conn, token=coordination_token, window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, verb="record_failed_source_state_on"
+        )
+        validate_node_state_completion_fields(
+            NodeStateStatus.FAILED, output_data_present=False, duration_ms=0, error_present=True, success_reason_present=False
+        )
+        error_json = canonical_json(error.to_dict())
         timestamp = now()
         try:
             result = conn.execute(
@@ -603,7 +625,7 @@ class NodeStateRepository:
                     input_hash=input_hash,
                     output_hash=None,
                     duration_ms=0,
-                    error_json=canonical_json(error.to_dict()),
+                    error_json=error_json,
                     success_reason_json=None,
                     context_after_json=None,
                     started_at=timestamp,
@@ -611,14 +633,11 @@ class NodeStateRepository:
                 )
             )
             if result.rowcount == 0:
-                raise LandscapeRecordError(
-                    f"record_failed_source_quarantine_state: zero rows affected for state_id={state_id} — audit write failed"
-                )
+                raise LandscapeRecordError(f"record_failed_source_state: zero rows affected for state_id={state_id} — audit write failed")
             row = conn.execute(select(node_states_table).where(node_states_table.c.state_id == state_id)).fetchone()
         except SQLAlchemyError as exc:
             raise LandscapeRecordError(
-                f"record_failed_source_quarantine_state failed for state_id={state_id} — database rejected audit write: "
-                f"{type(exc).__name__}: {exc}"
+                f"record_failed_source_state failed for state_id={state_id} — database rejected audit write: {type(exc).__name__}: {exc}"
             ) from exc
         if row is None:
             raise LandscapeRecordError(f"NodeState {state_id} not found after insert — database corruption or transaction failure")
@@ -626,8 +645,20 @@ class NodeStateRepository:
             loaded = self._node_state_loader.load(row)
         except AuditIntegrityError as exc:
             raise LandscapePostCommitError(f"NodeState {state_id} became unreadable immediately after insert: {exc}") from exc
-        if loaded.status is not NodeStateStatus.FAILED:
+        if not isinstance(loaded, NodeStateFailed):
             raise LandscapePostCommitError(f"NodeState {state_id} should be FAILED after atomic insert but has status {loaded.status}")
+        if (
+            loaded.state_id,
+            loaded.token_id,
+            loaded.node_id,
+            loaded.input_hash,
+            loaded.step_index,
+            loaded.attempt,
+            loaded.claim_first_attempt,
+            loaded.duration_ms,
+            loaded.error_json,
+        ) != (state_id, token_id, source_node_id, input_hash, 0, 0, 0, 0, error_json):
+            raise LandscapeRecordError(f"NodeState {state_id} does not match the failed source step")
         return loaded
 
     def validate_existing_source_completed_node_state_on(

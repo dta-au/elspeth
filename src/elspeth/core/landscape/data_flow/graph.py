@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 from sqlalchemy import select
+from sqlalchemy.engine import Connection
 
 from elspeth.contracts import (
     ContractAuditRecord,
@@ -399,26 +400,17 @@ class GraphAuditRepository:
         rendered_headers: Mapping[str, str] | None = None,
         generated_keys: frozenset[str] = frozenset(),
     ) -> SchemaContract:
-        """Update a node's output_contract after first-row inference or schema evolution.
+        """Record contract evolution under worker membership.
 
-        Called for:
-        1. Source infers schema from first valid row during OBSERVED mode
-        2. Transform adds fields during execution (schema evolution)
-        3. Original-header sinks bind the names used to render a durable effect.
-           The sink node accumulates spellings across producers under the same
-           row lock. Producer and declared titles take precedence over new
-           fallback details. Each recorded title holds for subsequent writes.
-
-        Args:
-            run_id: Run containing the node
-            node_id: Node to update (source or transform node)
-            contract: SchemaContract with inferred/evolved fields
+        Transforms add fields during execution. Original-header sinks bind
+        the names used to render a durable effect. The sink node accumulates
+        spellings across producers under the same row lock. Producer and
+        declared titles take precedence over new fallback details. Each
+        recorded title holds for subsequent writes.
 
         Note:
-            This is the complement to ``update_run_source_contract()`` for
-            node-level contracts (the per-source ``run_sources`` writer that
-            superseded the deleted run-level singleton ``update_run_contract``).
-            Used for dynamic schema discovery and transform schema evolution.
+            A source uses the connection-taking method inside the leader's
+            transaction for the first source contract.
             The write transaction takes SQLite write intent before reading and
             a PostgreSQL row lock at the read. Identical versions are no-ops;
             an emission that adds fields folds into the record
@@ -433,83 +425,103 @@ class GraphAuditRepository:
             FrameworkBugError: If the emitted contract types a recorded field
                 differently (value-free: the field and the two type names).
         """
-        run_id = member_token.run_id
-        candidate_hash = contract.version_hash()
         with fenced_member_transaction(self._db.engine, member_token=member_token, verb="update_node_output_contract") as conn:
-            row = conn.execute(
-                select(nodes_table.c.node_type, nodes_table.c.output_contract_json, nodes_table.c.output_contract_hash)
-                .where((nodes_table.c.run_id == run_id) & (nodes_table.c.node_id == node_id))
-                .with_for_update()
-            ).fetchone()
-            if row is None:
-                raise AuditIntegrityError(f"Cannot update output contract: node {node_id!r} does not exist in run {run_id!r}.")
-            if row.output_contract_json is None and row.output_contract_hash is not None:
+            return self.update_node_output_contract_on(
+                conn, node_id, contract, run_id=member_token.run_id, rendered_headers=rendered_headers, generated_keys=generated_keys
+            )
+
+    def update_node_output_contract_on(
+        self,
+        conn: Connection,
+        node_id: str,
+        contract: SchemaContract,
+        *,
+        run_id: str,
+        first_source_contract: bool = False,
+        rendered_headers: Mapping[str, str] | None = None,
+        generated_keys: frozenset[str] = frozenset(),
+    ) -> SchemaContract:
+        """Merge a node contract under the caller's run authority and row lock."""
+        candidate_hash = contract.version_hash()
+        row = conn.execute(
+            select(nodes_table.c.node_type, nodes_table.c.output_contract_json, nodes_table.c.output_contract_hash)
+            .where((nodes_table.c.run_id == run_id) & (nodes_table.c.node_id == node_id))
+            .with_for_update()
+        ).fetchone()
+        if row is None:
+            raise AuditIntegrityError(f"Cannot update output contract: node {node_id!r} does not exist in run {run_id!r}.")
+        if row.output_contract_json is None and row.output_contract_hash is not None:
+            raise AuditIntegrityError(
+                f"Existing output contract hash exists without JSON for node {node_id!r} in run {run_id!r}: "
+                f"stored={row.output_contract_hash!r}."
+            )
+
+        merged_contract = contract
+        if row.output_contract_json is not None:
+            current_contract = ContractAuditRecord.from_json(row.output_contract_json).to_schema_contract()
+            current_hash = current_contract.version_hash()
+            if row.output_contract_hash != current_hash:
                 raise AuditIntegrityError(
-                    f"Existing output contract hash exists without JSON for node {node_id!r} in run {run_id!r}: "
-                    f"stored={row.output_contract_hash!r}."
+                    f"Existing output contract hash mismatch for node {node_id!r} in run {run_id!r}: "
+                    f"stored={row.output_contract_hash!r}, recomputed={current_hash!r}."
                 )
-
-            merged_contract = contract
-            if row.output_contract_json is not None:
-                current_contract = ContractAuditRecord.from_json(row.output_contract_json).to_schema_contract()
-                current_hash = current_contract.version_hash()
-                if row.output_contract_hash != current_hash:
-                    raise AuditIntegrityError(
-                        f"Existing output contract hash mismatch for node {node_id!r} in run {run_id!r}: "
-                        f"stored={row.output_contract_hash!r}, recomputed={current_hash!r}."
-                    )
-                if current_hash == candidate_hash:
-                    merged_contract = current_contract
-                elif row.node_type == NodeType.SINK:
-                    try:
-                        merged_contract = merge_original_header_contracts(current_contract, contract)
-                    except ValueError as conflict:
-                        raise PluginContractViolation(str(conflict)) from conflict
-                else:
-                    try:
-                        merged_contract = current_contract.merge_for_node_evolution(contract)
-                    except ContractMergeError as conflict:
-                        raise FrameworkBugError(
-                            f"At step {node_id!r} in run {run_id!r}, two rows gave field {conflict.field!r} "
-                            f"different types ({conflict.type_a!r} and {conflict.type_b!r})."
-                        ) from conflict
-
-            if rendered_headers:
+            if current_hash == candidate_hash:
+                merged_contract = current_contract
+            elif first_source_contract:
+                for field in current_contract.fields:
+                    candidate = contract.find_field(field.normalized_name)
+                    if candidate is None or candidate.python_type is not field.python_type:
+                        raise AuditIntegrityError(f"Source contract does not preserve field {field.normalized_name!r} on node {node_id!r}")
+            elif row.node_type == NodeType.SINK:
                 try:
-                    merged_contract = with_rendered_headers(merged_contract, rendered_headers, rendered_headers)
+                    merged_contract = merge_original_header_contracts(current_contract, contract)
                 except ValueError as conflict:
                     raise PluginContractViolation(str(conflict)) from conflict
+            else:
+                try:
+                    merged_contract = current_contract.merge_for_node_evolution(contract)
+                except ContractMergeError as conflict:
+                    raise FrameworkBugError(
+                        f"At step {node_id!r} in run {run_id!r}, two rows gave field {conflict.field!r} "
+                        f"different types ({conflict.type_a!r} and {conflict.type_b!r})."
+                    ) from conflict
 
-            if generated_keys:
-                occupied = {field.original_name for field in merged_contract.fields}
-                titles: dict[str, str] = {}
-                for key in sorted(generated_keys):
-                    if merged_contract.find_field(key) is None:
-                        titles[key] = first_free_fallback_name(key, occupied)
-                        occupied.add(titles[key])
-                merged_contract = with_rendered_headers(merged_contract, titles, titles)
+        if rendered_headers:
+            try:
+                merged_contract = with_rendered_headers(merged_contract, rendered_headers, rendered_headers)
+            except ValueError as conflict:
+                raise PluginContractViolation(str(conflict)) from conflict
 
-            merged_hash = merged_contract.version_hash()
-            if merged_hash == row.output_contract_hash:
-                return merged_contract
-            previous_hash_matches = (
-                nodes_table.c.output_contract_hash.is_(None)
-                if row.output_contract_hash is None
-                else nodes_table.c.output_contract_hash == row.output_contract_hash
-            )
-            result = conn.execute(
-                nodes_table.update()
-                .where(nodes_table.c.run_id == member_token.run_id)
-                .where(nodes_table.c.node_id == node_id)
-                .where(previous_hash_matches)
-                .values(
-                    output_contract_json=ContractAuditRecord.from_contract(merged_contract).to_json(),
-                    output_contract_hash=merged_hash,
-                )
-            )
-            if result.rowcount != 1:
-                raise AuditIntegrityError(
-                    f"Output contract compare-and-swap failed for node {node_id!r} in run {run_id!r}: "
-                    f"expected hash {row.output_contract_hash!r}, affected {result.rowcount} rows."
-                )
+        if generated_keys:
+            occupied = {field.original_name for field in merged_contract.fields}
+            titles: dict[str, str] = {}
+            for key in sorted(generated_keys):
+                if merged_contract.find_field(key) is None:
+                    titles[key] = first_free_fallback_name(key, occupied)
+                    occupied.add(titles[key])
+            merged_contract = with_rendered_headers(merged_contract, titles, titles)
+
+        merged_hash = merged_contract.version_hash()
+        if merged_hash == row.output_contract_hash:
             return merged_contract
+        previous_hash_matches = (
+            nodes_table.c.output_contract_hash.is_(None)
+            if row.output_contract_hash is None
+            else nodes_table.c.output_contract_hash == row.output_contract_hash
+        )
+        result = conn.execute(
+            nodes_table.update()
+            .where(nodes_table.c.run_id == run_id)
+            .where(nodes_table.c.node_id == node_id)
+            .where(previous_hash_matches)
+            .values(
+                output_contract_json=ContractAuditRecord.from_contract(merged_contract).to_json(),
+                output_contract_hash=merged_hash,
+            )
+        )
+        if result.rowcount != 1:
+            raise AuditIntegrityError(
+                f"Output contract compare-and-swap failed for node {node_id!r} in run {run_id!r}: "
+                f"expected hash {row.output_contract_hash!r}, affected {result.rowcount} rows."
+            )
+        return merged_contract

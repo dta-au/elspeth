@@ -11,6 +11,8 @@ from types import MappingProxyType
 from typing import Any
 from unittest.mock import patch
 
+import pytest
+
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.types import NodeID
@@ -225,6 +227,43 @@ class TestFinalizeFieldResolutionRerecord:
         factory = self._finalize(source, recorded=None)
 
         factory.run_lifecycle.record_source_field_resolution.assert_called_once()
+
+
+@pytest.mark.parametrize("discard", [False, True])
+def test_finalize_publishes_first_contract_without_a_valid_delivery(discard: bool) -> None:
+    from tests.fixtures.landscape import make_recorder_with_run
+    from tests.fixtures.plugins import ListSource
+    from tests.unit.core.landscape.test_run_source_integrity import _record_end, _refusal
+    from tests.unit.engine.test_processor import _make_contract
+
+    with make_landscape_db() as db:
+        setup = make_recorder_with_run(db=db, run_id="test-run", source_node_id="source-node", source_plugin_name="csv")
+        _record_end(setup, "loading", None)
+        if discard:
+            _refusal(setup, "invalid record")
+        ctx = PluginContext(run_id=setup.run_id, config={}, node_id=setup.source_node_id)
+        source = ListSource([], name="csv")
+        contract = _make_contract()
+        source._schema_contract = contract
+        Orchestrator(db)._source_driver.finalize_source_iteration(
+            _make_loop_ctx(ctx),
+            factory=setup.factory,
+            source_id=NodeID(setup.source_node_id),
+            active_source_name="orders",
+            source_operation_id=None,
+            recorded_field_resolution=None,
+            schema_contract_recorded=False,
+            source_end=SourceEnd(None),
+            interrupted_by_shutdown=False,
+            flush_end_of_input=False,
+            active_source=source,
+            coordination_token=setup.coordination_token,
+            check_coordination_latch=None,
+        )
+        assert ctx.contract is contract
+        assert setup.data_flow.get_node_contracts(setup.run_id, setup.source_node_id) == (None, contract)
+        saved = setup.run_lifecycle.get_run_source_resume_records(setup.run_id)[setup.source_node_id]
+        assert saved.schema_contract == contract and saved.lifecycle_state == "exhausted"
 
 
 class TestFinalizeSourceIterationContext:

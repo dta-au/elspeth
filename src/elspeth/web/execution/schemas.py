@@ -1259,6 +1259,7 @@ class RunDiagnosticsEvaluationResponse(_StrictResponse):
 
 
 RunHold = Literal["storage", "access", "waiting", "cannot_continue"]
+SettlementGate = Literal["stopped_by_system", "not_started"]
 
 
 class RunStatusResponse(_StrictResponse):
@@ -1271,8 +1272,7 @@ class RunStatusResponse(_StrictResponse):
     accounting: RunAccounting | None = None
     resume_notice: str | None = None
     error: str | None
-    # One gate value: recovery settled the run and ``error`` says why.
-    settlement: Literal["stopped_by_system"] | None = None
+    settlement: SettlementGate | None = None
     hold: RunHold | None = None
     landscape_run_id: str | None
     discard_summary: DiscardSummary | None = None

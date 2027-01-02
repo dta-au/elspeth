@@ -82,7 +82,14 @@ stays in the commit history.
     the wrong type follows the source's `on_validation_failure`, and an
     optional one that is missing arrives as null, which can change the output
     and the row's hash.
-15. Remove `persistence_path` from `ELSPETH_WEB__EXECUTION_RATE_LIMIT` before
+15. If an error in ELSPETH itself stops a run while it hands over a source
+    row, the run can't be resumed, also with `snapshot_for_resume: true`.
+    Start it again. A run whose input was not read to its end is never
+    recorded as completed.
+16. A Web run that an update overtook before it began is stored as `cancelled`
+    with `settlement: not_started` and the cancellation source `operator`. A
+    program that reads runs through the API must know these two values.
+17. Remove `persistence_path` from `ELSPETH_WEB__EXECUTION_RATE_LIMIT` before
     starting Web, even if limiting is disabled. Sessions keeps one count
     per service across all Web runs. CLI file sharing stays available.
 
@@ -94,6 +101,16 @@ stays in the commit history.
   missing, or it waits. If a run can't continue at all, the page says that you
   can cancel it and start again. The same reason appears when such a run keeps
   you from starting another.
+- **A run that an update overtook says "Not started".** If ELSPETH is updated
+  before a requested Web run begins, the page says that nothing was processed
+  and that you can start it again. Before, the run looked as if you had
+  cancelled it.
+- With several servers, a run that one of them set aside after an uncertain
+  write is no longer cancelled by another.
+- **A failed source row and its unfinished input are recorded together.** If an
+  error in ELSPETH itself stops a run while it hands over a source row, the
+  audit record says that the input was interrupted. Before, it could say that
+  the input had been read to its end.
 - **Text you were still writing comes back after an expired sign-in.** In the
   same tab, for up to 30 minutes, and only for the same person: a message, a
   prompt file, pasted YAML, an answer on a card, an edited earlier message, the

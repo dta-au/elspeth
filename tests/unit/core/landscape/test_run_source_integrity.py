@@ -6,14 +6,14 @@ from collections.abc import Iterator
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import Table, select, update
 from sqlalchemy.exc import IntegrityError
 
 from elspeth.contracts import NodeType
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.schema_contract import FieldContract, SchemaContract
 from elspeth.contracts.source_end import SourceCutShort
-from elspeth.core.landscape.schema import run_sources_table, runs_table, validation_errors_table
+from elspeth.core.landscape.schema import nodes_table, run_sources_table, runs_table, validation_errors_table
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.landscape import RecorderSetup, make_recorder_with_run, register_test_node
 
@@ -115,7 +115,162 @@ def test_first_row_contract_backfill_is_idempotent_and_resume_preserves_it(recor
         source_node_id=setup.source_node_id, schema_contract=contract, coordination_token=setup.coordination_token
     )
     assert _sources(setup) == after
+    assert setup.data_flow.get_node_contracts(setup.run_id, setup.source_node_id) == (None, contract)
     assert setup.run_lifecycle.get_run_source_resume_records(setup.run_id)[setup.source_node_id].schema_contract == contract
+
+
+def _publication(setup: RecorderSetup) -> tuple[object, ...]:
+    with setup.db.read_only_connection() as conn:
+        return tuple(conn.execute(select(table).order_by(*table.primary_key.columns)).all() for table in (run_sources_table, nodes_table))
+
+
+@pytest.mark.parametrize(
+    "table,column",
+    [
+        (run_sources_table, "schema_contract_json"),
+        (run_sources_table, "schema_contract_hash"),
+        (nodes_table, "output_contract_json"),
+        (nodes_table, "output_contract_hash"),
+    ],
+)
+@pytest.mark.parametrize("damage", ["absent", "invalid"])
+def test_first_contract_refuses_damaged_pair(recorder_setup: RecorderSetup, table: Table, column: str, damage: str) -> None:
+    setup, contract = _source_setup(recorder_setup)
+    setup.data_flow.update_node_output_contract(setup.source_node_id, contract, member_token=setup.coordination_token.membership)
+    with setup.db.write_connection() as conn:
+        value = None if damage == "absent" else ("[]" if column in {"schema_contract_json", "output_contract_json"} else "f" * 32)
+        assert conn.execute(table.update().values({column: value})).rowcount == 1
+    before = _publication(setup)
+    with pytest.raises(AuditIntegrityError):
+        setup.run_lifecycle.update_run_source_contract(
+            source_node_id=setup.source_node_id, schema_contract=contract, coordination_token=setup.coordination_token
+        )
+    assert _publication(setup) == before
+
+
+@pytest.mark.parametrize("change", ["omit", "retype", "extend"])
+def test_first_source_contract_preserves_node_fields(recorder_setup: RecorderSetup, change: str) -> None:
+    setup, _ = _source_setup(recorder_setup, contract=False)
+    node = setup.source_node_id
+    prior = FieldContract("id", "id", int, True, "inferred")
+    recorded = SchemaContract(mode="OBSERVED", fields=(prior,), locked=True)
+    setup.data_flow.update_node_output_contract(node, recorded, member_token=setup.coordination_token.membership)
+    fields = [FieldContract("name", "name", str, True, "inferred")]
+    if change != "omit":
+        fields.insert(0, prior if change == "extend" else FieldContract("id", "id", str, True, "inferred"))
+    candidate = SchemaContract(mode="OBSERVED", fields=tuple(fields), locked=True)
+
+    def publish() -> None:
+        setup.run_lifecycle.update_run_source_contract(
+            source_node_id=node, schema_contract=candidate, coordination_token=setup.coordination_token
+        )
+
+    if change == "extend":
+        publish()
+        assert setup.data_flow.get_node_contracts(setup.run_id, node) == (None, candidate)
+        assert setup.run_lifecycle.get_run_source_resume_records(setup.run_id)[node].schema_contract == candidate
+    else:
+        before = _publication(setup)
+        with pytest.raises(AuditIntegrityError):
+            publish()
+        assert _publication(setup) == before
+
+
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize("fault", ["node", "leader", "no-candidate"])
+def test_refused_publication_preserves_context_and_prior_pair(recorder_setup: RecorderSetup, replay: bool, fault: str) -> None:
+    from unittest.mock import Mock
+
+    from elspeth.contracts.errors import RunLeadershipLostError
+    from elspeth.contracts.types import NodeID
+    from elspeth.engine.orchestrator.source_iteration import SourceIterationDriver
+    from elspeth.engine.orchestrator.source_replay import AuditedSource
+    from tests.fixtures.factories import make_context
+
+    setup, prior = _source_setup(recorder_setup, contract=False)
+    ctx = make_context(run_id=setup.run_id, landscape=setup.factory.plugin_audit_writer(), coordination_token=setup.coordination_token)
+    ctx.contract = prior
+    active = Mock()
+    contract = (
+        None
+        if fault == "no-candidate"
+        else SchemaContract(mode="OBSERVED", fields=(FieldContract("id", "id", int, True, "inferred"),), locked=True)
+    )
+    active.get_schema_contract.return_value = contract
+    audited = AuditedSource("orders", setup.source_node_id, (), contract, "{}", None, None) if replay else None
+    if fault == "leader":
+        setup.factory.run_coordination.release_seat(token=setup.coordination_token)
+    elif fault == "node":
+        with setup.db.write_connection() as conn:
+            conn.exec_driver_sql("CREATE TRIGGER refuse_node BEFORE UPDATE ON nodes BEGIN SELECT RAISE(IGNORE); END")
+
+    def publish() -> bool:
+        return SourceIterationDriver._record_source_contract(
+            setup.factory, NodeID(setup.source_node_id), ctx, active, audited, setup.coordination_token
+        )
+
+    before = _publication(setup)
+    if fault == "no-candidate":
+        assert not publish()
+    else:
+        with pytest.raises(RunLeadershipLostError if fault == "leader" else AuditIntegrityError):
+            publish()
+    assert _publication(setup) == before
+    assert ctx.contract is prior
+    assert active.get_schema_contract.call_count == (0 if replay else 1)
+
+
+def test_fixed_registration_and_later_source_growth_remain_distinct(recorder_setup: RecorderSetup) -> None:
+    from elspeth.contracts.schema import SchemaConfig
+
+    setup = recorder_setup
+    owner = setup.coordination_token
+    field = FieldContract("id", "id", int, True, "declared")
+    fixed = SchemaContract(mode="FIXED", fields=(field,), locked=True)
+    setup.data_flow.register_node(
+        "csv",
+        NodeType.SOURCE,
+        "1",
+        {},
+        node_id="fixed",
+        output_contract=fixed,
+        schema_config=SchemaConfig.from_dict({"mode": "fixed", "fields": ["id: int"]}),
+        coordination_token=owner,
+    )
+    setup.run_lifecycle.record_run_source(
+        source_node_id="fixed",
+        source_name="fixed",
+        plugin_name="csv",
+        config_hash=fake_sha256("csv"),
+        lifecycle_state="ready",
+        schema_contract=fixed,
+        coordination_token=owner,
+    )
+    before = _publication(setup)
+    setup.run_lifecycle.update_run_source_contract(source_node_id="fixed", schema_contract=fixed, coordination_token=owner)
+    assert _publication(setup) == before
+    initial = SchemaContract(mode="OBSERVED", fields=(field,), locked=True)
+    grown = SchemaContract(mode="OBSERVED", fields=(field, FieldContract("later", "later", str, False, "inferred")), locked=True)
+    for state, contract in (("loading", initial), ("exhausted", grown)):
+        setup.run_lifecycle.record_run_source(
+            source_node_id=setup.source_node_id,
+            source_name="orders",
+            plugin_name="csv",
+            config_hash=fake_sha256("csv"),
+            lifecycle_state=state,
+            schema_contract=contract,
+            coordination_token=owner,
+        )
+        if state == "loading":
+            setup.run_lifecycle.update_run_source_contract(
+                source_node_id=setup.source_node_id, schema_contract=initial, coordination_token=owner
+            )
+    assert setup.data_flow.get_node_contracts(setup.run_id, setup.source_node_id) == (None, initial)
+    with setup.db.read_only_connection() as conn:
+        assert (
+            conn.scalar(select(run_sources_table.c.schema_contract_hash).where(run_sources_table.c.source_node_id == setup.source_node_id))
+            == grown.version_hash()
+        )
 
 
 @pytest.mark.parametrize("recorded, scoped", [(False, False), (True, False), (True, True)])

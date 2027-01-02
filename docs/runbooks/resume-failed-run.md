@@ -64,6 +64,10 @@ quarantine decisions and validation-error identities; it does not reopen the
 file or rerun source validation. Source rows discarded during validation stay
 discarded.
 
+If an error in ELSPETH itself stops the run while it hands over a source row,
+the run can't be resumed. Start it again from the beginning. Rows that were
+still waiting are recorded as abandoned.
+
 Keep the original source options and the rest of the compatible configuration
 for the resume attempt. Check eligibility first, then execute:
 

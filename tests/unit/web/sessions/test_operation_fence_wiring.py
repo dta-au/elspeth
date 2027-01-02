@@ -50,7 +50,7 @@ from elspeth.web.composer import tool_batch
 from elspeth.web.composer.session_tool import SessionToolOwner
 from elspeth.web.coordination import repository as coordination_repository
 from elspeth.web.coordination.approval_authority import ApprovalGateInputs
-from elspeth.web.coordination.contracts import SessionOperationContext
+from elspeth.web.coordination.contracts import CancellationSource, SessionOperationContext
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.execution.envelope import RunExecutionInput
 from elspeth.web.execution.service import ExecutionServiceImpl, close_execute_lease_before_transfer
@@ -982,6 +982,7 @@ def test_fenced_unit_of_work_exposes_only_exact_composed_capabilities() -> None:
                         ("run_id", inspect.Parameter.KEYWORD_ONLY, UUID),
                         ("reason", inspect.Parameter.KEYWORD_ONLY, sessions_protocol.RecoveryRequiredReason),
                         ("message", inspect.Parameter.KEYWORD_ONLY, str),
+                        ("source", inspect.Parameter.KEYWORD_ONLY, CancellationSource),
                     ),
                     type(None),
                 ),

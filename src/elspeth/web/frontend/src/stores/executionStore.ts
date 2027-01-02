@@ -459,6 +459,12 @@ function applyRunEvent(
     recent_errors: recentErrors,
     status,
   };
+  if (status === "cancelled") {
+    const row = state.runs.find((run) => run.id === event.run_id);
+    newProgress.cancellation = state.progress?.cancellation ?? {
+      status, error: null, awaitingSettlement: !state.progress?.cancel_requested && !row?.cancel_requested,
+    };
+  }
 
   // The collapsed summary and run history must retire live counts together.
   let updatedRuns = state.runs;
@@ -468,6 +474,7 @@ function applyRunEvent(
         ? {
             ...r,
             status: newProgress.status,
+            awaitingSettlement: r.status === status ? r.awaitingSettlement : newProgress.cancellation?.awaitingSettlement,
             hold: null,
             cancel_requested: false,
             accounting,
@@ -528,6 +535,7 @@ function mergeRunListRows(
       if (activeTerminalStatus) {
         return {
           ...run, status: activeTerminalStatus, cancel_requested: false, hold: null,
+          ...state.progress?.cancellation,
           accounting: state.progress?.accounting ?? null, discard_summary: null,
         };
       }
@@ -543,6 +551,7 @@ function mergeRunListRows(
         conflicts.add(run.id);
         return current ?? {
           ...run, status: knownTerminalStatus, accounting: state.progress?.accounting ?? null, discard_summary: null,
+          ...state.progress?.cancellation,
         };
       }
     }
@@ -550,6 +559,7 @@ function mergeRunListRows(
     return {
       ...current,
       ...run,
+      awaitingSettlement: false,
       accounting: run.accounting ??
         (run.accounting_corruption ? null : current.accounting),
       accounting_corruption: run.accounting_corruption ??
@@ -622,6 +632,9 @@ function projectRunList(
       ...state.progress,
       ...accountingCounters(accounting),
       status: activeRow.status,
+      cancellation: activeRow.status === "cancelled" ? {
+        status: activeRow.status, settlement: activeRow.settlement, error: activeRow.error, awaitingSettlement: activeRow.awaitingSettlement,
+      } : undefined,
       cancel_requested: false,
       accounting,
     },
@@ -637,7 +650,7 @@ function projectRunList(
   };
 }
 
-function requestTerminalReconciliation(runId: string): void {
+function requestTerminalReconciliation(runId: string, awaitingSettlement = false): void {
   if (terminalConflictReconciliationClaims.has(runId)) return;
   const state = useExecutionStore.getState();
   const sessionId = state.activeRunId === runId
@@ -655,12 +668,15 @@ function requestTerminalReconciliation(runId: string): void {
   terminalConflictReconciliationClaims.set(runId, claim);
   void (async () => {
     try {
-      for (let attempt = 0; attempt < TERMINAL_RECONCILIATION_MAX_ATTEMPTS; attempt += 1) {
+      for (let attempt = 0; awaitingSettlement || attempt < TERMINAL_RECONCILIATION_MAX_ATTEMPTS; attempt += 1) {
         if (terminalConflictReconciliationClaims.get(runId) !== claim || claim.confirmed) return;
-        await readTerminalWithDeadline(sessionId, runId, claim);
+        const current = useExecutionStore.getState();
+        if (awaitingSettlement && (current.activeRunId !== runId || !current.progress?.cancellation?.awaitingSettlement ||
+          useSessionStore.getState().activeSessionId !== sessionId)) return;
+        await readTerminalWithDeadline(sessionId, awaitingSettlement && attempt === 0 ? undefined : runId, claim);
         if (terminalConflictReconciliationClaims.get(runId) !== claim || claim.confirmed) return;
-        if (attempt + 1 < TERMINAL_RECONCILIATION_MAX_ATTEMPTS) {
-          const delay = TERMINAL_RECONCILIATION_INITIAL_DELAY_MS * 2 ** attempt;
+        if (awaitingSettlement || attempt + 1 < TERMINAL_RECONCILIATION_MAX_ATTEMPTS) {
+          const delay = TERMINAL_RECONCILIATION_INITIAL_DELAY_MS * 2 ** Math.min(attempt, 4);
           await new Promise<void>((resolve) => {
             claim.wake = resolve;
             claim.retryTimer = setTimeout(() => {
@@ -690,7 +706,7 @@ function requestTerminalReconciliation(runId: string): void {
 
 async function readTerminalWithDeadline(
   sessionId: string,
-  runId: string,
+  runId: string | undefined,
   claim: TerminalReconciliationClaim,
 ): Promise<void> {
   const controller = new AbortController();
@@ -1231,7 +1247,8 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
     function refreshTerminalProjections(): void {
       const sessionId = useSessionStore.getState().activeSessionId;
       if (sessionId) {
-        void get().loadRuns(sessionId);
+        if (get().progress?.cancellation?.awaitingSettlement) requestTerminalReconciliation(runId, true);
+        else void get().loadRuns(sessionId);
         void useBlobStore.getState().loadBlobs(sessionId);
       }
     }
@@ -1381,9 +1398,17 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
             : currentRun && isTerminalRunStatus(currentRun.status)
               ? currentRun.status
               : null;
+        const waiting = currentTerminalStatus === "cancelled" && (currentRun ?? state.progress?.cancellation)?.awaitingSettlement;
+        const cancellation: RunProgress["cancellation"] = result.status === "cancelled" || (waiting && result.cancel_requested)
+          ? { status: "cancelled", error: result.error ?? null, settlement: result.settlement, awaitingSettlement: false }
+          : undefined;
         if (currentTerminalStatus !== null) {
           terminalConflict =
             isTerminal && result.status !== currentTerminalStatus;
+          if (waiting && cancellation) return {
+            runs: state.runs.map((run) => run.id === runId ? { ...run, ...cancellation } : run),
+            progress: ownsRun && state.progress ? { ...state.progress, cancellation } : state.progress,
+          };
           return {};
         }
         if (isTerminal) runTerminalRevision += 1;
@@ -1395,6 +1420,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
                   ...run,
                   ...(isTerminal ? { accounting: null, discard_summary: null, hold: null } : {}),
                   status: result.status,
+                  ...cancellation,
                   cancel_requested: result.cancel_requested,
                 }
               : run,
@@ -1406,6 +1432,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
                     ? { ...unknownCounters, accounting: null, recent_errors: state.progress.recent_errors }
                     : state.progress),
                   status: result.status,
+                  cancellation,
                   cancel_requested: result.cancel_requested,
                 }
               : state.progress,
@@ -1420,8 +1447,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
           error: null,
         };
       });
-      // The cancel response carries only status, including for runs cancelled
-      // from history. Conflict reconciliation already reads the list.
+      // Conflict reconciliation already reads the list for final accounting.
       if (terminalConflict) {
         requestTerminalReconciliation(runId);
       } else if (refreshAccounting && sessionIdAtStart && useSessionStore.getState().activeSessionId === sessionIdAtStart) {
