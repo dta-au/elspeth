@@ -112,19 +112,21 @@ def _bucket_pins(raw: str) -> dict[str, tuple[int, int]]:
 # For reconcile and commit, record_attempt_result checks the in-flight lease
 # with read_landscape_decision_time (SELECT <expression>) and lease_is_live
 # (SELECT sink_effects). All seven extra statements are fixed per run.
+# The first source contract is published in one transaction, not two: one BEGIN,
+# one commit and one membership UPDATE fewer per run.
 _PINS: dict[str, dict[str, dict[str, object]]] = {
     "sqlite": {
         "linear": {
             "counters": {
-                "statements": (819, 95),
-                "commits": (96, 11),
+                "statements": (817, 95),
+                "commits": (95, 11),
                 "core.canonical.canonical_json": (23, 17),
                 "core.canonical.stable_hash": (15, 14),
                 "contracts.hashing.canonical_json": (127, 112),
                 "contracts.hashing.stable_hash": (37, 64),
             },
             "sql_buckets": _bucket_pins("""
-BEGIN <expression> 108 11
+BEGIN <expression> 107 11
 DELETE checkpoints 1 0
 INSERT artifacts 1 0
 INSERT calls 3 0
@@ -197,7 +199,7 @@ UPDATE operations 2 0
 UPDATE payload_namespaces 1 0
 UPDATE run_coordination 121 3
 UPDATE run_sources 3 0
-UPDATE run_workers 3 6
+UPDATE run_workers 2 6
 UPDATE runs 1 0
 UPDATE sink_effect_attempts 3 0
 UPDATE sink_effect_members 2 0
@@ -209,15 +211,15 @@ WITH <expression> 1 0
         },
         "fork": {
             "counters": {
-                "statements": (880, 451),
-                "commits": (105, 55),
+                "statements": (878, 451),
+                "commits": (104, 55),
                 "core.canonical.canonical_json": (27, 57),
                 "core.canonical.stable_hash": (19, 23),
                 "contracts.hashing.canonical_json": (135, 339),
                 "contracts.hashing.stable_hash": (41, 218),
             },
             "sql_buckets": _bucket_pins("""
-BEGIN <expression> 123 63
+BEGIN <expression> 122 63
 DELETE checkpoints 1 0
 INSERT artifacts 1 0
 INSERT calls 3 0
@@ -299,7 +301,7 @@ UPDATE operations 2 0
 UPDATE payload_namespaces 1 0
 UPDATE run_coordination 130 18
 UPDATE run_sources 3 0
-UPDATE run_workers 3 14
+UPDATE run_workers 2 14
 UPDATE runs 1 0
 UPDATE sink_effect_attempts 3 0
 UPDATE sink_effect_members 2 0
@@ -313,8 +315,8 @@ WITH <expression> 1 0
     "postgres": {
         "linear": {
             "counters": {
-                "statements": (679, 80),
-                "commits": (96, 11),
+                "statements": (678, 80),
+                "commits": (95, 11),
                 "core.canonical.canonical_json": (23, 17),
                 "core.canonical.stable_hash": (15, 14),
                 "contracts.hashing.canonical_json": (127, 112),
@@ -391,7 +393,7 @@ WITH <expression> 1 0
                 "UPDATE payload_namespaces": (1, 0),
                 "UPDATE run_coordination": (121, 3),
                 "UPDATE run_sources": (3, 0),
-                "UPDATE run_workers": (3, 6),
+                "UPDATE run_workers": (2, 6),
                 "UPDATE runs": (1, 0),
                 "UPDATE sink_effect_attempts": (3, 0),
                 "UPDATE sink_effect_members": (2, 0),
@@ -403,8 +405,8 @@ WITH <expression> 1 0
         },
         "fork": {
             "counters": {
-                "statements": (719, 355),
-                "commits": (105, 55),
+                "statements": (718, 355),
+                "commits": (104, 55),
                 "core.canonical.canonical_json": (27, 57),
                 "core.canonical.stable_hash": (19, 23),
                 "contracts.hashing.canonical_json": (135, 339),
@@ -490,7 +492,7 @@ WITH <expression> 1 0
                 "UPDATE payload_namespaces": (1, 0),
                 "UPDATE run_coordination": (130, 18),
                 "UPDATE run_sources": (3, 0),
-                "UPDATE run_workers": (3, 14),
+                "UPDATE run_workers": (2, 14),
                 "UPDATE runs": (1, 0),
                 "UPDATE sink_effect_attempts": (3, 0),
                 "UPDATE sink_effect_members": (2, 0),

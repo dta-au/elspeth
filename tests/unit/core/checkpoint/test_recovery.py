@@ -381,7 +381,7 @@ def test_can_resume_rejects_failed_run_without_checkpoint(db: LandscapeDB, recov
 
     check = recovery_manager.can_resume("run-no-checkpoint", _create_graph())
     assert check.can_resume is False
-    assert check.reason == "Run has no resume baseline (run predates run-start checkpointing or checkpointing was disabled)"
+    assert check.reason == "Run has no resume baseline (checkpointing was disabled)"
     assert check.cause is ResumeRefusalCause.CHECKPOINT_MISSING
 
 

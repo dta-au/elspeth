@@ -50,7 +50,8 @@ _REVIEWED = {
     "core/landscape/model_loaders.py:TransformErrorLoader.load": ("row.error_details_json",),
     "core/landscape/terminal_transform_failures.py:_ranked_errors": ("errors.c.error_details_json",),
     "core/landscape/terminal_transform_failures.py:deciding_transform_errors": ("ranked.c.error_details_json",),
-    _STATE_REPO + "record_failed_source_quarantine_state_on": (_STATES,),
+    # Reads its own insert back and compares it with what it wrote.
+    _STATE_REPO + "record_failed_source_state_on": (_STATES, "loaded.error_json"),
     _STATE_REPO + "validate_existing_source_completed_node_state_on": (_STATES,),
     # Compares the exact recorded bytes with the work item's own message.
     _STATE_REPO + "validate_existing_source_rejected_node_state_on": (_STATES,),

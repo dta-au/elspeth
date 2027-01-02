@@ -1365,9 +1365,21 @@ class TestProcessRowNoTransforms:
                 coordination_token=coordination_token,
             )
 
+    @staticmethod
+    def _record_loading_source(factory: RecorderFactory, node: str = "source-0") -> None:
+        factory.run_lifecycle.record_run_source(
+            source_node_id=node,
+            source_name=node,
+            plugin_name="test-source" if node == "source-0" else "secondary-source",
+            config_hash=fake_sha256(node),
+            lifecycle_state="loading",
+            coordination_token=leader_coordination_token(factory, "test-run"),
+        )
+
     def test_source_boundary_violation_records_failed_outcome_and_failed_source_state(self) -> None:
         """Tier-1 source boundary failures must still leave terminal audit evidence."""
         db, factory = _make_factory()
+        self._record_loading_source(factory)
         processor = _make_processor(
             factory,
             source_plugin=self._source_plugin(declared_guaranteed_fields=frozenset({"customer_id"})),
@@ -1440,6 +1452,8 @@ class TestProcessRowNoTransforms:
             schema_config=_DYNAMIC_SCHEMA,
             coordination_token=leader_coordination_token(factory, "test-run"),
         )
+        self._record_loading_source(factory)
+        self._record_loading_source(factory, "source-1")
         processor = _make_processor(
             factory,
             source_plugin=self._source_plugin(declared_guaranteed_fields=frozenset({"customer_id"})),
@@ -1501,6 +1515,8 @@ class TestProcessRowNoTransforms:
             ).scalar_one()
 
         assert row_source_node_id == "source-1"
+        sources = factory.run_lifecycle.get_run_source_lifecycle_records("test-run")
+        assert {key: value.lifecycle_state for key, value in sources.items()} == {"source-0": "loading", "source-1": "interrupted"}
         assert len(failed_states) == 1
         [source_state] = failed_states
         assert source_state.node_id == "source-1"
@@ -1542,7 +1558,7 @@ class TestProcessRowNoTransforms:
 
         with (
             patch("elspeth.engine.processor.run_boundary_checks", side_effect=_raise_source_boundary),
-            patch.object(factory.data_flow, "record_token_outcome_leader", side_effect=LandscapeRecordError("token outcome DB down")),
+            patch.object(factory.data_flow.outcomes, "record_token_outcome_on", side_effect=LandscapeRecordError("token outcome DB down")),
             pytest.raises(
                 AuditIntegrityError,
                 match=r"Failed to record SourceGuaranteedFieldsViolation FAILED outcome for token .* on source boundary",
@@ -1592,7 +1608,7 @@ class TestProcessRowNoTransforms:
 
         with (
             patch("elspeth.engine.processor.run_boundary_checks", side_effect=_raise_source_boundary),
-            patch.object(factory.data_flow, "record_token_outcome_leader", side_effect=ValueError("recorder bug")),
+            patch.object(factory.data_flow.outcomes, "record_token_outcome_on", side_effect=ValueError("recorder bug")),
             pytest.raises(ValueError, match="recorder bug"),
         ):
             processor.process_row(
@@ -1636,7 +1652,9 @@ class TestProcessRowNoTransforms:
 
         with (
             patch("elspeth.engine.processor.run_boundary_checks", side_effect=_raise_source_boundary),
-            patch.object(factory.execution, "complete_node_state", side_effect=LandscapeRecordError("source state DB down")),
+            patch.object(
+                factory.execution.node_states, "record_failed_source_state_on", side_effect=LandscapeRecordError("source state DB down")
+            ),
             pytest.raises(
                 AuditIntegrityError,
                 match=r"Failed to record FAILED source node state for token .* on source boundary",
@@ -1686,7 +1704,7 @@ class TestProcessRowNoTransforms:
 
         with (
             patch("elspeth.engine.processor.run_boundary_checks", side_effect=_raise_source_boundary),
-            patch.object(factory.execution, "complete_node_state", side_effect=RuntimeError("source state bug")),
+            patch.object(factory.execution.node_states, "record_failed_source_state_on", side_effect=RuntimeError("source state bug")),
             pytest.raises(RuntimeError, match="source state bug"),
         ):
             processor.process_row(
@@ -1701,6 +1719,7 @@ class TestProcessRowNoTransforms:
     def test_source_boundary_token_completed_telemetry_failure_does_not_interrupt_audit_recording(self) -> None:
         """Best-effort telemetry must not break the FAILED-audit pair on source violations."""
         db, factory = _make_factory()
+        self._record_loading_source(factory)
         processor = _make_processor(
             factory,
             source_plugin=self._source_plugin(declared_guaranteed_fields=frozenset({"customer_id"})),
@@ -1763,8 +1782,9 @@ class TestProcessRowNoTransforms:
         _assert_outcome_pair(outcomes[0], TerminalOutcome.FAILURE, TerminalPath.UNROUTED)
 
     def test_source_boundary_framework_bug_records_failed_outcome_and_failed_source_state(self) -> None:
-        """Tier-1 framework bugs after token creation must still leave terminal audit evidence."""
+        """Framework bugs after identity allocation must still leave terminal audit evidence."""
         db, factory = _make_factory()
+        self._record_loading_source(factory)
         processor = _make_processor(
             factory,
             source_plugin=self._source_plugin(declared_guaranteed_fields=frozenset({"customer_id"})),
@@ -1810,6 +1830,108 @@ class TestProcessRowNoTransforms:
         assert source_state.status == NodeStateStatus.FAILED
         assert len(outcomes) == 1
         _assert_outcome_pair(outcomes[0], TerminalOutcome.FAILURE, TerminalPath.UNROUTED)
+
+    @pytest.mark.parametrize("kind", ["plugin", "aggregate", "orchestration"])
+    def test_source_fault_preserves_input_and_exception(self, kind: str) -> None:
+        from sqlalchemy import select
+
+        from elspeth.contracts.audit_evidence import AuditEvidenceBase
+        from elspeth.contracts.declaration_contracts import AggregateDeclarationContractViolation, _mark_aggregate_dispatched
+        from elspeth.contracts.errors import ExecutionError, PluginContractViolation
+        from elspeth.core.canonical import stable_hash
+        from elspeth.core.checkpoint.serialization import checkpoint_dumps
+        from elspeth.core.landscape.schema import node_states_table, rows_table, token_outcomes_table, tokens_table
+        from elspeth.core.payload_ledger.rejections import source_row_id
+
+        db, factory = _make_factory()
+        self._record_loading_source(factory)
+        processor = _make_processor(factory, source_plugin=self._source_plugin(declared_guaranteed_fields=frozenset()))
+        ctx = make_context(landscape=factory.plugin_audit_writer(), coordination_token=leader_coordination_token(factory, "test-run"))
+        data = {"value": 42, "nested": [{"name": "example"}]}
+        source = _make_source_row(data)
+        assert source.contract is not None
+        fault: Exception = PluginContractViolation("first")
+        if kind == "aggregate":
+            fault = AggregateDeclarationContractViolation(
+                plugin="test-source", violations=(PluginContractViolation("first"), PluginContractViolation("second")), message="both"
+            )
+            _mark_aggregate_dispatched(fault)
+        elif kind == "orchestration":
+            fault = OrchestrationInvariantError("wiring")
+        with patch("elspeth.engine.processor.run_boundary_checks", side_effect=fault), pytest.raises(type(fault)) as caught:
+            processor.process_row(3, source, [], ctx, source_row_index=7, ingest_sequence=11)
+        assert caught.value is fault
+        with db.connection() as conn:
+            row = conn.execute(select(rows_table)).one()
+            token = conn.execute(select(tokens_table)).one()
+            outcome = conn.execute(select(token_outcomes_table)).one()
+            state = conn.execute(select(node_states_table)).one()
+        assert row.row_id == token.row_id == source_row_id("test-run", "source-0", 7)
+        assert (row.row_index, row.source_row_index, row.ingest_sequence) == (3, 7, 11)
+        assert row.source_contract_json == checkpoint_dumps(source.contract.to_checkpoint_format())
+        assert row.source_data_hash == state.input_hash == stable_hash(data)
+        assert state.token_id == outcome.token_id == token.token_id
+        assert (state.step_index, state.attempt, state.claim_first_attempt, state.duration_ms) == (0, 0, 0, 0)
+        assert (state.status, state.output_hash, state.success_reason_json) == ("failed", None, None)
+        assert state.completed_at >= state.started_at
+        context = fault.to_audit_dict() if isinstance(fault, AuditEvidenceBase) else None
+        expected = ExecutionError(exception=str(fault), exception_type=type(fault).__name__, phase="source_boundary_check", context=context)
+        assert state.error_json == canonical_json(expected.to_dict())
+        assert outcome.context_json == (canonical_json(context) if context is not None else None)
+        assert outcome.error_hash == compute_error_hash(f"{type(fault).__name__}:source-0")
+        assert (outcome.outcome, outcome.path, outcome.completed) == ("failure", "unrouted", 1)
+
+    @pytest.mark.parametrize("point", ["outcome", "state", "readback", "leader", "insert", "lifecycle"])
+    def test_source_recording_failure_leaves_no_intake(self, point: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        from sqlalchemy import Insert, Update, event, select
+        from sqlalchemy.exc import IntegrityError
+
+        from elspeth.contracts.errors import RunLeadershipLostError
+        from elspeth.core.landscape.schema import (
+            node_states_table,
+            rows_table,
+            run_sources_table,
+            token_outcomes_table,
+            token_work_items_table,
+            tokens_table,
+        )
+
+        db, factory = _make_factory()
+        self._record_loading_source(factory)
+        processor = _make_processor(factory, source_plugin=self._source_plugin(declared_guaranteed_fields=frozenset()))
+        owner = leader_coordination_token(factory, "test-run")
+        ctx = make_context(landscape=factory.plugin_audit_writer(), coordination_token=owner)
+        states = factory.execution.node_states
+        if point == "leader":
+            factory.run_coordination.release_seat(token=owner)
+        elif point in {"insert", "lifecycle"}:
+
+            def refuse(conn: Any, clause: Any, *args: Any) -> None:
+                if point == "insert" and isinstance(clause, Insert) and clause.table is node_states_table:
+                    raise IntegrityError(None, None, ValueError("state refused"))
+                if point == "lifecycle" and isinstance(clause, Update) and clause.table is run_sources_table:
+                    raise IntegrityError(None, None, ValueError("lifecycle refused"))
+
+            event.listen(db.engine, "before_execute", refuse)
+        elif point == "readback":
+            monkeypatch.setattr(states._node_state_loader, "load", Mock(side_effect=AuditIntegrityError("bad state")))
+        elif point == "outcome":
+            monkeypatch.setattr(factory.data_flow.outcomes, "record_token_outcome_on", Mock(side_effect=LandscapeRecordError("outcome")))
+        else:
+            monkeypatch.setattr(states, "record_failed_source_state_on", Mock(side_effect=LandscapeRecordError("state")))
+        with (
+            patch("elspeth.engine.processor.run_boundary_checks", side_effect=FrameworkBugError("source check")),
+            patch.object(processor, "_emit_token_completed") as notified,
+            pytest.raises(RunLeadershipLostError if point == "leader" else AuditIntegrityError) as caught,
+        ):
+            processor.process_row(0, _make_source_row(), [], ctx, source_row_index=0, ingest_sequence=0)
+        notified.assert_not_called()
+        if point != "leader":
+            assert isinstance(caught.value.__cause__, LandscapeRecordError)
+        with db.connection() as conn:
+            assert conn.execute(select(run_sources_table.c.lifecycle_state)).scalar_one() == "loading"
+            for table in (rows_table, tokens_table, token_outcomes_table, node_states_table, token_work_items_table):
+                assert conn.execute(select(table)).first() is None
 
     def test_batch_flush_token_completed_telemetry_failure_does_not_interrupt_failed_audit_recording(self) -> None:
         """Best-effort telemetry must not interrupt per-token FAILED batch-flush audit writes."""

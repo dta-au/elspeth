@@ -1711,7 +1711,8 @@ class TestResumeFinalizesAsFailed:
 
         orders_contract = _observed_contract("order_id", int)
         refunds_contract = _observed_contract("refund_id", str)
-        orch = _make_orchestrator(make_landscape_db())
+        setup = make_recorder_with_run(run_id="run-1", source_node_id="source-orders")
+        orch = _make_orchestrator(setup.db)
         source = _specced_source(output_schema=MagicMock(spec=BaseModel))
         source.name = "csv"
         source.config = {"path": "refunds.csv"}
@@ -1727,14 +1728,29 @@ class TestResumeFinalizesAsFailed:
             transforms=(),
             sinks={"refunds_sink": _specced_sink()},
         )
-        factory = MagicMock(spec=RecorderFactory)
+        from sqlalchemy import Update, event
+
+        from elspeth.core.landscape.schema import nodes_table, run_sources_table
+        from tests.fixtures.landscape import register_test_node
+
+        factory = setup.factory
+        register_test_node(factory.data_flow, setup.run_id, "source-refunds", node_type=NodeType.SOURCE, plugin_name="csv")
         events: list[str] = []
-        factory.run_lifecycle.update_run_source_contract.side_effect = lambda **kwargs: events.append("source_contract")
-        factory.data_flow.update_node_output_contract.side_effect = lambda *args, **kwargs: events.append("node_contract")
         processor = _mock_processor()
+
+        @event.listens_for(setup.db.engine, "after_execute")
+        def recorded(conn, statement, *args):
+            if isinstance(statement, Update):
+                if statement.table is run_sources_table:
+                    events.append("source_contract")
+                elif statement.table is nodes_table:
+                    events.append("node_contract")
 
         def _process_row(**kwargs):
             events.append("process")
+            saved = factory.run_lifecycle.get_run_source_resume_records(setup.run_id)
+            assert saved["source-refunds"].schema_contract == refunds_contract
+            assert factory.data_flow.get_node_contracts(setup.run_id, "source-refunds") == (None, refunds_contract)
             assert kwargs["ctx"].contract is refunds_contract
             raise RuntimeError("boom after source contract persisted")
 
@@ -1767,7 +1783,7 @@ class TestResumeFinalizesAsFailed:
                 active_source_name="refunds",
                 active_source=source,
                 flush_end_of_input=True,
-                coordination_token=CoordinationToken(run_id="run-1", worker_id="worker:test", leader_epoch=1),
+                coordination_token=setup.coordination_token,
                 check_coordination_latch=None,
             )
 

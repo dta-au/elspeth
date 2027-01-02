@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import multiprocessing
 import os
+import signal
 import sys
 from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
@@ -118,6 +119,57 @@ def _die_after_engine_result(session_url, landscape_url, data_dir, terminal, con
         freeze_declaration_registry()
         freeze_tier_registry()
         with LandscapeDB.from_url(landscape_url) as db:
+            if terminal == "sealed_failure":
+                from unittest.mock import patch
+
+                from tests.fixtures.base_classes import as_sink, as_source
+                from tests.fixtures.pipeline import build_production_graph
+                from tests.fixtures.plugins import CollectSink
+
+                from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
+                from elspeth.contracts.errors import FrameworkBugError
+                from elspeth.core.checkpoint import CheckpointManager
+                from elspeth.core.config import CheckpointSettings
+                from elspeth.core.payload_store import FilesystemPayloadStore
+                from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
+                from elspeth.engine.processor import RowProcessor
+                from elspeth.plugins.sources.json_source import JSONSource
+
+                path = Path(data_dir) / "input.jsonl"
+                path.write_text('{"value":1}\n{"value":2}\n')
+                source = JSONSource(
+                    {"path": str(path), "schema": {"mode": "observed"}, "on_validation_failure": "discard", "snapshot_for_resume": True}
+                )
+                config = PipelineConfig(
+                    sources={"primary": as_source(source)},
+                    transforms=[],
+                    sinks={"output": as_sink(CollectSink("output"))},
+                    sink_effect_modes={"output": "write"},
+                )
+                runner = Orchestrator(
+                    db=db,
+                    checkpoint_manager=CheckpointManager(db),
+                    checkpoint_config=RuntimeCheckpointConfig.from_settings(CheckpointSettings(enabled=True, frequency="every_row")),
+                )
+                store = FilesystemPayloadStore(_settings(Path(data_dir)).get_payload_store_path())
+
+                def die_before_stamp(*args, **kwargs):
+                    connection.send((str(run.id), str(session.id), owner, str(blob.id), blob.storage_path))
+                    os.kill(os.getpid(), signal.SIGKILL)
+
+                with (
+                    patch("elspeth.engine.processor.run_boundary_checks", side_effect=FrameworkBugError("delivery fault")),
+                    patch.object(RowProcessor, "_emit_token_completed", die_before_stamp),
+                ):
+                    runner.run(
+                        config,
+                        graph=build_production_graph(config),
+                        payload_store=store,
+                        run_id=str(run.id),
+                        openrouter_catalog_sha256="a" * 64,
+                        openrouter_catalog_source="bundled",
+                    )
+                raise AssertionError("source failure did not reach notification")
             # The Landscape fixture is audit-only. The output under recovery belongs to the Web blob service.
             repositories = RecorderFactory(db)
             repositories.run_lifecycle.begin_run(
@@ -374,6 +426,37 @@ def _web_snapshot(session_url, run_id, blob_id):
             return run, blob, events
     finally:
         engine.dispose()
+
+
+@pytest.mark.timing_sensitive
+def test_recover_sealed_failure_before_stamp(recovery_databases, tmp_path):
+    from tests.fixtures.landscape import expire_leader_seat, expire_worker
+
+    from elspeth.core.landscape.schema import run_sources_table, token_outcomes_table
+
+    session_url, landscape_url = recovery_databases
+    run_id, session_id, owner, blob_id, _ = _process(
+        _die_after_engine_result, session_url, landscape_url, str(tmp_path), "sealed_failure", expected_exit=-signal.SIGKILL
+    )
+    _expire_dead_owner(session_url, session_id, owner)
+    with LandscapeDB.from_url(landscape_url, create_tables=False) as db:
+        assert RecorderFactory(db).run_lifecycle.get_run(run_id).status is RunStatus.RUNNING
+        with db.connection() as conn:
+            assert conn.execute(select(run_sources_table.c.lifecycle_state)).scalar_one() == "interrupted"
+            assert conn.execute(select(token_outcomes_table.c.path)).scalar_one() == "unrouted"
+            worker = conn.execute(select(run_workers_table.c.worker_id)).scalar_one()
+        expire_worker(db.engine, worker, seconds_ago=3600)
+        expire_leader_seat(db, run_id)
+    _process(_run_reconciler, session_url, landscape_url, str(tmp_path), False, expected_exit=0)
+    run, _, events = _web_snapshot(session_url, run_id, blob_id)
+    assert (run.status, run.saga_state, len(events)) == ("cancelled", "terminal", 1)
+    assert run.cancellation_source == "reconciler"
+    assert run.error == (
+        "This run was interrupted while reading its input. Its output is missing or incomplete. Run it again. "
+        "No rows were written to the output."
+    )
+    with LandscapeDB.from_url(landscape_url, create_tables=False) as db:
+        assert RecorderFactory(db).run_lifecycle.get_run(run_id).status is RunStatus.INTERRUPTED
 
 
 def test_dead_owner_terminal_truth_and_output_finalization_survive_second_process_death(recovery_databases, tmp_path):

@@ -179,8 +179,10 @@ _AUTHORITY_SCOPE_PREFIXES = (
 # RunCoordinationRepository.leader_gone reads its own decision time under the seat lock.
 # SecretUseRepository.begin writes the pending access and its recording time: +1 identity.
 # Call begin and settlement share a fenced transaction. Command recording writes both access times (+4 identities).
+# DataFlowRepository.record_source_boundary_failure records a failed source row in one fenced transaction;
+# NodeStateRepository.record_failed_source_state_on writes its step on that connection (+2 identities).
 # Re-derived by RUNNING the gate.
-_CLOCK_BOUNDARY_DIGEST = "3e011fa54405ddea6b7a621a9e3190aa6b85fa67fe0bfe2790d6271087d24b1c"
+_CLOCK_BOUNDARY_DIGEST = "19dcaad65074c850fd9d4ba461857958f24c0a26e79a1057179f5c55a25fa54e"
 
 
 def _name_has_clock_marker(name: str) -> bool:
@@ -282,6 +284,8 @@ _REVIEWED_CLOCK_BOUNDARY_IDENTITIES = frozenset(
         ("src/elspeth/core/landscape/execution/node_states.py", "NodeStateRepository.record_completed_node_state"),
         ("src/elspeth/core/landscape/execution/node_states.py", "NodeStateRepository.record_completed_node_state_on"),
         ("src/elspeth/core/landscape/execution/node_states.py", "NodeStateRepository.record_failed_source_quarantine_state_on"),
+        ("src/elspeth/core/landscape/execution/node_states.py", "NodeStateRepository.record_failed_source_state_on"),
+        ("src/elspeth/core/landscape/data_flow_repository.py", "DataFlowRepository.record_source_boundary_failure"),
         ("src/elspeth/core/landscape/execution/operations.py", "OperationRepository.begin_operation"),
         ("src/elspeth/core/landscape/execution/operations.py", "OperationRepository.complete_operation"),
         ("src/elspeth/core/landscape/execution/sink_effect_finalization.py", "SinkEffectFinalization._finalize_on"),
