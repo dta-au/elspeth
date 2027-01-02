@@ -27,10 +27,13 @@ stays in the commit history.
    aggregation. A plugin that filters rows declares
    `passes_through_input` and `can_drop_rows`; a plugin that summarises returns
    an error when it has nothing to give out.
-4. Bedrock Prompt Shield and Content Safety each default to 200 calls a
-   minute. At that steady rate, allow about 5 hours 20 minutes for 64,000
-   checks through one step. Long texts can take several calls. If your quota
-   allows it, raise each rate separately; this example doubles both. In the
+4. Bedrock Prompt Shield, Content Safety and the two Textract steps each
+   default to 200 requests a minute. Each part of a text, document, status
+   poll, further page and repeat by the AWS library counts as one. At that
+   steady rate, allow about 5 hours 20 minutes for 64,000 checks through one
+   step. If your quota allows it, raise each rate separately; this example
+   doubles two of them. The other services are called
+   `aws_textract_inline_analysis` and `aws_textract_document_analysis`. In the
    Web, the operator sets the same rates under `execution_rate_limit`.
    Pipeline authors cannot change them.
 
@@ -82,6 +85,9 @@ stays in the commit history.
   same tab, for up to 30 minutes, and only for the same person: a message, a
   prompt file, pasted YAML, an answer on a card, an edited earlier message, the
   instructions for connecting a file. Signing out removes it. Nothing is sent by itself.
+- When the AWS library repeats a request to Bedrock Guardrails or Textract by
+  itself, the repeat waits for the rate limit too, and the audit record of the
+  call says how many attempts were sent.
 - If a service repeats the exact key that was sent (16 bytes or more), ELSPETH
   replaces it before it records the answer. All other text stays as it is.
 - During ordinary Composer planning, editing and the staged-review reply, if a

@@ -39,6 +39,13 @@ from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.plugins.infrastructure.clients.base import AuditedClientBase, CallTiming, TelemetryEmitCallback
+from elspeth.plugins.transforms.aws._sdk_attempts import (
+    DOCUMENT_TRANSPORT_ERRORS,
+    AttemptHooks,
+    RepeatStopped,
+    after_settlement,
+    sdk_error_types,
+)
 from elspeth.plugins.transforms.aws.replay_sdk import require_replay_fields
 from elspeth.plugins.transforms.aws.textract_result import (
     MalformedTextractResponse,
@@ -72,7 +79,7 @@ SDK_TOTAL_MAX_ATTEMPTS = 3
 
 
 class _SendAttempts(threading.local):
-    """Per-thread count of started botocore HTTP attempts for the in-flight call.
+    """Count-only observation for the S3 bucket check.
 
     The class attribute is the per-thread initial value, so the slot exists on
     every thread before its first ``before-send`` event fires.
@@ -147,7 +154,7 @@ def _transport_retry(code: str) -> PluginRetryableError:
 
 
 def _document_transport_failure(
-    operation: str, error: TimeoutError | ConnectionError
+    operation: str, error: TimeoutError | ConnectionError, attempts: int
 ) -> tuple[PluginRetryableError, RawCallPayload, RawCallPayload]:
     """Native transport exceptions retry the whole row, even during polling.
 
@@ -155,7 +162,7 @@ def _document_transport_failure(
     retries in place. Only the verified document transform owns the flight.
     """
     code = "timeout" if isinstance(error, TimeoutError) else "connection"
-    response = RawCallPayload({"operation": operation, "status": "transport_error", "attempts": _observed_send_attempts()})
+    response = RawCallPayload({"operation": operation, "status": "transport_error", "attempts": attempts})
     failure = RawCallPayload({"type": "transport_error", "code": code, "retryable": True})
     return _transport_retry(code), response, failure
 
@@ -568,10 +575,11 @@ def _provider_error(error: Exception, *, observed_attempts: int) -> tuple[str, b
     return code, code in _RETRYABLE_CODES, attempts, code == _IDEMPOTENCY_MISMATCH_CODE
 
 
-def _textract_provider_exception_types() -> tuple[type[Exception], ...]:
-    from botocore.exceptions import BotoCoreError, ClientError
+_hooks = AttemptHooks(_provider_error)
 
-    return (BotoCoreError, ClientError)
+
+def _textract_provider_exception_types() -> tuple[type[Exception], ...]:
+    return (*sdk_error_types(), RepeatStopped)
 
 
 def build_textract_sdk_client(
@@ -602,7 +610,7 @@ def build_textract_sdk_client(
         if aws_session_token is not None:
             kwargs["aws_session_token"] = aws_session_token
     client = boto3.client("textract", **kwargs)
-    client.meta.events.register("before-send.textract", _record_send_attempt)
+    _hooks.register(client.meta.events.register, "textract")
     return cast("TextractSDKClient", client)
 
 
@@ -719,7 +727,6 @@ class _TextractAuditedClient(AuditedClientBase):
                 lookup_request=lookup_request,
             )
             raise
-        _reset_send_attempts()
         return timing
 
     def _record_mode_outcome(
@@ -1063,12 +1070,13 @@ class TextractClient(_TextractAuditedClient):
         terminal_error: Exception | None = None
         attempts = 1
         pending = None
+        invocation = _hooks.invocation(self._limiter)
         try:
             send = self._sdk_client.start_document_analysis
             pending = self._begin_call(
                 call_index=call_index, call_type=CallType.HTTP, request_data=request_payload, effect_class=self._effect(request_payload)
             )
-            with timing.provider_call():
+            with invocation.provider_call(timing):
                 raw_response = send(**sdk_request)
             response = _mapping(raw_response)
             request_id, attempts = _parse_response_metadata(response)
@@ -1095,7 +1103,7 @@ class TextractClient(_TextractAuditedClient):
             call_status = CallStatus.ERROR
             error_payload = RawCallPayload({"type": error.category, "retryable": False})
         except _textract_provider_exception_types() as error:
-            code, retryable, attempts, idempotency_mismatch = _provider_error(error, observed_attempts=_observed_send_attempts())
+            code, retryable, attempts, idempotency_mismatch = invocation.failure(error)
             receipt = None
             if idempotency_mismatch:
                 terminal_error = TextractIdempotencyInvariantError()
@@ -1103,12 +1111,14 @@ class TextractClient(_TextractAuditedClient):
             else:
                 terminal_error = TextractServiceError(code=code, retryable=retryable)
                 error_type = "service_error"
+            terminal_error = after_settlement(error, terminal_error, document=True)
             response_payload = RawCallPayload({"operation": "start_document_analysis", "status": error_type, "attempts": attempts})
             call_status = CallStatus.ERROR
             error_payload = RawCallPayload({"type": error_type, "code": code, "retryable": retryable})
-        except (TimeoutError, ConnectionError) as error:
+        except DOCUMENT_TRANSPORT_ERRORS as error:
             receipt = None
-            terminal_error, response_payload, error_payload = _document_transport_failure("start_document_analysis", error)
+            attempts = max(1, invocation.count)
+            terminal_error, response_payload, error_payload = _document_transport_failure("start_document_analysis", error, attempts)
             call_status = CallStatus.ERROR
 
         telemetry_response = RawCallPayload(
@@ -1304,12 +1314,13 @@ class TextractClient(_TextractAuditedClient):
         classifier_failure: Exception | None = None
         error_payload: RawCallPayload | None
         pending = None
+        invocation = _hooks.invocation(self._limiter)
         try:
             send = self._sdk_client.get_document_analysis
             pending = self._begin_call(
                 call_index=call_index, call_type=CallType.HTTP, request_data=request_payload, effect_class=self._effect(request_payload)
             )
-            with timing.provider_call():
+            with invocation.provider_call(timing):
                 raw_response = send(**sdk_request)
             response = _mapping(raw_response)
             request_id, attempts = _parse_response_metadata(response)
@@ -1346,7 +1357,7 @@ class TextractClient(_TextractAuditedClient):
             call_status = CallStatus.ERROR
             error_payload = RawCallPayload({"type": error.category, "retryable": False})
         except _textract_provider_exception_types() as error:
-            code, retryable, attempts, idempotency_mismatch = _provider_error(error, observed_attempts=_observed_send_attempts())
+            code, retryable, attempts, idempotency_mismatch = invocation.failure(error)
             result_page = None
             returned_next_token = None
             if idempotency_mismatch:
@@ -1355,13 +1366,15 @@ class TextractClient(_TextractAuditedClient):
             else:
                 terminal_error = TextractServiceError(code=code, retryable=retryable)
                 error_type = "service_error"
+            terminal_error = after_settlement(error, terminal_error, document=True)
             response_payload = RawCallPayload({"operation": "get_document_analysis", "status": error_type, "attempts": attempts})
             call_status = CallStatus.ERROR
             error_payload = RawCallPayload({"type": error_type, "code": code, "retryable": retryable})
-        except (TimeoutError, ConnectionError) as error:
+        except DOCUMENT_TRANSPORT_ERRORS as error:
             result_page = None
             returned_next_token = None
-            terminal_error, response_payload, error_payload = _document_transport_failure("get_document_analysis", error)
+            attempts = max(1, invocation.count)
+            terminal_error, response_payload, error_payload = _document_transport_failure("get_document_analysis", error, attempts)
             call_status = CallStatus.ERROR
 
         else:
@@ -1547,12 +1560,13 @@ class TextractInlineClient(_TextractAuditedClient):
         classifier_failure: Exception | None = None
         error_payload: RawCallPayload | None
         pending = None
+        invocation = _hooks.invocation(self._limiter)
         try:
             send = self._sdk_client.analyze_document
             pending = self._begin_call(
                 call_index=call_index, call_type=CallType.HTTP, request_data=request_payload, effect_class=self._effect(request_payload)
             )
-            with timing.provider_call():
+            with invocation.provider_call(timing):
                 raw_response = send(**sdk_request)
             response = _mapping(raw_response)
             request_id, attempts = _parse_response_metadata(response)
@@ -1585,9 +1599,9 @@ class TextractInlineClient(_TextractAuditedClient):
             # AnalyzeDocument sends no idempotency token, so the mismatch
             # classification cannot legitimately fire; if AWS returns it
             # anyway it is an ordinary non-retryable service error here.
-            code, retryable, attempts, _idempotency_mismatch = _provider_error(error, observed_attempts=_observed_send_attempts())
+            code, retryable, attempts, _idempotency_mismatch = invocation.failure(error)
             result = None
-            terminal_error = TextractServiceError(code=code, retryable=retryable)
+            terminal_error = after_settlement(error, TextractServiceError(code=code, retryable=retryable))
             response_payload = RawCallPayload({"operation": "analyze_document", "status": "service_error", "attempts": attempts})
             call_status = CallStatus.ERROR
             error_payload = RawCallPayload({"type": "service_error", "code": code, "retryable": retryable})
