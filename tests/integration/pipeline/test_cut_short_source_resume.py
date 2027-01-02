@@ -18,10 +18,11 @@ from elspeth.contracts import Determinism, PipelineRow, RunStatus
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
 from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError
 from elspeth.contracts.source_end import SourceCutShort
+from elspeth.core.canonical import stable_hash
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
 from elspeth.core.config import CheckpointSettings
 from elspeth.core.landscape import LandscapeDB
-from elspeth.core.landscape.schema import run_sources_table, validation_errors_table
+from elspeth.core.landscape.schema import rows_table, run_sources_table, validation_errors_table
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
 from elspeth.engine.orchestrator.quarantine_router import QuarantineRouter
@@ -113,6 +114,25 @@ class _Pipeline:
     def lifecycle(self) -> str:
         with self.db.engine.connect() as conn:
             return str(conn.execute(select(run_sources_table.c.lifecycle_state)).scalar_one())
+
+
+def check_declared_column_resume(tmp_path: Path, db: LandscapeDB) -> None:
+    pipeline = _Pipeline(tmp_path / "run", "csv", "discard", db)
+    pipeline.path.write_bytes(b'2024\n1\n2\n3\n4\n"unfinished\n')
+    pipeline.options["schema"] = {"mode": "fixed", "fields": ["_2024: int"]}
+    run_id = pipeline.interrupt()
+    result = pipeline.resume(run_id)
+    assert result.status is RunStatus.COMPLETED_WITH_FAILURES
+    expected = [{"_2024": value} for value in range(1, 5)]
+    assert pipeline.sinks["output"].results == expected
+    with db.engine.connect() as connection:
+        hashes = connection.execute(select(rows_table.c.source_data_hash).order_by(rows_table.c.ingest_sequence)).scalars().all()
+    assert hashes == [stable_hash(row) for row in expected]
+
+
+def test_declared_column_resume(tmp_path: Path) -> None:
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}") as db:
+        check_declared_column_resume(tmp_path, db)
 
 
 @pytest.mark.parametrize("file_format", ["csv", "jsonl"])

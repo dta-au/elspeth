@@ -119,17 +119,10 @@ def create_output_contract_from_schema(
         # FLEXIBLE mode allows these extras while enforcing declared field requirements
         mode = "FLEXIBLE"
 
-    # Get field information from Pydantic model_fields
-    # This gives us accurate required/optional info
-    model_fields = schema_class.model_fields
-
     # Build FieldContracts
     fields: list[FieldContract] = []
 
-    for name, field_info in model_fields.items():
-        if name.startswith("_"):
-            continue  # Skip private fields
-
+    for name, field_info in schema_class.row_fields.items():
         # Get the annotation from field_info
         annotation = field_info.annotation
         python_type, is_nullable = _get_python_type(annotation)

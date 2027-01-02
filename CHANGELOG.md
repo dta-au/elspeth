@@ -78,6 +78,10 @@ stays in the commit history.
 13. Rows or documents that Composer saves from your message now ask for approval
     once, including when you import YAML. With auto-save on, the first pipeline
     built from pasted text now waits until you accept it.
+14. Declared columns such as `_id` or `_2024` now keep their type. A value of
+    the wrong type follows the source's `on_validation_failure`, and an
+    optional one that is missing arrives as null, which can change the output
+    and the row's hash.
 
 ### Fixed
 
@@ -90,6 +94,11 @@ stays in the commit history.
   names, media types and page ranges of the Azure steps. In a Dataverse lookup
   such a value fails its row. In YAML, a text block written with `|` ends with
   a line break; write these values on one line.
+- A source column whose name starts with an underscore, or with a digit such as
+  `2024`, can be declared with a type under `fixed` and `flexible`. In 0.8.22
+  such a source rejected every row or dropped the type.
+- A source column named `keys` no longer ends the run at its first row. In
+  0.8.22, rename it in the source: `field_mapping: {keys: key_list}`.
 - When the AWS library repeats a request to Bedrock Guardrails or Textract by
   itself, the repeat waits for the rate limit too, and the audit record of the
   call says how many attempts were sent.
@@ -155,8 +164,7 @@ stays in the commit history.
 - **A NUL character in a message or a session title is refused with a sentence**
   that says what to remove.
 - **Bedrock Prompt Shield and Content Safety each keep to their configured call rate.**
-  The rate counts the calls ELSPETH makes. The AWS SDK can repeat each of them
-  up to twice.
+  A repeat by the AWS library counts too.
 - **Downloaded files keep their names.**
 - **A proxy's sign-in page is no longer saved as a result** or shown as the
   preview of a file.
@@ -333,11 +341,6 @@ stores only once, for this release.
 
 ### Known limits
 
-- A CSV column whose name starts with a digit, such as `2024`, is read as
-  `_2024`. If the source schema declares a type for that name, for example
-  `_2024: int`, a `fixed` or `flexible` schema rejects every row, although
-  `elspeth validate` passes. Rename the column in the source and declare the
-  new name: `field_mapping: {_2024: year_2024}` with `year_2024: int`.
 - Start a new file for an output that collects rejected rows. If an existing
   CSV file has a damaged line (an extra cell, or a byte outside the file's
   encoding), the run can stop after rows have been written, and it cannot be

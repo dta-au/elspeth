@@ -170,7 +170,7 @@ def validate_original_header_target(
     if not result.target_fields or not sink.input_schema.model_fields:
         return result
     observed = {} if contract is None else {field.normalized_name: field.original_name for field in contract.fields}
-    fields = set(sink.input_schema.model_fields) - observed.keys()
+    fields = set(sink.input_schema.row_fields) - observed.keys()
     if not fields or (result.valid and set(result.target_fields) <= set(observed.values())):
         return result
     # The target can predate the run. A sparse first append may have recorded

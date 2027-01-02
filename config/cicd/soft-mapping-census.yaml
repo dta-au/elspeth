@@ -166,8 +166,6 @@ files:
     dict[str, Any]: 1
   src/elspeth/core/dag/models.py:
     dict[str, Any]: 1
-  src/elspeth/core/dag/schema_factory.py:
-    dict[str, Any]: 1
   src/elspeth/core/dependency_config.py:
     Mapping[str, Any]: 2
     dict[str, Any]: 1
@@ -320,7 +318,6 @@ files:
     Mapping[str, object]: 1
   src/elspeth/engine/orchestrator/schema_reconstruction.py:
     Mapping[str, object]: 5
-    dict[str, Any]: 1
   src/elspeth/engine/orchestrator/source_compatibility.py:
     dict[str, Any]: 1
   src/elspeth/engine/orchestrator/source_read_verification.py:
@@ -398,8 +395,6 @@ files:
     Mapping[str, object]: 1
     boundary: 2
     dict[str, object]: 2
-  src/elspeth/plugins/infrastructure/schema_factory.py:
-    dict[str, Any]: 1
   src/elspeth/plugins/infrastructure/templates.py:
     Mapping[str, Any]: 3
   src/elspeth/plugins/infrastructure/utils.py:
@@ -899,7 +894,7 @@ files:
     Mapping[str, Any]: 4
     dict[str, Any]: 2
   src/elspeth/web/composer/recorded_call.py:
-    mapping[str, JsonValue]: 35
+    mapping[str, JsonValue]: 13
   src/elspeth/web/composer/redaction.py:
     Mapping[str, Any]: 1
     Mapping[str, object]: 1
@@ -1171,8 +1166,8 @@ totals:
   PluginOptions: 19
   UnparsedObject: 10
   boundary: 68
-  dict[str, Any]: 771
+  dict[str, Any]: 768
   dict[str, object]: 381
-  mapping[str, JsonValue]: 238
+  mapping[str, JsonValue]: 216
   mapping[str, wider Any]: 17
-  soft: 2124
+  soft: 2121

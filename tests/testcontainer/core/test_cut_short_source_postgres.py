@@ -10,7 +10,7 @@ import pytest
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from tests.helpers.postgres_target import postgres_test_target
-from tests.integration.pipeline.test_cut_short_source_resume import _Pipeline
+from tests.integration.pipeline.test_cut_short_source_resume import _Pipeline, check_declared_column_resume
 
 from elspeth.contracts import RunStatus
 from elspeth.core.landscape.database import LandscapeDB
@@ -28,6 +28,10 @@ def postgres_db() -> Iterator[LandscapeDB]:
             yield db
         finally:
             db.close()
+
+
+def test_declared_column_resume(tmp_path: Path, postgres_db: LandscapeDB) -> None:
+    check_declared_column_resume(tmp_path, postgres_db)
 
 
 def test_the_state_and_its_refusal_are_stored_together(tmp_path: Path, postgres_db: LandscapeDB) -> None:
