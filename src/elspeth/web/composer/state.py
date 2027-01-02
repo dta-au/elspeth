@@ -5927,7 +5927,7 @@ def _check_schema_contracts(
             if not _is_config_probe_exception(exc):
                 raise
             return declared_required
-        model_fields = transform.input_schema.model_fields
+        model_fields = transform.input_schema.row_fields
         return frozenset(name for name in declared_required if name not in model_fields or model_fields[name].is_required())
 
     def _string_input_field_type_conflict(

@@ -829,11 +829,31 @@ def test_the_type_to_declare_is_offered_for_the_name_in_the_run() -> None:
     assert "including amount: int" in found["suggested_repair"]
 
 
-def test_no_type_is_offered_for_a_name_that_a_schema_cannot_declare() -> None:
-    """A source that declares a name with a leading underscore refuses every row."""
+def test_the_suggested_underscore_declaration_passes_the_source_check() -> None:
     options = {"field_mapping": {"order_amount": "_amount"}}
-    (found,) = _diagnostics(b"id,Order Amount\n1,12\n", _gate("row['_amount'] > 1"), options=options)
-    assert "_amount: int" not in found["suggested_repair"] and "field_mapping" in found["suggested_repair"]
+    content = b"id,Order Amount\n1,12\n"
+    gate = _gate("row['_amount'] > 1")
+    (found,) = _diagnostics(content, gate, options=options)
+    assert "including _amount: int" in found["suggested_repair"]
+    declared = options | {"schema": {"mode": "fixed", "fields": ["id: int", "_amount: int"]}}
+    assert _found(content, gate, options=declared) == []
+    state, blob = _source_and_blob(content, gate, options=declared)
+    sample = sample_csv_source(state.sources["main"], content=blob.verified_prefix, total_size_bytes=blob.total_size_bytes)
+    assert sample.is_every_row
+    (row,) = sample.rows
+    assert row.to_dict() == {"id": 1, "_amount": 12}
+    assert type(row["_amount"]) is int
+    assert gate.condition is not None
+    assert ExpressionParser(gate.condition).evaluate(row) is True
+    output = replace(state.outputs[0], options={"path": "outputs/o.json", "schema": declared["schema"]})
+    verdict = replace(state, outputs=(output,)).validate()
+    assert verdict.is_valid, verdict.errors
+
+
+def test_no_type_is_offered_for_a_name_the_source_mapping_removed() -> None:
+    options = {"field_mapping": {"order_amount": "_amount"}}
+    (found,) = _diagnostics(b"id,Order Amount\n1,12\n", _gate("row['order_amount'] > 1"), options=options)
+    assert "order_amount: int" not in found["suggested_repair"] and "field_mapping" in found["suggested_repair"]
 
 
 @pytest.mark.parametrize("condition", [_FIRST_LETTER, "row['id'] > 1", "row['statsu'] == 'ok'", "row.get('statsu') > 'a'"])
