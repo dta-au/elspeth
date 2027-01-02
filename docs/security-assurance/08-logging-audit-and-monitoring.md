@@ -167,7 +167,7 @@ Detail on roles and account lifecycle is in
 
 ### 1.4 Session, composer and workflow audit
 
-The 0.8.22 Sessions database has 57 tables at schema epoch 90. It records the
+The 0.8.22 Sessions database has 57 tables at schema epoch 89. It records the
 current pipeline version on the session, records credential findings with
 detector version 4, and holds the authoring record
 ([guarantees § 13.3](../release/guarantees.md#133-session-mutation-is-audited),

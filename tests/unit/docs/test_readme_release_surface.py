@@ -75,7 +75,7 @@ def test_readme_0822_cutover_keeps_its_own_epochs() -> None:
     assert "Export pipelines and save uploaded files with the old application before upgrading" in text
     assert "Preserve that installation with its databases and files." in text
     assert "Provision a fresh Landscape database (epoch 59) and an empty payload folder" in text
-    assert "For the Web, also provision a fresh Sessions store (epoch 90)" in text
+    assert "For the Web, also provision a fresh Sessions store (epoch 89)" in text
     assert "Earlier stores are refused. There is no migration." in text
 
 
