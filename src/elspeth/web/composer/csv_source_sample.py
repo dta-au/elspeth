@@ -27,9 +27,10 @@ from elspeth.web.composer.state import SourceSpec
 _NOT_READABLE_IN_PARTS = "punycode"
 FILE_READERS: dict[str, type[CSVSource | JSONSource | TextSource]] = {cls.name: cls for cls in (CSVSource, JSONSource, TextSource)}
 READ_SETTINGS = frozenset({"encoding", "delimiter", "skip_rows", "columns", "format", "data_key", "skip_blank_lines", "strip_whitespace"})
+type _ReadSettingValue = str | int | bool | list[str] | None
 
 
-def source_read_settings(source: SourceSpec) -> tuple[tuple[str, object], ...]:
+def source_read_settings(source: SourceSpec) -> tuple[tuple[str, _ReadSettingValue], ...]:
     """Return the settings that decide which rows a file gives, as the reader resolves them."""
     if source.plugin not in FILE_READERS:
         return ()

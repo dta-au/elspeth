@@ -31,7 +31,14 @@ from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence,
 from elspeth.web.composer.intercepted_tools import INTERCEPTED_TOOLS
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.provider_context import capture_provider_context
-from elspeth.web.composer.recorded_call import _admits_scalar, _alternatives, _plugin_schemas, recorded_call, recorded_call_text
+from elspeth.web.composer.recorded_call import (
+    _admits_scalar,
+    _alternatives,
+    _plugin_schemas,
+    _SchemaNode,
+    recorded_call,
+    recorded_call_text,
+)
 from elspeth.web.composer.tool_argument_schemas import ToolArgumentSchema
 from elspeth.web.composer.tool_offer import TOOL_NOT_OFFERED_CODE
 from elspeth.web.composer.tools._registry import _TOOL_DEFS_BY_NAME
@@ -683,9 +690,7 @@ def test_unsupported_reduction_stays_filtered_through_owned_read_and_api_encodin
     assert "filtered: unsupported" in encoded["arguments"]["content"]
 
 
-def _schema_paths(
-    nodes: list[tuple[ToolArgumentSchema, ToolArgumentSchema]], prefix: tuple[str, ...] = ()
-) -> tuple[set[tuple[str, ...]], set[tuple[str, ...]]]:
+def _schema_paths(nodes: list[_SchemaNode], prefix: tuple[str, ...] = ()) -> tuple[set[tuple[str, ...]], set[tuple[str, ...]]]:
     declared: set[tuple[str, ...]] = set()
     secret: set[tuple[str, ...]] = set()
     for schema, root in _alternatives(nodes):
@@ -700,14 +705,14 @@ def _schema_paths(
                 continue
             path = (*prefix, name)
             declared.add(path)
-            child_declared, child_secret = _schema_paths([(child, root)], path)
+            child_declared, child_secret = _schema_paths([_SchemaNode(child, root)], path)
             declared.update(child_declared)
             secret.update(child_secret)
     return declared, secret
 
 
 def _mixed_names(schemas: Mapping[str, tuple[ToolArgumentSchema, ...]]) -> set[tuple[str, ...]]:
-    paths = {name: _schema_paths([(schema, schema) for schema in alternatives]) for name, alternatives in schemas.items()}
+    paths = {name: _schema_paths([_SchemaNode(schema, schema) for schema in alternatives]) for name, alternatives in schemas.items()}
     declared = {name: value[0] for name, value in paths.items()}
     secret = {name: value[1] for name, value in paths.items()}
     all_secret = set().union(*secret.values())

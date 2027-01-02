@@ -45,7 +45,16 @@ from elspeth.web.interpretation_state import (
     SourceAuthoringMetadata,
 )
 
-type _SchemaNode = tuple[ToolArgumentSchema, ToolArgumentSchema]
+
+class _SchemaNode(NamedTuple):
+    """A schema and the document that resolves its local references."""
+
+    schema: ToolArgumentSchema
+    root: ToolArgumentSchema
+
+
+type _SecretOptionLiteral = tuple[str, JsonValue]
+type _CallProjection = tuple[JsonValue, frozenset[str]]
 type _Component = Literal["source", "transform", "sink", "pipeline"]
 type _PluginComponent = Literal["source", "transform", "sink"]
 _PLUGIN_COMPONENTS: Final = frozenset(literal_values(_PluginComponent))
@@ -65,7 +74,7 @@ _COMPONENT_OF_TOOL: Final = MappingProxyType(
 )
 _COMPONENT_OF_GROUP: Final = MappingProxyType({"source": "source", "sources": "source", "nodes": "transform", "outputs": "sink"})
 _FILE_MARKER_KEYS: Final = frozenset({"blob_ref", "mode", "sha256"})
-_FILE_MARKER: Final[_SchemaNode] = (
+_FILE_MARKER: Final = _SchemaNode(
     {"properties": {name: {"type": "string"} for name in _FILE_MARKER_KEYS}},
     {},
 )
@@ -114,7 +123,7 @@ def _authoring_options() -> _SchemaNode:
     schema: ToolArgumentSchema = {"type": "object", "properties": properties}
     if definitions:
         schema["$defs"] = definitions
-    return schema, schema
+    return _SchemaNode(schema, schema)
 
 
 @cache
@@ -129,27 +138,28 @@ def _inline_blob_option() -> _SchemaNode:
     }
     if definitions is not None:
         schema["$defs"] = definitions
-    return schema, schema
+    return _SchemaNode(schema, schema)
 
 
 def _alternatives(nodes: list[_SchemaNode], depth: int = 0) -> list[_SchemaNode]:
     if depth > JSON_MAX_DEPTH:
         raise JsonBoundaryError("tool argument schema exceeds the JSON depth limit")
     found: list[_SchemaNode] = []
-    for schema, root in nodes:
+    for node in nodes:
+        schema, root = node
         reference = schema.get("$ref")
         if type(reference) is str:
             definitions = root.get("$defs")
             if type(definitions) is dict:
                 target = definitions.get(reference.removeprefix("#/$defs/"))
                 if type(target) is dict:
-                    found.extend(_alternatives([(target, root)], depth + 1))
+                    found.extend(_alternatives([_SchemaNode(target, root)], depth + 1))
         branches: list[_SchemaNode] = []
         for keyword in ("anyOf", "oneOf", "allOf"):
             values = schema.get(keyword)
             if type(values) is list:
-                branches.extend((branch, root) for branch in values if type(branch) is dict)
-        found.extend(((schema, root), *_alternatives(branches, depth + 1)))
+                branches.extend(_SchemaNode(branch, root) for branch in values if type(branch) is dict)
+        found.extend((node, *_alternatives(branches, depth + 1)))
     return found
 
 
@@ -219,7 +229,7 @@ def _option_nodes(component: _Component, call: dict[str, JsonValue], places: lis
         chosen = [] if requires_plugin else [schema for alternatives in schemas.values() for schema in alternatives]
     else:
         chosen = list(schemas[plugin]) if type(plugin) is str and plugin in schemas else []
-    return [*((schema, schema) for schema in chosen), _authoring_options()]
+    return [*(_SchemaNode(schema, schema) for schema in chosen), _authoring_options()]
 
 
 def _view(
@@ -227,7 +237,7 @@ def _view(
     nodes: list[_SchemaNode],
     component: _Component | None,
     reasons: set[str],
-    literals: list[tuple[str, JsonValue]],
+    literals: list[_SecretOptionLiteral],
 ) -> JsonValue:
     places = _alternatives(nodes)
     if type(value) is dict:
@@ -251,7 +261,7 @@ def _view(
                 properties = schema.get("properties")
                 child_schema = properties.get(name) if type(properties) is dict else None
                 if type(child_schema) is dict:
-                    named.append((child_schema, root))
+                    named.append(_SchemaNode(child_schema, root))
                     declared = True
             if not named and not secret_children:
                 for schema, root in places:
@@ -260,9 +270,9 @@ def _view(
                         if component is None:
                             kept[name] = child
                             break
-                        named.append(({}, root))
+                        named.append(_SchemaNode({}, root))
                     elif type(extra) is dict:
-                        named.append((extra, root))
+                        named.append(_SchemaNode(extra, root))
                 if name in kept:
                     continue
             if name in secret_children or any(schema.get(SECRET_CONFIG_FIELD_MARKER) is True for schema, _ in named):
@@ -294,7 +304,7 @@ def _view(
         for schema, root in places:
             item = schema.get("items")
             if type(item) is dict:
-                items.append((item, root))
+                items.append(_SchemaNode(item, root))
         if items:
             return [_view(item, items, component, reasons, literals) for item in value]
     elif any(_admits_scalar(value, schema) for schema, _ in places):
@@ -302,7 +312,7 @@ def _view(
     return _kind_only(value, reasons)
 
 
-def _project(tool_name: str, arguments: JsonValue, literals: list[tuple[str, JsonValue]]) -> tuple[JsonValue, frozenset[str]]:
+def _project(tool_name: str, arguments: JsonValue, literals: list[_SecretOptionLiteral]) -> _CallProjection:
     reasons: set[str] = set()
     schema = tool_argument_schema(tool_name)
     if schema is None:
@@ -311,7 +321,7 @@ def _project(tool_name: str, arguments: JsonValue, literals: list[tuple[str, Jso
         schema = enveloped(schema)
     pipeline = tool_name in {ENVELOPE_TOOL, PLANNER_TERMINAL_TOOL_NAME}
     component: _Component | None = "pipeline" if pipeline else cast(_Component | None, _COMPONENT_OF_TOOL.get(tool_name))
-    kept = _view(arguments, [(schema, schema)], component, reasons, literals)
+    kept = _view(arguments, [_SchemaNode(schema, schema)], component, reasons, literals)
     return kept, frozenset(reasons)
 
 
@@ -335,7 +345,7 @@ def _is_value_free_argument_form(arguments: JsonValue) -> bool:
     )
 
 
-def recorded_call(tool_name: str, arguments: JsonValue) -> tuple[JsonValue, frozenset[str]]:
+def recorded_call(tool_name: str, arguments: JsonValue) -> _CallProjection:
     """Return what a record may keep and the closed reasons for any reduction."""
     require_bounded_json_value(arguments, label="recorded tool-call arguments")
     if _is_value_free_argument_form(arguments):
@@ -365,9 +375,9 @@ def recorded_call_text(tool_name: str, text: str) -> RecordedText:
     return RecordedText(json.dumps(kept, ensure_ascii=False) if reasons else text)
 
 
-def secret_option_literals(tool_name: str, arguments: JsonValue) -> tuple[tuple[str, JsonValue], ...]:
+def secret_option_literals(tool_name: str, arguments: JsonValue) -> tuple[_SecretOptionLiteral, ...]:
     """Return literals at declared secret options without judging JSON scalars."""
     require_bounded_depth(arguments, label="tool-call arguments")
-    literals: list[tuple[str, JsonValue]] = []
+    literals: list[_SecretOptionLiteral] = []
     _project(tool_name, arguments, literals)
     return tuple(literals)
