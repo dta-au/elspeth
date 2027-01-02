@@ -7091,7 +7091,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         # wrapped in _RollbackSQLiteBucket (rolls back a failed bucket write).
         # 6f8ac51139..e9c13618ff sets full sync on that file. Its ownership and rollback wrapper are unchanged.
         # The bucket and its cleanup worker still share this limiter-owned connection.
-        "b8ad7e4aa5058268",
+        # The name check before it reads the whole value.
+        "2c638d977f24e88d",
         1,
         None,
         connection_escape=True,
@@ -7283,8 +7284,9 @@ _PRAGMA_ASSIGNMENT = re.compile(r"PRAGMA\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*[A-Za-z0
 _REVIEWED_SQLITE_CONNECTION_CONTROLS: dict[str, tuple[str, frozenset[tuple[str, str]]]] = {
     # A wait for the limiter renews the row's claim between its polls. The bucket, its
     # connection and its transaction statements are unchanged.
+    # A limiter name is now compared as a whole value, before the connection is opened.
     "src/elspeth/core/rate_limit/limiter.py": (
-        "df7f48616402f55f66b04f8b4fec235707ff0b1444788566fa483e8e98455234",
+        "7a62f8c174ad7a5c41f678fa06c397b2ec90a7f4050c23c3c94f7bd727097cd0",
         frozenset(
             {
                 ("RateLimiter.__init__", "self._conn.execute('PRAGMA synchronous=FULL')"),

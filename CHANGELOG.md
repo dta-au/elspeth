@@ -85,6 +85,11 @@ stays in the commit history.
   same tab, for up to 30 minutes, and only for the same person: a message, a
   prompt file, pasted YAML, an answer on a card, an edited earlier message, the
   instructions for connecting a file. Signing out removes it. Nothing is sent by itself.
+- A line break at the end of a setting is refused where only the whole value
+  counts: Dataverse domains, and index, field, model, deployment and analyzer
+  names, media types and page ranges of the Azure steps. In a Dataverse lookup
+  such a value fails its row. In YAML, a text block written with `|` ends with
+  a line break; write these values on one line.
 - When the AWS library repeats a request to Bedrock Guardrails or Textract by
   itself, the repeat waits for the rate limit too, and the audit record of the
   call says how many attempts were sent.
