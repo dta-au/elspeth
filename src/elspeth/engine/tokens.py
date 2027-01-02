@@ -274,10 +274,10 @@ class TokenManager:
             token_id: Optional pre-minted token identity (see ``row_id``)
             coordination_token: Leader fencing token (ADR-030 §C.4 row 9) —
                 threaded into ``create_row_with_token`` so this ingest-
-                adjacent ``rows`` write is epoch-fenced. The happy path of
-                ``RowProcessor.process_row`` does NOT come through here (it
-                composes the fenced ``ingest_row_with_initial_claim``); this
-                arm serves boundary-failure recording and direct callers.
+                adjacent ``rows`` write is epoch-fenced.
+                ``RowProcessor.process_row`` does NOT come through here: it
+                composes the fenced ``ingest_row_with_initial_claim``, and a
+                boundary failure goes to ``record_source_boundary_failure``.
 
         Returns:
             TokenInfo with row and token IDs, row_data as PipelineRow
