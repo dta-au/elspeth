@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 from elspeth.web._aws_ecs_acceptance import task_definition
@@ -1141,6 +1142,29 @@ def test_existing_service_redeploy_accepts_only_the_index_or_scanned_child() -> 
             check=False,
         )
         assert result.returncode == expected
+
+
+@pytest.mark.parametrize("init", [None, False, True])
+def test_existing_service_redeploy_switches_on_the_init_process(tmp_path: Path, init: bool | None) -> None:
+    """Run the runbook's own programs: the switch is set, allowed, and nothing else may differ."""
+    text = REDEPLOY_RUNBOOK.read_text(encoding="utf-8")
+    register = text[text.index('jq --arg container "$WEB_CONTAINER_NAME"') : text.index('chmod 600 "$WORK/candidate-task-definition.json"')]
+    start = text.index("jq -S --arg web")
+    compare = text[start : text.index("```", start)]
+    web: dict[str, object] = {"name": "web", "image": "old", "cpu": 1}
+    if init is not None:
+        web["linuxParameters"] = {"initProcessEnabled": init}
+    (tmp_path / "current-task-definition.json").write_text(json.dumps({"taskDefinition": {"containerDefinitions": [web]}}))
+    names = ("CANDIDATE_IMAGE", "CANDIDATE_SHA", "TASK_FAMILY", "EXPECTED_REVISION")
+    env = {"PATH": os.environ["PATH"], "WORK": str(tmp_path), "WEB_CONTAINER_NAME": "web"} | dict.fromkeys(names, "x")
+    subprocess.run(["bash", "-ec", register], env=env, check=True)
+    candidate = tmp_path / "candidate-task-definition.json"
+    document = json.loads(candidate.read_text())
+    assert document["containerDefinitions"][0]["linuxParameters"] == {"initProcessEnabled": True}
+    subprocess.run(["bash", "-ec", compare], env=env, check=True)
+    document["containerDefinitions"][0]["cpu"] = 2
+    candidate.write_text(json.dumps(document))
+    assert subprocess.run(["bash", "-ec", compare], env=env, check=False).returncode != 0
 
 
 def test_existing_service_redeploy_disables_automatic_rollback() -> None:

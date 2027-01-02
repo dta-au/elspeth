@@ -624,9 +624,16 @@ The release Dockerfile uses three stages:
    generated frontend directories to `0755` and files to `0644`, and prepares
    the runtime filesystem; and
 3. a pinned `gcr.io/distroless/cc-debian13:debug-nonroot` image receives only
-   that prepared runtime: the interpreter tree and the venv, at the same paths
-   as in the builder. Distroless publishes no Python 3.14 image, so the
-   interpreter travels with the application rather than coming from the base.
+   the prepared runtime, including Debian's `tini` with its licence and package
+   metadata. The interpreter and venv keep their builder paths, `/opt/python`
+   and `/opt/venv`, so the CLI uses the same Python 3.14 installation.
+
+The default entrypoint starts `tini -s` as the container's init. It passes the
+arguments to ELSPETH, forwards signals, reaps children and returns ELSPETH's
+exit status. A Web server stopped with `docker stop` ends with 143. With
+`docker run --init`, Tini runs under Docker's init. A platform that sets its own
+entrypoint needs its own init. On ECS, set `linuxParameters.initProcessEnabled`
+to `true` for the web container.
 
 The final image runs as UID/GID 1654, contains no package manager or OS build
 toolchain, and does not contain `psql`. The debug-nonroot variant deliberately
@@ -645,7 +652,10 @@ test "$(docker image inspect "$IMAGE" --format '{{.Config.User}}')" = "elspeth"
 test "$(docker run --rm --entrypoint id "$IMAGE" -u)" = "1654"
 test "$(docker run --rm --entrypoint id "$IMAGE" -g)" = "1654"
 docker run --rm --entrypoint /bin/sh "$IMAGE" -c \
-  'test -d /app/data/blobs &&
+  'test -x /usr/bin/tini &&
+   test -s /usr/share/doc/tini/copyright &&
+   test -s /var/lib/dpkg/status.d/tini &&
+   test -d /app/data/blobs &&
    test -d /app/data/outputs &&
    test -r /opt/venv/lib/python3.14/site-packages/elspeth/web/frontend/dist/index.html &&
    test ! -e /usr/bin/apt-get &&

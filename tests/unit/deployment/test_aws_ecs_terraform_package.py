@@ -1045,6 +1045,8 @@ def test_read_only_root_filesystem_matches_the_container_contract() -> None:
     assert "readonlyRootFilesystem = true" in gateway
     assert "readonlyRootFilesystem" not in ecs[ecs.index("candidate_web_container = {") : ecs.index("schema_init_doctor_container = {")]
     assert "rollback_web_container = merge(local.candidate_web_container" in ecs
+    web = ecs[ecs.index("candidate_web_container = {") : ecs.index("schema_init_doctor_container = {")]
+    assert re.search(r"(?m)^    linuxParameters = \{ initProcessEnabled = true \}$", web)
     assert "rollback_doctor_container = merge(local.runtime_doctor_container" in ecs
 
 
