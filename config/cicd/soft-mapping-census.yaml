@@ -894,7 +894,7 @@ files:
     Mapping[str, Any]: 4
     dict[str, Any]: 2
   src/elspeth/web/composer/recorded_call.py:
-    mapping[str, JsonValue]: 35
+    mapping[str, JsonValue]: 13
   src/elspeth/web/composer/redaction.py:
     Mapping[str, Any]: 1
     Mapping[str, object]: 1
@@ -1168,6 +1168,6 @@ totals:
   boundary: 68
   dict[str, Any]: 768
   dict[str, object]: 381
-  mapping[str, JsonValue]: 238
+  mapping[str, JsonValue]: 216
   mapping[str, wider Any]: 17
   soft: 2121

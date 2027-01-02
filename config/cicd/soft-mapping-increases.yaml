@@ -1137,9 +1137,6 @@ reasons:
       - {file: src/elspeth/web/catalog/schemas.py, context: 'ConfigFieldSummary', position: 'annassign:default', form: 'erasure:nested Any', boundary: false, count: 1}
   - reason: The JSON Schema that pydantic writes for a plugin's config; the standard decides the keys.
     sites:
-      - {file: src/elspeth/web/catalog/schema_parse.py, context: 'common_required_secret_fields_from_discriminated', position: 'annassign:defs', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/catalog/schema_parse.py, context: 'common_required_secret_fields_from_discriminated', position: 'param:schema', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/catalog/schema_parse.py, context: 'required_secret_fields_from_json_schema', position: 'param:schema', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/catalog/schemas.py, context: '_PluginSchemaFields', position: 'annassign:json_schema', form: 'dict[str, Any]', boundary: false, count: 1}
   - reason: 'Checker in front of a model field: refuses anything but a list, each item goes through admit_composer_hint.'
     sites:
@@ -1152,7 +1149,6 @@ reasons:
       - {file: src/elspeth/web/catalog/service.py, context: 'CatalogServiceImpl._extract_config_fields', position: 'param:schema', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/catalog/service.py, context: 'CatalogServiceImpl._fields_from_discriminated', position: 'annassign:defs', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/catalog/service.py, context: 'CatalogServiceImpl._fields_from_discriminated', position: 'param:schema', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/catalog/service.py, context: 'CatalogServiceImpl._secret_requirements', position: 'param:schema', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/catalog/service.py, context: 'CatalogServiceImpl._without_declared_input_fields', position: 'param:schema', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/catalog/service.py, context: 'CatalogServiceImpl._without_declared_input_fields', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
   - reason: 'Checker: takes what the attachment producer returned, admits it as CompleteAttachmentDataModel or refuses.'
@@ -1749,11 +1745,6 @@ reasons:
       - {file: src/elspeth/web/composer/diagnostic_evidence.py, context: '_mapping', position: 'cast', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/diagnostic_evidence.py, context: '_mapping', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/diagnostic_evidence.py, context: '_mapping', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
-  - reason: Walks arguments, results and requests of every tool at any depth and removes credentials; the tool is only a parameter.
-    sites:
-      - {file: src/elspeth/web/composer/diagnostic_evidence.py, context: '_project', position: 'annassign:projected', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/diagnostic_evidence.py, context: '_project', position: 'param:value', form: 'erasure:JsonValue', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/diagnostic_evidence.py, context: '_project', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
   - reason: Writes any filtered JSON tree to text and limits its size; reads no key.
     sites:
       - {file: src/elspeth/web/composer/diagnostic_evidence.py, context: '_retained', position: 'param:value', form: 'erasure:JsonValue', boundary: false, count: 1}
@@ -3387,6 +3378,131 @@ reasons:
       statement has checked that it is an httpx.Response. Anything else ends the reading.
     sites:
       - {file: src/elspeth/web/composer/provider_errors.py, context: 'refusal_cost_source', position: 'annassign:candidate', form: 'erasure:object', boundary: false, count: 1}
+  - reason: The MCP client supplied this object. Recording precedes tool validation and must also handle a call the tool refuses.
+    sites:
+      - {file: src/elspeth/composer_mcp/server.py, context: '_recorded_mcp_arguments', position: 'param:arguments', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+  - reason: The depth check walks lists and objects before scalar validation. It accepts any leaf.
+    sites:
+      - {file: src/elspeth/web/composer/bounded_json.py, context: 'require_bounded_depth', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
+  - reason: The structural check takes any decoded JSON tree and checks its size, depth and scalar values.
+    sites:
+      - {file: src/elspeth/web/composer/bounded_json.py, context: 'require_bounded_json_value', position: 'param:value', form: 'erasure:JsonValue', boundary: false, count: 1}
+  - reason: Evidence takes wire, canonical or restored arguments of any tool. The filtered value is still tool-specific JSON until the evidence writer encodes it.
+    sites:
+      - {file: src/elspeth/web/composer/diagnostic_evidence.py, context: '_call_for_record', position: 'param:value', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/diagnostic_evidence.py, context: '_call_for_record', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
+  - reason: Walks arguments and results of every tool. The retained keys and the shape of each child come from the input.
+    sites:
+      - {file: src/elspeth/web/composer/diagnostic_evidence.py, context: '_without_credentials', position: 'annassign:kept', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/diagnostic_evidence.py, context: '_without_credentials', position: 'param:value', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/diagnostic_evidence.py, context: '_without_credentials', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
+  - reason: The document that supplies $defs for local references. Each tool or plugin has its own JSON Schema definitions.
+    sites:
+      - {file: src/elspeth/web/composer/recorded_call.py, context: '_SchemaNode', position: 'annassign:root', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+  - reason: The current node can be any subschema of the document, including a branch or an array item.
+    sites:
+      - {file: src/elspeth/web/composer/recorded_call.py, context: '_SchemaNode', position: 'annassign:schema', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+  - reason: The model supplies the candidate. The option walk checks depth alone before this step tests scalar admission.
+    sites:
+      - {file: src/elspeth/web/composer/recorded_call.py, context: '_admits_scalar', position: 'param:value', form: 'erasure:JsonValue', boundary: false, count: 1}
+  - reason: JSON Schema allows any JSON value for const or an entry of enum, even when the candidate is a scalar.
+    sites:
+      - {file: src/elspeth/web/composer/recorded_call.py, context: '_admits_scalar', position: 'annassign:choices', form: 'erasure:JsonValue', boundary: false, count: 1}
+  - reason: Reads type and constraints from a JSON Schema node. The standard allows other keywords on the same node.
+    sites:
+      - {file: src/elspeth/web/composer/recorded_call.py, context: '_admits_scalar', position: 'param:schema', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/recorded_call.py, context: '_schema_types', position: 'param:schema', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+  - reason: The names and schemas in $defs come from the models that Pydantic expands for the authoring fields.
+    sites:
+      - {file: src/elspeth/web/composer/recorded_call.py, context: '_authoring_options', position: 'annassign:definitions', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+  - reason: The properties of the authoring options combine string schemas and the schemas of the individual metadata models.
+    sites:
+      - {file: src/elspeth/web/composer/recorded_call.py, context: '_authoring_options', position: 'annassign:properties', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+  - reason: An object schema with the properties of the authoring fields and any definitions their schemas reference.
+    sites:
+      - {file: src/elspeth/web/composer/recorded_call.py, context: '_authoring_options', position: 'annassign:schema', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+  - reason: The string subschema shared by several authoring properties is a JSON Schema node.
+    sites:
+      - {file: src/elspeth/web/composer/recorded_call.py, context: '_authoring_options', position: 'annassign:text', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+  - reason: Pydantic generates a JSON Schema for each authoring field, including any referenced definitions.
+    sites:
+      - {file: src/elspeth/web/composer/recorded_call.py, context: '_authoring_options', position: 'cast', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+  - reason: A declared option can receive any JSON value from the model. The reference check must also see malformed values.
+    sites:
+      - {file: src/elspeth/web/composer/recorded_call.py, context: '_holds_reference', position: 'param:value', form: 'erasure:JsonValue', boundary: false, count: 1}
+  - reason: The inline file object schema embeds a generated property schema and its optional $defs.
+    sites:
+      - {file: src/elspeth/web/composer/recorded_call.py, context: '_inline_blob_option', position: 'annassign:schema', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+  - reason: Pydantic supplies the JSON Schema of the inline file model, including any referenced definitions.
+    sites:
+      - {file: src/elspeth/web/composer/recorded_call.py, context: '_inline_blob_option', position: 'cast', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+  - reason: Checks whether arbitrary received arguments have one of the closed replacement forms.
+    sites:
+      - {file: src/elspeth/web/composer/recorded_call.py, context: '_is_value_free_argument_form', position: 'param:arguments', form: 'erasure:JsonValue', boundary: false, count: 1}
+  - reason: At an undeclared place the model decides all keys and nesting. The projection keeps that structure while replacing text and numbers.
+    sites:
+      - {file: src/elspeth/web/composer/recorded_call.py, context: '_kind_only', position: 'param:value', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/recorded_call.py, context: '_kind_only', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
+  - reason: A component object from the model before tool validation. Only its plugin selector is read to choose the option schemas.
+    sites:
+      - {file: src/elspeth/web/composer/recorded_call.py, context: '_option_nodes', position: 'param:call', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+  - reason: The registry indexes alternative JSON Schemas by plugin name. Each config model supplies its own keywords and properties.
+    sites:
+      - {file: src/elspeth/web/composer/recorded_call.py, context: '_plugin_schemas', position: 'annassign:schemas', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/recorded_call.py, context: '_plugin_schemas', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+  - reason: The plugin supplies its config schema and Pydantic supplies the field-name schema when a config model exists.
+    sites:
+      - {file: src/elspeth/web/composer/recorded_call.py, context: '_plugin_schemas', position: 'cast', form: 'mapping[str, JsonValue]', boundary: false, count: 2}
+  - reason: The model can send any JSON as arguments, including a non-object or a call to an unknown tool.
+    sites:
+      - {file: src/elspeth/web/composer/recorded_call.py, context: '_project', position: 'param:arguments', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/recorded_call.py, context: 'recorded_call', position: 'param:arguments', form: 'erasure:JsonValue', boundary: false, count: 1}
+  - reason: Each pair holds a declared option name and the value the model supplied there. That value can be any JSON, including a list or object.
+    sites:
+      - {file: src/elspeth/web/composer/recorded_call.py, context: '_project', position: 'param:literals', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/recorded_call.py, context: '_view', position: 'param:literals', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/recorded_call.py, context: 'secret_option_literals', position: 'annassign:literals', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/recorded_call.py, context: 'secret_option_literals', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
+  - reason: The first member holds the projected arguments of any tool, including refused calls with no common shape. The second holds only the reasons.
+    sites:
+      - {file: src/elspeth/web/composer/recorded_call.py, context: '_project', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/recorded_call.py, context: 'recorded_call', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
+  - reason: The model supplies the object keys. Each retained child can be the original value, a projected subtree or replacement text.
+    sites:
+      - {file: src/elspeth/web/composer/recorded_call.py, context: '_view', position: 'annassign:kept', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+  - reason: One step of the recursive walk over a call. Any JSON subtree can enter and the projection can retain a scalar, list or object.
+    sites:
+      - {file: src/elspeth/web/composer/recorded_call.py, context: '_view', position: 'param:value', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/recorded_call.py, context: '_view', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
+  - reason: The walk receives the whole call before tool validation to locate values at declared plugin options.
+    sites:
+      - {file: src/elspeth/web/composer/recorded_call.py, context: 'secret_option_literals', position: 'param:arguments', form: 'erasure:JsonValue', boundary: false, count: 1}
+  - reason: The registry supplies one frozen parameter schema per tool. Thawing restores each JSON Schema document with its own keywords.
+    sites:
+      - {file: src/elspeth/web/composer/tool_argument_schemas.py, context: 'declared_tool_argument_schemas', position: 'cast', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/tool_argument_schemas.py, context: 'declared_tool_argument_schemas', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+  - reason: The pipeline envelope is a JSON Schema containing the inner schema and any definitions moved to the document root.
+    sites:
+      - {file: src/elspeth/web/composer/tool_argument_schemas.py, context: 'enveloped', position: 'annassign:wrapper', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/tool_argument_schemas.py, context: 'enveloped', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+  - reason: The schema being wrapped can carry any JSON Schema keywords and local definitions.
+    sites:
+      - {file: src/elspeth/web/composer/tool_argument_schemas.py, context: 'enveloped', position: 'param:document', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+  - reason: A lookup returns the JSON Schema of the requested tool when that tool is known.
+    sites:
+      - {file: src/elspeth/web/composer/tool_argument_schemas.py, context: 'tool_argument_schema', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+  - reason: Each intercepted tool supplies a Pydantic model that generates its own JSON Schema.
+    sites:
+      - {file: src/elspeth/web/composer/tool_argument_schemas.py, context: 'tool_argument_schemas', position: 'cast', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+  - reason: The table holds the JSON Schemas of declared and intercepted tools, including the planner envelope.
+    sites:
+      - {file: src/elspeth/web/composer/tool_argument_schemas.py, context: 'tool_argument_schemas', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+  - reason: Each additional tool supplies a frozen parameter schema that thaws to its own JSON Schema document.
+    sites:
+      - {file: src/elspeth/web/composer/tool_argument_schemas.py, context: 'tool_argument_schemas_with', position: 'cast', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+  - reason: Dispatch receives the declared and additional tools together. Each tool defines its own parameter schema.
+    sites:
+      - {file: src/elspeth/web/composer/tool_argument_schemas.py, context: 'tool_argument_schemas_with', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
 unsorted:
   wait_for: The typing of the web services outside the Composer.
   files: {}
