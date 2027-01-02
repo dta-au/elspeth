@@ -25,7 +25,7 @@ from elspeth.web.execution.accounting import (
     load_run_accounting_map_from_db,
 )
 from tests.fixtures.audit_hashing import fake_sha256
-from tests.fixtures.landscape import leader_coordination_token
+from tests.fixtures.landscape import SourceErrors, leader_coordination_token
 
 _OBSERVED_SCHEMA = SchemaConfig.from_dict({"mode": "observed"})
 _NOW = datetime(2026, 5, 6, tzinfo=UTC)
@@ -299,7 +299,7 @@ def test_rows_rejected_counts_only_discard_destination_validation_errors() -> No
     try:
         _setup_run_with_row(db, run_id="run-vr")
         factory = RecorderFactory(db)
-        factory.data_flow.record_validation_error(
+        SourceErrors(factory.data_flow).record(
             "source",
             {"amount": "alpha"},
             "amount: not an int",
@@ -307,7 +307,7 @@ def test_rows_rejected_counts_only_discard_destination_validation_errors() -> No
             "discard",
             coordination_token=leader_coordination_token(factory, "run-vr"),
         )
-        factory.data_flow.record_validation_error(
+        SourceErrors(factory.data_flow).record(
             "source",
             {"amount": "beta"},
             "amount: not an int",
@@ -315,7 +315,7 @@ def test_rows_rejected_counts_only_discard_destination_validation_errors() -> No
             "discard",
             coordination_token=leader_coordination_token(factory, "run-vr"),
         )
-        factory.data_flow.record_validation_error(
+        SourceErrors(factory.data_flow).record(
             "source",
             {"amount": "gamma"},
             "amount: not an int",
@@ -412,7 +412,7 @@ def test_all_rows_rejected_source_still_appears_in_per_source_accounting() -> No
                 )
             )
         for index in range(4):
-            factory.data_flow.record_validation_error(
+            SourceErrors(factory.data_flow).record(
                 "source-tickets",
                 {"amount": f"value-{index}"},
                 "amount: not an int",

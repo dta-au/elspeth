@@ -41,6 +41,7 @@ from elspeth.engine.orchestrator.source_replay import (
     prepare_verified_sources,
     replay_source_rows,
 )
+from tests.fixtures.landscape import recorded_error_ordinals, recorded_read_ordinal
 from tests.fixtures.stores import MockPayloadStore
 
 
@@ -95,6 +96,7 @@ def _source_audit(
         source_node_id="source-old",
         source_row_index=5,
         source_data_ref=None,
+        source_read_ordinal=recorded_read_ordinal(),
         source_data_hash=stable_hash(payload),
         source_contract_json=checkpoint_dumps(contract.to_checkpoint_format()),
     )
@@ -171,7 +173,7 @@ def test_replay_refuses_missing_payload_before_loading_source(state: RowDataStat
         ({"row_data_json": None}, "payload or linkage is invalid"),
         ({"row_data_json": "not-json"}, "cannot be reconstructed"),
         ({"row_hash": "f" * 64}, "payload hash mismatch"),
-        ({"node_id": None}, "undeclared source node"),
+        ({"node_id": "foreign"}, "undeclared source node"),
         ({"row_id": "row-1"}, "payload or linkage is invalid"),
         ({"violation_type": "type_mismatch"}, "structured violation cannot be reconstructed"),
     ],
@@ -180,6 +182,7 @@ def test_replay_refuses_missing_payload_before_loading_source(state: RowDataStat
 def test_replay_refuses_unreconstructable_source_discards(corruption: dict[str, object], reason: str) -> None:
     factory, source, _row = _source_audit()
     error = ValidationErrorRecord(
+        source_error_ordinal=recorded_error_ordinals()[0],
         error_id="error-1",
         run_id="previous-run",
         node_id="source-old",
@@ -203,6 +206,7 @@ def test_replay_refuses_noncanonical_source_discard_envelope() -> None:
     rejected = {"value": float("nan")}
     factory.data_flow.get_validation_errors_for_run.return_value = [
         ValidationErrorRecord(
+            source_error_ordinal=recorded_error_ordinals()[0],
             error_id="error-1",
             run_id="previous-run",
             node_id="source-old",
@@ -241,6 +245,7 @@ def _failed_source_state() -> NodeStateFailed:
 
 def _validation_record(original: object, *, destination: str = "quarantine", error_id: str = "error-old") -> ValidationErrorRecord:
     return ValidationErrorRecord(
+        source_error_ordinal=recorded_error_ordinals()[0],
         error_id=error_id,
         run_id="previous-run",
         node_id="source-old",
@@ -303,7 +308,10 @@ def test_replay_restores_complete_validation_ledger_with_new_error_ids(original:
     factory.data_flow.get_token_outcomes_for_row.return_value = [
         SimpleNamespace(path=TerminalPath.QUARANTINED_AT_SOURCE, token_id="source-token", sink_name="quarantine")
     ]
-    errors = [_validation_record({"value": "discard"}, destination="discard", error_id="discard-old"), _validation_record(original)]
+    errors = [
+        _validation_record({"value": "discard"}, destination="discard", error_id="discard-old"),
+        replace(_validation_record(original), source_error_ordinal=recorded_error_ordinals()[1]),
+    ]
     factory.data_flow.get_validation_errors_for_run.return_value = errors
     audited = prepare_audited_sources(factory, "previous-run", {"primary": source})["primary"]
     token = CoordinationToken(run_id="replay-run", worker_id="worker:replay-run:test", leader_epoch=1)
@@ -319,6 +327,7 @@ def test_replay_restores_complete_validation_ledger_with_new_error_ids(original:
     assert restored[0].source_row_index == 5
     calls = factory.data_flow.record_validation_error.call_args_list
     assert len(calls) == 2
+    assert [call.kwargs["source_error_ordinal"] for call in calls] == [0, 1]
     assert [call.kwargs["destination"] for call in calls] == ["discard", "quarantine"]
     assert [call.kwargs["row_data"] for call in calls] == [{"value": "discard"}, original]
     assert all(call.kwargs["node_id"] == "source-new" for call in calls)
@@ -372,7 +381,10 @@ def test_replay_preserves_distinct_links_for_identical_quarantine_payloads() -> 
     factory, source, first = _source_audit(payload={"_raw": ["bad"]})
     second = SimpleNamespace(**{**vars(first), "row_id": "row-2", "source_row_index": 6})
     factory.query.iter_rows_for_run.return_value = [[first, second]]
-    errors = [_validation_record(["bad"]), replace(_validation_record(["bad"]), error_id="second-old", row_id="row-2")]
+    errors = [
+        _validation_record(["bad"]),
+        replace(_validation_record(["bad"]), error_id="second-old", row_id="row-2", source_error_ordinal=recorded_error_ordinals()[1]),
+    ]
     factory.data_flow.get_validation_errors_for_run.return_value = errors
     with patch("elspeth.engine.orchestrator.source_replay._quarantine_details", return_value=("bad value", "quarantine")):
         audited = prepare_audited_sources(factory, "previous-run", {"primary": source})["primary"]
@@ -608,6 +620,7 @@ def test_verify_binds_identical_validation_decisions_to_their_source(move_discar
     factory, source, _row = _source_audit()
     audited = prepare_audited_sources(factory, "previous-run", {"primary": source})["primary"]
     discard = ValidationErrorRecord(
+        source_error_ordinal=recorded_error_ordinals()[0],
         error_id="error-1",
         run_id="previous-run",
         node_id="source-old",

@@ -16,7 +16,7 @@ from elspeth.core.landscape.schema import operations_table, rows_table, tokens_t
 from elspeth.core.landscape.schema import payload_uses_table as uses
 from elspeth.core.payload_ledger.row_references import settle_on
 from elspeth.core.payload_ledger.uses import PayloadUse, write_uses_on
-from tests.fixtures.landscape import make_factory
+from tests.fixtures.landscape import make_factory, recorded_read_ordinal
 from tests.fixtures.payload_files import sqlite_ledger as sqlite_ledger
 from tests.helpers.payload_faults import at_owner_commit
 from tests.helpers.payload_writes import _another_process, _leader, _leading, _row, _source, expected_sites, owner_uses, source_snapshot
@@ -91,7 +91,7 @@ class PublicationCases:
         _source(store)
         repo = make_factory(ledger_db, payload_store=store).data_flow
         data: dict[str, object] = {"id": 1}
-        source = SourceIngestSpec("source", 0, 0, 0, "row", "child", data)
+        source = SourceIngestSpec("source", recorded_read_ordinal(), 0, 0, 0, "row", "child", data)
         prepared = repo.prepare_source_row(coordination_token=leader, source=source)
         with pytest.raises(RuntimeError, match="stop after owner"), _leading(store, leader) as conn:
             repo.insert_row_with_token_on(conn, coordination_token=leader, prepared=prepared)

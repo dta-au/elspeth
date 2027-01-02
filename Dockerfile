@@ -54,7 +54,7 @@ FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f0
 # Both uv syncs compile lxml against Debian's XML stack. Keep the compiler
 # and development headers in this builder stage only.
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends make gcc libc6-dev libxml2-dev libxslt1-dev zlib1g-dev && \
+    apt-get install -y --no-install-recommends make gcc libc6-dev libxml2-dev libxslt1-dev zlib1g-dev tini && \
     rm -rf /var/lib/apt/lists/*
 
 # The pinned cc runtime already provides libc, zlib and Debian common licences.
@@ -62,6 +62,8 @@ RUN apt-get update && \
 # including libexslt's dependencies, package notices and scanner metadata.
 RUN set -e; \
     mkdir -p /runtime-root/var/lib/dpkg/status.d; \
+    cp --parents /usr/bin/tini /usr/share/doc/tini/copyright /runtime-root; \
+    dpkg-query -s tini > /runtime-root/var/lib/dpkg/status.d/tini; \
     for pkg in libxml2 libxslt1.1 liblzma5 libgcrypt20 libgpg-error0; do \
         dpkg-query -L "$pkg" | grep -E '^/usr/lib/[^/]+/lib[^/]+\.so\.' | xargs cp -a --parents -t /runtime-root; \
         cp --parents "/usr/share/doc/$pkg/copyright" /runtime-root; \
@@ -248,9 +250,8 @@ EXPOSE 8451
 # An image-level probe would mark batch containers unhealthy even when their
 # process-exit contract is working correctly.
 
-# Entry point is the elspeth CLI
-# Arguments after image name are passed directly to elspeth
-ENTRYPOINT ["/opt/venv/bin/elspeth"]
+# Tini forwards signals to the CLI and reaps children, including under a platform init.
+ENTRYPOINT ["/usr/bin/tini", "-s", "--", "/opt/venv/bin/elspeth"]
 
 # Default command shows help - explicit command required for all operations.
 # The web server requires ELSPETH_WEB__SECRET_KEY for non-loopback hosts,

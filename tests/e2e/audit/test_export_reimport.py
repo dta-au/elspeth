@@ -23,7 +23,7 @@ from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
 from tests.fixtures.base_classes import as_sink, as_source, as_transform, create_observed_contract
-from tests.fixtures.landscape import claim_test_work_item, make_factory
+from tests.fixtures.landscape import SourceErrors, claim_test_work_item, make_factory
 from tests.fixtures.pipeline import build_linear_pipeline
 from tests.fixtures.plugins import CollectSink, PassTransform
 
@@ -66,7 +66,7 @@ def _run_pipeline(
                     nodes = factory.data_flow.get_nodes(run.run_id)
                     source_node = next(node for node in nodes if node.node_type.value == "source")
                     transform_node = next(node for node in nodes if node.node_type.value == "transform")
-                    factory.data_flow.record_validation_error(
+                    SourceErrors(factory.data_flow).record(
                         coordination_token=authority,
                         node_id=source_node.node_id,
                         row_data={"id": "bad_source_row"},

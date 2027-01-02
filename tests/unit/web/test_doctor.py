@@ -10,7 +10,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, Mock, create_autospec
-from urllib.parse import quote
 
 import pytest
 from sqlalchemy import Connection, create_engine
@@ -1074,22 +1073,20 @@ def test_schema_state_details_are_static(label: str, state: SchemaState, ok: boo
 
 
 @pytest.mark.parametrize(
-    ("other_drift", "expected_state"),
+    "other_drift",
     [
-        pytest.param(None, SchemaState.PARTIAL, id="indexes-only"),
-        pytest.param("ALTER TABLE tokens ADD COLUMN unexpected TEXT", SchemaState.STALE, id="column"),
-        pytest.param("DROP TABLE auth_events", SchemaState.PARTIAL, id="additive-table"),
-        pytest.param("DROP TRIGGER trg_run_prompt_inputs_no_update", SchemaState.PARTIAL, id="required-trigger"),
-        pytest.param("UPDATE elspeth_schema_identity SET schema_epoch = 1", SchemaState.STALE, id="identity"),
-        pytest.param("PRAGMA user_version = 1", SchemaState.STALE, id="epoch"),
-        pytest.param("CREATE INDEX ix_tokens_run_id ON rows (row_id)", SchemaState.PARTIAL, id="wrong-index-owner"),
-        pytest.param("CREATE INDEX IX_TOKENS_RUN_ID ON rows (row_id)", SchemaState.PARTIAL, id="nocase-index-owner"),
-        pytest.param("CREATE VIEW unexpected AS SELECT run_id FROM tokens", SchemaState.PARTIAL, id="view"),
+        None,
+        "ALTER TABLE tokens ADD COLUMN unexpected TEXT",
+        "DROP TABLE auth_events",
+        "DROP TRIGGER trg_run_prompt_inputs_no_update",
+        "UPDATE elspeth_schema_identity SET schema_epoch = 1",
+        "PRAGMA user_version = 1",
+        "CREATE INDEX ix_tokens_run_id ON rows (row_id)",
+        "CREATE INDEX IX_TOKENS_RUN_ID ON rows (row_id)",
+        "CREATE VIEW unexpected AS SELECT run_id FROM tokens",
     ],
 )
-def test_landscape_inspection_agrees_with_open_on_additive_index_guidance(
-    tmp_path: Path, other_drift: str | None, expected_state: SchemaState
-) -> None:
+def test_landscape_inspection_refuses_missing_indexes(tmp_path: Path, other_drift: str | None) -> None:
     path = tmp_path / "operator private target.db"
     url = f"sqlite:///{path}"
     with LandscapeDB.from_url(url) as opened, opened.engine.begin() as conn:
@@ -1101,42 +1098,16 @@ def test_landscape_inspection_agrees_with_open_on_additive_index_guidance(
 
     state, check, tls_check, route = _inspect_database("landscape_schema", url, probe_landscape_schema, require_authenticated_tls=False)
 
-    assert state is expected_state
+    assert state is SchemaState.STALE
     assert check.name == "landscape_schema"
     assert not check.ok
-    assert tls_check is None
+    assert tls_check is None and route is None
     assert path.name not in check.detail
     with pytest.raises(SchemaCompatibilityError) as raised:
         LandscapeDB.from_url(url)
-    if other_drift is None:
-        inspection_url = f"sqlite:///file:{quote(str(path.resolve()), safe='/:')}?mode=ro&uri=true"
-        assert str(raised.value) == f"{check.detail}\n\nDatabase: {inspection_url}"
-        statements = [line for line in str(raised.value).splitlines() if line.startswith("CREATE INDEX ") and line.endswith(";")]
-        assert statements == [
-            "CREATE INDEX ix_token_lineage_frames_group_kind ON token_lineage_frames (run_id, group_id, kind);",
-            "CREATE INDEX ix_token_lineage_frames_group_member_token ON token_lineage_frames (run_id, group_id, member_key, token_id);",
-            "CREATE INDEX ix_tokens_run_id ON tokens (run_id);",
-        ]
-        assert "See the 0.8.21 upgrade notes in CHANGELOG.md." in check.detail
-
-        engine = create_engine(url)
-        try:
-            with engine.begin() as conn:
-                for statement in statements:
-                    conn.exec_driver_sql(statement)
-        finally:
-            engine.dispose()
-
-        state, check, tls_check, route = _inspect_database("landscape_schema", url, probe_landscape_schema, require_authenticated_tls=False)
-        assert state is SchemaState.CURRENT
-        assert check == ContractCheck("landscape_schema", True, "current")
-        assert tls_check is None and route is None
-    else:
-        assert check.detail == (
-            f"{expected_state.value}; preserve the Landscape database; select an explicitly new compatible store, then rerun doctor"
-        )
-        assert "configure an explicitly new Landscape database" in str(raised.value)
-        assert "CREATE INDEX" not in str(raised.value)
+    assert check == schema_check("landscape_schema", SchemaState.STALE)
+    assert "configure an explicitly new Landscape database" in str(raised.value)
+    assert "CREATE INDEX" not in str(raised.value)
 
 
 @pytest.mark.parametrize(

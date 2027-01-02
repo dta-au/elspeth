@@ -41,6 +41,7 @@ from elspeth.core.payload_ledger.member import for_claim, for_member
 from elspeth.core.payload_ledger.plugin_access import PluginPayloadStore
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_ledger.uses import PayloadUse, recorded_on, sites_on, write_uses_on
+from tests.fixtures.landscape import recorded_read_ordinal
 from tests.fixtures.run_payload_admission import WEB_POLICY, finish_run, promoted, staged
 
 _CONTRACT = SchemaContract(mode="OBSERVED", fields=(), locked=True)
@@ -95,7 +96,14 @@ def _start(
 def _source(store: RunPayloadStore, i: int = 0, key: str | None = None) -> SourceIngestSpec:
     node = "src" if key else "plain"
     return SourceIngestSpec(
-        node, i, i, i, stable_hash((store.run_id, node, i))[:32], f"{store.run_id}-{i}", {"blob_ref": key} if key else {"i": i}
+        node,
+        recorded_read_ordinal(),
+        i,
+        i,
+        i,
+        stable_hash((store.run_id, node, i))[:32],
+        f"{store.run_id}-{i}",
+        {"blob_ref": key} if key else {"i": i},
     )
 
 

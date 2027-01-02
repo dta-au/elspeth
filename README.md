@@ -121,6 +121,19 @@ There is no backwards compatibility before 1.0. Version 1.0 will carry full
 backwards compatibility. None of these releases authorizes an in-place
 migration, reset or downgrade.
 
+### 0.8.23 (unreleased)
+
+Follow the [0.8.23 upgrade notes](CHANGELOG.md#0823-unreleased).
+Finish or abandon interrupted runs. Export pipelines and save uploaded
+files with the old application before upgrading. Preserve that installation
+with its databases and files. Provision a fresh Landscape database (epoch 60)
+and an empty payload folder. For the Web, also provision a fresh Sessions
+store (epoch 90). Earlier stores are refused. There is no migration.
+
+Audit exports use `audit-export-v5`. If you set
+`landscape.export.serialization_version`, set it to `audit-export-v5` or remove it.
+The portable records file is `audit_records.v5.jsonl`.
+
 ### 0.8.22
 
 Follow the [0.8.22 upgrade notes](CHANGELOG.md#0822---2027-01-02).

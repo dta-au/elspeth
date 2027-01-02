@@ -37,7 +37,7 @@ PUBLIC_CONFIG = {
     "include_raw_error_rows": False,
     "per_chunk_byte_limit": 1_048_576,
     "per_chunk_record_limit": 1_000,
-    "serialization_version": "audit-export-v4",
+    "serialization_version": "audit-export-v5",
     "signer_key_id": "UNSIGNED",
     "signing_mode": "unsigned",
 }
@@ -46,28 +46,28 @@ PUBLIC_CONFIG_BYTES = (
     b'"compartment_id":"test-compartment","export_format":"json",'
     b'"exporter_version":"landscape-exporter-auth-v2","include_raw_error_rows":false,'
     b'"per_chunk_byte_limit":1048576,"per_chunk_record_limit":1000,'
-    b'"serialization_version":"audit-export-v4","signer_key_id":"UNSIGNED",'
+    b'"serialization_version":"audit-export-v5","signer_key_id":"UNSIGNED",'
     b'"signing_mode":"unsigned"},"schema":"audit-export-public-config-v1"}'
 )
-PUBLIC_CONFIG_HASH = "56ea4427d4f8f847b0b681e0cd22d6ec9aaa63634fdd2fbbf0f8e68c3a04e2c0"
+PUBLIC_CONFIG_HASH = "1a98571c1a794406302830a55ef5d39a4f3ae54d1e0cafd7ee1098333e53f87a"
 
 REGISTRY_KEY = {
     "export_format": "json",
     "exporter_version": "landscape-exporter-auth-v2",
     "public_export_config_hash": PUBLIC_CONFIG_HASH,
-    "serialization_version": "audit-export-v4",
+    "serialization_version": "audit-export-v5",
     "signer_key_id": "UNSIGNED",
     "signing_mode": "unsigned",
     "source_run_id": "run-golden-001",
 }
 REGISTRY_KEY_BYTES = (
     b'{"payload":{"export_format":"json","exporter_version":"landscape-exporter-auth-v2",'
-    b'"public_export_config_hash":"56ea4427d4f8f847b0b681e0cd22d6ec9aaa63634fdd2fbbf0f8e68c3a04e2c0",'
-    b'"serialization_version":"audit-export-v4","signer_key_id":"UNSIGNED",'
+    b'"public_export_config_hash":"1a98571c1a794406302830a55ef5d39a4f3ae54d1e0cafd7ee1098333e53f87a",'
+    b'"serialization_version":"audit-export-v5","signer_key_id":"UNSIGNED",'
     b'"signing_mode":"unsigned","source_run_id":"run-golden-001"},'
     b'"schema":"audit-export-registry-key-v1"}'
 )
-REGISTRY_KEY_HASH = "e046ced7611da78a34ab14f7dc2f3d16ac5930efb1da24266840362dd2aa0c34"
+REGISTRY_KEY_HASH = "519c9c0644bceb420b562b9c0cd3f6cbb9ac59a59fee0a7dbbfb5d24206b8720"
 
 
 def _golden_config(
@@ -84,7 +84,7 @@ def _golden_config(
         source_completed_at="2026-07-16T12:00:00.000001Z",
         export_format="json",
         exporter_version="landscape-exporter-auth-v2",
-        serialization_version="audit-export-v4",
+        serialization_version="audit-export-v5",
         chunking_algorithm_version="record-framing-v1",
         include_raw_error_rows=False,
         per_chunk_byte_limit=1_048_576,
@@ -398,28 +398,28 @@ def test_literal_final_manifest_identity_vector() -> None:
             (
                 PUBLIC_CONFIG_HASH,
                 REGISTRY_KEY_HASH,
-                "79a22b801ec3e256403060311414bb77487e1325c9040d67bb104aad53ef4d70",
-                "2e539d12b6b7571064b04a4429ab69c0837968f3648bc6f4cc3958c02ae3bfbb",
-                "ef86a82d2398f6ffd907fc6466bbbcef4fb90ffc6955d7a48c046520fe17039f",
-                "00a266a34d8b3edc9684f70de1298e38895af33b0507c0c896d9e48e5e112831",
-                "0ba8390a40aff31c218b9c580ecd6370ac762f784adefd54e6df02aa862ac4de",
+                "609c97835c2591f7dc889d3db21723b1e0c13a75c1a54478484a481c44e51de7",
+                "d4df86394d0a3b47c89bc251c9032132e9204cdc37172d8003d81b38c9ffb3aa",
+                "1134e73393e34213bffd982f1a6bc0a180faec39315c44d225718251505dfed0",
+                "1626038df177b30544e2b6daf7a3ab9989f1a25b321e957c082001745e828caa",
+                "0e2957d6b1596ea303d6d601bc5b272db667aee93599aeffeee302467f6b60e2",
             ),
         ),
         (
             True,
             (
-                "34a6b5c68c47986c5ca7153a9c04902a53cf43de40428ed8a8adf6195a1c0123",
-                "f59e16e23bab9e32dae20e600f4ec3a4f7940b951f8c324938c606fe80c63658",
-                "74229c121e7f1b2b74220b938852e127996ecf6d7acb7bdd07edd9bb8c49fa47",
-                "8b0571cd3d6502a744963270acd187e81d535e32803149c04b2a302a866d45c8",
-                "5d3318fde293365d855637021f993f25005a4e90987c3e10bd40b899e3e5e8e9",
-                "557f27b84d974ec4a751dc03662266a105daa36bd84864b8e05b9cdba98b1611",
-                "213237c42d03f32e032f3ebe3c7b9ede6cb4a6a984913b4ae49aa3a80402f2b7",
+                "8c0d785b5d191edeaec786cde3a4bc8699bd529357f065762efddbc6e4aa1b53",
+                "c95aa791ba4f8d2449e7b800d89d8acf2a59a638712c85dbc489fd71cf4b9f23",
+                "71bca9071a61358948007ef05d6518f9e839e31be8c497fe7695aa6d9c937660",
+                "018a180c0b7b1ea71738c755d6fb87664916e71d66e2ffd18bd137bbfc350a62",
+                "b723373488b82274fbc5107a2f16a502375b094449d123aaaf727290b70599f3",
+                "8d9ecc3ee3ef3751451b2f52dbec4809ec2d8919e638e506220574ddc7f96629",
+                "7e42f6fe7b9f73ff151273596ae29542f1464ca04ac1ad1ca347342cad2441ce",
             ),
         ),
     ],
 )
-def test_serialization_v4_end_to_end_literal_derivation_vector(signed: bool, expected: tuple[str, ...]) -> None:
+def test_serialization_v5_end_to_end_literal_derivation_vector(signed: bool, expected: tuple[str, ...]) -> None:
     config = (
         _golden_config(signing_mode="hmac_sha256", signer_key_id="operator-key-v1", signing_key=b"golden-key")
         if signed

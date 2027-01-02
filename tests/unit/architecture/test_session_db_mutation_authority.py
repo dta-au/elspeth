@@ -5163,12 +5163,13 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         authority=None,
         connection_escape=False,
     ),
+    # A store that lacks a table or an index counts as divergent now. The reads themselves are unchanged.
     WriterIdentity(
         path="src/elspeth/core/landscape/database.py",
         symbol="probe_schema_shape",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="202aed5dd18d0414",
+        fingerprint="5fd2f8ab78c79d94",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -5178,7 +5179,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="probe_schema_shape",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="7acb007111b8cb7e",
+        fingerprint="17e8110156ed678c",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -6518,7 +6519,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "write_connection",
         # The snapshot now also says how the source ended, compared with the
         # recorded state between the two reads. Both are the same SELECTs.
-        "bff0dbc5d22834e0",
+        # The second read also takes the source reading of each row, and a row of another reading is refused.
+        "d809a8358bd0c6bc",
         1,
         None,
     ),
@@ -6527,7 +6529,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "pending_source_snapshot_rows",
         "<non-session-write-connection>",
         "write_connection",
-        "465bd6836488a920",
+        "06b957ea559beda1",
         1,
         None,
     ),
@@ -6626,15 +6628,6 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/database.py",
-        "_collect_token_outcomes_shape_errors",
-        "<sessions-write-connection>",
-        "write_connection",
-        "f95bb339c5816e92",
-        1,
-        None,
-    ),
-    WriterIdentity(
-        "src/elspeth/core/landscape/database.py",
         "LandscapeDB._verify_sqlite_pragmas",
         "<sessions-write-connection>",
         "write_connection",
@@ -6693,7 +6686,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "<non-session-write-connection>",
         "write_connection",
         # Schema diagnostics use the configured descriptor. The shared trigger check reads the same Landscape connection.
-        "d372970c8d2739c8",
+        # The guidance that read indexes and views on this connection is gone. Only the trigger check uses it now.
+        "dea61a9eacc28f37",
         1,
         None,
     ),
@@ -6827,7 +6821,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "LandscapeDB.admit_existing_sqlite_store",
         "<sessions-write-connection>",
         "write_connection",
-        "55ec43dcc31b69c9",
+        # Every incompatible store gets the same refusal now. The read-only inspection is unchanged.
+        "6c92db62f828a38c",
         1,
         None,
     ),
@@ -11395,10 +11390,11 @@ class _ProductionWriterCollector(ast.NodeVisitor):
                     and hashlib.sha256(stable_ast_dump(peer.tree).encode()).hexdigest() == _DURABILITY_SHA256
                 )
             # Only restored PostgreSQL array reflection changed. The catalog read and its connection are unchanged.
+            # The parameter that allowed a missing index is gone. The catalog read and its connection are unchanged.
             return (
                 peer.path == "src/elspeth/core/schema_shape.py"
                 and hashlib.sha256(stable_ast_dump(peer.tree).encode()).hexdigest()
-                == "df10e6906d5b95ab84eabff717e1b33a6b92592a603fbc7ae091c7601d27f0a6"
+                == "2614100d5378d1fc12d478beafd4b16eb1562ef51a50c26f0b4cf65ab53651d3"
             )
         if self._forward_is_own_wrapper_acquisition(call, argument, depth=depth, active=active, strict=strict):
             return True
@@ -22636,7 +22632,8 @@ def test_live_connection_domain_classification_is_exact() -> None:
         None,
         connection_escape=True,
     )
-    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 83
+    # The shape check of an older token_outcomes table is gone, with its one catalog read: 83 -> 82.
+    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 82
     assert export_read_transaction in _REVIEWED_NON_SESSION_CONNECTIONS
     expected_session_reachable: tuple[WriterIdentity, ...] = (
         WriterIdentity(
@@ -22691,7 +22688,8 @@ def test_live_connection_domain_classification_is_exact() -> None:
             "_inspect_via_engine",
             "<sessions-write-connection>",
             "write_connection",
-            "ad2ab72d9d62e206",
+            # The step that read index guidance on this connection is gone. The TLS, commit route and schema checks stay.
+            "d08c94d25c65be50",
             1,
             None,
             connection_escape=True,
@@ -22823,7 +22821,7 @@ def test_live_connection_domain_classification_is_exact() -> None:
             "probe_schema_shape",
             "<sessions-write-connection>",
             "write_connection",
-            "202aed5dd18d0414",
+            "5fd2f8ab78c79d94",
             1,
             None,
         ),
@@ -22832,7 +22830,7 @@ def test_live_connection_domain_classification_is_exact() -> None:
             "probe_schema_shape",
             "<sessions-write-connection>",
             "write_connection",
-            "7acb007111b8cb7e",
+            "17e8110156ed678c",
             1,
             None,
         ),

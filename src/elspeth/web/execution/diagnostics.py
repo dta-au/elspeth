@@ -34,6 +34,7 @@ from elspeth.core.landscape.export_mappers import artifact_producer_kind, valida
 from elspeth.core.landscape.lineage_frames import load_lineage_frame
 from elspeth.core.landscape.rejected_rows import discarded_by_source
 from elspeth.core.landscape.schema import (
+    SOURCE_ERROR_ORDER,
     artifacts_table,
     node_states_table,
     operations_table,
@@ -738,7 +739,7 @@ def load_run_diagnostics_from_db(
                     validation_errors_table.c.created_at,
                 )
                 .where(discarded_by_source((landscape_run_id,)))
-                .order_by(validation_errors_table.c.created_at.asc(), validation_errors_table.c.error_id.asc())
+                .order_by(*SOURCE_ERROR_ORDER)
                 .limit(preview_limit)
             )
             discards = [

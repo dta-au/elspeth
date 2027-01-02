@@ -421,7 +421,7 @@ def get_error_analysis(db: LandscapeDB, factory: AnalyzerRepositories, run_id: s
             )
             .where(validation_errors_table.c.run_id == run_id)
             .group_by(validation_errors_table.c.node_id, nodes_table.c.plugin_name, validation_errors_table.c.schema_mode)
-            .order_by(validation_errors_table.c.node_id.nulls_first(), validation_errors_table.c.schema_mode)
+            .order_by(validation_errors_table.c.node_id, validation_errors_table.c.schema_mode)
         )
         val_rows = conn.execute(val_by_node).fetchall()
 
@@ -492,9 +492,11 @@ def get_error_analysis(db: LandscapeDB, factory: AnalyzerRepositories, run_id: s
         raise AuditIntegrityError(msg)
 
     # Roll up every group before bounding the node lists.
-    sources: Counter[tuple[str | None, ValidationErrorSchemaMode]] = Counter()
+    sources: Counter[tuple[str, ValidationErrorSchemaMode]] = Counter()
     transforms: Counter[str] = Counter()
     for validation in val_rows:
+        if validation.plugin_name is None:
+            raise AuditIntegrityError(f"Missing source node {validation.node_id!r} for validation errors in run {run_id}")
         sources[validation.plugin_name, validation.schema_mode] += validation.failures
     for transform in trans_rows:
         transforms[transform.plugin_name] += transform.failures

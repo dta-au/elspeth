@@ -47,6 +47,7 @@ from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.base_classes import as_sink, as_source
+from tests.fixtures.landscape import recorded_read_ordinal
 from tests.fixtures.pipeline import build_linear_pipeline
 from tests.fixtures.plugins import CollectSink, ListSource
 from tests.helpers.checkpoint import current_run_manifest_json
@@ -237,6 +238,7 @@ class TestResumeRejection:
                     row_index=0,
                     source_row_index=0,
                     ingest_sequence=0,
+                    source_read_ordinal=recorded_read_ordinal(),
                     source_data_hash=fake_sha256("hash-0"),
                     created_at=now,
                 )

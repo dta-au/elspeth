@@ -4043,7 +4043,7 @@ def resume(
     except SchemaCompatibilityError as e:
         # Read-only opens skip the writer's SQLite admission precheck. Keep
         # its preserve/refuse guidance without opening a writable connection.
-        if not execute and not e.additive_index_upgrade:
+        if not execute:
             e = SchemaCompatibilityError(
                 "Landscape database is unsupported. Preserve this store unchanged and configure an explicitly new "
                 f"Landscape database. Detail: {e}"

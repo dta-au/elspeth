@@ -8,10 +8,11 @@ persisted quarantine rows, and the error read models.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import select
+from sqlalchemy import Integer, func, select
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -24,6 +25,7 @@ from elspeth.contracts import (
 from elspeth.contracts.audit import TokenRef, ValidationErrorSchemaMode
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.freeze import require_int
 from elspeth.contracts.safe_validation_errors import escape_validation_error_text
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.core.ids import generate_id
@@ -41,7 +43,7 @@ from elspeth.core.landscape.item_fencing import fenced_item_transaction
 from elspeth.core.landscape.model_loaders import TransformErrorLoader, ValidationErrorLoader
 from elspeth.core.landscape.ports import LandscapeConnectionProvider
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
-from elspeth.core.landscape.schema import rows_table, transform_errors_table, validation_errors_table
+from elspeth.core.landscape.schema import SOURCE_ERROR_ORDER, rows_table, transform_errors_table, validation_errors_table
 
 if TYPE_CHECKING:
     from elspeth.contracts.errors import ContractViolation, RecordedReason
@@ -143,14 +145,32 @@ class ErrorAuditRepository:
         self._transform_error_loader = transform_error_loader
         self._ownership = ownership
 
+    def source_error_counts(self, run_id: str) -> Counter[str]:
+        """Seed continuation only from contiguous, zero-based prefixes per source."""
+        c = validation_errors_table.c
+        ordinal = c.source_error_ordinal
+        query = (
+            select(c.node_id, func.count(), func.min(ordinal), func.max(ordinal), func.count().filter(ordinal != ordinal.cast(Integer)))
+            .where(c.run_id == run_id)
+            .group_by(c.node_id)
+        )
+        counts: Counter[str] = Counter()
+        for node_id, count, first, last, fractional in self._ops.execute_fetchall(query):
+            # The unique index excludes duplicate positions.
+            if fractional or first != 0 or last != count - 1:
+                raise AuditIntegrityError(f"Invalid source error sequence for run {run_id}, node {node_id}")
+            counts[node_id] = count
+        return counts
+
     def record_validation_error(
         self,
-        node_id: str | None,
+        node_id: str,
         row_data: Any,
         error: str,
         schema_mode: ValidationErrorSchemaMode,
         destination: str,
         *,
+        source_error_ordinal: int,
         coordination_token: CoordinationToken,
         row_id: str | None = None,
         contract_violation: ContractViolation | None = None,
@@ -162,7 +182,7 @@ class ErrorAuditRepository:
         for complete audit coverage.
 
         Args:
-            run_id: Current run ID
+            source_error_ordinal: Position among the recorded refusals for this source
             node_id: Node where validation failed
             row_data: The row that failed validation (may be non-dict or contain non-finite values)
             error: Error description
@@ -174,6 +194,7 @@ class ErrorAuditRepository:
             error_id for tracking
         """
         run_id = coordination_token.run_id
+        require_int(source_error_ordinal, "source_error_ordinal", min_value=0)
         error_id = f"verr_{generate_id()[:12]}"
 
         if row_id is not None:
@@ -216,6 +237,7 @@ class ErrorAuditRepository:
                     error_id=error_id,
                     run_id=coordination_token.run_id,
                     node_id=node_id,
+                    source_error_ordinal=source_error_ordinal,
                     row_id=row_id,
                     row_hash=row_hash,
                     row_data_json=row_data_json,
@@ -382,9 +404,13 @@ class ErrorAuditRepository:
         """Return only errors linked to this row in this run."""
         if not row_id:
             raise ValueError("A row_id is required to look up validation errors")
-        query = select(validation_errors_table).where(
-            validation_errors_table.c.run_id == run_id,
-            validation_errors_table.c.row_id == row_id,
+        query = (
+            select(validation_errors_table)
+            .where(
+                validation_errors_table.c.run_id == run_id,
+                validation_errors_table.c.row_id == row_id,
+            )
+            .order_by(*SOURCE_ERROR_ORDER)
         )
         return [self._validation_error_loader.load(r) for r in self._ops.execute_fetchall(query)]
 
@@ -395,11 +421,9 @@ class ErrorAuditRepository:
             run_id: Run ID to query
 
         Returns:
-            List of ValidationErrorRecord models, ordered by created_at
+            List of ValidationErrorRecord models in source order
         """
-        query = (
-            select(validation_errors_table).where(validation_errors_table.c.run_id == run_id).order_by(validation_errors_table.c.created_at)
-        )
+        query = select(validation_errors_table).where(validation_errors_table.c.run_id == run_id).order_by(*SOURCE_ERROR_ORDER)
         rows = self._ops.execute_fetchall(query)
         return [self._validation_error_loader.load(r) for r in rows]
 

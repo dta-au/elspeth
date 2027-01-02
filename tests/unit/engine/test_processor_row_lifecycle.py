@@ -13,7 +13,6 @@ from unittest.mock import Mock, create_autospec, patch
 
 import pytest
 
-# For node registration
 from elspeth.contracts import (
     NodeType,
     TokenInfo,
@@ -64,10 +63,13 @@ from elspeth.engine.processor import (
 from elspeth.testing import make_pipeline_row, make_row, make_token_info
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.factories import make_context
+
+# For node registration
 from tests.fixtures.landscape import (
     age_barrier_hold,
     landscape_database_now,
     leader_coordination_token,
+    recorded_read_ordinal,
     register_test_node,
 )
 from tests.unit.engine.test_processor import (
@@ -936,6 +938,7 @@ class TestProcessRowNoTransforms:
         _row, _token, work_item = factory.scheduler.ingest_row_with_initial_claim(
             coordination_token=coordination_token,
             source=SourceIngestSpec(
+                source_read_ordinal=recorded_read_ordinal(),
                 source_node_id="source-0",
                 row_index=0,
                 data=source_data,

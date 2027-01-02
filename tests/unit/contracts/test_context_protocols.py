@@ -100,6 +100,8 @@ EXECUTOR_ONLY_FIELDS = {
     "config",
     "_config",
     "_pending_quarantine_validation_errors",
+    # The context numbers refused records itself; a plugin never sees the counter.
+    "_source_error_counts",
     # Executors bind these values; plugins consume the validated require_*
     # accessors declared by their phase protocols.
     "member_token",

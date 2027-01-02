@@ -222,6 +222,7 @@ class RunContextFactory:
             run_id=run_id,
             config=config.config,
             landscape=factory.plugin_audit_writer(),
+            _source_error_counts=None if include_source_on_start else factory.data_flow.errors.source_error_counts(run_id),
             payload_store=plugin_payload_store,
             rate_limit_registry=self._rate_limit_registry.for_run(shutdown_event) if self._rate_limit_registry is not None else None,
             concurrency_config=self._concurrency_config,

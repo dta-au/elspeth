@@ -54,7 +54,7 @@ from elspeth.core.landscape.schema import (
     tokens_table,
 )
 from tests.fixtures.audit_hashing import fake_sha256
-from tests.fixtures.landscape import leader_coordination_token, make_factory
+from tests.fixtures.landscape import leader_coordination_token, make_factory, recorded_read_ordinal
 from tests.integration.engine import _scheduler_contention_worker as worker
 
 WORKER_PATH = Path(worker.__file__).resolve()
@@ -161,6 +161,7 @@ def _seed_database(db_path: Path, *, now: datetime) -> None:
                         row_index=ingest_sequence,
                         source_row_index=ingest_sequence,
                         ingest_sequence=ingest_sequence,
+                        source_read_ordinal=recorded_read_ordinal(),
                         source_data_hash=fake_sha256(f"hash-{row_id}"),
                         created_at=now,
                     )

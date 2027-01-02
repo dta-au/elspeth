@@ -133,7 +133,9 @@ def _token(h: _Harness, leader: CoordinationToken) -> None:
 
 
 def _validation(h: _Harness, leader: CoordinationToken) -> None:
-    h.factory.data_flow.record_validation_error("source", {"value": "bad"}, "invalid", "observed", "discard", coordination_token=leader)
+    h.factory.data_flow.record_validation_error(
+        "source", {"value": "bad"}, "invalid", "observed", "discard", source_error_ordinal=0, coordination_token=leader
+    )
 
 
 def _leader_outcome(h: _Harness, leader: CoordinationToken) -> None:

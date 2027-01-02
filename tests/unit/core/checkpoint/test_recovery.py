@@ -44,7 +44,7 @@ from elspeth.core.landscape.schema import (
     validation_errors_table,
 )
 from tests.fixtures.audit_hashing import fake_sha256
-from tests.fixtures.landscape import insert_crashed_leader_seat, make_landscape_db
+from tests.fixtures.landscape import insert_crashed_leader_seat, make_landscape_db, recorded_error_ordinals, recorded_read_ordinal
 from tests.helpers.checkpoint import create_checkpoint, current_run_manifest_json
 from tests.helpers.run_coordination import register_run_leader
 
@@ -209,6 +209,7 @@ def _insert_row(conn: Connection, run_id: str, row_id: str, *, row_index: int, s
             row_index=row_index,
             source_row_index=row_index,
             ingest_sequence=row_index,
+            source_read_ordinal=recorded_read_ordinal(),
             source_data_hash=fake_sha256(f"hash-{row_id}"),
             source_data_ref=source_data_ref,
             created_at=datetime.now(UTC),
@@ -663,7 +664,9 @@ def test_can_resume_accepts_complete_source_lifecycle(
         if refusal is not None:
             conn.execute(
                 validation_errors_table.insert().values(
+                    source_error_ordinal=recorded_error_ordinals()[0],
                     error_id=refusal,
+                    node_id=select(run_sources_table.c.source_node_id).where(run_sources_table.c.run_id == run_id).scalar_subquery(),
                     run_id=run_id,
                     row_hash="0" * 64,
                     error="a quote is open",

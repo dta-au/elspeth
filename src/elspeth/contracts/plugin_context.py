@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -191,6 +192,8 @@ class PluginContext:
     # Plugins ALWAYS call this after successful Landscape recording - no None checks.
     telemetry_emit: Callable[[TelemetryEvent], None] = field(default=lambda event: None)
 
+    # Refused records so far per source node: the next one's position in its source.
+    _source_error_counts: Counter[str] = field(default_factory=Counter)
     # Validation errors that must later be linked to a persisted quarantine row.
     # Entries are (match_key, error_id), where match_key hashes the raw row payload
     # before orchestrator normalization/wrapping.
@@ -218,6 +221,7 @@ class PluginContext:
         coordination_token: CoordinationToken | None = None,
         member_token: WorkerMembershipToken | None = None,
         work_item: TokenWorkItem | None = None,
+        _source_error_counts: Counter[str] | None = None,
         _pending_quarantine_validation_errors: list[tuple[str, str]] | None = None,
         _config: Mapping[str, Any] | None = None,
         run_mode: RunMode = RunMode.LIVE,
@@ -283,6 +287,7 @@ class PluginContext:
         self.state_id = state_id
         self.operation_id = operation_id
         self.telemetry_emit = telemetry_emit if telemetry_emit is not None else (lambda event: None)
+        self._source_error_counts = Counter() if _source_error_counts is None else _source_error_counts
         self._pending_quarantine_validation_errors = (
             [] if _pending_quarantine_validation_errors is None else _pending_quarantine_validation_errors
         )
@@ -317,6 +322,7 @@ class PluginContext:
             coordination_token=self.coordination_token,
             member_token=self.member_token,
             work_item=self.work_item,
+            _source_error_counts=self._source_error_counts,
             _pending_quarantine_validation_errors=self._pending_quarantine_validation_errors,
             run_mode=self.run_mode,
             replay_from=self.replay_from,
@@ -655,6 +661,7 @@ class PluginContext:
 
         # Record to landscape audit trail
         error_id = self.landscape.record_validation_error(
+            source_error_ordinal=self._source_error_counts[self.node_id],
             coordination_token=self.require_coordination_token(),
             node_id=self.node_id,
             row_data=row,
@@ -664,6 +671,7 @@ class PluginContext:
             contract_violation=contract_violation,
         )
 
+        self._source_error_counts[self.node_id] += 1
         if destination != "discard" and error_id is not None:
             match_key = self._validation_error_match_key(row)
             self._pending_quarantine_validation_errors.append((match_key, error_id))

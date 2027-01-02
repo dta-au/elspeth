@@ -5,7 +5,7 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
-from sqlalchemy import delete, event, inspect, select, update
+from sqlalchemy import delete, event, select, update
 from sqlalchemy.engine import Connection, ExecutionContext, make_url
 from sqlalchemy.exc import OperationalError
 
@@ -17,7 +17,6 @@ from elspeth.core.landscape.database import (
     LandscapeDB,
     LandscapeSchemaShape,
     SchemaCompatibilityError,
-    _missing_additive_indexes,
     _safe_database_descriptor,
     probe_schema_shape,
 )
@@ -207,20 +206,17 @@ def test_schema_probe_refuses_an_identity_table_with_the_wrong_column_shape(tmp_
         assert probe_schema_shape(db.engine) is LandscapeSchemaShape.DIVERGENT
 
 
-def test_missing_index_owner_cannot_satisfy_its_additive_indexes() -> None:
+def test_missing_index_owner_is_divergent() -> None:
     with LandscapeDB.in_memory() as db:
         with db.write_connection() as conn:
             conn.exec_driver_sql("DROP TABLE tokens")
-        inspector = inspect(db.engine)
-        missing = _missing_additive_indexes(inspector, set(inspector.get_table_names()))
-        assert "ix_tokens_run_id" in missing
-        assert "ix_nodes_run_id" not in missing
+        assert probe_schema_shape(db.engine) is LandscapeSchemaShape.DIVERGENT
 
 
 def test_schema_epoch_sync_refuses_a_populated_old_store_without_migration() -> None:
     with LandscapeDB.in_memory() as db:
         db._set_sqlite_schema_epoch(1)
-        with pytest.raises(SchemaCompatibilityError, match="does not migrate it in place"):
+        with pytest.raises(SchemaCompatibilityError, match="schema epoch is incompatible"):
             db._sync_sqlite_schema_epoch()
         assert db._get_sqlite_schema_epoch() == 1
 

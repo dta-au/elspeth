@@ -24,7 +24,7 @@ from elspeth.core.landscape.database import LandscapeDB, begin_write
 from elspeth.core.landscape.lease_deadlines import has_issued_deadline
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
 from elspeth.core.landscape.schema import node_states_table, rows_table, run_coordination_events_table, run_coordination_table
-from tests.fixtures.landscape import RecorderSetup, make_landscape_db, make_recorder_with_run
+from tests.fixtures.landscape import RecorderSetup, make_landscape_db, make_recorder_with_run, recorded_read_ordinal
 
 type Step = Callable[[Connection, CoordinationToken], object]
 
@@ -35,6 +35,7 @@ def _setup(db: LandscapeDB, run_id: str = "run-fence") -> RecorderSetup:
 
 def _source(setup: RecorderSetup) -> SourceIngestSpec:
     return SourceIngestSpec(
+        source_read_ordinal=recorded_read_ordinal(),
         source_node_id=setup.source_node_id,
         row_index=0,
         source_row_index=0,

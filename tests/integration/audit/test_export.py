@@ -56,7 +56,7 @@ def _audit_export_config(*, signed: bool) -> dict[str, object]:
 
 
 def _read_audit_records(path: Path) -> list[dict[str, object]]:
-    """Read the canonical newline-framed v2 records and final manifest."""
+    """Read the canonical newline-framed records and final manifest."""
     return [json.loads(line) for line in path.read_text().splitlines() if line]
 
 
@@ -442,6 +442,16 @@ class TestSignedExportDeterminism:
         assert result.exit_code == 0, f"CLI failed: {result.stdout}"
 
         records = _read_audit_records(audit_json)
+
+        from elspeth.core.audit_export_verifier import MappingAuditExportVerificationKeyResolver, verify_audit_export
+
+        assert [json.loads(line) for line in output_csv.with_suffix(".json").read_text().splitlines()] == [{"id": "1", "value": "100"}]
+        operations = [r for r in records if r["record_type"] == "operation"]
+        writes = [op for op in operations if op["operation_type"] == "sink_write" and op["sink_effect_id"]]
+        assert writes and all(op["occurrence_index"] is None for op in writes)
+        assert any(op["operation_type"] == "source_load" and op["occurrence_index"] == 0 for op in operations)
+        resolver = MappingAuditExportVerificationKeyResolver({"integration-test-key-v1": b"test-key"})
+        assert verify_audit_export(audit_json, key_resolver=resolver).authenticated
 
         # Every record must have a signature
         for record in records:

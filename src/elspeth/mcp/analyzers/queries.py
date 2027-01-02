@@ -156,6 +156,7 @@ def list_rows(db: LandscapeDB, factory: AnalyzerRepositories, run_id: str, limit
             "run_id": row.run_id,
             "source_node_id": row.source_node_id,
             "row_index": row.row_index,
+            "source_read_ordinal": row.source_read_ordinal,
             "source_row_index": row.source_row_index,
             "ingest_sequence": row.ingest_sequence,
             "source_data_hash": row.source_data_hash,
@@ -626,7 +627,7 @@ def get_errors(
 
     from sqlalchemy import func, select
 
-    from elspeth.core.landscape.schema import tokens_table, transform_errors_table, validation_errors_table
+    from elspeth.core.landscape.schema import SOURCE_ERROR_ORDER, tokens_table, transform_errors_table, validation_errors_table
 
     if factory.run_lifecycle.get_run(run_id) is None:
         return {"error": f"Run '{run_id}' not found"}
@@ -637,7 +638,7 @@ def get_errors(
             query = (
                 select(validation_errors_table, func.count().over().label("total"))
                 .where(validation_errors_table.c.run_id == run_id)
-                .order_by(validation_errors_table.c.created_at.desc(), validation_errors_table.c.error_id.desc())
+                .order_by(*SOURCE_ERROR_ORDER)
                 .limit(limit)
             )
             rows = conn.execute(query).fetchall()
@@ -649,6 +650,7 @@ def get_errors(
                     "row_id": row.row_id,
                     "destination": row.destination,
                     "node_id": row.node_id,
+                    "source_error_ordinal": row.source_error_ordinal,
                     "row_hash": row.row_hash,
                     "row_data": canonical_json_loads(row.row_data_json) if row.row_data_json else None,
                     "schema_mode": row.schema_mode,

@@ -20,6 +20,7 @@ from textwrap import dedent
 from typing import TYPE_CHECKING, Any, cast
 
 from sqlalchemy import select
+from tests.fixtures import landscape
 from tests.fixtures.landscape import leader_coordination_token, make_factory, make_landscape_db, make_recorder_with_run
 
 from elspeth.contracts import (
@@ -114,7 +115,7 @@ class TestValidationErrorWithContractDetails:
         )
 
         # Record validation error with contract violation
-        error_id = setup.data_flow.record_validation_error(
+        error_id = landscape.SourceErrors(setup.data_flow).record(
             coordination_token=setup.coordination_token,
             node_id=source_node_id,
             row_data={"id": 2, "amount": "not_int"},
@@ -140,18 +141,11 @@ class TestValidationErrorWithContractDetails:
 
     def test_validation_error_without_contract_violation(self) -> None:
         """Validation errors work without contract violation."""
-        db = make_landscape_db()
-        factory = make_factory(db)
-
-        run = factory.run_lifecycle.begin_run(
-            config={"test": "config"},
-            canonical_version="sha256-rfc8785-v1",
-        )
-
-        # Record validation error without contract_violation
-        error_id = factory.data_flow.record_validation_error(
-            coordination_token=leader_coordination_token(factory, run.run_id),
-            node_id=None,
+        setup = make_recorder_with_run()
+        db = setup.db
+        error_id = landscape.SourceErrors(setup.data_flow).record(
+            coordination_token=setup.coordination_token,
+            node_id=setup.source_node_id,
             row_data={"field": "value"},
             error="Generic validation error",
             schema_mode="fixed",

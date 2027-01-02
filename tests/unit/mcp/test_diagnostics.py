@@ -14,6 +14,7 @@ from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import operations_table, runs_table
 from elspeth.mcp.analyzers.diagnostics import diagnose
 from elspeth.mcp.types import DiagnosticProblem, DiagnosticReport
+from tests.fixtures import landscape
 from tests.fixtures.landscape import expire_leader_seat, leader_coordination_token, make_factory, make_landscape_db, make_recorder_with_run
 
 _DYNAMIC_SCHEMA = SchemaConfig.from_dict({"mode": "observed"})
@@ -258,7 +259,7 @@ def test_diagnose_reports_high_error_completed_with_failures_runs() -> None:
         schema_config=_DYNAMIC_SCHEMA,
     )
     for index in range(11):
-        factory.data_flow.record_validation_error(
+        landscape.SourceErrors(factory.data_flow).record(
             "source",
             {"bad": f"value-{index}"},
             "missing field",

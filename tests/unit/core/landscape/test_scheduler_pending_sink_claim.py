@@ -29,7 +29,7 @@ from elspeth.core.landscape.schema import (
     tokens_table,
 )
 from tests.fixtures.audit_hashing import fake_sha256
-from tests.fixtures.landscape import assert_stamped_between, landscape_database_now
+from tests.fixtures.landscape import assert_stamped_between, landscape_database_now, recorded_read_ordinal
 
 RUN_ID = "run-pending-sink-admission"
 NOW = datetime(2026, 7, 16, 9, 0, tzinfo=UTC)
@@ -315,6 +315,7 @@ def _seed_prerequisites(engine: Tier1Engine, *, join_group_id: str | None) -> st
                 row_index=0,
                 source_row_index=0,
                 ingest_sequence=0,
+                source_read_ordinal=recorded_read_ordinal(),
                 source_data_hash=fake_sha256("row-hash"),
                 created_at=NOW,
             )

@@ -1,6 +1,6 @@
 # Landscape System Architecture
 
-Maintained subsystem reference for 0.8.22.
+Maintained subsystem reference for 0.8.23.
 
 Landscape is ELSPETH's audit database and lineage read model. It records run
 configuration, source rows, DAG nodes and edges, token lineage, node execution
@@ -15,11 +15,15 @@ Landscape subsystem.
 ## Schema authority
 
 [`schema.py`](../../src/elspeth/core/landscape/schema.py) owns the SQLAlchemy
-metadata, constraints, indexes, and `SQLITE_SCHEMA_EPOCH`. ELSPETH 0.8.22
-requires Landscape epoch 59 and Sessions epoch 90. Startup accepts an empty
-unstamped target or the exact current schema. Epoch 59 records each declared
-secret access. Web accesses commit a begin followed by one terminal outcome;
-command-line accesses commit completed outcomes together. An access made
+metadata, constraints, indexes, and `SQLITE_SCHEMA_EPOCH`. ELSPETH 0.8.23
+requires Landscape epoch 60 and Sessions epoch 90. Startup accepts an empty
+unstamped target or the exact current schema. Epoch 60 records which reading
+of a source produced each row and the order of refusals within each source.
+The stored text of an accepted row keeps field order and number forms.
+
+Epoch 59 records each declared secret access. Web accesses commit a begin
+followed by one terminal outcome. Command-line accesses commit completed
+outcomes together. An access made
 before run creation can be linked to that run. The same epoch records each
 external call when it is admitted, with its effect, and settles it once with
 the time of its outcome. Epoch 58 records the order in which a step emits

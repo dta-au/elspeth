@@ -31,7 +31,7 @@ from elspeth.core.landscape.schema import (
     tokens_table,
 )
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
-from tests.fixtures.landscape import make_factory
+from tests.fixtures.landscape import make_factory, recorded_read_ordinal
 from tests.fixtures.payload_files import sqlite_ledger as sqlite_ledger
 from tests.unit.core.landscape.test_token_payload_publication import _READER, _envelope, _factory
 
@@ -83,7 +83,7 @@ def _prepare(db: LandscapeDB, tmp_path: Path, path: _Path, *, finalize_coalesce:
     data = {"blob_ref": original}
     row, token, item = factory.scheduler.ingest_row_with_initial_claim(
         coordination_token=leader,
-        source=SourceIngestSpec("source", 0, 0, 0, "row", "first", data),
+        source=SourceIngestSpec("source", recorded_read_ordinal(), 0, 0, 0, "row", "first", data),
         data_flow=factory.data_flow,
         execution=factory.execution,
         node_id="gate",

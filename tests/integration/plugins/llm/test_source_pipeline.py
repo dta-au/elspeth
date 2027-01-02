@@ -183,7 +183,7 @@ def _assert_persisted_row_and_artifact(
     payload_bytes = payload_store.retrieve(row.source_data_ref)
     assert sha256(payload_bytes).hexdigest() == row.source_data_ref
     assert row.source_data_hash == stable_hash(expected_row)
-    assert row.source_data_ref == row.source_data_hash
+    assert stable_hash(json.loads(payload_bytes)) == row.source_data_hash
     assert json.loads(payload_bytes) == expected_row
     row_data = factory.query.get_row_data(row.row_id)
     assert row_data.state is RowDataState.AVAILABLE

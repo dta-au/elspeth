@@ -29,7 +29,7 @@ from elspeth.core.landscape.schema import (
     tokens_table,
 )
 from tests.fixtures.audit_hashing import fake_sha256
-from tests.fixtures.landscape import make_landscape_db
+from tests.fixtures.landscape import make_landscape_db, recorded_read_ordinal
 
 RUN_ID = "run-buffered-guarded-1"
 NOW = datetime(2026, 6, 12, 12, 0, 0, tzinfo=UTC)
@@ -91,6 +91,7 @@ def db() -> LandscapeDB:
                 row_index=0,
                 source_row_index=0,
                 ingest_sequence=0,
+                source_read_ordinal=recorded_read_ordinal(),
                 source_data_hash=fake_sha256("hash-row-1"),
                 created_at=NOW,
             )

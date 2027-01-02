@@ -65,7 +65,7 @@ from elspeth.core.landscape.schema import (
     tokens_table,
 )
 from tests.fixtures.audit_hashing import fake_sha256
-from tests.fixtures.landscape import expire_leader_seat, lowered_sqlite_variable_limit, make_landscape_db
+from tests.fixtures.landscape import expire_leader_seat, lowered_sqlite_variable_limit, make_landscape_db, recorded_read_ordinal
 from tests.helpers.run_coordination import register_run_leader
 
 RUN_ID = "run-group-loss-1"
@@ -140,6 +140,7 @@ def _seed_row_and_token(db: LandscapeDB, *, row_id: str, token_id: str, source_r
                 row_index=source_row_index,
                 source_row_index=source_row_index,
                 ingest_sequence=source_row_index,
+                source_read_ordinal=recorded_read_ordinal(),
                 source_data_hash=fake_sha256(f"hash-{row_id}"),
                 created_at=_NOW,
             )

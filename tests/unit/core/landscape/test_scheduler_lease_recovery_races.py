@@ -118,6 +118,7 @@ from tests.fixtures.landscape import (
     landscape_database_now,
     leader_token_for,
     lowered_sqlite_variable_limit,
+    recorded_read_ordinal,
     register_test_node,
 )
 
@@ -234,6 +235,7 @@ def _seed_run_rows_tokens(engine: Tier1Engine, token_ids: tuple[str, ...], *, le
                     row_index=ingest_sequence,
                     source_row_index=ingest_sequence,
                     ingest_sequence=ingest_sequence,
+                    source_read_ordinal=recorded_read_ordinal(),
                     source_data_hash=fake_sha256(f"hash-{row_id}"),
                     created_at=BASE,
                 )

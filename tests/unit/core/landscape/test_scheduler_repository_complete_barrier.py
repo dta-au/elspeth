@@ -51,6 +51,7 @@ from elspeth.core.landscape.schema import (
     tokens_table,
 )
 from tests.fixtures.audit_hashing import fake_sha256
+from tests.fixtures.landscape import recorded_read_ordinal
 
 
 def test_complete_barrier_rolls_back_terminal_outcomes_with_journal(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -198,6 +199,7 @@ def _seed_run_grouped(
                     row_index=index,
                     source_row_index=index,
                     ingest_sequence=ingest_sequence,
+                    source_read_ordinal=recorded_read_ordinal(),
                     source_data_hash=fake_sha256(f"hash-{row_id}"),
                     created_at=now,
                 )

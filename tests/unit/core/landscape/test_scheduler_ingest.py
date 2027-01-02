@@ -25,7 +25,13 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
     tokens_table,
 )
-from tests.fixtures.landscape import RecorderSetup, leader_coordination_token, make_recorder_with_run, register_test_node
+from tests.fixtures.landscape import (
+    RecorderSetup,
+    leader_coordination_token,
+    make_recorder_with_run,
+    recorded_read_ordinal,
+    register_test_node,
+)
 
 
 @pytest.fixture
@@ -40,6 +46,7 @@ def setup() -> Iterator[RecorderSetup]:
 
 def _source(setup: RecorderSetup) -> SourceIngestSpec:
     return SourceIngestSpec(
+        source_read_ordinal=recorded_read_ordinal(),
         source_node_id=setup.source_node_id,
         row_index=0,
         source_row_index=0,
@@ -87,6 +94,11 @@ def test_source_ingest_commits_matching_row_token_source_completion_and_claim(se
     row, token, work = _ingest(setup, source)
     assert (row.row_id, token.token_id, work.row_id, work.token_id) == (source.row_id, source.token_id, source.row_id, source.token_id)
     assert (row.run_id, token.run_id, work.run_id) == (setup.run_id, setup.run_id, setup.run_id)
+    assert row.source_read_ordinal == source.source_read_ordinal
+    (stored,) = setup.factory.query.get_rows(setup.run_id)
+    assert (stored.run_id, stored.row_id, stored.source_node_id) == (row.run_id, row.row_id, row.source_node_id)
+    assert (stored.row_index, stored.source_read_ordinal) == (row.row_index, source.source_read_ordinal)
+    assert (stored.source_row_index, stored.ingest_sequence) == (source.source_row_index, source.ingest_sequence)
     assert work.status is TokenWorkStatus.LEASED
     assert work.lease_owner == leader_coordination_token(setup.factory, setup.run_id).worker_id
     with setup.db.engine.connect() as conn:
@@ -209,6 +221,7 @@ def test_source_ingest_spec_detaches_nested_source_data(setup: RecorderSetup) ->
     nested = {"nested": "before"}
     original = {"values": [1, nested]}
     spec = SourceIngestSpec(
+        source_read_ordinal=recorded_read_ordinal(),
         source_node_id=setup.source_node_id,
         row_index=0,
         source_row_index=0,

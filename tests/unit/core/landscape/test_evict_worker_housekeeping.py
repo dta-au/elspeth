@@ -55,7 +55,7 @@ from elspeth.core.landscape.schema import (
     tokens_table,
 )
 from tests.fixtures.audit_hashing import fake_sha256
-from tests.fixtures.landscape import landscape_database_now
+from tests.fixtures.landscape import landscape_database_now, recorded_read_ordinal
 
 RUN_ID = "run-evict-housekeeping"
 NOW = datetime(2026, 6, 13, 10, 0, 0, tzinfo=UTC)
@@ -217,6 +217,7 @@ def _seed_leased_item(
                 row_index=0,
                 source_row_index=0,
                 ingest_sequence=0,
+                source_read_ordinal=recorded_read_ordinal(),
                 source_data_hash=fake_sha256(f"hash-{token_id}"),
                 created_at=now,
             )

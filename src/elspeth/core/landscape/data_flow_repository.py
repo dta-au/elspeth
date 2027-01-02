@@ -44,7 +44,7 @@ from elspeth.contracts.engine import CoalesceParentCompletion, CommittedCollect
 from elspeth.contracts.enums import TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, ExecutionError
 from elspeth.contracts.identity import LineageFrame
-from elspeth.contracts.scheduler import GroupLossSpec, SourceIngestSpec, TokenWorkItem
+from elspeth.contracts.scheduler import FIRST_SOURCE_READ, GroupLossSpec, SourceIngestSpec, TokenWorkItem
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.core.ids import generate_id
 from elspeth.core.landscape._database_ops import DatabaseOps
@@ -189,6 +189,7 @@ class DataFlowRepository:
             source_node_id=source.source_node_id,
             row_index=source.row_index,
             data=source.data,
+            source_read_ordinal=source.source_read_ordinal,
             source_row_index=source.source_row_index,
             ingest_sequence=source.ingest_sequence,
             row_id=source.row_id,
@@ -214,7 +215,7 @@ class DataFlowRepository:
     ) -> bool:
         """Commit the failed step and terminal token, returning whether the source was interrupted.
 
-        A cut-short source retains its refusal and remains eligible for continuation.
+        Interruption preserves any refusal recorded when reading the source.
         """
         if self._node_states is None:
             raise AuditIntegrityError("Source failure recording requires a node state repository")
@@ -257,11 +258,18 @@ class DataFlowRepository:
                 interrupted = conn.execute(
                     run_sources_table.update()
                     .where(
-                        key, columns.lifecycle_state.in_((RunSourceLifecycleState.LOADING.value, RunSourceLifecycleState.EXHAUSTED.value))
+                        key,
+                        columns.lifecycle_state.in_(
+                            (
+                                RunSourceLifecycleState.LOADING.value,
+                                RunSourceLifecycleState.EXHAUSTED.value,
+                                RunSourceLifecycleState.CUT_SHORT.value,
+                            )
+                        ),
                     )
                     .values(lifecycle_state=RunSourceLifecycleState.INTERRUPTED.value)
                 ).rowcount
-                if not interrupted and conn.scalar(select(columns.lifecycle_state).where(key)) != RunSourceLifecycleState.CUT_SHORT.value:
+                if not interrupted:
                     raise AuditIntegrityError(f"Expected a delivering source for node {source.source_node_id!r}")
         except SQLAlchemyError as exc:
             raise LandscapeRecordError(f"Source failure transaction failed: {type(exc).__name__}") from exc
@@ -286,6 +294,7 @@ class DataFlowRepository:
             source_node_id,
             row_index,
             data,
+            source_read_ordinal=FIRST_SOURCE_READ,
             source_row_index=source_row_index,
             ingest_sequence=ingest_sequence,
             row_id=row_id,
@@ -712,12 +721,13 @@ class DataFlowRepository:
 
     def record_validation_error(
         self,
-        node_id: str | None,
+        node_id: str,
         row_data: Any,
         error: str,
         schema_mode: ValidationErrorSchemaMode,
         destination: str,
         *,
+        source_error_ordinal: int,
         coordination_token: CoordinationToken,
         row_id: str | None = None,
         contract_violation: ContractViolation | None = None,
@@ -729,6 +739,7 @@ class DataFlowRepository:
             error,
             schema_mode,
             destination,
+            source_error_ordinal=source_error_ordinal,
             coordination_token=coordination_token,
             row_id=row_id,
             contract_violation=contract_violation,

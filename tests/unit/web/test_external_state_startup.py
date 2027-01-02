@@ -616,7 +616,6 @@ def test_validate_only_module_has_no_schema_creation_or_ddl_imports() -> None:
         "init_session_schema",
         "init_landscape_schema",
         "_create_session_tables",
-        "create_additive_indexes",
         "metadata.create_all",
     ):
         assert forbidden not in source

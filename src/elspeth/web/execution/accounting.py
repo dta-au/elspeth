@@ -350,7 +350,6 @@ def load_run_accounting_map_from_db(
         # admitted). Mirrors DiscardSummary's validation arm and
         # tutorial_service._count_discarded_rows.
         rejected_rows_by_source: dict[str, dict[str, int]] = {run_id: {} for run_id in present_run_ids}
-        rejected_unattributed = _zero_counts(present_run_ids)
         rejected_source_name = func.coalesce(run_sources_table.c.source_name, validation_errors_table.c.node_id).label("source_name")
         rejected_stmt = (
             select(
@@ -371,13 +370,7 @@ def load_run_accounting_map_from_db(
             .group_by(validation_errors_table.c.run_id, rejected_source_name)
         )
         for run_id, rejected_source, count in conn.execute(rejected_stmt):
-            # validation_errors.node_id is nullable; an unattributable
-            # rejection counts in the aggregate only (the per-source map
-            # would otherwise invent a source name).
-            if rejected_source is None:
-                rejected_unattributed[str(run_id)] += int(count)
-            else:
-                rejected_rows_by_source[str(run_id)][str(rejected_source)] = int(count)
+            rejected_rows_by_source[str(run_id)][str(rejected_source)] = int(count)
 
         sources_cut_short: dict[str, list[str]] = {run_id: [] for run_id in present_run_ids}
         for run_id, name, reason in conn.execute(cut_short_sources(present_run_ids)):
@@ -550,7 +543,7 @@ def load_run_accounting_map_from_db(
         source_rows = source_rows_by_source[run_id]
         source_row_total = sum(source_rows.values())
         rejected_rows = rejected_rows_by_source[run_id]
-        rejected_row_total = sum(rejected_rows.values()) + rejected_unattributed[run_id]
+        rejected_row_total = sum(rejected_rows.values())
         # Union of both maps: a source whose every row was rejected has no
         # rows_table entries at all, and dropping it from the per-source map
         # would erase the source from accounting (the g01 shape). Absence in

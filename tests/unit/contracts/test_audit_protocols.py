@@ -19,6 +19,7 @@ from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.core.landscape.execution_repository import ExecutionRepository
 from elspeth.core.landscape.plugin_audit_writer import PluginAuditWriterAdapter
 from elspeth.core.landscape.run_lifecycle_repository import RunLifecycleRepository
+from tests.fixtures.landscape import recorded_error_ordinals
 
 _TOKEN = CoordinationToken(run_id="run-1", worker_id="worker:run-1:test", leader_epoch=1)
 _WORK_ITEM = MagicMock(spec=TokenWorkItem)
@@ -202,6 +203,7 @@ class TestErrorRecordingRoutesToDataFlow:
             "bad data",
             "strict",
             "sink-1",
+            source_error_ordinal=recorded_error_ordinals()[0],
             contract_violation=violation,
             coordination_token=_TOKEN,
         )
@@ -213,6 +215,7 @@ class TestErrorRecordingRoutesToDataFlow:
             "bad data",
             "strict",
             "sink-1",
+            source_error_ordinal=recorded_error_ordinals()[0],
             contract_violation=violation,
             coordination_token=_TOKEN,
         )

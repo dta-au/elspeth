@@ -68,7 +68,7 @@ _AUDIT_EXPORT_MAX_TOTAL_BYTES: Final = 1024 * 1024 * 1024 * 1024
 _AUDIT_EXPORT_MAX_TOTAL_RECORDS: Final = 100_000_000
 _AUDIT_EXPORT_MANIFEST_SCHEMA: Final = "elspeth.audit-export-manifest.v2"
 _AUDIT_EXPORT_DERIVATION_VERSION: Final = "audit-export-derivation-v1"
-_AUDIT_EXPORT_SERIALIZATION_VERSION: Final = "audit-export-v4"
+AUDIT_EXPORT_SERIALIZATION_VERSION: Final = "audit-export-v5"
 _UNSIGNED_RECORD_CHAIN: Final = "sha256_concat_record_sha256_v1"
 _HMAC_RECORD_CHAIN: Final = "sha256_concat_hmac_sha256_signatures_v1"
 _LOWER_HEX_64 = re.compile(r"[0-9a-f]{64}\Z")
@@ -1596,8 +1596,8 @@ def _create_restricted_audit_export_snapshot_reader(
 
     _require_lower_hex_64(last_chunk_seal_hash, "last_chunk_seal_hash")
     _require_lower_hex_64(snapshot_seal_hash, "snapshot_seal_hash")
-    if serialization_version != _AUDIT_EXPORT_SERIALIZATION_VERSION:
-        raise ValueError(f"serialization_version must equal {_AUDIT_EXPORT_SERIALIZATION_VERSION!r}")
+    if serialization_version != AUDIT_EXPORT_SERIALIZATION_VERSION:
+        raise ValueError(f"serialization_version must equal {AUDIT_EXPORT_SERIALIZATION_VERSION!r}")
     if total_bytes > max_total_bytes or record_count > max_total_records or len(chunk_tuple) > max_chunks:
         raise ValueError("snapshot exceeds configured reader limits")
     for chunk in chunk_tuple:
@@ -1669,8 +1669,8 @@ class SinkEffectAuditExportSnapshotInput:
         _require_lower_hex_64(self.registry_key_hash, "registry_key_hash")
         _require_lower_hex_64(self.manifest_hash, "manifest_hash")
         _require_lower_hex_64(self.snapshot_hash, "snapshot_hash")
-        if self.serialization_version != _AUDIT_EXPORT_SERIALIZATION_VERSION:
-            raise ValueError(f"serialization_version must equal {_AUDIT_EXPORT_SERIALIZATION_VERSION!r}")
+        if self.serialization_version != AUDIT_EXPORT_SERIALIZATION_VERSION:
+            raise ValueError(f"serialization_version must equal {AUDIT_EXPORT_SERIALIZATION_VERSION!r}")
         _require_exact_enum(self.export_format, AuditExportFormat, "export_format")
         _require_exact_enum(self.signing_mode, AuditExportSigningMode, "signing_mode")
         _require_nonempty_string(self.signer_key_id, "signer_key_id")

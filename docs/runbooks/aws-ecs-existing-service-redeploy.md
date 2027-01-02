@@ -305,6 +305,7 @@ jq --arg container "$WEB_CONTAINER_NAME" \
     )
   | (.containerDefinitions[] | select(.name == $container)) |= (
       .image = $image
+      | .linuxParameters.initProcessEnabled = true
       | setenv("ELSPETH_WEB__OPERATOR_TELEMETRY_RELEASE"; $sha)
       | setenv("ELSPETH_WEB__OPERATOR_TELEMETRY_TASK_DEFINITION_FAMILY"; $family)
       | setenv("ELSPETH_WEB__OPERATOR_TELEMETRY_TASK_DEFINITION_REVISION"; $revision)
@@ -336,14 +337,16 @@ inherits the task definition's static environment. Keeping both values honest
 prevents telemetry series from splitting across identities.
 
 Compare the current and candidate definitions without printing environment or
-secret values. Normalize only the three permitted identity values and the web
-image:
+secret values. Normalize only the three permitted identity values, the web
+image and the ECS init process, which the web container needs because its
+launch wrapper replaces the image's entrypoint:
 
 ```bash
 jq -S --arg web "$WEB_CONTAINER_NAME" '
   def canonical_container:
     if .name == $web then
       .image = "__WEB_IMAGE__"
+      | .linuxParameters.initProcessEnabled = true
       | .environment = [
           (.environment // [])[]
           | select(.name | IN(
@@ -368,6 +371,7 @@ jq -S --arg web "$WEB_CONTAINER_NAME" '
   def canonical_container:
     if .name == $web then
       .image = "__WEB_IMAGE__"
+      | .linuxParameters.initProcessEnabled = true
       | .environment = [
           (.environment // [])[]
           | select(.name | IN(

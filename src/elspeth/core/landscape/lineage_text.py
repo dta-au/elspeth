@@ -37,11 +37,14 @@ class LineageTextFormatter:
 
         lines.append("--- Source ---")
         lines.append(f"Source: {result.source_row.source_node_id}")
+        lines.append(f"Source read ordinal: {result.source_row.source_read_ordinal}")
         lines.append(f"Source row index: {result.source_row.source_row_index}")
         lines.append(f"Source Data Hash: {result.source_row.source_data_hash}")
         lines.append(f"Payload Available: {result.source_row.payload_available if payload_checked else PAYLOAD_UNCHECKED}")
         if result.source_row.source_data is not None:
             lines.append(f"Source Data: {serialize_datetime(result.source_row.source_data)}")
+        elif result.source_row.source_repr is not None:
+            lines.append(f"Quarantine representation (lossy): {result.source_row.source_repr}")
         lines.append("")
 
         if result.outcome:

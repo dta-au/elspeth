@@ -48,7 +48,7 @@ from elspeth.contracts.audit_export import (
 )
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import freeze_fields
-from elspeth.contracts.hashing import canonical_json, canonical_json_loads
+from elspeth.contracts.hashing import canonical_json, canonical_json_loads, is_lower_sha256_hex
 from elspeth.core.landscape.formatters import CSVFormatter
 from elspeth.core.security.secret_audit import SecretLogOutcome, record_secret_access_without_landscape
 
@@ -276,6 +276,23 @@ def _inspect_export(source: BinaryIO) -> _InspectedExport:
             del unsigned["signature"]
         else:
             unsigned = record
+        match unsigned:
+            case {"record_type": "row"}:
+                _require_ordinal(unsigned, "source_read_ordinal")
+            case {
+                "record_type": "operation",
+                "operation_type": "sink_write",
+                "sink_effect_id": effect_id,
+                "occurrence_index": None,
+            } if is_lower_sha256_hex(effect_id):
+                # A reserved sink write takes its identity from the effect.
+                pass
+            case {"record_type": "operation"}:
+                _require_ordinal(unsigned, "occurrence_index")
+            case {"record_type": "validation_error"}:
+                _require_ordinal(unsigned, "source_error_ordinal")
+                if "node_id" not in unsigned or not isinstance(unsigned["node_id"], str) or not unsigned["node_id"]:
+                    raise AuditIntegrityError("audit export validation error requires a source node_id")
         if "record_type" in unsigned and unsigned["record_type"] == "audit_export_config":
             config_count += 1
             if set(unsigned) != {"record_type", "public_config"} or type(unsigned["public_config"]) is not dict:
@@ -311,6 +328,11 @@ def _exact_string(value: ClosedAuditExportJSON, field_name: str) -> str:
     if type(value) is not str or not value:
         raise AuditIntegrityError(f"audit export {field_name} must be a non-empty exact string")
     return value
+
+
+def _require_ordinal(record: Mapping[str, ClosedAuditExportJSON], field_name: str) -> None:
+    if field_name not in record or type(value := record[field_name]) is not int or value < 0:
+        raise AuditIntegrityError(f"audit export {field_name} must be a nonnegative exact integer")
 
 
 def _exact_integer(value: ClosedAuditExportJSON, field_name: str) -> int:

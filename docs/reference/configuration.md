@@ -3292,7 +3292,13 @@ Keep the original table name in sink settings. In artifact locations,
 `db+quoted://sales%402026@sqlite:///out.db`. Decode the table component
 once for `db+quoted://`. The artifact metadata retains the original name.
 
-### Landscape schema epoch 59
+### Landscape schema epoch 60
+
+Epoch 60 records which reading of a source produced each row
+(`rows.source_read_ordinal`). It records each refused record's position
+among refusals from that source (`validation_errors.source_error_ordinal`).
+Both counts start at zero. The stored text of an accepted row keeps its
+field order and number forms such as `5.0` and `-0.0`.
 
 Epoch 59 records call effects and settlement times in `calls`. An admitted
 request has status `sent` until a `success` or `error` sets `settled_at`.
@@ -3312,7 +3318,7 @@ A pending row has no terminal meaning.
 Epoch 57 records each run's payload mode and, for runs with a payload
 store, its namespace and inputs. The [payload ledger](../architecture/landscape.md)
 records file use and refusals. For Web, provision a fresh Sessions store
-at epoch 90 alongside Landscape epoch 59 and the new payload folder. The Sessions
+at epoch 90 alongside Landscape epoch 60 and the new payload folder. The Sessions
 store records the current pipeline version separately from history and records
 credential findings with detector version 4.
 
@@ -3360,7 +3366,7 @@ Preserve each database, its payload store and its compatible application.
 Provision an explicitly new, object-free target for a fresh installation.
 There is no in-place upgrade.
 Do not delete, recreate, restamp or downgrade an existing store, or roll an
-older application back over an epoch-59 store. PostgreSQL schema-owner and
+older application back over an epoch-60 store. PostgreSQL schema-owner and
 runtime/DML roles remain separate.
 
 #### Earlier Landscape schema epochs (26 to 51)
@@ -3520,7 +3526,7 @@ compatibility record rather than relying on a structural probe alone.
 | `signer_rotation_policy` | string | `multi_version` | `multi_version` allows a new signer identity for a new snapshot; `single_export` refuses a different signer identity for the same export lineage |
 | `exporter_version` | string | `landscape-exporter-auth-v2` | The only supported closed export format |
 | `compartment_id` | string | required when enabled | Deployment marking matching `[a-z0-9][a-z0-9-]{0,62}`, required for every enabled export, signed or unsigned, including resume. Web execution uses the operator's `WebSettings.compartment_id`, overriding pipeline-authored values; CLI export settings must supply it explicitly |
-| `serialization_version` | string | `audit-export-v4` | Only supported serialization for audit records |
+| `serialization_version` | string | `audit-export-v5` | Only supported serialization for audit records |
 | `chunking_algorithm_version` | string | `record-framing-v1` | Chunk-boundary algorithm identity |
 | `include_raw_error_rows` | bool | `false` | Include bounded raw error rows when policy permits |
 | `total_record_limit` | int | required when enabled | Maximum records derived for one snapshot |
@@ -3537,19 +3543,24 @@ compatibility record rather than relying on a structural probe alone.
 | `content_store.retention_days` | int | required | Retention period |
 | `content_store.durability` | string | required | `fsync` or `replicated` |
 
-In `audit-export-v4`, the run record includes `run_mode` (`live`, `replay` or
+In `audit-export-v5`, a row carries `source_read_ordinal` and a refused
+record carries `source_error_ordinal`. An operation's `occurrence_index`
+gives its position among operations of the same kind at that node, starting
+at zero. A sink write recorded by a sink effect has a null position.
+Its `sink_effect_id` identifies the write.
+
+The run record includes `run_mode` (`live`, `replay` or
 `verify`), `replay_from_run_id` (null for live runs) and the decoded
 `rate_limit_policy` object. Operation and state calls include `source_call_id`
 when linked to a source call and null otherwise. CSV uses empty cells for nulls.
 Record signatures cover these fields. Both kinds of call contain nullable `latency_ms`
 and `limiter_wait_ms` fields. Their meanings match the [Landscape
-columns](#landscape-schema-epoch-59). The `sink_effect_stream` record has no
+columns](#landscape-schema-epoch-60). The `sink_effect_stream` record has no
 `role` field. The `sink_effect` and `sink_effect_member` records have it. These
 differences change record hashes.
 Use the earlier application to finish pending exports and verify archived
-bundles. This release refuses `audit-export-v3` settings, bundles and pending
-exports. For new runs, remove an explicit `landscape.export.serialization_version`
-or set it to `audit-export-v4`.
+bundles. For new runs, remove an explicit `landscape.export.serialization_version`
+or set it to `audit-export-v5`.
 
 Auth-v2 binds `compartment_id` into the `audit_export_config.public_config` record and its public configuration hash for every export. With `signing_mode: hmac_sha256`, the marking is also covered by the signed manifest and record signatures. `landscape-exporter-auth-v1` is not accepted for new exports, verification, or resume. The cryptographic derivation algorithm label remains `audit-export-derivation-v1`; it is a separate version domain.
 
@@ -3577,7 +3588,7 @@ Variables](environment-variables.md) for secret provisioning.
 for delivered JSON and CSV exports. It rederives the canonical manifest,
 record chain, chunk boundaries, snapshot identity, content hashes and HMAC
 authentication. A CSV delivery is a directory containing
-`audit_records.v4.jsonl`, `audit_manifest.v2.json`, and one deterministic CSV
+`audit_records.v5.jsonl`, `audit_manifest.v2.json`, and one deterministic CSV
 projection per record type; verification authenticates the portable record
 stream and then checks every delivered CSV byte and the exact file set against
 that stream.
@@ -3849,7 +3860,7 @@ On SQLite, Web grants at most 1,500 permits a minute across all services. Postgr
 The CLI announces the defaults and service count at run start when rate
 limiting is enabled. JSON mode includes a bounded `rate_limit_policy`
 summary in the `run_started` event.
-See [Landscape](#landscape-schema-epoch-59) for the complete policy.
+See [Landscape](#landscape-schema-epoch-60) for the complete policy.
 
 The request timeout covers the provider call. Waiting for capacity can
 extend wall time beyond that timeout. A run shutdown interrupts a pending
@@ -4344,9 +4355,9 @@ because unread source rows may exist. In that case, start a fresh run. See
 
 ## Payload Store Settings
 
-Configure storage for large binary payloads. When upgrading to 0.8.22,
+Configure storage for large binary payloads. When upgrading to 0.8.23,
 provision a new payload directory with the [new Landscape
-database](#landscape-schema-epoch-59). Preserve the old pair together.
+database](#landscape-schema-epoch-60). Preserve the old pair together.
 
 A payload directory belongs to one Landscape database. ELSPETH refuses it with
 any other database, and refuses a new database on the directory of a deleted one.

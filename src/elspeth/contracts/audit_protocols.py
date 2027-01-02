@@ -199,12 +199,13 @@ class PluginAuditWriter(Protocol):
 
     def record_validation_error(
         self,
-        node_id: str | None,
+        node_id: str,
         row_data: Any,
         error: str,
         schema_mode: ValidationErrorSchemaMode,
         destination: str,
         *,
+        source_error_ordinal: int,
         contract_violation: ContractViolation | None = None,
         coordination_token: CoordinationToken,
     ) -> str: ...

@@ -55,7 +55,7 @@ def _config(
         source_completed_at=COMPLETED_AT,
         export_format=export_format,
         exporter_version="landscape-exporter-auth-v2",
-        serialization_version="audit-export-v4",
+        serialization_version="audit-export-v5",
         chunking_algorithm_version="record-framing-v1",
         include_raw_error_rows=False,
         per_chunk_byte_limit=2048,
@@ -451,7 +451,7 @@ def test_physical_container_must_match_authenticated_format(tmp_path: Path) -> N
     resolver = MappingAuditExportVerificationKeyResolver({"retained-key-2026-q2": b"retained-secret"})
     json_in_directory = tmp_path / "json-directory"
     json_in_directory.mkdir()
-    (json_in_directory / "audit_records.v4.jsonl").write_bytes(_target_bytes(signed=True))
+    (json_in_directory / "audit_records.v5.jsonl").write_bytes(_target_bytes(signed=True))
     with pytest.raises(AuditExportVerificationError) as directory_mismatch:
         verify_audit_export(json_in_directory, key_resolver=resolver)
     assert directory_mismatch.value.code == "unsupported_delivered_format"
@@ -463,7 +463,7 @@ def test_physical_container_must_match_authenticated_format(tmp_path: Path) -> N
 
     unrelated_directory = tmp_path / "unrelated-directory"
     unrelated_directory.mkdir()
-    (unrelated_directory / "audit_records.v4.jsonl").write_bytes(b'{"record_type":"manifest"}')
+    (unrelated_directory / "audit_records.v5.jsonl").write_bytes(b'{"record_type":"manifest"}')
     with pytest.raises(AuditIntegrityError):
         verify_audit_export(unrelated_directory, key_resolver=resolver)
 

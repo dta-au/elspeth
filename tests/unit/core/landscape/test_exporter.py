@@ -70,6 +70,7 @@ from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy
 from elspeth.contracts.scheduler import SchedulerEvent, SchedulerEventType, TokenWorkStatus
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.exporter import LandscapeExporter, RecorderFactoryExportReadModel
+from tests.fixtures.landscape import recorded_error_ordinals, recorded_read_ordinal
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -122,6 +123,7 @@ _ROW = Row(
     row_index=0,
     source_row_index=0,
     ingest_sequence=0,
+    source_read_ordinal=recorded_read_ordinal(),
     source_data_hash="data-hash",
     created_at=_DT,
 )
@@ -185,6 +187,7 @@ _OPERATION = Operation(
     run_id="run-1",
     node_id="node-1",
     operation_type="source_load",
+    occurrence_index=0,
     started_at=_DT,
     status="completed",
     completed_at=_DT2,
@@ -404,6 +407,7 @@ _EFFECT_ARTIFACT = Artifact(
 )
 
 _VALIDATION_ERROR = ValidationErrorRecord(
+    source_error_ordinal=recorded_error_ordinals()[0],
     error_id="verr-1",
     run_id="run-1",
     node_id="node-1",
@@ -888,7 +892,7 @@ class TestConstructor:
                     "include_raw_error_rows": False,
                     "per_chunk_byte_limit": 64 * 1024 * 1024,
                     "per_chunk_record_limit": 1_000_000,
-                    "serialization_version": "audit-export-v4",
+                    "serialization_version": "audit-export-v5",
                     "signer_key_id": "UNSIGNED",
                     "signing_mode": "unsigned",
                 },
@@ -1393,6 +1397,7 @@ def _make_row(index: int) -> Row:
         row_index=index,
         source_row_index=index,
         ingest_sequence=index,
+        source_read_ordinal=recorded_read_ordinal(),
         source_data_hash=f"data-hash-{index}",
         created_at=_DT,
     )
@@ -1464,6 +1469,49 @@ class TestExportRunStreaming:
         expected = [deep_thaw(record) for record in bundle.record_objects]
         expected.append(deep_thaw(bundle.final_manifest))
         assert streamed == expected
+
+    @pytest.mark.parametrize("field", ["source_read_ordinal", "source_error_ordinal", "occurrence_index"])
+    def test_signed_positions_are_required(self, tmp_path: Path, field: str) -> None:
+        from elspeth.contracts.audit_export import derive_audit_export_bundle
+        from elspeth.contracts.freeze import deep_thaw
+        from elspeth.core.audit_export_verifier import MappingAuditExportVerificationKeyResolver, verify_audit_export
+        from tests.fixtures.landscape import make_recorder_with_run
+
+        setup = make_recorder_with_run()
+        with setup.db:
+            op = setup.execution.begin_operation(setup.source_node_id, "source_load", coordination_token=setup.coordination_token)
+        exporter = _make_exporter(
+            signing_key=b"stream-key",
+            rows=[_ROW],
+            operations=[replace(_OPERATION, occurrence_index=op.occurrence_index)],
+            validation_errors=[_VALIDATION_ERROR],
+        )
+        bundle = exporter.derive_run_bundle("run-1", sign=True)
+        target = tmp_path / "audit.jsonl"
+        target.write_bytes(bundle.json_target_bytes)
+        resolver = MappingAuditExportVerificationKeyResolver({"test-signer-v1": b"stream-key"})
+        assert verify_audit_export(target, key_resolver=resolver).authenticated
+        records = [deep_thaw(r) for r in bundle.record_objects]
+        for record in records:
+            del record["signature"]
+
+        def check_refused() -> None:
+            changed = derive_audit_export_bundle(records, bundle.config)
+            assert changed.final_manifest["signature"] != bundle.final_manifest["signature"]
+            target.write_bytes(changed.json_target_bytes)
+            with pytest.raises(AuditIntegrityError, match=field):
+                verify_audit_export(target, key_resolver=resolver)
+
+        subject = next(r for r in records if field in r)
+        del subject[field]
+        check_refused()
+        if field == "occurrence_index":
+            subject.update(operation_type="sink_write", sink_effect_id="a" * 64)
+            check_refused()
+            subject[field] = None
+            for kind, effect in (("source_load", None), ("source_load", "a" * 64), ("sink_write", None), ("sink_write", "")):
+                subject.update(operation_type=kind, sink_effect_id=effect)
+                check_refused()
 
     def test_streamed_output_matches_derived_bundle_signed(self) -> None:
         from elspeth.contracts.freeze import deep_thaw
@@ -1797,6 +1845,7 @@ class TestOperationRecords:
         op = ops[0]
         assert op["operation_id"] == "op-1"
         assert op["operation_type"] == "source_load"
+        assert op["occurrence_index"] == _OPERATION.occurrence_index
         assert op["status"] == "completed"
         assert op["duration_ms"] == 1234.5
         assert op["input_data_hash"] is None
@@ -1831,6 +1880,7 @@ class TestRowRecords:
         assert r["row_id"] == "row-1"
         assert r["row_index"] == 0
         assert r["source_row_index"] == 0
+        assert r["source_read_ordinal"] == _ROW.source_read_ordinal
         assert r["ingest_sequence"] == 0
         assert r["source_node_id"] == "node-1"
         assert r["source_data_hash"] == "data-hash"
@@ -2295,6 +2345,7 @@ class TestErrorRecords:
         assert err["error_id"] == "verr-1"
         assert err["run_id"] == "run-1"
         assert err["node_id"] == "node-1"
+        assert err["source_error_ordinal"] == _VALIDATION_ERROR.source_error_ordinal
         assert err["row_id"] == "row-1"
         assert err["row_hash"] == "validation-row-hash"
         assert err["row_data_json"] is None, "default export must not egress the raw failing row"
@@ -2757,6 +2808,7 @@ class TestFullPipelineExport:
             row_index=1,
             source_row_index=1,
             ingest_sequence=1,
+            source_read_ordinal=recorded_read_ordinal(),
             source_data_hash="data-hash-2",
             created_at=_DT2,
         )

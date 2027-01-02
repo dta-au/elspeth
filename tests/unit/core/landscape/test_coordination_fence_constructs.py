@@ -61,6 +61,7 @@ from tests.fixtures.landscape import (
     expire_lease,
     landscape_database_now,
     make_landscape_db,
+    recorded_read_ordinal,
     reschedule_work_item,
 )
 from tests.helpers.run_coordination import register_run_leader
@@ -139,6 +140,7 @@ def _seed_ready_item(db: LandscapeDB, run_id: str, *, sequence: int = 0) -> str:
                 row_index=sequence,
                 source_row_index=sequence,
                 ingest_sequence=sequence,
+                source_read_ordinal=recorded_read_ordinal(),
                 source_data_hash=fake_sha256(f"hash-{row_id}"),
                 created_at=NOW,
             )
@@ -207,6 +209,7 @@ def _seed_unscheduled_item(db: LandscapeDB, run_id: str, *, sequence: int) -> di
                 row_index=sequence,
                 source_row_index=sequence,
                 ingest_sequence=sequence,
+                source_read_ordinal=recorded_read_ordinal(),
                 source_data_hash=fake_sha256(f"hash-{row_id}"),
                 created_at=NOW,
             )

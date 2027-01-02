@@ -37,6 +37,7 @@ import weakref
 from collections import Counter
 from collections.abc import Mapping
 from contextlib import nullcontext
+from hashlib import sha256
 from pathlib import Path
 from types import CodeType, FrameType, FunctionType
 from typing import Any
@@ -51,6 +52,7 @@ import elspeth_lints
 from elspeth.contracts import Determinism, NodeType, RunStatus
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
 from elspeth.contracts.hashing import canonical_json as contracts_canonical_json
+from elspeth.contracts.hashing import declared_json
 from elspeth.contracts.hashing import stable_hash as contracts_stable_hash
 from elspeth.contracts.scheduler import SourceIngestSpec
 from elspeth.contracts.schema import SchemaConfig
@@ -71,7 +73,7 @@ from elspeth.engine.clock import MockClock
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
 from tests.fixtures.base_classes import as_sink, as_source, as_transform
 from tests.fixtures.factories import wire_transforms
-from tests.fixtures.landscape import make_factory
+from tests.fixtures.landscape import make_factory, recorded_read_ordinal
 from tests.fixtures.payload_source import cost_source
 from tests.fixtures.plugins import CollectSink, PassTransform
 from tests.fixtures.run_payload_admission import active_run_payload
@@ -114,15 +116,17 @@ def _bucket_pins(raw: str) -> dict[str, tuple[int, int]]:
 # (SELECT sink_effects). All seven extra statements are fixed per run.
 # The first source contract is published in one transaction, not two: one BEGIN,
 # one commit and one membership UPDATE fewer per run.
+# An accepted row's payload is written once by declared_json, which is not counted here,
+# and no longer by canonical_json: one fewer per row in both of its counters, not a saving.
 _PINS: dict[str, dict[str, dict[str, object]]] = {
     "sqlite": {
         "linear": {
             "counters": {
                 "statements": (817, 95),
                 "commits": (95, 11),
-                "core.canonical.canonical_json": (23, 17),
+                "core.canonical.canonical_json": (23, 16),
                 "core.canonical.stable_hash": (15, 14),
-                "contracts.hashing.canonical_json": (127, 112),
+                "contracts.hashing.canonical_json": (127, 111),
                 "contracts.hashing.stable_hash": (37, 64),
             },
             "sql_buckets": _bucket_pins("""
@@ -213,9 +217,9 @@ WITH <expression> 1 0
             "counters": {
                 "statements": (878, 451),
                 "commits": (104, 55),
-                "core.canonical.canonical_json": (27, 57),
+                "core.canonical.canonical_json": (27, 56),
                 "core.canonical.stable_hash": (19, 23),
-                "contracts.hashing.canonical_json": (135, 339),
+                "contracts.hashing.canonical_json": (135, 338),
                 "contracts.hashing.stable_hash": (41, 218),
             },
             "sql_buckets": _bucket_pins("""
@@ -317,9 +321,9 @@ WITH <expression> 1 0
             "counters": {
                 "statements": (678, 80),
                 "commits": (95, 11),
-                "core.canonical.canonical_json": (23, 17),
+                "core.canonical.canonical_json": (23, 16),
                 "core.canonical.stable_hash": (15, 14),
-                "contracts.hashing.canonical_json": (127, 112),
+                "contracts.hashing.canonical_json": (127, 111),
                 "contracts.hashing.stable_hash": (37, 64),
             },
             "sql_buckets": {
@@ -407,9 +411,9 @@ WITH <expression> 1 0
             "counters": {
                 "statements": (718, 355),
                 "commits": (104, 55),
-                "core.canonical.canonical_json": (27, 57),
+                "core.canonical.canonical_json": (27, 56),
                 "core.canonical.stable_hash": (19, 23),
-                "contracts.hashing.canonical_json": (135, 339),
+                "contracts.hashing.canonical_json": (135, 338),
                 "contracts.hashing.stable_hash": (41, 218),
             },
             "sql_buckets": {
@@ -965,7 +969,7 @@ def test_ingest_and_initial_claim_cost(tmp_path: Path, postgres: bool, reference
             with patch.object(files, "read", wraps=files.read) as reads:
                 result, _, item = factory.scheduler.ingest_row_with_initial_claim(
                     coordination_token=leader,
-                    source=SourceIngestSpec("source", i, i, i, f"row-{i}", f"token-{i}", data),
+                    source=SourceIngestSpec("source", recorded_read_ordinal(), i, i, i, f"row-{i}", f"token-{i}", data),
                     data_flow=factory.data_flow,
                     execution=factory.execution,
                     node_id="reader",
@@ -976,7 +980,8 @@ def test_ingest_and_initial_claim_cost(tmp_path: Path, postgres: bool, reference
                 )
                 counts["reads"] = reads.call_count
             samples.append(counts.copy())
-            assert result.source_data_ref == core_stable_hash(data) and item.row_id == result.row_id
+            assert result.source_data_ref == sha256(declared_json(data).encode()).hexdigest() and item.row_id == result.row_id
+            assert result.source_data_hash == core_stable_hash(data)
         event.remove(db.engine, "before_cursor_execute", sent)
         event.remove(db.engine, "commit", committed)
         evidence = owner_uses(db, "RUN", store.run_id)

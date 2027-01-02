@@ -83,11 +83,20 @@ class FollowerResultFact:
         return {"follower_outcome": self.outcome.value, "follower_path": self.path.value}
 
 
+FIRST_SOURCE_READ = 0
+
+
+def is_current_source_read(ordinal: int) -> bool:
+    """A source and its sealed copy share one reading in a run."""
+    return type(ordinal) is int and ordinal == FIRST_SOURCE_READ
+
+
 @dataclass(frozen=True, slots=True)
 class SourceIngestSpec:
     """Source identity and detached data for one atomic scheduler ingest."""
 
     source_node_id: str
+    source_read_ordinal: int
     row_index: int
     source_row_index: int
     ingest_sequence: int
@@ -98,6 +107,7 @@ class SourceIngestSpec:
 
     def __post_init__(self) -> None:
         require_int(self.row_index, "row_index", min_value=0)
+        require_int(self.source_read_ordinal, "source_read_ordinal", min_value=0)
         require_int(self.source_row_index, "source_row_index", min_value=0)
         require_int(self.ingest_sequence, "ingest_sequence", min_value=0)
         freeze_fields(self, "data")

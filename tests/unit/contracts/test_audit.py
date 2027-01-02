@@ -45,6 +45,7 @@ from elspeth.contracts import audit as audit_contracts
 from elspeth.contracts.audit import SecretAuditActivity, SecretDeclaration, validate_token_outcome_persisted_fields
 from elspeth.contracts.enums import _LEGAL_TERMINAL_PAIRS, CallEffect, TerminalOutcome, TerminalPath
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
+from tests.fixtures.landscape import recorded_error_ordinals, recorded_read_ordinal
 
 
 class TestAuditEnumValidation:
@@ -620,6 +621,7 @@ class TestRowLineage:
             row_index=42,
             source_row_index=7,
             ingest_sequence=42,
+            source_read_ordinal=recorded_read_ordinal(),
             source_data_hash="abc123def456",
             created_at=now,
             source_data={"id": 1, "name": "test"},
@@ -645,6 +647,7 @@ class TestRowLineage:
             row_index=0,
             source_row_index=0,
             ingest_sequence=0,
+            source_read_ordinal=recorded_read_ordinal(),
             source_data_hash="abc123def456",
             created_at=datetime.now(UTC),
             source_data=None,  # Payload was purged
@@ -667,6 +670,7 @@ class TestRowLineage:
             row_index=0,
             source_row_index=0,
             ingest_sequence=0,
+            source_read_ordinal=recorded_read_ordinal(),
             source_data_hash="required_hash_value",
             created_at=datetime.now(UTC),
             source_data=None,
@@ -689,6 +693,7 @@ class TestRowLineage:
                 row_index=0,
                 source_row_index=None,  # type: ignore[arg-type]
                 ingest_sequence=0,
+                source_read_ordinal=recorded_read_ordinal(),
                 source_data_hash="required_hash_value",
                 created_at=datetime.now(UTC),
                 source_data=None,
@@ -1312,6 +1317,7 @@ class TestValidationErrorRecord:
         """ValidationErrorRecord captures source validation failures."""
         now = datetime.now(UTC)
         record = ValidationErrorRecord(
+            source_error_ordinal=recorded_error_ordinals()[0],
             error_id="err-123",
             run_id="run-456",
             node_id="source-node-1",
@@ -1333,6 +1339,7 @@ class TestValidationErrorRecord:
     def test_validation_error_with_row_data(self) -> None:
         """ValidationErrorRecord can include raw row data for debugging."""
         record = ValidationErrorRecord(
+            source_error_ordinal=recorded_error_ordinals()[0],
             error_id="err-123",
             run_id="run-456",
             node_id="source-node-1",
@@ -1345,19 +1352,19 @@ class TestValidationErrorRecord:
         )
         assert record.row_data_json == '{"name": "test", "amount": "invalid"}'
 
-    def test_validation_error_node_id_nullable(self) -> None:
-        """ValidationErrorRecord.node_id can be None (pre-node validation)."""
-        record = ValidationErrorRecord(
-            error_id="err-123",
-            run_id="run-456",
-            node_id=None,  # Error before node assignment
-            row_hash="abc123",
-            error="Invalid CSV format",
-            schema_mode="observed",
-            destination="quarantine",
-            created_at=datetime.now(UTC),
-        )
-        assert record.node_id is None
+    def test_validation_error_requires_source_node(self) -> None:
+        with pytest.raises(ValueError, match="node_id"):
+            ValidationErrorRecord(
+                source_error_ordinal=recorded_error_ordinals()[0],
+                error_id="err-123",
+                run_id="run-456",
+                node_id=None,
+                row_hash="abc123",
+                error="Invalid CSV format",
+                schema_mode="observed",
+                destination="quarantine",
+                created_at=datetime.now(UTC),
+            )
 
 
 class TestTransformErrorRecord:
@@ -1448,6 +1455,7 @@ class TestHashFields:
             row_index=0,
             source_row_index=0,
             ingest_sequence=0,
+            source_read_ordinal=recorded_read_ordinal(),
             source_data_hash=self.VALID_SHA256,
             created_at=datetime.now(UTC),
         )
@@ -1540,6 +1548,7 @@ class TestHashFields:
     def test_error_records_have_row_hash(self) -> None:
         """Error records capture row hash for traceability."""
         validation_err = ValidationErrorRecord(
+            source_error_ordinal=recorded_error_ordinals()[0],
             error_id="err-1",
             run_id="run-1",
             node_id="node-1",
@@ -1841,6 +1850,7 @@ class TestPropertyBasedAuditContracts:
             row_index=row_index,
             source_row_index=source_row_index,
             ingest_sequence=ingest_sequence,
+            source_read_ordinal=recorded_read_ordinal(),
             source_data_hash=source_data_hash,
             created_at=datetime.now(UTC),
         )
@@ -2412,6 +2422,7 @@ class TestRequireIntValidation:
                 row_index=True,
                 source_row_index=0,
                 ingest_sequence=0,
+                source_read_ordinal=recorded_read_ordinal(),
                 source_data_hash="abc123",
                 created_at=datetime.now(UTC),
             )
@@ -2426,6 +2437,7 @@ class TestRequireIntValidation:
                 row_index="0",  # type: ignore[arg-type]
                 source_row_index=0,
                 ingest_sequence=0,
+                source_read_ordinal=recorded_read_ordinal(),
                 source_data_hash="abc123",
                 created_at=datetime.now(UTC),
             )
@@ -2440,6 +2452,7 @@ class TestRequireIntValidation:
                 row_index=-1,
                 source_row_index=0,
                 ingest_sequence=0,
+                source_read_ordinal=recorded_read_ordinal(),
                 source_data_hash="abc123",
                 created_at=datetime.now(UTC),
             )
@@ -2453,6 +2466,7 @@ class TestRequireIntValidation:
             row_index=0,
             source_row_index=0,
             ingest_sequence=0,
+            source_read_ordinal=recorded_read_ordinal(),
             source_data_hash="abc123",
             created_at=datetime.now(UTC),
         )
@@ -2472,6 +2486,7 @@ class TestRequireIntValidation:
                 row_index=0,
                 source_row_index=None,  # type: ignore[arg-type]
                 ingest_sequence=0,
+                source_read_ordinal=recorded_read_ordinal(),
                 source_data_hash="abc123",
                 created_at=datetime.now(UTC),
             )

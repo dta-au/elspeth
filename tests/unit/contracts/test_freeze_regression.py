@@ -24,6 +24,7 @@ from elspeth.contracts.engine import PendingOutcome
 from elspeth.contracts.enums import Determinism, NodeType, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import GracefulShutdownError
 from elspeth.contracts.freeze import deep_freeze
+from tests.fixtures.landscape import recorded_read_ordinal
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -58,6 +59,7 @@ def _make_lineage(**kwargs: object) -> RowLineage:
         "row_index": 0,
         "source_row_index": 0,
         "ingest_sequence": 0,
+        "source_read_ordinal": recorded_read_ordinal(),
         "source_data_hash": "abc",
         "created_at": datetime.now(UTC),
         "payload_available": True,

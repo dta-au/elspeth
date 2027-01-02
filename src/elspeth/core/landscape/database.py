@@ -21,11 +21,10 @@ from urllib.parse import quote
 from weakref import WeakKeyDictionary
 
 from sqlalchemy import Connection, create_engine, event, text
-from sqlalchemy.engine import URL, Dialect, Engine
+from sqlalchemy.engine import URL, Engine
 from sqlalchemy.engine.reflection import Inspector
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.pool import StaticPool
-from sqlalchemy.schema import CreateIndex
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
 from elspeth.contracts.database_url import InvalidDatabaseURL, parse_database_url
@@ -47,7 +46,7 @@ from elspeth.core.schema_identity import (
     read_schema_identities,
     schema_identity_mismatch,
 )
-from elspeth.core.schema_shape import SchemaShapeIssue, collect_metadata_shape_issues, database_target_is_empty
+from elspeth.core.schema_shape import collect_metadata_shape_issues, database_target_is_empty
 from elspeth.core.sqlite_files import create_private_sqlite_file
 from elspeth.core.sqlite_inspection import static_sqlite_read
 
@@ -195,12 +194,6 @@ def verify_sqlite_tier1_pragmas(engine: Engine, *, owner: str) -> None:
 class SchemaCompatibilityError(Exception):
     """Raised when the Landscape database schema is incompatible with current code."""
 
-    def __init__(self, *args: object, additive_index_upgrade: bool = False) -> None:
-        super().__init__(*args)
-        self.additive_index_upgrade = additive_index_upgrade
-
-
-STORE_COMPATIBILITY_GUIDE = "docs/runbooks/staging-session-db-recreation.md#current-procedure"
 
 _EPOCH_24_TOKEN_ROW_RUN_FK: tuple[str, tuple[str, ...], str, tuple[str, ...]] = (
     "tokens",
@@ -564,6 +557,8 @@ _REQUIRED_COLUMNS: tuple[tuple[str, str], ...] = (
     ("runs", "payload_mode"),
     ("runs", "payload_admission_hash"),
     # Quarantine lineage exactness - links validation errors to persisted rows
+    ("validation_errors", "node_id"),
+    ("validation_errors", "source_error_ordinal"),
     ("validation_errors", "row_id"),
     # Batch membership run ownership - enables composite FK enforcement to both
     # batches and tokens so cross-run batch contamination fails at the database.
@@ -618,6 +613,8 @@ _REQUIRED_COLUMNS: tuple[tuple[str, str], ...] = (
     ("run_sources", "source_name"),
     ("run_sources", "lifecycle_state"),
     ("run_sources", "cut_short_error_id"),
+    ("run_sources", "input_content_hash"),
+    ("rows", "source_read_ordinal"),
     ("rows", "source_row_index"),
     ("rows", "ingest_sequence"),
     ("token_work_items", "creation_seq"),
@@ -922,18 +919,6 @@ _REQUIRED_COMPOSITE_FOREIGN_KEYS: tuple[tuple[str, tuple[str, ...], str, tuple[s
     ),
 )
 
-# Foreign keys that belonged to older schema shapes but are incompatible with
-# current runtime semantics. Exact matches must fail startup validation.
-_FORBIDDEN_FOREIGN_KEYS: tuple[tuple[str, tuple[str, ...], str, tuple[str, ...], str], ...] = (
-    (
-        "node_states",
-        ("resume_checkpoint_id",),
-        "checkpoints",
-        ("checkpoint_id",),
-        "resume_checkpoint_id is marker-only; checkpoints are deletable progress state",
-    ),
-)
-
 # Required check constraints for audit integrity.
 # Format: (table_name, constraint_name)
 _REQUIRED_CHECK_CONSTRAINTS: tuple[tuple[str, str], ...] = (
@@ -964,6 +949,9 @@ _REQUIRED_CHECK_CONSTRAINTS: tuple[tuple[str, str], ...] = (
     ("run_web_plugin_policy", "ck_run_web_plugin_policy_admission_pair"),
     ("run_sources", "ck_run_sources_lifecycle_state"),
     ("run_sources", "ck_run_sources_cut_short_error"),
+    ("run_sources", "ck_run_sources_input_content_hash_hex"),
+    ("rows", "ck_rows_source_read_ordinal"),
+    ("validation_errors", "ck_validation_errors_source_error_ordinal"),
     ("token_work_items", "ck_token_work_items_status"),
     ("token_work_items", "ck_token_work_items_lease_owner_required_when_leased"),
     ("token_work_items", "ck_token_work_items_pending_decision"),
@@ -1088,6 +1076,7 @@ _REQUIRED_INDEXES: tuple[tuple[str, str], ...] = (
     ("scheduler_events", "ix_scheduler_events_run_token_seq"),
     ("scheduler_events", "ix_scheduler_events_work_item"),
     ("validation_errors", "ix_validation_errors_run_row"),
+    ("validation_errors", "uq_validation_errors_source_ordinal"),
     ("artifacts", "uq_artifacts_run_idempotency_key"),
     # Epoch 21: multi-worker coordination substrate (ADR-030).
     ("run_workers", "ix_run_workers_liveness"),
@@ -1162,25 +1151,12 @@ _POSTGRES_TRIGGER_CATALOG_SQL = (
     "AND trigger.tgqual IS NULL AND trigger.tgnargs = 0"
 )
 
-_ADDITIVE_INDEX_OWNERS: Mapping[str, str] = MappingProxyType(
-    {
-        "ix_tokens_run_id": "tokens",
-        "ix_token_lineage_frames_group_member_token": "token_lineage_frames",
-        "ix_token_lineage_frames_group_kind": "token_lineage_frames",
-    }
-)
-
-_SQLITE_ADDITIVE_INDEX_OCCUPANCY_SQL = "SELECT 1 FROM main.sqlite_master WHERE name COLLATE NOCASE = ? LIMIT 1"
-_ADDITIVE_INDEX_NAMES: frozenset[str] = frozenset(_ADDITIVE_INDEX_OWNERS)
-_ADDITIVE_TABLE_NAMES: frozenset[str] = frozenset({"auth_events", "run_attributions"})
-
 
 class LandscapeSchemaShape(Enum):
     """The non-mutating structural state of a Landscape target."""
 
     EMPTY = "empty"
     FOREIGN = "foreign"
-    INCOMPLETE = "incomplete"
     DIVERGENT = "divergent"
     MATCHES = "matches"
 
@@ -1222,18 +1198,6 @@ def _landscape_identity_issue(
     return schema_identity_mismatch(rows, store_kind="landscape", schema_epoch=schema_epoch)
 
 
-def _missing_additive_indexes(inspector: Inspector, present_tables: set[str]) -> frozenset[str]:
-    missing: set[str] = set()
-    for index_name, table_name in _ADDITIVE_INDEX_OWNERS.items():
-        if table_name not in present_tables:
-            missing.add(index_name)
-            continue
-        found = {str(index["name"]) for index in inspector.get_indexes(table_name) if "name" in index and index["name"] is not None}
-        if index_name not in found:
-            missing.add(index_name)
-    return frozenset(missing)
-
-
 def _collect_missing_triggers(connection: Connection) -> list[str]:
     """Check the required physical integrity objects outside table reflection."""
     if connection.dialect.name == "sqlite":
@@ -1249,106 +1213,6 @@ def _collect_missing_triggers(connection: Connection) -> list[str]:
             if row.tgname in REQUIRED_POSTGRES_TRIGGERS and (row.relname, row.proname, row.tgtype) == REQUIRED_POSTGRES_TRIGGERS[row.tgname]
         }
     return sorted(set(_REQUIRED_TRIGGERS) - trigger_names)
-
-
-def additive_index_upgrade_guidance_from_facts(
-    *,
-    missing_indexes: frozenset[str],
-    table_names_complete: bool,
-    epoch_ok: bool,
-    identity_ok: bool,
-    has_views: bool,
-    missing_triggers: list[str],
-    registered_name_misplaced: bool,
-    sqlite_name_occupied: bool,
-    other_shape_issues: tuple[SchemaShapeIssue, ...],
-    dialect: Dialect,
-) -> str | None:
-    """Render the operator procedure only when the facts show index-only drift."""
-    if not (
-        missing_indexes
-        and table_names_complete
-        and epoch_ok
-        and identity_ok
-        and not (has_views or missing_triggers or registered_name_misplaced or sqlite_name_occupied or other_shape_issues)
-    ):
-        return None
-
-    names = sorted(missing_indexes)
-    statements: list[str] = []
-    for name in names:
-        table = metadata.tables[_ADDITIVE_INDEX_OWNERS[name]]
-        index = next(index for index in table.indexes if index.name == name)
-        statements.append(f"{CreateIndex(index).compile(dialect=dialect)};")
-    return (
-        f"Landscape database is missing these additive indexes required by this release: {', '.join(names)}.\n"
-        "Create them by hand using the following statements, then reopen the database. No other changes to the store are needed.\n"
-        + "\n".join(statements)
-        + "\nSee the 0.8.21 upgrade notes in CHANGELOG.md."
-    )
-
-
-def _has_landscape_views(inspector: Inspector, dialect: Dialect) -> bool:
-    return bool(inspector.get_view_names() or (dialect.name == "postgresql" and inspector.get_materialized_view_names()))
-
-
-def _additive_index_shape_facts(
-    inspector: Inspector,
-    existing_tables: set[str],
-    missing_indexes: frozenset[str],
-    dialect: Dialect,
-) -> tuple[bool, tuple[SchemaShapeIssue, ...]]:
-    # A registered name on the wrong table cannot satisfy the declaration or
-    # coexist with its replacement. Shape comparison allows ordinary extras.
-    reflected_indexes = inspector.get_multi_indexes(filter_names=sorted(existing_tables))
-    if any(index["name"] in missing_indexes for indexes in reflected_indexes.values() for index in indexes):
-        return True, ()
-    issues = collect_metadata_shape_issues(
-        inspector,
-        metadata,
-        dialect=dialect,
-        present_tables=existing_tables,
-        allowed_missing_index_names=missing_indexes,
-    )
-    return False, issues
-
-
-def additive_index_upgrade_guidance(connection: Connection) -> str | None:
-    """Collect doctor's read-only evidence on its inspection connection."""
-    from sqlalchemy import inspect
-
-    inspector = inspect(connection)
-    dialect = connection.dialect
-    existing_tables = set(inspector.get_table_names())
-    table_names_complete = existing_tables == set(metadata.tables)
-    missing_indexes = _missing_additive_indexes(inspector, existing_tables) if table_names_complete else frozenset()
-    epoch_ok = bool(missing_indexes) and (
-        dialect.name != "sqlite" or connection.exec_driver_sql("PRAGMA user_version").scalar_one() == SQLITE_SCHEMA_EPOCH
-    )
-    identity_ok = epoch_ok and _landscape_identity_issue(connection, inspector, existing_tables) is None
-    has_views = identity_ok and _has_landscape_views(inspector, dialect)
-    missing_triggers = _collect_missing_triggers(connection) if identity_ok and not has_views else []
-    # The catalog includes names omitted by reflection, such as expression indexes.
-    sqlite_name_occupied = dialect.name == "sqlite" and any(
-        connection.exec_driver_sql(_SQLITE_ADDITIVE_INDEX_OCCUPANCY_SQL, (name,)).first() is not None for name in sorted(missing_indexes)
-    )
-    registered_name_misplaced, other_shape_issues = (
-        _additive_index_shape_facts(inspector, existing_tables, missing_indexes, dialect)
-        if identity_ok and not (has_views or missing_triggers)
-        else (False, ())
-    )
-    return additive_index_upgrade_guidance_from_facts(
-        missing_indexes=missing_indexes,
-        table_names_complete=table_names_complete,
-        epoch_ok=epoch_ok,
-        identity_ok=identity_ok,
-        has_views=has_views,
-        missing_triggers=missing_triggers,
-        registered_name_misplaced=registered_name_misplaced,
-        sqlite_name_occupied=sqlite_name_occupied,
-        other_shape_issues=other_shape_issues,
-        dialect=dialect,
-    )
 
 
 def probe_schema_shape(bind: Engine | Connection) -> LandscapeSchemaShape:
@@ -1376,26 +1240,8 @@ def probe_schema_shape(bind: Engine | Connection) -> LandscapeSchemaShape:
     if existing - expected:
         return LandscapeSchemaShape.FOREIGN
 
-    present = existing & expected
-    if not present:
-        return LandscapeSchemaShape.FOREIGN
-
-    issues = collect_metadata_shape_issues(
-        inspector,
-        metadata,
-        dialect=bind.dialect,
-        present_tables=present,
-        allowed_missing_index_names=_ADDITIVE_INDEX_NAMES,
-    )
-    if issues:
+    if existing != expected or collect_metadata_shape_issues(inspector, metadata, dialect=bind.dialect, present_tables=existing):
         return LandscapeSchemaShape.DIVERGENT
-
-    missing_tables = expected - existing
-    if missing_tables - _ADDITIVE_TABLE_NAMES:
-        return LandscapeSchemaShape.DIVERGENT
-
-    if missing_tables or _missing_additive_indexes(inspector, present):
-        return LandscapeSchemaShape.INCOMPLETE
 
     if isinstance(bind, Engine):
         with bind.connect() as connection:
@@ -1406,14 +1252,6 @@ def probe_schema_shape(bind: Engine | Connection) -> LandscapeSchemaShape:
         return LandscapeSchemaShape.DIVERGENT
 
     return LandscapeSchemaShape.MATCHES
-
-
-def create_additive_indexes(bind: Engine | Connection) -> None:
-    """Create explicitly additive Landscape indexes on existing tables."""
-    for table in metadata.tables.values():
-        for index in table.indexes:
-            if index.name in _ADDITIVE_INDEX_NAMES:
-                index.create(bind, checkfirst=True)
 
 
 def _collect_missing_required_columns(inspector: Inspector) -> list[tuple[str, str]]:
@@ -1427,36 +1265,6 @@ def _collect_missing_required_columns(inspector: Inspector) -> list[tuple[str, s
         if column_name not in existing_columns:
             missing.append((table_name, column_name))
     return missing
-
-
-def _collect_token_outcomes_shape_errors(
-    inspector: Inspector,
-    *,
-    engine: Engine | None = None,
-    inspect_sqlite_indexes: bool = False,
-) -> list[str]:
-    """Return ADR-019 shape errors for existing token_outcomes tables."""
-    existing_tables = set(inspector.get_table_names())
-    if "token_outcomes" not in existing_tables:
-        return []
-
-    columns = {column["name"]: column for column in inspector.get_columns("token_outcomes")}
-    errors: list[str] = []
-
-    if "is_terminal" in columns:
-        errors.append("token_outcomes.is_terminal is stale; ADR-019 uses completed")
-    if "outcome" in columns and columns["outcome"]["nullable"] is False:
-        errors.append("token_outcomes.outcome nullable shape is stale; ADR-019 requires nullable outcome for BUFFERED rows")
-
-    if inspect_sqlite_indexes and engine is not None:
-        with engine.connect() as conn:
-            index_sql = conn.exec_driver_sql(
-                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'ix_token_outcomes_terminal_unique'"
-            ).scalar_one_or_none()
-        if index_sql is not None and "is_terminal" in str(index_sql).lower():
-            errors.append("token_outcomes stale terminal index predicate references is_terminal; ADR-019 uses completed")
-
-    return errors
 
 
 class LandscapeDB:
@@ -1514,7 +1322,6 @@ class LandscapeDB:
             # may receive their first epoch and schema.
             self._sync_sqlite_schema_epoch()
             self._create_tables()
-            self._create_additive_indexes()
             self._sync_schema_identity()
             self._sync_sqlite_schema_epoch()
             if self._journal is not None:
@@ -1868,10 +1675,6 @@ class LandscapeDB:
         """Create all tables if they don't exist."""
         _create_landscape_tables(self.engine)
 
-    def _create_additive_indexes(self) -> None:
-        """Create non-gating performance indexes for existing schemas."""
-        create_additive_indexes(self.engine)
-
     def _sync_schema_identity(self) -> None:
         """Stamp a freshly created store or verify its existing identity row."""
         with self.engine.connect() as connection:
@@ -1943,41 +1746,16 @@ class LandscapeDB:
             return
 
         current_epoch = self._get_sqlite_schema_epoch()
-        if current_epoch > SQLITE_SCHEMA_EPOCH:
-            raise SchemaCompatibilityError(
-                "Cannot sync schema epoch: database has a newer epoch than this "
-                "ELSPETH version supports.\n\n"
-                f"Database epoch: {current_epoch}\n"
-                f"Current epoch: {SQLITE_SCHEMA_EPOCH}\n\n"
-                "This database was created or stamped by a newer ELSPETH version. "
-                "Upgrade ELSPETH to open this database.\n\n"
-                f"Database: {self._database_descriptor()}"
-            )
-        if 0 < current_epoch < SQLITE_SCHEMA_EPOCH:
-            from sqlalchemy import inspect
-
-            present_landscape_tables = set(inspect(self.engine).get_table_names()) & set(metadata.tables)
-            if present_landscape_tables:
-                raise SchemaCompatibilityError(
-                    "Cannot sync schema epoch: this existing Landscape database predates "
-                    "the current one-way schema boundary. ELSPETH does not migrate it in place.\n\n"
-                    f"Database epoch: {current_epoch}\n"
-                    f"Current epoch: {SQLITE_SCHEMA_EPOCH}\n\n"
-                    "Preserve this store unchanged and configure an explicitly new Landscape database.\n\n"
-                    f"Database: {self._database_descriptor()}"
-                )
-
-        if current_epoch == 0:
-            from sqlalchemy import inspect
-
-            if not database_target_is_empty(self.engine):
-                raise SchemaCompatibilityError(
-                    "Cannot stamp an existing Landscape database. Preserve this store unchanged "
-                    "and configure an explicitly new Landscape database."
-                )
-
-        if current_epoch < SQLITE_SCHEMA_EPOCH:
+        if current_epoch == SQLITE_SCHEMA_EPOCH:
+            return
+        if current_epoch == 0 and database_target_is_empty(self.engine):
             self._set_sqlite_schema_epoch(SQLITE_SCHEMA_EPOCH)
+            return
+        raise SchemaCompatibilityError(
+            f"Landscape database schema epoch is incompatible:\nDatabase epoch: {current_epoch}\nCurrent epoch: {SQLITE_SCHEMA_EPOCH}\n\n"
+            "Preserve this store unchanged and configure an explicitly new Landscape database.\n\n"
+            f"Database: {self._database_descriptor()}"
+        )
 
     def _validate_schema(self) -> None:
         """Validate that existing database has the required schema.
@@ -2072,15 +1850,7 @@ class LandscapeDB:
             present_tables=present_landscape_tables,
         )
 
-        # Full shape validation already covers every predecessor column. The
-        # named current-column guard is retained for ordinary current-schema
-        # validation, where it provides higher-signal diagnostics.
         missing_columns = _collect_missing_required_columns(inspector)
-        token_outcomes_shape_errors = _collect_token_outcomes_shape_errors(
-            inspector,
-            engine=self.engine,
-            inspect_sqlite_indexes=self.connection_string.startswith("sqlite"),
-        )
 
         # Check for required foreign keys (Tier 1 audit integrity)
         missing_fks: list[tuple[str, str, str]] = []
@@ -2117,23 +1887,6 @@ class LandscapeDB:
             if not has_correct_fk:
                 missing_composite_fks.append((table_name, constrained_columns, referenced_table, referenced_columns))
 
-        forbidden_fks: list[tuple[str, tuple[str, ...], str, tuple[str, ...], str]] = []
-
-        for table_name, constrained_columns, referenced_table, referenced_columns, reason in _FORBIDDEN_FOREIGN_KEYS:
-            if table_name not in existing_tables:
-                continue
-
-            fks = inspector.get_foreign_keys(table_name)
-            has_forbidden_fk = any(
-                tuple(fk["constrained_columns"]) == constrained_columns
-                and fk["referred_table"] == referenced_table
-                and tuple(fk["referred_columns"]) == referenced_columns
-                for fk in fks
-            )
-
-            if has_forbidden_fk:
-                forbidden_fks.append((table_name, constrained_columns, referenced_table, referenced_columns, reason))
-
         # Check for required check constraints (Tier 1 audit integrity)
         missing_checks: list[tuple[str, str]] = []
 
@@ -2165,10 +1918,8 @@ class LandscapeDB:
             (
                 missing_tables,
                 missing_columns,
-                token_outcomes_shape_errors,
                 missing_fks,
                 missing_composite_fks,
-                forbidden_fks,
                 missing_checks,
                 missing_indexes,
                 epoch_incompatible,
@@ -2178,7 +1929,6 @@ class LandscapeDB:
 
         # Triggers are physical integrity objects outside table reflection.
         missing_triggers: list[str] = []
-        guidance: str | None = None
         should_validate_triggers = (
             bool(present_landscape_tables)
             and "audit_export_snapshot_chunks" in expected_tables
@@ -2186,40 +1936,7 @@ class LandscapeDB:
         )
         if should_validate_triggers:
             with self.engine.connect() as connection:
-                dialect = connection.dialect
                 missing_triggers = _collect_missing_triggers(connection)
-                if shape_issues and not (has_named_schema_issues or missing_triggers):
-                    # Reflect on the trigger-check connection already held here.
-                    guidance_inspector = inspect(connection)
-                    guidance_tables = set(guidance_inspector.get_table_names())
-                    table_names_complete = guidance_tables == expected_tables
-                    missing_additive_indexes = (
-                        _missing_additive_indexes(guidance_inspector, guidance_tables) if table_names_complete else frozenset()
-                    )
-                    has_views = bool(missing_additive_indexes) and _has_landscape_views(guidance_inspector, dialect)
-                    sqlite_name_occupied = dialect.name == "sqlite" and any(
-                        connection.exec_driver_sql(_SQLITE_ADDITIVE_INDEX_OCCUPANCY_SQL, (name,)).first() is not None
-                        for name in sorted(missing_additive_indexes)
-                    )
-                    registered_name_misplaced, other_shape_issues = (
-                        _additive_index_shape_facts(guidance_inspector, guidance_tables, missing_additive_indexes, dialect)
-                        if missing_additive_indexes and not has_views
-                        else (False, ())
-                    )
-                    guidance = additive_index_upgrade_guidance_from_facts(
-                        missing_indexes=missing_additive_indexes,
-                        table_names_complete=table_names_complete,
-                        epoch_ok=not epoch_incompatible,
-                        identity_ok=identity_issue is None,
-                        has_views=has_views,
-                        missing_triggers=missing_triggers,
-                        registered_name_misplaced=registered_name_misplaced,
-                        sqlite_name_occupied=sqlite_name_occupied,
-                        other_shape_issues=other_shape_issues,
-                        dialect=dialect,
-                    )
-        if guidance is not None:
-            raise SchemaCompatibilityError(f"{guidance}\n\nDatabase: {self._database_descriptor()}", additive_index_upgrade=True)
 
         if shape_issues or has_named_schema_issues or missing_triggers:
             error_parts = []
@@ -2241,9 +1958,6 @@ class LandscapeDB:
                 missing_str = ", ".join(f"{t}.{c}" for t, c in missing_columns)
                 error_parts.append(f"Missing columns: {missing_str}")
 
-            if token_outcomes_shape_errors:
-                error_parts.append("ADR-019 stale token_outcomes shape: " + "; ".join(token_outcomes_shape_errors))
-
             if missing_fks:
                 missing_fk_str = ", ".join(f"{t}.{c} → {ref}" for t, c, ref in missing_fks)
                 error_parts.append(f"Missing foreign keys: {missing_fk_str}")
@@ -2254,13 +1968,6 @@ class LandscapeDB:
                     for table, columns, ref_table, ref_columns in missing_composite_fks
                 )
                 error_parts.append(f"Missing composite foreign keys: {missing_composite_fk_str}")
-
-            if forbidden_fks:
-                forbidden_fk_str = ", ".join(
-                    f"{table}({', '.join(columns)}) → {ref_table}({', '.join(ref_columns)}) [{reason}]"
-                    for table, columns, ref_table, ref_columns, reason in forbidden_fks
-                )
-                error_parts.append(f"Forbidden foreign keys: {forbidden_fk_str}")
 
             if missing_checks:
                 missing_checks_str = ", ".join(f"{t}.{name}" for t, name in missing_checks)
@@ -2276,18 +1983,6 @@ class LandscapeDB:
             if shape_issues:
                 shape_str = "; ".join(f"{issue.subject}: expected {issue.expected!r}, observed {issue.actual!r}" for issue in shape_issues)
                 error_parts.append(f"Full metadata shape mismatches: {shape_str}")
-
-            if (
-                ("token_outcomes", "completed") in missing_columns
-                or ("token_outcomes", "path") in missing_columns
-                or token_outcomes_shape_errors
-            ):
-                error_parts.append(
-                    "ADR-019 changed token_outcomes from the old single-axis outcome/is_terminal to "
-                    "(TerminalOutcome, TerminalPath, completed). See "
-                    f"{STORE_COMPATIBILITY_GUIDE}. Preserve the stale audit.db unchanged and select "
-                    "an explicitly new database before starting this ELSPETH version."
-                )
 
             raise SchemaCompatibilityError(
                 "Landscape database schema is outdated.\n\n" + "\n".join(error_parts) + "\n\n"
@@ -2494,8 +2189,6 @@ class LandscapeDB:
                 instance._validate_schema()
                 return True
         except SchemaCompatibilityError as exc:
-            if exc.additive_index_upgrade:
-                raise
             raise SchemaCompatibilityError(
                 "Landscape database is unsupported. Preserve this store unchanged and configure an explicitly new "
                 f"Landscape database. Detail: {exc}"
@@ -2649,7 +2342,6 @@ class LandscapeDB:
             if create_tables:
                 instance._sync_sqlite_schema_epoch()
                 _create_landscape_tables(engine)
-                instance._create_additive_indexes()
                 instance._sync_schema_identity()
                 instance._sync_sqlite_schema_epoch()
             if journal is not None:

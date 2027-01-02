@@ -30,6 +30,7 @@ from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.sources.csv_source import CSVSource
 from elspeth.plugins.sources.json_source import JSONSource
 from tests.fixtures.base_classes import as_sink, as_source, as_transform
+from tests.fixtures.landscape import recorded_error_ordinals
 from tests.fixtures.pipeline import build_production_graph
 from tests.fixtures.plugins import CollectSink, PassTransform
 
@@ -184,17 +185,23 @@ def test_a_stop_during_the_last_refused_row_does_not_lose_the_end(tmp_path: Path
     assert len(pipeline.sinks["quarantine"].results) == 1
 
 
-@pytest.mark.parametrize("damage", ["read to its end", "another refusal"])
+@pytest.mark.parametrize("damage", ["read to its end", "another refusal", "different reading"])
 def test_a_stored_state_that_disagrees_with_the_copy_is_refused(tmp_path: Path, damage: str) -> None:
     """The copy says that the rest was not read, and which refusal says why; a store that says otherwise is damaged."""
     pipeline = _Pipeline(tmp_path / "run", "csv", "discard")
     run_id = pipeline.interrupt()
     with pipeline.db.engine.begin() as conn:
-        if damage == "read to its end":
+        if damage == "different reading":
+            conn.execute(update(rows_table).values(source_read_ordinal=rows_table.c.source_read_ordinal + 1))
+        elif damage == "read to its end":
             conn.execute(update(run_sources_table).values(lifecycle_state="exhausted", cut_short_error_id=None))
         else:
             refusal = conn.execute(select(validation_errors_table)).mappings().one()
-            conn.execute(insert(validation_errors_table).values(dict(refusal) | {"error_id": "verr_other"}))
+            conn.execute(
+                insert(validation_errors_table).values(
+                    dict(refusal) | {"error_id": "verr_other", "source_error_ordinal": recorded_error_ordinals()[1]}
+                )
+            )
             conn.execute(update(run_sources_table).values(cut_short_error_id="verr_other"))
 
     with pytest.raises(AuditIntegrityError, match="primary"):

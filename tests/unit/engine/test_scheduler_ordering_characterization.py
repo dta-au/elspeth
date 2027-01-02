@@ -41,7 +41,7 @@ from elspeth.core.landscape.schema import (
     tokens_table,
 )
 from tests.fixtures.audit_hashing import fake_sha256
-from tests.fixtures.landscape import expire_lease, landscape_database_now, member_token_for
+from tests.fixtures.landscape import expire_lease, landscape_database_now, member_token_for, recorded_read_ordinal
 
 RUN_ID = "run-order"
 LEADER_WORKER_ID = "worker-a"
@@ -121,6 +121,7 @@ def _insert_row_with_tokens(
                 row_index=ingest_sequence,
                 source_row_index=source_row_index,
                 ingest_sequence=ingest_sequence,
+                source_read_ordinal=recorded_read_ordinal(),
                 source_data_hash=fake_sha256(f"hash-{row_id}"),
                 created_at=now,
             )

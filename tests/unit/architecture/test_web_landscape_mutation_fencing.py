@@ -901,7 +901,10 @@ _EXPECTED_DML_COUNT = 189
 # record_source_boundary_failure interrupts its source in the transaction that records the failed row: one new
 # update. The node contract, the failed source step and the first source contract write on the caller's
 # connection, in their _on methods: three moved. 188 -> 189, write set unchanged.
-_EXPECTED_DML_INVENTORY_SHA256 = "728cd75d36a026091635c805e7d61d6f7e2ea1acb49d8acc551d7dc2bfa0ed75"
+# The insert of a validation error also writes its position in the source: 6c0c1061e377e33d -> 671ddabff988e3d8.
+# record_source_boundary_failure also interrupts a source that was cut short: 4a45f2d0d1ad10f1 -> 5cebc6bf9a6500e2.
+# Measured by scripts/fencing_inventory.py against an archive of the base: two moved, 189 remain, write set unchanged.
+_EXPECTED_DML_INVENTORY_SHA256 = "5e32fa8507ea7698f2db400dea31852be003997fa514033ee0c6a209a574e013"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -1357,7 +1360,9 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 196
 # Measured by the gate's scanner on the merged tree: 274 before and after.
 # The one transaction of a failed source row and the one of a first source contract call their writers on
 # their own connection: eight arrived, one departed, 189 -> 196.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "f9b2c0c31e19193389505e8cf9dc5f8a2b26122c4cba88daa8d2938c7612f2e1"
+# The insert of a validation error also writes its position in the source, on the same connection:
+# 5ff2a8bc4b934d9c -> 4b4052a4f3c160c2. One moved, no arrivals or departures.
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "544dc45f1f16af996050c5d532d2a5900fd4b695187e984db831fe7635676f18"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -16300,7 +16305,8 @@ def _raw_attribute_collector(unit: SourceUnit, units: tuple[SourceUnit, ...]) ->
 # An index-only store is refused with the declared CREATE INDEX statements; the stamp is unchanged.
 _NEW_LANDSCAPE_STAMP_SOURCES = {
     # The shared URL parser and read-only inspection engine leave occupancy and epoch writes intact.
-    "src/elspeth/web/schema_probe.py": "9c75681d671d3a1afa2ea57f2b3e35ca2f066c2ba63550f39d2fa0339f5942e8",
+    # The state of a store that lacks only additive objects is gone: such a store is refused. Nothing else changed.
+    "src/elspeth/web/schema_probe.py": "a96d03ce8954582f8202dbf5afc6fefb7352678b7f740e4006eacf411bcde146",
     # 6f8ac51139..e9c13618ff moves synchronous from NORMAL to FULL in the connect
     # listener and both invariant tuples. Locked EMPTY admission, occupancy and stamping are unchanged.
     # Landscape startup failure now closes resources around the existing schema checks.
@@ -16338,9 +16344,12 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # Locked EMPTY admission and stamping are unchanged.
     # Both writable constructors create a missing SQLite file, empty and with its mode, before the first connection.
     # SQLite created the same empty file there. Locked EMPTY admission and stamping are unchanged.
-    "src/elspeth/core/landscape/database.py": "23261393e982b901262bced3e820b40527565e6b7cd0af0071478715eeb6ca04",
+    # The creation of additive indexes on an existing store is gone, with its guidance, and the source order of rows and
+    # refusals joins the required entries. The number is stamped on an empty target only; any other number is refused.
+    "src/elspeth/core/landscape/database.py": "32dbf3b72092595526fba9530a3a22a32d7a7e2970f0f4f7f93191345dff1d4c",
     # PostgreSQL reflects restored varchar arrays with per-literal casts. Empty-target admission and stamping are unchanged.
-    "src/elspeth/core/schema_shape.py": "e80e689425be84ff4ab55f28d1b8162b80aab32f61d8c3e3324715634ad74a37",
+    # No index may be missing any more: the parameter that allowed it is gone. Empty-target admission is unchanged.
+    "src/elspeth/core/schema_shape.py": "c08df0733472039fd9c98d0a93481e8fc06127f87fa994f6f8a8f87cc497e051",
 }
 
 
@@ -18543,7 +18552,9 @@ _REVIEWED_REGISTRY_MODULES = {
     # Guard installation and order, write intent and clock issuance are unchanged.
     # Both writable constructors create a missing SQLite file with its mode before the first connection.
     # The import and those two calls are the whole difference. They open no connection and run no statement.
-    "src/elspeth/core/landscape/database.py": "f3509d577553a118ce357e9b144e92b89f79c57ab4de7284f5c85c096e0680b0",
+    # Both writable constructors no longer create additive indexes, and the schema check lost its upgrade guidance and
+    # its checks for older shapes. Guard installation and order, journal, write intent and clock issuance are unchanged.
+    "src/elspeth/core/landscape/database.py": "0d7c88faf35c7f106323db4e510505f4f529c068f103445b5134a3031afed24e",
     # ed3327b4… -> the value below: a confirmation read that has an arbitration budget of
     # its own is repeated in a loop inside the confirmation. The guard, the commit route
     # checks, the independent transaction and the required lookup are unchanged, and the

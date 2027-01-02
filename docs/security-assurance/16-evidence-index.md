@@ -114,7 +114,7 @@ Evidence IDs are stable public references. The current allocation is:
 | EV-226 | Audit export signing configuration (`signing_mode`, `signer_key_id`, `signing_secret_ref`, rotation policy) | Code | `src/elspeth/core/config.py` (`LandscapeExportSettings`), `src/elspeth/engine/orchestrator/export.py` | `a78968554` | 07 § 1.3, § 6.1; 13 § 4 Phase 5 |
 | EV-227 | Web and Composer check for recognised credential formats. Rejection leaves the proposed change unapplied and the evidence excludes the value. See 04 § 4.5 for formats, reasoning and exclusions. Tests cover admission and storage. | Code, test, AI review only | `src/elspeth/contracts/credential_material.py`, `src/elspeth/contracts/secret_scrub.py`, `src/elspeth/web/credential_guard.py`, `src/elspeth/web/composer/provider_gateway.py`, `src/elspeth/web/composer/pipeline_planner.py`; `tests/unit/contracts/test_credential_material.py`, `tests/unit/contracts/test_secret_scrub.py`, `tests/unit/web/test_credential_boundary_inventory.py`, `tests/unit/web/test_credential_guard.py`, `tests/unit/web/composer/test_compose_loop_persistence.py`, `tests/unit/web/composer/test_pipeline_planner.py` | `c0bbeaed4`; focused suites passed on 2026-09-30 | 00 § 7.2; 02 F3, F6, F8, F11; 03 § 2; 04 § 4.3, § 4.5; 07 § 2.3, § 4.2–§ 4.3; 12 § 6; 15 § 5.1 |
 | EV-228 | Project record for repository, organisation and named environment grants. The public record is dated. A release that relies on it needs a current check | Review record, command output | [pre-publication security review](https://github.com/dta-au/elspeth/blob/487ac85a377f135e012bb206e3769cd65f6fadb8/docs/reviews/2026-09-23-pre-publication-security-review.md) | 2026-09-23, AI review only | 07 § 5.2, § 5.4 |
-| EV-301 | Live SQLAlchemy metadata for 0.8.22 shows Landscape schema epoch 59, 57 tables, 237 CHECK constraints, 115 foreign keys, 66 composite foreign keys, and 68 compiled SQLite CHECK expressions containing the 64-character lower-case hexadecimal predicate. The six payload-ledger tables remain. `run_coordination_events` includes `payload_missing` and `payload_damaged`. The classifier matched its known-positive input and rejected its known-negative input | Command output, code | `src/elspeth/core/landscape/schema.py`. See the command and results below the table. | `b64331d190` (0.8.22 measurement) | 08 § 1.2, § 2.2 |
+| EV-301 | A new SQLite Landscape database for 0.8.23 has schema epoch 60, 57 tables, 237 CHECK constraints and 115 foreign keys, including 66 composite keys. Of the SQLite checks, 69 require 64 lower-case hexadecimal characters when a value is present. The metadata declares 240 checks including three PostgreSQL alternatives. The six payload-ledger tables remain. `run_coordination_events` includes `payload_missing` and `payload_damaged`. The classifier matched its known-positive input and rejected its known-negative input | Command output, code | `src/elspeth/core/landscape/schema.py`. See the command and results below the table. | 0.8.23, measured on a new SQLite store | 08 § 1.2, § 2.2 |
 | EV-302 | Closed authentication and administrative event vocabulary (24 types, including `pending_identities_purged`) and its database CHECK constraint | Code | `src/elspeth/contracts/auth.py` (`AuthAuditEventType`); `src/elspeth/core/landscape/schema.py` (`auth_events_table`, `ck_auth_events_event_type`) | `352430f4f`, measured 2026-09-30 | 08 § 1.3 |
 | EV-303 | Auth audit writer: success/failure category rule, principal bounding, compartment stamping, failure classification | Code | `src/elspeth/core/landscape/auth_audit_repository.py`; `src/elspeth/web/auth/audit.py` | `a78968554` | 08 § 1.3 |
 | EV-304 | Sign-in success and token issue share an audit transaction. Route-level rate limiting rejects local sign-in, registration, verification and SSO before the handler and writes no auth event; only suppression of an over-limit failed bearer-token audit in `get_current_user` increments `auth_failure_audit.suppressed_total` | Code, test | `src/elspeth/web/auth/routes.py`, `src/elspeth/web/auth/middleware.py`, `src/elspeth/web/middleware/rate_limit.py`; `tests/unit/web/auth/test_routes.py`, `tests/unit/web/auth/test_middleware.py` | `49c184508`, AI review only, 2026-09-30 | 08 § 1.3, § 3.1 |
@@ -244,29 +244,15 @@ control the classifier used for the 64-hex subset: one known matching CHECK
 must be accepted and one unrelated CHECK must be rejected.
 
 ```bash
-PYTHONPATH=src .venv/bin/python - <<'PY'
-from sqlalchemy import CheckConstraint, ForeignKeyConstraint
-from sqlalchemy.dialects import sqlite
+PYTHONPATH=src:elspeth-lints/src .venv/bin/python - <<'PY'
+from sqlalchemy import CheckConstraint, inspect
 
-from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH, metadata
-
-checks = [
-    constraint
-    for table in metadata.tables.values()
-    for constraint in table.constraints
-    if isinstance(constraint, CheckConstraint)
-]
-foreign_keys = [
-    constraint
-    for table in metadata.tables.values()
-    for constraint in table.constraints
-    if isinstance(constraint, ForeignKeyConstraint)
-]
+from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.schema import metadata
 
 
-def is_lower_hex_64(constraint: CheckConstraint) -> bool:
-    compiled = constraint.sqltext.compile(dialect=sqlite.dialect())
-    expression = "".join(str(compiled).lower().split())
+def is_lower_hex_64(sql: str) -> bool:
+    expression = "".join(sql.lower().split())
     return (
         "length(" in expression
         and "=64" in expression
@@ -274,36 +260,37 @@ def is_lower_hex_64(constraint: CheckConstraint) -> bool:
     )
 
 
-checks_by_name = {constraint.name: constraint for constraint in checks}
-print("schema_epoch", SQLITE_SCHEMA_EPOCH)
-print("tables", len(metadata.tables))
-print("check_constraints", len(checks))
-print("foreign_keys", len(foreign_keys))
-print(
-    "composite_foreign_keys",
-    sum(len(constraint.elements) > 1 for constraint in foreign_keys),
-)
-print("hex64_checks", sum(is_lower_hex_64(constraint) for constraint in checks))
-print(
-    "positive_control_ck_runs_config_hash_hex",
-    is_lower_hex_64(checks_by_name["ck_runs_config_hash_hex"]),
-)
-print(
-    "negative_control_ck_runs_mode",
-    is_lower_hex_64(checks_by_name["ck_runs_mode"]),
-)
+with LandscapeDB.from_url("sqlite:///:memory:") as db:
+    inspector = inspect(db.engine)
+    tables = inspector.get_table_names()
+    checks = [c for t in tables for c in inspector.get_check_constraints(t)]
+    keys = [k for t in tables for k in inspector.get_foreign_keys(t)]
+    with db.engine.connect() as conn:
+        print("schema_epoch", conn.exec_driver_sql("PRAGMA user_version").scalar_one())
+    print("tables", len(tables))
+    print("declared_checks", sum(
+        isinstance(c, CheckConstraint) for t in metadata.tables.values() for c in t.constraints
+    ))
+    print("sqlite_checks", len(checks))
+    print("foreign_keys", len(keys))
+    print("composite_foreign_keys", sum(len(k["constrained_columns"]) > 1 for k in keys))
+    print("hex64_checks", sum(is_lower_hex_64(c["sqltext"]) for c in checks))
+    by_name = {c["name"]: c["sqltext"] for c in checks}
+    print("positive_control_ck_runs_config_hash_hex", is_lower_hex_64(by_name["ck_runs_config_hash_hex"]))
+    print("negative_control_ck_runs_mode", is_lower_hex_64(by_name["ck_runs_mode"]))
 PY
 ```
 
-Measured output for 0.8.22
+Measured output for 0.8.23
 
 ```text
-schema_epoch 59
+schema_epoch 60
 tables 57
-check_constraints 237
+declared_checks 240
+sqlite_checks 237
 foreign_keys 115
 composite_foreign_keys 66
-hex64_checks 68
+hex64_checks 69
 positive_control_ck_runs_config_hash_hex True
 negative_control_ck_runs_mode False
 ```

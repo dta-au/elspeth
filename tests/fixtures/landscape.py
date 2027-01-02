@@ -28,11 +28,13 @@ from sqlalchemy.engine.interfaces import ExecuteStyle
 from sqlalchemy.pool import Pool
 
 from elspeth.contracts import NodeType
+from elspeth.contracts.audit import ValidationErrorSchemaMode
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, WorkerMembershipToken, mint_worker_id
+from elspeth.contracts.errors import ContractViolation
 from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.contracts.payload_store import PayloadStore
 from elspeth.contracts.results import RowResult
-from elspeth.contracts.scheduler import TokenWorkItem, TokenWorkStatus
+from elspeth.contracts.scheduler import FIRST_SOURCE_READ, TokenWorkItem, TokenWorkStatus
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.core.landscape.database import LandscapeDB, Tier1Engine
@@ -895,6 +897,46 @@ def assert_stamped_between(
     lower = (start if start.tzinfo is not None else start.replace(tzinfo=UTC)) + offset - tolerance
     upper = (end if end.tzinfo is not None else end.replace(tzinfo=UTC)) + offset + tolerance
     assert lower <= actual_utc <= upper, f"stamp {actual_utc.isoformat()} is outside [{lower.isoformat()}, {upper.isoformat()}]"
+
+
+@dataclass
+class SourceErrors:
+    repo: DataFlowRepository
+
+    def record[T](
+        self,
+        node_id: str,
+        row_data: T,
+        error: str,
+        schema_mode: ValidationErrorSchemaMode,
+        destination: str,
+        *,
+        coordination_token: CoordinationToken,
+        row_id: str | None = None,
+        contract_violation: ContractViolation | None = None,
+    ) -> str:
+        """Continue the source's recorded sequence in direct repository fixtures."""
+        return self.repo.record_validation_error(
+            node_id,
+            row_data,
+            error,
+            schema_mode,
+            destination,
+            source_error_ordinal=self.repo.errors.source_error_counts(coordination_token.run_id)[node_id],
+            coordination_token=coordination_token,
+            row_id=row_id,
+            contract_violation=contract_violation,
+        )
+
+
+def recorded_error_ordinals() -> tuple[int, int]:
+    """The positions of a source's first two refused records."""
+    return (0, 1)
+
+
+def recorded_read_ordinal() -> int:
+    """The reading every row of a run comes from today."""
+    return FIRST_SOURCE_READ
 
 
 def ingest_quarantine_row_for_test(

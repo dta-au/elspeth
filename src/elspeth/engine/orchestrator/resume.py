@@ -63,6 +63,7 @@ from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.payload_store import EphemeralPayloadStore
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy
 from elspeth.contracts.runtime_val_manifest import build_runtime_val_manifest
+from elspeth.contracts.scheduler import is_current_source_read
 from elspeth.contracts.sink import OutputValidationResult
 from elspeth.contracts.types import NodeID, SinkName
 from elspeth.core.canonical import canonical_json
@@ -305,13 +306,13 @@ def pending_source_snapshot_rows(
             raise AuditIntegrityError(f"Source {source_name!r} sealed snapshot disagrees with the recorded end of the source")
         with db.engine.connect() as conn:
             ingested = conn.execute(
-                select(rows_table.c.row_index, rows_table.c.source_row_index)
+                select(rows_table.c.row_index, rows_table.c.source_row_index, rows_table.c.source_read_ordinal)
                 .where(rows_table.c.run_id == run_id, rows_table.c.source_node_id == source_id)
                 .order_by(rows_table.c.row_index)
             ).all()
         if len(ingested) > len(snapshot.rows) or any(
-            row_index != ordinal or source_row_index != snapshot.rows[ordinal].source_row_index
-            for ordinal, (row_index, source_row_index) in enumerate(ingested)
+            not is_current_source_read(read_ordinal) or row_index != ordinal or source_row_index != snapshot.rows[ordinal].source_row_index
+            for ordinal, (row_index, source_row_index, read_ordinal) in enumerate(ingested)
         ):
             raise AuditIntegrityError(f"Source {source_name!r} ingested rows differ from its sealed snapshot prefix")
         pending.extend((source_name, source_id, ordinal, row) for ordinal, row in enumerate(snapshot.rows[len(ingested) :], len(ingested)))

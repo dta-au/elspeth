@@ -199,7 +199,7 @@ The capability resolves its snapshot from the share namespace with the D4 legacy
 Two deploy-time gates from the historical Phase 6A operator notes:
 
 1. **Delete the staging sessions DB** before deploying — `SESSION_SCHEMA_EPOCH` bumps from 3 to 4 and the validator refuses to start against the old DB. Any composer sessions saved since the Phase 18 deploy are lost; this is acknowledged cost.
-   **Superseded (2027-01-01).** Preserve the existing stores. Use a [fresh Sessions database](../../reference/configuration.md#landscape-schema-epoch-59).
+   **Superseded (2027-01-01).** Preserve the existing stores. Use a [fresh Sessions database](../../reference/configuration.md#landscape-schema-epoch-60).
 2. **Add `web.shareable_link_signing_key`** to staging config (generate with `openssl rand -base64 32`). The field is `Field(...)` (required, no default) — the service refuses to start without it.
 
 The signing key is per-deployment, MUST be ≥32 bytes (HMAC-SHA256's digest size; the natural entropy floor for a tag produced by this hash — *not* the 64-byte block size), and MUST NOT appear in version control. Rotating it invalidates every outstanding shareable link.

@@ -60,6 +60,7 @@ from elspeth.core.landscape.schema import (
     tokens_table,
 )
 from tests.fixtures.audit_hashing import fake_sha256
+from tests.fixtures.landscape import recorded_read_ordinal
 from tests.helpers.run_coordination import register_run_leader
 
 BASE = datetime(2026, 6, 11, 12, 0, 0, tzinfo=UTC)
@@ -315,6 +316,7 @@ class TestBeginMode:
                         row_index=0,
                         source_row_index=0,
                         ingest_sequence=0,
+                        source_read_ordinal=recorded_read_ordinal(),
                         source_data_hash=fake_sha256("hash-row-0"),
                         created_at=BASE,
                     )

@@ -41,6 +41,7 @@ from tests.fixtures.landscape import (
     landscape_database_now,
     make_factory,
     member_token_for,
+    recorded_read_ordinal,
     stamp_inside_next_transaction,
 )
 from tests.helpers.postgres_target import postgres_test_target
@@ -176,6 +177,7 @@ def _enqueue_ready_item(
                 row_index=0,
                 source_row_index=0,
                 ingest_sequence=0,
+                source_read_ordinal=recorded_read_ordinal(),
                 source_data_hash=fake_sha256(f"hash-{token_id}"),
                 created_at=now,
             )
@@ -562,6 +564,7 @@ def test_postgresql_enqueue_and_claim_in_one_transaction_replay_enqueue_then_cla
                         row_index=index,
                         source_row_index=index,
                         ingest_sequence=index,
+                        source_read_ordinal=recorded_read_ordinal(),
                         source_data_hash=fake_sha256(f"hash-{token_id}"),
                         created_at=now,
                     )

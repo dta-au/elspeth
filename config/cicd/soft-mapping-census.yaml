@@ -237,8 +237,6 @@ files:
   src/elspeth/core/landscape/plugin_audit_writer.py:
     Mapping[str, object]: 1
   src/elspeth/core/landscape/query_repository.py:
-    dict[str, Any]: 2
-    dict[str, object]: 1
     mapping[str, wider Any]: 1
   src/elspeth/core/landscape/run_coordination_repository.py:
     Mapping[str, object]: 2
@@ -1166,8 +1164,8 @@ totals:
   PluginOptions: 19
   UnparsedObject: 10
   boundary: 68
-  dict[str, Any]: 768
-  dict[str, object]: 381
+  dict[str, Any]: 766
+  dict[str, object]: 380
   mapping[str, JsonValue]: 216
   mapping[str, wider Any]: 17
-  soft: 2121
+  soft: 2118

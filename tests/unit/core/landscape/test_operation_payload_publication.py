@@ -72,6 +72,14 @@ class OperationCases:
             )
         return _Run(ledger_db, store, factory, token)
 
+    def test_empty_readings_take_distinct_occurrences_without_rows(self, active: _Run) -> None:
+        """Control for the operation allocator, independent of row identity."""
+        for _ in range(2):
+            active.complete(active.begin(), {"count": 0})
+        operations_read = active.factory.execution.get_operations_for_run(active.store.run_id)
+        assert sorted(op.occurrence_index for op in operations_read) == [0, 1]
+        assert active.factory.query.get_rows(active.store.run_id) == []
+
     @pytest.mark.parametrize("failed", [False, True])
     def test_empty_operation_has_no_sites(self, active: _Run, failed: bool) -> None:
         operation = active.begin()

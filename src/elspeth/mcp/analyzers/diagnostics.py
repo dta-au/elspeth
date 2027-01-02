@@ -255,6 +255,7 @@ def get_failure_context(db: LandscapeDB, factory: AnalyzerRepositories, run_id: 
     from sqlalchemy import func, select
 
     from elspeth.core.landscape.schema import (
+        SOURCE_ERROR_ORDER,
         node_states_table,
         nodes_table,
         transform_errors_table,
@@ -313,6 +314,7 @@ def get_failure_context(db: LandscapeDB, factory: AnalyzerRepositories, run_id: 
             select(
                 func.count().over().label("total"),
                 validation_errors_table.c.node_id,
+                validation_errors_table.c.source_error_ordinal,
                 validation_errors_table.c.row_hash,
                 validation_errors_table.c.row_data_json,
                 nodes_table.c.plugin_name,
@@ -322,7 +324,7 @@ def get_failure_context(db: LandscapeDB, factory: AnalyzerRepositories, run_id: 
                 (validation_errors_table.c.node_id == nodes_table.c.node_id) & (validation_errors_table.c.run_id == nodes_table.c.run_id),
             )
             .where(validation_errors_table.c.run_id == run_id)
-            .order_by(validation_errors_table.c.created_at.desc())
+            .order_by(*SOURCE_ERROR_ORDER)
             .limit(limit)
         ).fetchall()
 
@@ -370,17 +372,17 @@ def get_failure_context(db: LandscapeDB, factory: AnalyzerRepositories, run_id: 
 
     validation_error_list = []
     for e in validation_errors:
-        if e.node_id is not None and e.plugin_name is None:
-            # node_id is set but outerjoin found no matching node — Tier 1 corruption
+        if e.plugin_name is None:
             msg = (
                 f"Tier-1 corruption: validation_errors row has node_id={e.node_id!r} "
                 f"but no matching node in nodes table for run_id={run_id!r}"
             )
             raise AuditIntegrityError(msg)
-        plugin = e.plugin_name  # None means no associated plugin node — don't fabricate "unknown"
         validation_error_list.append(
             {
-                "plugin": plugin,
+                "plugin": e.plugin_name,
+                "node_id": e.node_id,
+                "source_error_ordinal": e.source_error_ordinal,
                 "row_hash": e.row_hash[:12] + "..." if e.row_hash else None,
                 "sample_data": canonical_json_loads(e.row_data_json) if e.row_data_json else None,
             }
