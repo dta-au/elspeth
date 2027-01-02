@@ -944,7 +944,7 @@ describe("ImportYamlModal", () => {
         .mockRejectedValueOnce({ status: 409, detail: "Composer is busy." }).mockResolvedValueOnce(makeBlob({id:"b",filename:"b.pdf"}));
       await open({ sources: [{ name: "letters", takes: "files", path: null }] });
       const files = ["a.pdf", "b.pdf"].map(name => new File(["x"], name));
-      expect(await screen.findByText("The assistant and its advisor can read the files you upload.")).toBeInTheDocument();
+      expect(await screen.findByText("The AI assistant may read some or all of your files to help you build the pipeline.")).toBeInTheDocument();
       await userEvent.upload(await screen.findByLabelText("Upload files for source letters"), files);
       expect(await screen.findByRole("alert")).toHaveTextContent("Composer is busy.");
       await userEvent.click(screen.getByRole("button", {name: /Retry/}));

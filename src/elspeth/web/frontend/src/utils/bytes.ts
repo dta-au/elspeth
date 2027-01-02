@@ -10,8 +10,8 @@ export function formatBytes(bytes: number | string): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
 }
 
-/** Stands beside every upload control for data. A prompt file is not given to the advisor. */
-export const UPLOAD_READERS_NOTE = "The assistant and its advisor can read the files you upload.";
+/** Stands beside every upload control for data. A small file can be read whole, so it does not promise an excerpt. */
+export const UPLOAD_READERS_NOTE = "The AI assistant may read some or all of your files to help you build the pipeline.";
 
 export function storageQuotaMessage(refusal: StorageQuotaRefusal): string {
   const free = BigInt(refusal.limit) - BigInt(refusal.usage);
