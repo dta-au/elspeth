@@ -6785,7 +6785,7 @@ _reserve_FULL_SOURCE_PATHS = (
 )
 
 _reserve_CANCEL_ROUTE_PATH = "src/elspeth/web/sessions/routes/composer/operations.py"
-_reserve_CANCEL_ROUTE_SHA256 = "d765fb0354e409b65dd6214f176c45b2015431ed11def9b3987d289b82a8524f"
+_reserve_CANCEL_ROUTE_SHA256 = "9bb0f1f3f2ea2864b5a74ea208707f83565fefe1efd7f2e94f137cec06152d4c"
 _reserve_CANCEL_CONSUMERS = {
     "src/elspeth/web/composer_watch_reads.py": "099b7e92f3617d5d9f39b479c1f21f229375e24e20208d294c822d7099cf6e3f",
     # _run_composer_turn has one statement more (30: it settles open decisions
