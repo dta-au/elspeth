@@ -45,7 +45,7 @@ CATEGORIES = {
     "next": {"next-main": "Dockerfile", "next-gateway": "gateway/Dockerfile"},
 }
 OFFLINE = ("--skip-db-update", "--skip-version-check", "--cache-backend", "memory")
-# GitHub grades an alert by this number: from 9.0 critical, from 7.0 high, from 4.0 medium.
+# GitHub grades an alert by this number: over 9.0 critical, from 7.0 high, from 4.0 medium.
 SCORES = {"CRITICAL": 9.5, "HIGH": 8.0, "MEDIUM": 5.0, "LOW": 2.0, "UNKNOWN": 0.1}
 
 
@@ -119,20 +119,24 @@ def next_main_build(dockerfile: str) -> tuple[str, frozenset[str]]:
 
     The main image is its runtime base plus the Debian packages whose records the
     builder stage copies. Both are read here, so no second list has to be kept.
+    The install instruction is taken over as it stands: naming a package that the
+    base already has would upgrade it, and the next image would not.
     """
     stages = re.findall(r"^FROM (\S+)(?: AS (\S+))?$", dockerfile, re.MULTILINE)
     bases = {name: base for base, name in stages if re.fullmatch(r"\S+@sha256:[0-9a-f]{64}", base)}
     loops = re.findall(r"^ *for pkg in ([a-z0-9.+ -]+); do \\$", dockerfile, re.MULTILINE)
     records = re.findall(r'dpkg-query -s (\S+) > "?/runtime-root/var/lib/dpkg/status\.d/', dockerfile)
+    installs = re.findall(r"^RUN (?:.*\\\n)*?.*\bapt-get install\b(?:.*\\\n)*.*$", dockerfile, re.MULTILINE)
     single = [name for name in records if re.fullmatch(r"[a-z0-9][a-z0-9.+-]+", name)]
     complete = len(stages) == len(re.findall(r"^\s*FROM\b", dockerfile, re.MULTILINE | re.IGNORECASE))
     complete = complete and len(records) == dockerfile.count("status.d/") == len(single) + 1 and '"$pkg"' in records
+    complete = complete and len(installs) == 1 and installs[0].count("apt-get") == dockerfile.count("apt-get")
     if not complete or len(loops) != 1 or "builder" not in bases or "runtime" not in bases or stages[-1][1] != "runtime":
         raise Untrusted("the Dockerfile no longer has the lines this scan reads")
     names = [*single, *loops[0].split()]
     return (
         f"FROM {bases['builder']} AS packages\n"
-        f"RUN apt-get update && apt-get install -y --no-install-recommends {' '.join(names)} && mkdir -p /out/var/lib/dpkg/status.d && "
+        f"{installs[0]}\nRUN mkdir -p /out/var/lib/dpkg/status.d && "
         f'for name in {" ".join(names)}; do dpkg-query -s "$name" > "/out/var/lib/dpkg/status.d/$name" || exit 1; done\n'
         f"FROM {bases['runtime']}\nCOPY --from=packages /out/ /\n"
     ), frozenset(names)
@@ -275,7 +279,8 @@ class Scan:
 def result_file(category: str, findings: dict[tuple[str, str], dict[str, Any]]) -> str:
     """One SARIF file, the format GitHub reads. An empty one closes the alerts of its category."""
     dockerfile = (CATEGORIES["released"] | CATEGORIES["next"])[category]
-    location = {"physicalLocation": {"artifactLocation": {"uri": dockerfile}, "region": {"startLine": 1}}}
+    region = {"startLine": 1, "startColumn": 1, "endLine": 1, "endColumn": 2}
+    location = {"physicalLocation": {"artifactLocation": {"uri": dockerfile}, "region": region}}
     rules, results = {}, []
     # An advisory may be graded differently for two packages. The highest grade comes last and stays.
     for (package, advisory), row in sorted(findings.items(), key=lambda item: (SCORES[item[1]["Severity"]], item[0])):
@@ -303,10 +308,12 @@ def result_file(category: str, findings: dict[tuple[str, str], dict[str, Any]]) 
 def write_results(folder: Path, findings: dict[str, dict[tuple[str, str], dict[str, Any]]]) -> None:
     """The folder appears with all files in it or not at all."""
     texts = {category: result_file(category, rows) for category, rows in findings.items()}
-    partial = Path(tempfile.mkdtemp(prefix=f".{folder.name}-", dir=folder.parent))
-    for category, text in texts.items():
-        (partial / f"{category}.sarif").write_text(text, encoding="utf-8")
-    partial.rename(folder)
+    with tempfile.TemporaryDirectory(prefix=f".{folder.name}-", dir=folder.parent) as outer:
+        partial = Path(outer) / "results"
+        partial.mkdir(mode=0o700)
+        for category, text in texts.items():
+            (partial / f"{category}.sarif").write_text(text, encoding="utf-8")
+        partial.rename(folder)
 
 
 def scan(args: argparse.Namespace, now: datetime) -> int:

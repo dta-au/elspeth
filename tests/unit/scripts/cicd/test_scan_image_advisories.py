@@ -206,6 +206,18 @@ def test_control_without_one_known_finding(scan: Runner, control: str, package: 
     assert scan.refused()
 
 
+def test_control_list_of_another_base_release_proves_nothing(scan: Runner) -> None:
+    scan.world.answers["alpine-3.24"]["Metadata"]["OS"].update(Name="3.25.1")
+    assert scan("--targets", "released") == 1
+    assert scan.refused()
+
+
+def test_results_that_cannot_be_finished_leave_nothing_behind(scan: Runner, tmp_path: Path) -> None:
+    with patch.object(Path, "rename", side_effect=OSError("disk full")):
+        assert scan("--targets", "released") == 1
+    assert [path.name for path in tmp_path.iterdir()] == ["work"]
+
+
 def test_control_that_expects_nothing_proves_nothing(scan: Runner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     controls = shutil.copytree(advisories.CONTROLS, tmp_path / "work/controls")
     rows = [{**row, "must_find": {}} for row in CONTROLS["controls"]]
@@ -351,6 +363,9 @@ def test_control_lists_hold_packages_but_no_findings() -> None:
         ("status.d/tini", "status.d/tini; cp x /runtime-root/var/lib/dpkg/status.d/other"),
         ("WORKDIR /app\n", "WORKDIR /app\nFROM scratch\n"),
         ("@sha256:c366", "@sha256:"),
+        ("WORKDIR /app\n", "WORKDIR /app\nRUN apt-get update && apt-get install -y other\n"),
+        ("WORKDIR /app\n", "WORKDIR /app\nRUN apt-get upgrade -y\n"),
+        ("apt-get install", "apt install"),
     ],
 )
 def test_a_changed_dockerfile_is_refused(old: str, new: str) -> None:
@@ -358,6 +373,11 @@ def test_a_changed_dockerfile_is_refused(old: str, new: str) -> None:
     build, _packages = advisories.next_main_build(text)
     last = [line for line in text.splitlines() if line.startswith("FROM ")][-1]
     assert build.splitlines()[-2] == last.removesuffix(" AS runtime")
+    # The packages come from the same instruction as in the real image, so they have the same versions.
+    install = build[build.index("RUN ") : build.index("\nRUN mkdir")]
+    assert "apt-get install" in install
+    assert f"\n{install}\n" in text
+    assert build.count("apt-get") == install.count("apt-get")
     assert old in text
     with pytest.raises(advisories.Untrusted):
         advisories.next_main_build(text.replace(old, new))
