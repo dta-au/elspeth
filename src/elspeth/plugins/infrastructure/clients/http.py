@@ -671,6 +671,8 @@ class HTTPPolicyError(httpx.HTTPError):
 
 
 def _http_error_evidence(error: Exception, *, policy_code: HTTPFailureCode | None = None) -> HTTPCallError:
+    if isinstance(error, contract_errors.PermitWaitLoss):
+        return HTTPCallError.interrupted_before_send(type(error).__name__)
     if isinstance(error, LimiterWaitInterrupted):
         return HTTPCallError.interrupted_before_send()
     if isinstance(error, LimiterWaitExceeded):
@@ -1194,7 +1196,7 @@ class AuditedHTTPClient(AuditedClientBase):
     ) -> tuple[HTTPFailureCode | None, HTTPCallError]:
         if isinstance(error, InvalidHTTPHeaderValue) and response is None:
             return None, HTTPCallError.invalid_header()
-        return code, _http_error_evidence(error, policy_code=code)
+        return (None if isinstance(error, contract_errors.PermitWaitLoss) else code), _http_error_evidence(error, policy_code=code)
 
     def _record_header_refusal(
         self,
@@ -2721,7 +2723,7 @@ class AuditedHTTPClient(AuditedClientBase):
             safe_code, error_payload = self._ssrf_error_evidence(e, response, safe_code)
             if isinstance(e, LimiterWaitExceeded) and response is not None:
                 error_payload = _redirect_refusal_error(response.status_code)
-            elif isinstance(e, InterruptedError) and response is not None:
+            elif isinstance(e, (InterruptedError, contract_errors.PermitWaitLoss)) and response is not None:
                 error_payload = HTTPCallError(
                     type="InterruptedError", message="Redirect interrupted", status_code=response.status_code, request_sent=True
                 )

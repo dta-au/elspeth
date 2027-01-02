@@ -27,7 +27,7 @@ from pyrate_limiter import (  # type: ignore[attr-defined]  # pyrate-limiter has
 from pyrate_limiter.buckets.sqlite_bucket import SQLiteBucket
 
 from elspeth.contracts.errors import LimiterWaitExceeded
-from elspeth.contracts.limiter_wait import limiter_wait_renewal
+from elspeth.contracts.limiter_wait import limiter_wait_renewal, uncapped_run_calls
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -283,7 +283,7 @@ class _FifoLimiter(ABC):
             if acquired:
                 return
             raise TimeoutError(f"Failed to acquire {weight} tokens within {timeout}s timeout")
-        cap = self._limiter_wait_seconds
+        cap = None if self._cap_clock is not None and uncapped_run_calls.get() else self._limiter_wait_seconds
         if cap is None and timeout is None and weight > self._requests_per_minute:
             raise ValueError(f"weight {weight} exceeds window capacity {self._requests_per_minute}")
 

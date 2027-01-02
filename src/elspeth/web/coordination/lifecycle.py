@@ -166,7 +166,7 @@ async def _noop_archive_lifecycle_callback() -> None:
     return
 
 
-class SessionStoreWaitEnded(Exception):
+class SessionStoreWaitEnded(contract_errors.PermitWaitLoss):
     """A running pipeline's worker stopped waiting for its session store and lets go of the run, which has not failed."""
 
 
@@ -1344,7 +1344,7 @@ class SessionOperationLease:
         """
         self.until_answered(self.guard_external_effect)
 
-    def until_answered[T](self, statement: Callable[[], T]) -> T:
+    def until_answered[T](self, statement: Callable[[], T], *, before_retry: Callable[[], None] | None = None) -> T:
         """Return ``statement``'s result, trying it again while it gets no answer and this lease lasts.
 
         A sessions store that gives no answer does not say the lease is lost.
@@ -1416,6 +1416,9 @@ class SessionOperationLease:
                 elif stopping.wait(pause):
                     self._let_go_after = error
                     raise SessionStoreWaitEnded from error
+            # A row heartbeat has its own store and failure semantics.
+            if before_retry is not None:
+                before_retry()
 
     async def wait_until_lost(self, *, cancellation_observations: list[asyncio.CancelledError] | None = None) -> BaseException:
         """Wait until renewal proves or reports that authority is no longer safe."""

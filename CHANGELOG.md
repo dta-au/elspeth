@@ -82,9 +82,13 @@ stays in the commit history.
     the wrong type follows the source's `on_validation_failure`, and an
     optional one that is missing arrives as null, which can change the output
     and the row's hash.
+15. Remove `persistence_path` from `ELSPETH_WEB__EXECUTION_RATE_LIMIT` before
+    starting Web, even if limiting is disabled. Sessions keeps one count
+    per service across all Web runs. CLI file sharing stays available.
 
 ### Fixed
 
+- Stopping a command line run while it waits for permission during startup or input marks it as interrupted.
 - **A Web run that waits says why.** When a run can't go on at the moment, its
   page and the run list say so: storage is unavailable, a key it needs is
   missing, or it waits. If a run can't continue at all, the page says that you

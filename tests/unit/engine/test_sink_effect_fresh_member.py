@@ -17,6 +17,7 @@ import pytest
 
 from elspeth.contracts import NodeType, TerminalOutcome, TerminalPath
 from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.errors import LimiterWaitInterrupted
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.sink_effect_http import (
     SinkEffectHTTPBindContext,
@@ -54,6 +55,7 @@ from elspeth.engine.executors.sink_effects import (
 from elspeth.plugins.infrastructure.clients.dataverse import DataversePageResponse
 from elspeth.plugins.sinks.dataverse import DataverseSink
 from elspeth.plugins.sinks.power_automate import PowerAutomateSink
+from elspeth.web.coordination.lifecycle import SessionStoreWaitEnded
 from tests.fixtures.base_classes import inject_write_failure
 from tests.fixtures.landscape import RecorderSetup, expire_sink_effect_lease, make_landscape_db, make_recorder_with_run, register_test_node
 from tests.unit.core.landscape.test_sink_effect_reservation import _pipeline_request
@@ -237,6 +239,49 @@ def test_dataverse_member_checks_lease_before_every_send(
         assert attempt.action is (SinkEffectAttemptAction.COMMIT if target == "PATCH" else SinkEffectAttemptAction.RECONCILE)
         assert attempt.state is SinkEffectAttemptState.INTENT
         assert not sink._get_diversions()
+    finally:
+        sink.close()
+
+
+@pytest.mark.parametrize("loss", [LimiterWaitInterrupted, SessionStoreWaitEnded])
+@pytest.mark.parametrize(("prior", "state"), [((), SinkEffectAttemptState.ERROR), ((200,), SinkEffectAttemptState.RESPONSE_LOST)])
+def test_a_lookup_that_loses_its_permit_is_unsent_only_before_its_first_answer(
+    setup: RecorderSetup, monkeypatch: pytest.MonkeyPatch, prior: tuple[int, ...], state: SinkEffectAttemptState, loss: type[Exception]
+) -> None:
+    """After an answered page the lookup stays open and is made again. The loss itself reaches the caller unchanged."""
+    sink = inject_write_failure(DataverseSink(dataverse._config()))
+    request = _request(setup, sink.name, dict(_ROW))
+    continuation = {"value": [], "@odata.nextLink": f"{dataverse._ENV_URL}/api/data/v9.2/contacts?page=2"}
+    transport = MockTransport([httpx.Response(status, json=continuation) for status in prior])
+    lost = True
+
+    def acquire(*, shutdown_event: threading.Event | None = None) -> None:
+        if lost and len(transport.requests) == len(prior):
+            raise loss
+
+    lifecycle = dataverse._make_lifecycle_context_double(run_id=setup.run_id)
+    lifecycle.rate_limit_registry = SimpleNamespace(get_limiter=lambda service: SimpleNamespace(acquire=acquire))
+    with patch("azure.identity.ClientSecretCredential", new=_client_secret_credential_factory):
+        sink.on_start(lifecycle)
+    try:
+        assert sink._client is not None
+        sink._client._client.close()
+        sink._client._client = httpx.Client(transport=transport)
+        monkeypatch.setattr(sink._client, "_validate_url_ssrf", _make_ssrf_safe)
+        coordinator = SinkEffectCoordinator(
+            factory=setup.factory, worker_id="original", lease_ttl=timedelta(minutes=5), coordination_token=setup.coordination_token
+        )
+        with pytest.raises(loss):
+            coordinator.execute(request, sink)
+        assert len(transport.requests) == len(prior)
+        attempts = setup.execution.sink_effects.get_attempts_for_run(setup.run_id)
+        assert (attempts[-1].action, attempts[-1].state) == (SinkEffectAttemptAction.RECONCILE, state)
+
+        lost = False
+        transport.add_response(httpx.Response(404))
+        transport.add_response(httpx.Response(204))
+        coordinator.execute(request, sink)
+        assert [sent.method for sent in transport.requests[len(prior) :]] == ["GET", "PATCH"]
     finally:
         sink.close()
 

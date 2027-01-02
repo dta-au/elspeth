@@ -2022,6 +2022,10 @@ class PayloadNotYetVisibleError(PluginRetryableError):
         super().__init__(f"{self.message}{named} File: {sha256}.", retryable=False)
 
 
+class PermitWaitLoss(Exception):
+    """A store or lease failure that can end a request for permission."""
+
+
 # TIER-2: The caller stopped a local permit wait before dispatch.
 class LimiterWaitInterrupted(InterruptedError):
     """Cancellation before acquiring a permit. Other interruptions may follow a send."""

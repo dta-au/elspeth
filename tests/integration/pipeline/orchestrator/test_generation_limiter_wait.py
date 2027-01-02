@@ -16,14 +16,84 @@ from elspeth.contracts import CallStatus, CallType, RunStatus
 from elspeth.contracts.config import RuntimeRateLimitConfig
 from elspeth.contracts.errors import GracefulShutdownError, LimiterWaitExceeded
 from elspeth.contracts.payload_store import PayloadStore
-from elspeth.core.config import RateLimitSettings, ServiceRateLimit, SinkSettings
+from elspeth.contracts.rate_limit import RunCallDecision
+from elspeth.core.config import RateLimitSettings, ServiceRateLimit, SinkSettings, SourceSettings
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.execution.calls import CallAuditRepository
-from elspeth.core.landscape.schema import calls_table, node_states_table, transform_errors_table
+from elspeth.core.landscape.schema import calls_table, node_states_table, operations_table, runs_table, transform_errors_table
 from elspeth.core.rate_limit import RateLimiter, RateLimitRegistry
 from elspeth.engine.batch_adapter import RowWaiter
 from elspeth.engine.orchestrator import Orchestrator
 from tests.fixtures.generation import completion, generation_pipeline, generation_settings
+
+
+@pytest.mark.parametrize("phase", ["runtime_preflight", "source_load", "sink_start"])
+def test_stop_during_uncapped_permit_wait_interrupts_the_run(tmp_path, landscape_db, payload_store, phase, monkeypatch):
+    from elspeth.plugins.infrastructure.clients.base import CallTiming, acquire_rate_limit
+    from elspeth.plugins.sinks.json_sink import JSONSink
+
+    settings = generation_settings(tmp_path)
+    if phase == "source_load":
+        source = SourceSettings(
+            plugin="llm",
+            on_success="output",
+            options={
+                "provider": "openrouter",
+                "model": "openai/gpt-4o-mini",
+                "api_key": "test-key",
+                "prompt_template": "Summarise the topic.",
+                "schema": {"mode": "observed"},
+                "on_validation_failure": "discard",
+            },
+        )
+        settings = settings.model_copy(update={"sources": {"primary": source}, "transforms": []})
+    if phase == "sink_start":
+        start = JSONSink.on_start
+
+        def check_sink(sink, ctx):
+            start(sink, ctx)
+            acquire_rate_limit(ctx.rate_limit_registry.get_limiter("output_check"), timing=CallTiming())
+
+        monkeypatch.setattr(JSONSink, "on_start", check_sink)
+    graph, config = generation_pipeline(settings)
+    requests = []
+    waits = []
+
+    def occupied(service, rate):
+        requests.append(service)
+        return RunCallDecision(False, 60)
+
+    class StopAtWait(Event):
+        def wait(self, timeout=None):
+            if requests and not self.is_set():
+                waits.append(timeout)
+                self.set()
+            return super().wait(timeout)
+
+    shutdown = StopAtWait()
+    policy = RuntimeRateLimitConfig(True, 1, None, {}, 0.1)
+    with (
+        closing(RateLimitRegistry(policy, counter=occupied)) as registry,
+        respx.mock(assert_all_mocked=True) as router,
+        pytest.raises(GracefulShutdownError) as stopped,
+    ):
+        Orchestrator(landscape_db, rate_limit_registry=registry).run(
+            config, graph=graph, settings=settings, payload_store=payload_store, shutdown_event=shutdown
+        )
+    assert requests == ["output_check" if phase == "sink_start" else "openrouter"]
+    assert waits == [0.25]
+    assert not router.calls
+    with landscape_db.engine.connect() as conn:
+        run_id = stopped.value.run_id
+        assert conn.scalar(select(runs_table.c.status).where(runs_table.c.run_id == run_id)) == RunStatus.INTERRUPTED
+        if phase != "sink_start":
+            calls = conn.execute(
+                select(calls_table.c.call_type, calls_table.c.error_json)
+                .join(operations_table, calls_table.c.operation_id == operations_table.c.operation_id)
+                .where(operations_table.c.run_id == run_id, operations_table.c.operation_type == phase)
+            ).all()
+            assert Counter(call.call_type for call in calls) == {CallType.HTTP: 1, CallType.LLM: 1}
+            assert all(json.loads(call.error_json)["request_sent"] is False for call in calls)
 
 
 class _AttemptClock(local):

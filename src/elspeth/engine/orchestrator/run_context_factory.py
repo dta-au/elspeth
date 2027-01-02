@@ -34,6 +34,7 @@ from elspeth.contracts.types import NodeID
 from elspeth.core.config import RetrySettings
 from elspeth.core.payload_ledger.plugin_access import plugin_payload_port
 from elspeth.core.replay_payload_store import SourceBoundPayloadStore, collect_source_payload_refs, source_refusals
+from elspeth.engine.admission import uncapped_calls
 from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
 from elspeth.engine.orchestrator.cleanup import cleanup_plugins, plugin_node_scope
 from elspeth.engine.orchestrator.graph_wiring import assign_plugin_node_ids, collector_transforms
@@ -245,7 +246,7 @@ class RunContextFactory:
         try:
             if include_source_on_start and runtime_mode.mode is not RunMode.REPLAY:
                 for source_name, source in config.sources.items():
-                    with plugin_node_scope(ctx, source.node_id):
+                    with plugin_node_scope(ctx, source.node_id), uncapped_calls(run_id, check_coordination_latch):
                         source.on_start(ctx)
                     started_sources[source_name] = source
                 ctx.node_id = source_id
@@ -261,12 +262,12 @@ class RunContextFactory:
                     coordination_token,
                 )
             for transform in transforms:
-                with plugin_node_scope(ctx, transform.node_id):
+                with plugin_node_scope(ctx, transform.node_id), uncapped_calls(run_id, check_coordination_latch):
                     transform.on_start(ctx)
                 started_transforms.append(transform)
             if runtime_mode.mode is RunMode.LIVE:
                 for sink_name, sink in config.sinks.items():
-                    with plugin_node_scope(ctx, sink.node_id):
+                    with plugin_node_scope(ctx, sink.node_id), uncapped_calls(run_id, check_coordination_latch):
                         sink.on_start(ctx)
                     started_sinks[sink_name] = sink
 

@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, cast
 from elspeth.contracts import errors as contract_errors
 from elspeth.contracts.errors import GracefulShutdownError, OrchestrationInvariantError, PluginRetryableError
 from elspeth.contracts.generation import ModelCheckRefused
+from elspeth.contracts.limiter_wait import uncapped_run_calls
 from elspeth.core.operations import track_operation
 from elspeth.engine.admission import AdmissionPermit, admit_work, caller_latch, confirm_user_stop
 from elspeth.engine.orchestrator.cleanup import plugin_node_scope
@@ -76,7 +77,8 @@ class _RuntimePreflightRetryMetadata:
 
 def _invoke_runtime_preflight(permit: AdmissionPermit, transform: TransformProtocol, ctx: PluginContext) -> None:
     permit.consume()
-    transform.runtime_preflight(ctx)
+    with uncapped_run_calls.set(True):
+        transform.runtime_preflight(ctx)
 
 
 def run_transform_runtime_preflights(
@@ -151,7 +153,7 @@ def run_transform_runtime_preflights(
                 if recorded is None or recorded.status != "failed":
                     raise contract_errors.AuditIntegrityError("Runtime preflight failure was not recorded") from exc
             raise
-        except RetryShutdownRequestedError as exc:
+        except (RetryShutdownRequestedError, contract_errors.LimiterWaitInterrupted) as exc:
             # Close the audited operation and restore attribution before
             # translating the manager's own stop. Authority refusal takes
             # precedence, just as it does at ordinary admission boundaries.

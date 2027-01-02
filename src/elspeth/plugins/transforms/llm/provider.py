@@ -31,7 +31,7 @@ from elspeth.contracts import Call, CallStatus, CallType, RunMode
 from elspeth.contracts.audit_protocols import CallRecorder
 from elspeth.contracts.call_data import CallPayload, LLMCallError, LLMCallRequest, LLMCallResponse, RawCallPayload
 from elspeth.contracts.call_dispatch import InvalidCallRequest, PendingCall
-from elspeth.contracts.call_governance import LLMCallGovernance
+from elspeth.contracts.call_governance import PERMIT_WAIT_ENDED, LLMCallGovernance
 from elspeth.contracts.call_mode import CallModeSession
 from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.completion_verdict import CompletionCheck, accepts_finish_reason, completion_error
@@ -664,6 +664,16 @@ class HTTPCompletionAudit:
         refusal = LLMClientError(error.message)
         refusal.call_id = self._record(UNKNOWN_TOKEN_USAGE, error=error)
         return refusal
+
+    def record_wait_loss(self, exc: BaseException) -> None:
+        if self.call_index is not None or self.timing.limiter_wait_ms is None:
+            return
+        if self.governance is not None and isinstance(exc, self.governance.permit_failures):
+            try:
+                self._record(UNKNOWN_TOKEN_USAGE, error=PERMIT_WAIT_ENDED)
+            except Exception as failure:
+                if failure is not exc:
+                    raise exc from failure
 
     def record_failure(self, exc: LLMClientError | LimiterWaitExceeded | LimiterWaitInterrupted, parser: CompletionParser) -> None:
         if isinstance(exc, LimiterWaitInterrupted):

@@ -41,7 +41,13 @@ from elspeth.contracts.sink_effect_http import (
     SinkEffectHTTPPost,
     SinkEffectHTTPPostFactory,
 )
-from elspeth.contracts.sink_effect_timing import MemberCallMeasurements, MemberCallTiming, are_error_answers, member_call_timing
+from elspeth.contracts.sink_effect_timing import (
+    MemberCallMeasurements,
+    MemberCallTiming,
+    are_error_answers,
+    member_call_timing,
+    only_throttled,
+)
 from elspeth.contracts.sink_effects import (
     FirstPublicationCapability,
     FreshMemberReconcileCapability,
@@ -103,7 +109,7 @@ from elspeth.core.landscape.sink_effect_diagnostics import (
 from elspeth.core.landscape.unanswered import store_unanswered_reason
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.engine._tier_1_chain import raise_keeping_own_links
-from elspeth.engine.admission import shutdown_requested
+from elspeth.engine.admission import shutdown_requested, uncapped_calls
 from elspeth.engine.clock import DEFAULT_CLOCK, SystemClock
 
 logger = logging.getLogger(__name__)
@@ -1318,23 +1324,23 @@ class SinkEffectCoordinator:
         Such a write also keeps its client's report that nothing was sent.
         """
         revoke: Callable[[], None] | None = None
+        refusals = (InvalidHTTPHeaderValue, LimiterWaitExceeded, LimiterWaitInterrupted)
         with (
             exclude_limiter_waits() as waits,
             member_call_timing() as measurements,
             cancel_limiter_waits_on(heartbeat.failure_event),
+            uncapped_calls(latch=self._check_wait_interruptions),
         ):
             try:
                 attempt_ctx, revoke = self._member_attempt_context(attempt, ctx, heartbeat, coordination_token=coordination_token)
                 yield attempt_ctx, waits, measurements
-            except (InvalidHTTPHeaderValue, LimiterWaitExceeded, LimiterWaitInterrupted) as exc:
-                self._record_returned(
-                    attempt,
-                    SinkEffectAttemptRefusal(attempt.attempt_id, exc, measurements.total),
-                    None,
-                    coordination_token=coordination_token,
-                )
-                raise
-            except BaseException:
+            except BaseException as exc:
+                if (
+                    isinstance(exc, refusals) or (isinstance(exc, contract_errors.PermitWaitLoss) and waits.needs_shutdown_drain())
+                ) and only_throttled(measurements.total.statuses):
+                    refusal = SinkEffectAttemptRefusal(attempt.attempt_id, exc, measurements.total)
+                    self._record_returned(attempt, refusal, None, coordination_token=coordination_token)
+                    raise
                 cause = SinkEffectResponseLostCause.UNRECORDED
                 if keeps_error_answers and measurements.total.nothing_was_sent:
                     cause = SinkEffectResponseLostCause.NOT_SENT

@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import hashlib
+import random
 import re
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from types import TracebackType
 from typing import TYPE_CHECKING
 
-from elspeth.contracts.rate_limit import RateLimitPolicy, ServiceRateLimitPolicy
-from elspeth.core.rate_limit.limiter import VALID_LIMITER_NAME, RateLimiter, validate_limiter_timeout, validate_limiter_weight
+from elspeth.contracts.limiter_wait import LimiterWaitClock
+from elspeth.contracts.rate_limit import RateLimitPolicy, RunCallCounter, RunCallDecision, ServiceRateLimitPolicy
+from elspeth.core.rate_limit.limiter import VALID_LIMITER_NAME, RateLimiter, _FifoLimiter, validate_limiter_timeout, validate_limiter_weight
 
 _REWRITTEN_LIMITER_PREFIX = "elspeth_rl_"
 
@@ -44,7 +47,7 @@ def _sanitize_limiter_name(service_name: str) -> str:
 
 
 if TYPE_CHECKING:
-    from elspeth.contracts.config.protocols import RuntimeRateLimitProtocol
+    from elspeth.contracts.config.protocols import RuntimeRateLimitProtocol, ServiceRateLimitProtocol
     from elspeth.contracts.contexts import LimiterProtocol
 
 
@@ -156,6 +159,22 @@ class RunRateLimitRegistry:
         return RunLimiter(limiter, self.shutdown_event)
 
 
+class _SharedLimiter(_FifoLimiter):
+    def __init__(self, service: str, config: ServiceRateLimitProtocol, counter: RunCallCounter) -> None:
+        self._counter = counter
+        self._capacity_clock = LimiterWaitClock()
+        super().__init__(
+            service, config.requests_per_minute, service, config.limiter_wait_seconds, None, None, cap_clock=self._capacity_clock
+        )
+
+    def _retry_after(self, weight: int, wait_slice: Callable[[], float]) -> float | None:
+        with self._capacity_clock.pause():
+            answer = self._counter(self._service_name, self._requests_per_minute)
+        if type(answer) is not RunCallDecision:
+            raise TypeError("Run call counter must return a RunCallDecision")
+        return None if answer.retry_after is None else answer.retry_after + random.uniform(0, 0.25)
+
+
 class RateLimitRegistry:
     """Registry that manages rate limiters per service.
 
@@ -178,14 +197,15 @@ class RateLimitRegistry:
         registry.close()
     """
 
-    def __init__(self, config: RuntimeRateLimitProtocol) -> None:
+    def __init__(self, config: RuntimeRateLimitProtocol, *, counter: RunCallCounter | None = None) -> None:
         """Initialize registry with rate limit configuration.
 
         Args:
             config: Runtime rate limit configuration
         """
         self._config = config
-        self._limiters: dict[str, RateLimiter] = {}
+        self._counter = counter
+        self._limiters: dict[str, _FifoLimiter] = {}
         self._lock = threading.Lock()
         self._noop_limiter = NoOpLimiter()
 
@@ -235,6 +255,10 @@ class RateLimitRegistry:
         with self._lock:
             if service_name not in self._limiters:
                 service_config = self._config.get_service_config(service_name)
+                if self._counter is not None:
+                    shared = _SharedLimiter(service_name, service_config, self._counter)
+                    self._limiters[service_name] = shared
+                    return shared
                 self._limiters[service_name] = RateLimiter(
                     name=_sanitize_limiter_name(service_name),
                     service_name=service_name,

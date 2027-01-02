@@ -5,6 +5,11 @@ from __future__ import annotations
 import hashlib
 import hmac
 import math
+import threading
+import time
+from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Literal, final
@@ -15,6 +20,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import SQLAlchemyError
 
+from elspeth.contracts.limiter_wait import limiter_wait_renewal
 from elspeth.contracts.rate_limit import RunCallDecision
 from elspeth.web.coordination.database_clock import database_now, database_now_column, database_now_value
 from elspeth.web.sessions.models import rate_limit_buckets_table, rate_limit_events_table
@@ -54,6 +60,9 @@ def _validate_budget(subject: str, limit: int, window_seconds: int) -> None:
 
 
 _MINUTE = timedelta(minutes=1)
+_sqlite_turn = threading.Condition()
+_sqlite_queue: deque[threading.Thread] = deque()
+_sqlite_ready_at = 0.0
 _bucket = rate_limit_buckets_table.c
 _event = rate_limit_events_table.c
 _policy = (_bucket.window_seconds, _bucket.request_limit, _bucket.expires_at)
@@ -173,11 +182,44 @@ class RepositoryRateLimitAuthority:
         scope_key = hmac.digest(self._key, scope.encode("ascii"), hashlib.sha256)
         return hmac.new(scope_key, subject.encode("utf-8"), hashlib.sha256).hexdigest()
 
-    def admit_run_call(self, service: str, limit: int) -> RunCallDecision:
+    @contextmanager
+    def _run_transaction(self, stop: threading.Event | None) -> Iterator[Connection]:
+        global _sqlite_ready_at
+        if self._engine.dialect.name != "sqlite":
+            with self._run_engine.begin() as conn:
+                yield conn
+            return
+        caller = threading.current_thread()
+        renew = limiter_wait_renewal()
+        started = False
+        with _sqlite_turn:
+            _sqlite_queue.append(caller)
+        try:
+            while True:
+                if stop is not None and stop.is_set():
+                    raise InterruptedError
+                with _sqlite_turn:
+                    if _sqlite_turn.wait_for(lambda: _sqlite_queue[0] is caller, timeout=0.2):
+                        break
+                if renew is not None:
+                    renew()
+            if (stop or threading.Event()).wait(max(0, _sqlite_ready_at - time.monotonic())):
+                raise InterruptedError
+            with self._run_engine.begin() as conn:
+                started = True
+                yield conn
+        finally:
+            with _sqlite_turn:
+                if started:
+                    _sqlite_ready_at = time.monotonic() + 0.04
+                _sqlite_queue.remove(caller)
+                _sqlite_turn.notify_all()
+
+    def admit_run_call(self, service: str, limit: int, *, stop: threading.Event | None = None) -> RunCallDecision:
         """Count one permission against this caller's rate, retaining all live grants."""
         _validate_budget(service, limit, 60)
         digest = self._digest("run_calls", service)
-        with self._run_engine.begin() as conn:
+        with self._run_transaction(stop) as conn:
             postgres = conn.dialect.name == "postgresql"
             if postgres:
                 conn.exec_driver_sql(
