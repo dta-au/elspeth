@@ -1864,7 +1864,7 @@ class ExecutionServiceImpl:
         self._damaged_runs: Mapping[str, str] = {}
         # Event loop only. None owns recovery observations. A worker report
         # carries the pass token so a list already in flight cannot erase it.
-        self._run_holds: dict[str, tuple[object | None, settlement.RunHold]] = {}
+        self._run_holds: dict[str, tuple[settlement.RecoveryPassOwner | None, settlement.RunHold]] = {}
         # Runs whose worker failed without an ending, with the failure that was
         # logged, and whether as the run's failure. Each recovery pass may
         # start such a run again.
@@ -2665,15 +2665,17 @@ class ExecutionServiceImpl:
         """
         return _run_on_loop(coro, self._loop, self._telemetry.execution_loop_bridge_slow_total)
 
-    def set_start_hold(self, run_id: str, hold: settlement.RunHold | None, owner: object) -> None:
+    def set_start_hold(self, run_id: str, hold: settlement.RunHold | None, owner: settlement.RecoveryPassOwner) -> None:
         if hold is None:
             self._run_holds.pop(run_id, None)
         else:
             self._run_holds[run_id] = (owner, hold)
 
-    def publish_run_holds(self, holds: Mapping[str, settlement.RunHold | None], postponed: set[str], start_owner: object) -> None:
+    def publish_run_holds(
+        self, holds: Mapping[str, settlement.RunHold | None], postponed: set[str], start_owner: settlement.RecoveryPassOwner
+    ) -> None:
         """Keep new starts and observations the early pass deliberately left for a periodic visit."""
-        current: dict[str, tuple[object | None, settlement.RunHold]] = {
+        current: dict[str, tuple[settlement.RecoveryPassOwner | None, settlement.RunHold]] = {
             key: (None, hold) for key, hold in holds.items() if hold is not None
         }
         for key, (owner, hold) in self._run_holds.items():
