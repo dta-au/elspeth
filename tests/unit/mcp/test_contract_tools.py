@@ -25,17 +25,13 @@ class TestContractFieldTypedDictIncludesNullable:
         assert FieldExplanation.__annotations__["nullable"] is bool
 
 
-class TestFailureValidationErrorPluginNullable:
-    """Bug fix for elspeth-296609d523: FailureValidationError.plugin can be None."""
+class TestFailureValidationErrorNamesItsSource:
+    """A rejected source row always has its source node, so its plugin is never empty."""
 
-    def test_plugin_field_allows_none(self) -> None:
-        """FailureValidationError.plugin must be typed as str | None."""
-        import types
-
+    def test_plugin_and_node_are_always_present(self) -> None:
+        from elspeth.core.landscape.schema import validation_errors_table
         from elspeth.mcp.types import FailureValidationError
 
-        annotation = FailureValidationError.__annotations__["plugin"]
-        # str | None becomes types.UnionType in Python 3.10+
-        assert isinstance(annotation, types.UnionType)
-        assert type(None) in annotation.__args__
-        assert str in annotation.__args__
+        assert FailureValidationError.__annotations__["plugin"] is str
+        assert FailureValidationError.__annotations__["node_id"] is str
+        assert validation_errors_table.c.node_id.nullable is False

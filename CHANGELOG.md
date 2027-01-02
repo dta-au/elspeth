@@ -93,7 +93,8 @@ stays in the commit history.
     Audit exports use format `audit-export-v5`. The portable records file is
     `audit_records.v5.jsonl`. If your settings name
     `landscape.export.serialization_version`, set it to `audit-export-v5`
-    or remove the setting to use the default.
+    or remove the setting to use the default. Before you upgrade, finish
+    pending exports and verify archived bundles with the earlier version.
 
 ### Fixed
 
