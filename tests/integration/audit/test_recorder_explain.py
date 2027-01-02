@@ -68,7 +68,7 @@ def _facts(deployment: RetentionLandscape) -> tuple[list[str], ...]:
 def _malformed_row(deployment: RetentionLandscape, monkeypatch: pytest.MonkeyPatch, serialized: str) -> Row:
     """Publish malformed serialization with a real digest and verify the exact bytes before decoding."""
     with monkeypatch.context() as patch:
-        patch.setattr(tokens, "canonical_json", lambda data: serialized)
+        patch.setattr(tokens, "declared_json", lambda data: serialized)
         row = _published_row(deployment, {"name": "test"})
     store = DiagnosticPayloadStore(deployment.db, deployment.store.base_path, run_id=row.run_id)
     assert row.source_data_ref is not None and store.retrieve(row.source_data_ref) == serialized.encode("utf-8")

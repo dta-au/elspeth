@@ -100,7 +100,7 @@ class TestGetRowDataExplicitStates:
 def _publish_malformed(deployment: RetentionLandscape, monkeypatch: pytest.MonkeyPatch, text: str) -> Row:
     """Inject a serializer fault before hashing the bytes, leaving publication and retrieval real."""
     with monkeypatch.context() as patch:
-        patch.setattr(tokens, "canonical_json", lambda data: text)
+        patch.setattr(tokens, "declared_json", lambda data: text)
         row = _publish_row(deployment)
     reader = DiagnosticPayloadStore(deployment.db, deployment.store.base_path, run_id=row.run_id)
     assert row.source_data_ref is not None and reader.retrieve(row.source_data_ref) == text.encode("utf-8")

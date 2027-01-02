@@ -38,7 +38,10 @@ def cut_short_sources(run_ids: Sequence[str]) -> Select[tuple[str, str, str | No
     return (
         select(sources.run_id, sources.source_name, errors.error.label("reason"))
         .select_from(run_sources_table.outerjoin(validation_errors_table, refusal))
-        .where(sources.run_id.in_(run_ids), sources.lifecycle_state == RunSourceLifecycleState.CUT_SHORT.value)
+        .where(
+            sources.run_id.in_(run_ids),
+            (sources.lifecycle_state == RunSourceLifecycleState.CUT_SHORT.value) | sources.cut_short_error_id.is_not(None),
+        )
         .order_by(sources.run_id, sources.source_name)
     )
 

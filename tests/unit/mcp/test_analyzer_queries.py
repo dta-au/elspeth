@@ -66,6 +66,7 @@ from elspeth.mcp.analyzers.reports import get_error_analysis, get_llm_usage_repo
 from elspeth.mcp.types import CallStatusValue, CallTypeValue, ErrorResult
 from tests.fixtures.landscape import (
     RecorderSetup,
+    SourceErrors,
     claim_test_work_item,
     leader_coordination_token,
     leader_member_token,
@@ -817,7 +818,7 @@ class TestGetFailureContext:
         setup = make_recorder_with_run(run_id="verr-run", source_node_id="src")
         db, factory = setup.db, setup.factory
 
-        factory.data_flow.record_validation_error(
+        SourceErrors(factory.data_flow).record(
             "src",
             {"bad_field": None},
             "required field missing",
@@ -833,6 +834,7 @@ class TestGetFailureContext:
         assert len(result["validation_errors"]) == 1
         ve = result["validation_errors"][0]
         assert ve["plugin"] == "source"
+        assert ve["source_error_ordinal"] == 0
         assert ve["sample_data"] is not None
         assert result["patterns"]["validation_error_count"] == 1
 
@@ -1468,7 +1470,7 @@ class TestGetRunSummary:
         register_test_node(factory.data_flow, "err-run", "xform", node_type=NodeType.TRANSFORM, plugin_name="mapper")
 
         # Record a validation error
-        factory.data_flow.record_validation_error(
+        SourceErrors(factory.data_flow).record(
             "src",
             {"bad": "data"},
             "missing field",
@@ -1558,6 +1560,7 @@ class TestGetRunSummary:
         assert rows[0]["source_node_id"] == "orders"
         assert rows[0]["row_index"] == 0
         assert rows[0]["source_row_index"] == 0
+        assert [row["source_read_ordinal"] for row in rows] == [0, 0]
         assert rows[0]["ingest_sequence"] == 0
         assert rows[1]["source_node_id"] == "refunds"
         assert rows[1]["row_index"] == 0
@@ -1813,7 +1816,7 @@ class TestFailureContextCorruptionGuards:
         setup = make_recorder_with_run(run_id="corrupt-ve", source_node_id="src")
         db, factory = setup.db, setup.factory
 
-        factory.data_flow.record_validation_error(
+        SourceErrors(factory.data_flow).record(
             "src",
             {"bad": "data"},
             "missing field",
@@ -2453,7 +2456,7 @@ class TestGetErrorsCanonicalDoubles:
                 ingest_sequence=index,
                 coordination_token=setup.coordination_token,
             )
-            setup.data_flow.record_validation_error(
+            SourceErrors(setup.data_flow).record(
                 "src",
                 {"i": index},
                 "bad field",
@@ -2473,7 +2476,7 @@ class TestGetErrorsCanonicalDoubles:
 
         setup = make_recorder_with_run(run_id="err-double", source_node_id="src")
         db, factory = setup.db, setup.factory
-        factory.data_flow.record_validation_error(
+        SourceErrors(factory.data_flow).record(
             "src",
             {"amount": float(2**60)},
             "amount out of range",

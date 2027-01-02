@@ -27,7 +27,7 @@ from elspeth.core.landscape.schema import (
     transform_errors_table,
     validation_errors_table,
 )
-from tests.fixtures.landscape import leader_coordination_token, make_factory, register_test_node
+from tests.fixtures.landscape import leader_coordination_token, make_factory, recorded_error_ordinals, register_test_node
 
 COMPLETED_AT = datetime(2026, 7, 16, 2, 3, 4, 567890, tzinfo=UTC)
 
@@ -275,7 +275,7 @@ def test_export_enumerations_break_timestamp_ties_by_primary_key() -> None:
                     created_at=tie,
                 )
             )
-            for suffix in ("b", "a"):  # descending primary keys, identical timestamps
+            for ordinal, suffix in zip(recorded_error_ordinals(), ("b", "a"), strict=True):  # descending primary keys, identical timestamps
                 _settled_access(
                     writer,
                     resolution_id=f"res-{suffix}",
@@ -295,6 +295,8 @@ def test_export_enumerations_break_timestamp_ties_by_primary_key() -> None:
                 )
                 writer.execute(
                     validation_errors_table.insert().values(
+                        source_error_ordinal=ordinal,
+                        node_id=source,
                         error_id=f"val-{suffix}",
                         run_id=run.run_id,
                         row_hash="0" * 64,
@@ -331,7 +333,7 @@ def test_export_enumerations_break_timestamp_ties_by_primary_key() -> None:
             model = ConnectionBoundExportReadModel(connection)
             assert [item.resolution_id for item in model.get_secret_resolutions_for_run(run.run_id)] == ["res-a", "res-b"]
             assert [item.operation_id for item in model.get_operations_for_run(run.run_id)] == ["op-a", "op-b"]
-            assert [item.error_id for item in model.get_validation_errors_for_run(run.run_id)] == ["val-a", "val-b"]
+            assert [item.error_id for item in model.get_validation_errors_for_run(run.run_id)] == ["val-b", "val-a"]
             assert [item.error_id for item in model.get_transform_errors_for_run(run.run_id)] == ["tra-a", "tra-b"]
             outcomes = model.get_token_outcomes_for_tokens(run.run_id, [token.token_id])
             assert [item.outcome_id for item in outcomes] == ["out-a", "out-b"]

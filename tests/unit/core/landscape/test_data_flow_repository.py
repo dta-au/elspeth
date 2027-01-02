@@ -65,8 +65,9 @@ from elspeth.core.landscape.schema import (
     transform_errors_table,
 )
 from elspeth.testing import make_pipeline_row
+from tests.fixtures import landscape
 from tests.fixtures.audit_hashing import fake_sha256
-from tests.fixtures.landscape import leader_token_for, make_factory, make_landscape_db
+from tests.fixtures.landscape import leader_token_for, make_factory, make_landscape_db, recorded_read_ordinal, register_test_node
 from tests.fixtures.stores import MockPayloadStore
 
 _DYNAMIC_SCHEMA = SchemaConfig.from_dict({"mode": "observed"})
@@ -351,6 +352,23 @@ class TestCreateRow:
         ):
             repo.create_row_with_token("source-0", 5, {"x": 1}, row_id="row-explicit", coordination_token=_test_leader(repo, "run-1"))
 
+    @pytest.mark.parametrize("damage", ["missing", "negative"])
+    def test_read_ordinal_is_required_and_nonnegative(self, damage: str) -> None:
+        db, repo, _ = _make_repo()
+        with db:
+            row, _ = repo.create_row_with_token(
+                "source-0", 0, {"x": 1}, source_row_index=0, ingest_sequence=0, coordination_token=_test_leader(repo, "run-1")
+            )
+            assert row.source_read_ordinal == 0
+            values = repo._row_insert_values(row)
+            values.update(row_id="another", source_row_index=1, ingest_sequence=1)
+            if damage == "missing":
+                del values["source_read_ordinal"]
+            else:
+                values["source_read_ordinal"] = -1
+            with pytest.raises(IntegrityError), db.engine.begin() as conn:
+                conn.execute(rows_table.insert().values(**values))
+
     def test_rows_table_insert_with_only_legacy_row_index_raises(self) -> None:
         """The schema must not copy row_index into source_row_index/ingest_sequence."""
         db, _repo, _fac = _make_repo()
@@ -363,6 +381,7 @@ class TestCreateRow:
                     run_id="run-1",
                     source_node_id="source-0",
                     row_index=5,
+                    source_read_ordinal=recorded_read_ordinal(),
                     source_data_hash=fake_sha256("hash"),
                     created_at=now,
                 )
@@ -379,6 +398,7 @@ class TestCreateRow:
                     row_id="row-no-position",
                     run_id="run-1",
                     source_node_id="source-0",
+                    source_read_ordinal=recorded_read_ordinal(),
                     source_data_hash=fake_sha256("hash"),
                     created_at=now,
                 )
@@ -1010,7 +1030,7 @@ class TestRecordValidationErrorDirect:
 
     def test_returns_verr_prefixed_id(self) -> None:
         _db, repo, _fac = _make_repo()
-        error_id = repo.record_validation_error(
+        error_id = landscape.SourceErrors(repo).record(
             node_id="source-0",
             row_data={"name": "alice"},
             error="Field missing",
@@ -1022,7 +1042,7 @@ class TestRecordValidationErrorDirect:
 
     def test_roundtrip_via_get_validation_errors_for_run(self) -> None:
         _db, repo, _fac = _make_repo()
-        repo.record_validation_error(
+        landscape.SourceErrors(repo).record(
             node_id="source-0",
             row_data={"x": 1},
             error="bad field",
@@ -1065,7 +1085,7 @@ class TestLinkValidationErrorToRow:
     def test_happy_path_links_row_to_unbound_error(self) -> None:
         """row_id NULL + valid linkage → UPDATE persists row_id."""
         _db, repo, _fac, row_id, _tok = _make_repo_with_token()
-        error_id = repo.record_validation_error(
+        error_id = landscape.SourceErrors(repo).record(
             node_id="source-0",
             row_data={"name": "alice"},
             error="bad field",
@@ -1084,7 +1104,7 @@ class TestLinkValidationErrorToRow:
     def test_idempotent_relink_to_same_row_is_noop(self) -> None:
         """Linking the same (error_id, row_id) twice is an early-return no-op."""
         _db, repo, _fac, row_id, _tok = _make_repo_with_token()
-        error_id = repo.record_validation_error(
+        error_id = landscape.SourceErrors(repo).record(
             node_id="source-0",
             row_data={"name": "alice"},
             error="bad field",
@@ -1104,7 +1124,7 @@ class TestLinkValidationErrorToRow:
         """Once linked, attempting to relink to a different row is a Tier-1 crash."""
         _db, repo, _fac, row_id, _tok = _make_repo_with_token()
         other_row = _create_test_row(repo, "run-1", "source-0", 1, {"name": "bob"}, row_id="row-2")
-        error_id = repo.record_validation_error(
+        error_id = landscape.SourceErrors(repo).record(
             node_id="source-0",
             row_data={"name": "alice"},
             error="bad field",
@@ -1139,7 +1159,7 @@ class TestLinkValidationErrorToRow:
             coordination_token=_test_leader(factory.data_flow, "run-B"),
         )
         row_b = _create_test_row(repo, "run-B", "source-B", 0, {"name": "bob"}, row_id="row-B-1")
-        error_id = repo.record_validation_error(
+        error_id = landscape.SourceErrors(repo).record(
             node_id="source-0",
             row_data={"name": "alice"},
             error="bad field",
@@ -1159,8 +1179,9 @@ class TestLinkValidationErrorToRow:
         _db, repo, factory, row_id, _tok = _make_repo_with_token(run_id="run-A")
         factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="run-B")
         # Record the validation error against run-B with no row binding.
-        error_id_b = repo.record_validation_error(
-            node_id=None,
+        register_test_node(repo, "run-B", "source-B", node_type=NodeType.SOURCE)
+        error_id_b = landscape.SourceErrors(repo).record(
+            node_id="source-B",
             row_data={"name": "stranger"},
             error="bad field",
             schema_mode="observed",
@@ -1541,7 +1562,7 @@ class TestCreateRowQuarantined:
         assert len(payload_store.stored_payloads) == 1
         stored_bytes = payload_store.stored_payloads[0]
         parsed = json.loads(stored_bytes.decode("utf-8"))
-        assert "_repr" in parsed
+        assert parsed == ["_repr", repr(data)]
         assert row.source_data_ref == "payload-ref-123"
 
     def test_quarantined_normal_data_payload_uses_canonical(self) -> None:

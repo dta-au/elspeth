@@ -41,7 +41,7 @@ from elspeth.web.execution.schemas import (
 )
 from elspeth.web.sessions.protocol import DamagedRunRecordError
 from tests.fixtures.credential_samples import SYNTHETIC_OPENAI_KEY
-from tests.fixtures.landscape import leader_coordination_token, make_recorder_with_run, register_test_node
+from tests.fixtures.landscape import SourceErrors, leader_coordination_token, make_recorder_with_run, register_test_node
 
 _OBSERVED_SCHEMA = SchemaConfig.from_dict({"mode": "observed"})
 _DIAGNOSTIC_TIME = datetime(2026, 1, 1, tzinfo=UTC)
@@ -726,7 +726,7 @@ def test_every_diagnostic_time_read_from_sqlite_names_utc(tmp_path) -> None:
         _seed_diagnostics_run(db, tmp_path)
         factory = RecorderFactory(db)
         leader = leader_coordination_token(factory, "web-run-1")
-        factory.data_flow.record_validation_error("source", {"html": 1}, "not text", "fixed", "discard", coordination_token=leader)
+        SourceErrors(factory.data_flow).record("source", {"html": 1}, "not text", "fixed", "discard", coordination_token=leader)
         operation = factory.execution.begin_operation("extract", "runtime_preflight", coordination_token=leader)
         factory.execution.complete_operation(
             operation.operation_id, "failed", error="provider refused", duration_ms=1.0, coordination_token=leader
@@ -2008,7 +2008,7 @@ def _seed_source_validation_discards(db: LandscapeDB, *, run_id: str, discard_co
     factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id=run_id)
     _register_node(factory, run_id, "source", NodeType.SOURCE, "csv")
     for index in range(discard_count):
-        factory.data_flow.record_validation_error(
+        SourceErrors(factory.data_flow).record(
             "source",
             {"amount": f"cell-value-{index}"},
             f"1 validation error: amount: Input should be a valid integer, row {index} [int_parsing]",
@@ -2017,7 +2017,7 @@ def _seed_source_validation_discards(db: LandscapeDB, *, run_id: str, discard_co
             coordination_token=leader_coordination_token(factory, run_id),
         )
     for index in range(quarantined_count):
-        factory.data_flow.record_validation_error(
+        SourceErrors(factory.data_flow).record(
             "source",
             {"amount": f"quarantined-cell-{index}"},
             f"1 validation error: amount: Input should be a valid integer, quarantined row {index} [int_parsing]",

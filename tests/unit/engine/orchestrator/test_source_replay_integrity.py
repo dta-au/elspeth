@@ -25,6 +25,7 @@ from elspeth.core.checkpoint.serialization import checkpoint_dumps
 from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
 from elspeth.engine.orchestrator.source_replay import prepare_audited_sources, prepare_verified_sources
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
+from tests.fixtures.landscape import recorded_error_ordinals
 from tests.unit.engine.orchestrator.test_source_replay import _failed_source_state, _source_audit
 
 
@@ -49,6 +50,7 @@ from tests.unit.engine.orchestrator.test_source_replay import _failed_source_sta
         ("schema-json", "malformed schema JSON"),
         ("schema-shape", "schema is not an object"),
         ("row-source", "undeclared source node"),
+        ("reading", "invalid source reading"),
         ("missing-contract", "source contract missing"),
         ("contract-json", "malformed source contract"),
         ("contract-shape", "malformed source contract"),
@@ -99,6 +101,8 @@ def test_admission_refuses_corrupt_source_identity_and_rows(corruption: str, rea
         record.source_schema_json = "{"
     elif corruption == "schema-shape":
         record.source_schema_json = "[]"
+    elif corruption == "reading":
+        row.source_read_ordinal += 1
     elif corruption == "row-source":
         row.source_node_id = "undeclared"
     elif corruption == "missing-contract":
@@ -179,6 +183,7 @@ def _quarantine_audit(*, original: object = "bad") -> tuple[MagicMock, SimpleNam
     factory.data_flow.get_token_outcomes_for_row.return_value = [outcome]
     factory.data_flow.get_validation_errors_for_run.return_value = [
         ValidationErrorRecord(
+            source_error_ordinal=recorded_error_ordinals()[0],
             error_id="error-1",
             run_id="previous-run",
             node_id="source-old",
@@ -267,6 +272,7 @@ def test_quarantine_header_contract_must_describe_original_row_keys(original: ob
         ("row-hash", "quarantine payload hash mismatch"),
         ("missing-validation", "ambiguous _raw quarantine payload"),
         ("duplicate-validation", "ambiguous quarantine validation evidence"),
+        ("validation-position", "invalid source error sequence"),
         ("missing-validation-payload", "payload or linkage is invalid"),
         ("divergent-validation", "quarantine payload disagrees with validation evidence"),
     ],
@@ -299,7 +305,11 @@ def test_quarantine_admission_requires_one_complete_original_decision(corruption
     elif corruption == "missing-validation":
         factory.data_flow.get_validation_errors_for_run.return_value = []
     elif corruption == "duplicate-validation":
-        factory.data_flow.get_validation_errors_for_run.return_value.append(replace(error, error_id="error-2"))
+        factory.data_flow.get_validation_errors_for_run.return_value.append(
+            replace(error, error_id="error-2", source_error_ordinal=recorded_error_ordinals()[1])
+        )
+    elif corruption == "validation-position":
+        factory.data_flow.get_validation_errors_for_run.return_value = [replace(error, source_error_ordinal=recorded_error_ordinals()[1])]
     elif corruption == "missing-validation-payload":
         factory.data_flow.get_validation_errors_for_run.return_value = [replace(error, row_data_json=None)]
     else:

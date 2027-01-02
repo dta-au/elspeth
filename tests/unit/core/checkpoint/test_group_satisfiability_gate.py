@@ -70,7 +70,7 @@ from tests.fixtures.group_lineage import (
     seed_run,
     terminalize,
 )
-from tests.fixtures.landscape import leader_member_token, leader_token_for, make_factory, make_landscape_db
+from tests.fixtures.landscape import leader_member_token, leader_token_for, make_factory, make_landscape_db, recorded_read_ordinal
 from tests.unit.core.landscape.test_scheduler_repository_group_losses import (
     _capture_sqlite_reads,
     _is_group_lineage_read,
@@ -1110,6 +1110,7 @@ class TestStoredForkFailure:
                     row_index=1,
                     source_row_index=1,
                     ingest_sequence=1,
+                    source_read_ordinal=recorded_read_ordinal(),
                     source_data_hash="1" * 64,
                     created_at=NOW,
                 )

@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 from sqlalchemy import event, select
 from sqlalchemy.exc import IntegrityError
+from tests.fixtures import landscape
 from tests.fixtures.landscape import leader_coordination_token, make_factory, register_test_node
 from tests.helpers.postgres_target import postgres_test_target
 
@@ -151,6 +152,7 @@ def test_postgres_rejects_raw_cross_run_validation_error_row_link(postgres_db: L
     with pytest.raises(IntegrityError), postgres_db.write_connection() as conn:
         conn.execute(
             validation_errors_table.insert().values(
+                source_error_ordinal=landscape.recorded_error_ordinals()[0],
                 error_id=error_id,
                 run_id=run_a,
                 node_id=node_a,
@@ -177,7 +179,7 @@ def test_postgres_public_writer_rejects_cross_run_validation_error_row_link(post
     run_a, node_a, row_b = _seed_cross_run_validation_row(factory, suffix="writer")
 
     with pytest.raises(AuditIntegrityError, match="cross-run contamination"):
-        factory.data_flow.record_validation_error(
+        landscape.SourceErrors(factory.data_flow).record(
             coordination_token=leader_coordination_token(factory, run_a),
             node_id=node_a,
             row_id=row_b,
@@ -227,7 +229,7 @@ def test_postgres_validation_error_link_is_compare_and_set(
     quarantine_edge_id = first_factory.data_flow.register_edge(
         node_id, sink_node_id, "__quarantine__", RoutingMode.DIVERT, coordination_token=coordination_token
     ).edge_id
-    error_id = first_factory.data_flow.record_validation_error(
+    error_id = landscape.SourceErrors(first_factory.data_flow).record(
         coordination_token=coordination_token,
         node_id=node_id,
         row_data={"invalid": True},

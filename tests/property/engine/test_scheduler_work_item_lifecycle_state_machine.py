@@ -70,7 +70,7 @@ from elspeth.core.landscape.schema import (
     tokens_table,
 )
 from tests.fixtures.audit_hashing import fake_sha256
-from tests.fixtures.landscape import expire_lease, landscape_database_now, member_token_for
+from tests.fixtures.landscape import expire_lease, landscape_database_now, member_token_for, recorded_read_ordinal
 
 RUN_ID = "run-rc6-scheduler-property"
 NODE_ID = "normalize"
@@ -155,6 +155,7 @@ def _insert_row_and_token(engine: Tier1Engine, *, sequence: int, now: datetime) 
                 row_index=sequence,
                 source_row_index=sequence,
                 ingest_sequence=sequence,
+                source_read_ordinal=recorded_read_ordinal(),
                 source_data_hash=fake_sha256(f"hash-{row_id}"),
                 created_at=now,
             )

@@ -30,7 +30,7 @@ from elspeth.contracts import (
 from elspeth.contracts.audit import SecretAuditActivity, SecretDeclaration, TokenRef
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.enums import CallEffect
-from tests.fixtures.landscape import claim_test_work_item, leader_coordination_token
+from tests.fixtures.landscape import SourceErrors, claim_test_work_item, leader_coordination_token
 
 if TYPE_CHECKING:
     from tests.fixtures.multi_run import MultiRunFixture
@@ -434,7 +434,7 @@ class TestValidationErrorsWhereExactness:
 
         for suffix in ("A", "B", "C"):
             run = fix.run(suffix)
-            fix.factory.data_flow.record_validation_error(
+            SourceErrors(fix.factory.data_flow).record(
                 coordination_token=leader_coordination_token(fix.factory, run.run_id),
                 node_id=run.source_node_id,
                 row_data={"bad_field": f"val-{suffix}"},

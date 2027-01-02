@@ -125,6 +125,7 @@ from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
 from tests.fixtures.identities import ensure_test_identity, wire_test_pipeline_user_authority
+from tests.fixtures.landscape import recorded_error_ordinals, recorded_read_ordinal
 from tests.helpers.app_session_engines import APP_SESSION_ENGINES
 from tests.helpers.async_rendezvous import wait_for_event_or_producer
 from tests.helpers.composer_operations import (
@@ -4384,6 +4385,7 @@ def _insert_discard_audit_records(settings: WebSettings, run_id: str) -> None:
                     "row_index": 0,
                     "source_row_index": 0,
                     "ingest_sequence": 0,
+                    "source_read_ordinal": recorded_read_ordinal(),
                     "source_data_hash": fake_sha256("hash-transform"),
                     "created_at": now,
                 },
@@ -4394,6 +4396,7 @@ def _insert_discard_audit_records(settings: WebSettings, run_id: str) -> None:
                     "row_index": 1,
                     "source_row_index": 1,
                     "ingest_sequence": 1,
+                    "source_read_ordinal": recorded_read_ordinal(),
                     "source_data_hash": fake_sha256("hash-sink"),
                     "created_at": now,
                 },
@@ -4418,6 +4421,7 @@ def _insert_discard_audit_records(settings: WebSettings, run_id: str) -> None:
         )
         conn.execute(
             validation_errors_table.insert().values(
+                source_error_ordinal=recorded_error_ordinals()[0],
                 error_id="verr_discard",
                 run_id=run_id,
                 node_id="source",

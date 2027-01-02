@@ -49,9 +49,11 @@ from elspeth.web.execution.failure_samples import load_top_failure_categories
 from elspeth.web.execution.schemas import DiscardSummary
 from tests.fixtures.landscape import (
     RecorderSetup,
+    SourceErrors,
     claim_test_work_item,
     leader_coordination_token,
     make_recorder_with_run,
+    recorded_read_ordinal,
     register_test_node,
 )
 
@@ -424,9 +426,14 @@ def test_error_analysis_keeps_nodes_with_the_same_plugin_separate() -> None:
         token = _token(setup, index)
         _error(setup, token, transform, reason="api_error", destination="discard")
         _terminal(setup, token, TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE)
-    for source in ("src", "other", None):
-        setup.data_flow.record_validation_error(
-            source, {}, "missing field", "observed", "discard", coordination_token=leader_coordination_token(setup.factory, setup.run_id)
+    for source in ("src", "other"):
+        SourceErrors(setup.data_flow).record(
+            source,
+            {},
+            "missing field",
+            "observed",
+            "discard",
+            coordination_token=leader_coordination_token(setup.factory, setup.run_id),
         )
     analysis = get_error_analysis(setup.db, setup.factory, setup.run_id)
     assert "error" not in analysis
@@ -436,12 +443,10 @@ def test_error_analysis_keeps_nodes_with_the_same_plugin_separate() -> None:
     ]
     assert analysis["transform_errors"]["by_transform"] == [{"transform_plugin": "mapper", "count": 2}]
     assert analysis["validation_errors"]["by_node"] == [
-        {"node_id": None, "source_plugin": None, "schema_mode": "observed", "count": 1},
         {"node_id": "other", "source_plugin": "source", "schema_mode": "observed", "count": 1},
         {"node_id": "src", "source_plugin": "source", "schema_mode": "observed", "count": 1},
     ]
     assert analysis["validation_errors"]["by_source"] == [
-        {"source_plugin": None, "schema_mode": "observed", "count": 1},
         {"source_plugin": "source", "schema_mode": "observed", "count": 2},
     ]
 
@@ -896,6 +901,7 @@ def _seed_collector_plan_run(setup: RecorderSetup, *, count: int, failed_count: 
                     "source_node_id": "src",
                     "source_row_index": index,
                     "ingest_sequence": index,
+                    "source_read_ordinal": recorded_read_ordinal(),
                     "source_data_hash": "a" * 64,
                     "created_at": now,
                 }

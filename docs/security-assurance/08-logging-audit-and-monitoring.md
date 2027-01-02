@@ -14,7 +14,8 @@ how long it is kept, and how security events are detected.
 ELSPETH treats its audit trail as a product characteristic
 ([ADR-046](../architecture/adr/046-audit-grade-is-a-product-characteristic.md)).
 
-The evidence index gives the 0.8.22 measurements for §§ 1.2 and 1.4. Sections
+The evidence index gives the Landscape measurement for 0.8.23 (§ 1.2)
+and the Sessions measurement for 0.8.22 (§ 1.4). Sections
 that depend on a particular deployment are marked **Deployment record**;
 fill those in the controlled copy, not in this public file.
 
@@ -25,7 +26,7 @@ Existing material:
 - [Landscape System](../architecture/landscape.md) and
   [Landscape Entry Points](../architecture/landscape-entry-points.md).
   The inventory figures in `landscape.md` are dated; § 1.2 below is the
-  measured inventory in the 0.8.22 source.
+  measured inventory for 0.8.23.
 - [ADR-047 Landscape database clock authority](../architecture/adr/047-landscape-database-clock-authority.md)
   and [ADR-048 Required coordination token for Landscape mutations](../architecture/adr/048-required-coordination-token-for-landscape-mutations.md)
 - [Audit Tier-1 violation runbook](../runbooks/audit-tier1-violation.md) and
@@ -64,10 +65,10 @@ and the audit-write flow in
 
 ### 1.2 Landscape inventory
 
-For the 0.8.22 release candidate, the live SQLAlchemy metadata
-(`elspeth.core.landscape.schema.metadata`) reports **57 tables**,
-schema epoch **59**, 237 CHECK constraints and 115 foreign keys (66 of them composite,
-so a record cannot bind to evidence from another run) [EV-301].
+A new SQLite Landscape database for 0.8.23 has **57 tables** at schema
+epoch **60**, 237 CHECK constraints and 115 foreign keys. Of those keys,
+66 are composite. The SQLAlchemy metadata declares 240 CHECK constraints,
+including three alternatives used only on PostgreSQL [EV-301].
 
 | Purpose | Tables |
 |---|---|
@@ -330,8 +331,8 @@ Audit data is Tier 1 ([02 § 2](02-data-flows-and-trust-boundaries.md#2-trust-ti
 The product refuses to write, or to present, an inconsistent record rather
 than repair it:
 
-- **Schema constraints.** 237 CHECK constraints close enumerations (run mode,
-  event types, outcomes, providers), including 68 whose compiled SQLite
+- **Schema constraints.** The 237 SQLite CHECK constraints close enumerations
+  (run mode, event types, outcomes, providers), including 69 whose compiled SQLite
   expression contains the 64-character lower-case hexadecimal predicate
   (including nullable forms), and bind related fields (for example a call's
   single parent, or a replay run naming a different source run). Composite

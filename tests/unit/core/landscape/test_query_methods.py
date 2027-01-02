@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import UTC, date, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -147,8 +149,10 @@ class TestQueryRepositoryCapabilityBoundary:
 class TestGetRows:
     """Tests for RecorderFactory query — retrieves rows for a run ordered by row_index."""
 
-    def test_returns_rows_ordered_by_index(self):
+    def test_returns_rows_ordered_by_index(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _db, factory = _setup()
+        stamps = iter(datetime(2026, 1, day, tzinfo=UTC) for day in (1, 2, 2))
+        monkeypatch.setattr("elspeth.core.landscape.data_flow.tokens.now", lambda: next(stamps))
         factory.data_flow.create_row_with_token(
             "source-0",
             2,
@@ -537,14 +541,7 @@ class TestGetRowData:
 
 
 class TestGetRowDataReprFallback:
-    """Tests for get_row_data REPR_FALLBACK detection on read-back.
-
-    The write path stores {"_repr": repr(data)} for quarantined rows that
-    can't be canonically serialized. The read path must detect this sentinel
-    and return REPR_FALLBACK state instead of AVAILABLE.
-    """
-
-    def _read_published(self, tmp_path: Path, data: dict[str, object]) -> RowDataResult:
+    def _read_published(self, tmp_path: Path, data: dict[str, str | float], *, quarantined: bool = False) -> RowDataResult:
         root = tmp_path / "payloads"
         graph = ExecutionGraph()
         graph.add_node("source-0", node_type=NodeType.SOURCE, plugin_name="csv")
@@ -552,25 +549,45 @@ class TestGetRowDataReprFallback:
             store = active_run_payload(db, root, "run-1", dependencies=PayloadDependencyPlan.from_graph(graph))
             factory = RecorderFactory(db, payload_store=store)
             register_test_node(factory.data_flow, "run-1", "source-0", node_type=NodeType.SOURCE, plugin_name="csv")
-            row, _ = factory.data_flow.create_row_with_token(
+            row, token = factory.data_flow.create_row_with_token(
                 "source-0",
                 0,
                 data,
+                quarantined=quarantined,
                 row_id="row-1",
                 source_row_index=0,
                 ingest_sequence=0,
                 coordination_token=leader_coordination_token(factory, "run-1"),
             )
             reader = DiagnosticPayloadStore(db, root, run_id="run-1")
-            return RecorderFactory.read_only(db, payload_store=reader).query.get_row_data(row.row_id)
+            from elspeth.core.landscape.lineage import explain
+            from elspeth.core.landscape.lineage_text import LineageTextFormatter
+
+            audit = RecorderFactory.read_only(db, payload_store=reader)
+            result = audit.query.get_row_data(row.row_id)
+            lineage = explain(audit.query, audit.data_flow, "run-1", token_id=token.token_id)
+            assert lineage is not None
+            text = LineageTextFormatter().format(lineage)
+            if result.state is RowDataState.REPR_FALLBACK:
+                assert not lineage.source_row.payload_available and lineage.source_row.source_data is None
+                assert lineage.source_row.source_repr == repr(data)
+                assert f"Quarantine representation (lossy): {data!r}" in text
+            else:
+                assert lineage.source_row.payload_available and lineage.source_row.source_data == data
+                assert lineage.source_row.source_repr is None
+                assert "Source Data:" in text
+            return result
 
     def test_repr_fallback_detected_on_readback(self, tmp_path: Path) -> None:
-        """Payload containing only the _repr sentinel returns REPR_FALLBACK."""
-        result = self._read_published(tmp_path, {"_repr": "repr(some_unparseable_data)"})
+        data = {"value": float("nan")}
+        result = self._read_published(tmp_path, data, quarantined=True)
+        assert result == RowDataResult(RowDataState.REPR_FALLBACK, {"_repr": repr(data)})
 
-        assert result.state == RowDataState.REPR_FALLBACK
-        assert result.data is not None
-        assert result.data["_repr"] == "repr(some_unparseable_data)"
+    @pytest.mark.parametrize("quarantined", [False, True])
+    def test_single_repr_column_retains_its_value(self, tmp_path: Path, quarantined: bool) -> None:
+        data = {"_repr": "repr(some_unparseable_data)"}
+        result = self._read_published(tmp_path, data, quarantined=quarantined)
+        assert result == RowDataResult(RowDataState.AVAILABLE, data)
 
     def test_dict_with_repr_plus_other_keys_is_available(self, tmp_path: Path) -> None:
         """A dict containing _repr along with other keys is not a sentinel — returns AVAILABLE."""
@@ -2185,6 +2202,61 @@ class TestDirectQueryRepositoryConstruction:
 
 
 class TestReadOnlyPayloadErrors:
+    @pytest.mark.parametrize("shape", [(), (1,), (1, 1)])
+    def test_frozen_mapping_in_object_array_at_source_writer(self, tmp_path: Path, shape: tuple[int, ...]) -> None:
+        from types import MappingProxyType
+
+        import numpy as np
+
+        from elspeth.core.canonical import stable_hash
+
+        array = np.empty(shape, dtype=object)
+        array.flat[0] = MappingProxyType({"z": 5.0, "a": -0.0})
+        with enrolled_landscape(tmp_path) as deployment:
+            run = deployment.start("run")
+            data = {"values": array}
+            ref = run.row(0, data)
+            run.finish()
+            (row,) = run.factory.query.get_rows("run")
+            assert row.source_data_hash == stable_hash(data)
+            reader = DiagnosticPayloadStore(deployment.db, deployment.store.base_path, run_id="run")
+            expected = b"[" * len(shape) + b'{"z":5.0,"a":-0.0}' + b"]" * len(shape)
+            assert reader.retrieve(ref) == b'{"values":' + expected + b"}"
+
+    def test_order_and_number_forms_survive_source_publication(self, tmp_path: Path) -> None:
+        from elspeth.core.canonical import stable_hash
+
+        with enrolled_landscape(tmp_path) as deployment:
+            run = deployment.start("run")
+            data = {"z": 5.0, "a": {"y": -0.0, "x": [date(2026, 1, 2), Decimal("1.250")]}}
+            ref = run.row(0, data)
+            run.finish()
+            (row,) = run.factory.query.get_rows("run")
+            assert row.source_data_hash == stable_hash(data)
+            reader = DiagnosticPayloadStore(deployment.db, deployment.store.base_path, run_id="run")
+            assert reader.retrieve(ref) == b'{"z":5.0,"a":{"y":-0.0,"x":["2026-01-02","1.250"]}}'
+            result = RecorderFactory.read_only(deployment.db, payload_store=reader).query.get_row_data(row.row_id)
+            assert result.data is not None and list(result.data) == ["z", "a"]
+            assert type(result.data["z"]) is float
+            assert stable_hash(result.data) == row.source_data_hash
+
+    def test_registered_bytes_of_another_row_fail_semantic_check(self, tmp_path: Path) -> None:
+        from elspeth.core.landscape.data_flow import tokens
+
+        with enrolled_landscape(tmp_path) as deployment:
+            run = deployment.start("run")
+            first = {"_repr": "first"}
+            ref = run.row(0, first)
+            with patch.object(tokens, "declared_json", return_value=tokens.declared_json(first)):
+                assert run.row(1, {"_repr": "second"}) == ref
+            run.finish()
+            reader = DiagnosticPayloadStore(deployment.db, deployment.store.base_path, run_id="run")
+            repo = RecorderFactory.read_only(deployment.db, payload_store=reader).query
+            good, bad = repo.get_rows("run")
+            assert repo.get_row_data(good.row_id).data == first
+            with pytest.raises(AuditIntegrityError, match="Source row hash"):
+                repo.get_row_data(bad.row_id)
+
     def test_an_integral_double_beyond_2_53_is_read_back_as_that_double(self, tmp_path: Path) -> None:
         with enrolled_landscape(tmp_path) as deployment:
             run = deployment.start("run")
@@ -2192,28 +2264,28 @@ class TestReadOnlyPayloadErrors:
             run.finish()
             (row,) = run.factory.query.get_rows("run")
             reader = DiagnosticPayloadStore(deployment.db, deployment.store.base_path, run_id="run")
-            assert reader.retrieve(ref) == b'{"x":100000000000000000}'
+            assert reader.retrieve(ref) == b'{"x":1e+17}'
             result = RecorderFactory.read_only(deployment.db, payload_store=reader).query.get_row_data(row.row_id)
             assert result.data == {"x": 1e17}
             assert result.data is not None and type(result.data["x"]) is float
 
-    @pytest.mark.parametrize("encoded", [b"not-json{{", b"\xff\xfe", b"[1,2,3]"])
+    @pytest.mark.parametrize("encoded", [b"not-json{{", b"\xff\xfe", b"[1,2,3]", b'{"x":2,"x":{"a":1}}', b'{"x":{"a":2,"a":1}}'])
     def test_malformed_registered_source(self, tmp_path: Path, encoded: bytes) -> None:
         from elspeth.core.landscape.data_flow import tokens
 
         with enrolled_landscape(tmp_path) as deployment:
             run = deployment.start("run")
             # Inject an encoder fault before hashing and registering the actual bytes.
-            with patch.object(tokens, "canonical_json") as encode:
+            with patch.object(tokens, "declared_json") as encode:
                 encode.return_value.encode.return_value = encoded
-                ref = run.row(0, {"x": 1})
+                ref = run.row(0, {"x": {"a": 1}})
             run.finish()
             (row,) = run.factory.query.get_rows("run")
             reader = DiagnosticPayloadStore(deployment.db, deployment.store.base_path, run_id="run")
             assert reader.retrieve(ref) == encoded
             repo = RecorderFactory.read_only(deployment.db, payload_store=reader).query
             message = f"Corrupt payload for row {row.row_id}"
-            if encoded.startswith(b"["):
+            if encoded == b"[1,2,3]":
                 message += ".*expected JSON object, got list"
             with pytest.raises(AuditIntegrityError, match=message):
                 repo.get_row_data(row.row_id)
@@ -2237,7 +2309,7 @@ class TestReadOnlyPayloadErrors:
                         read()
                     assert str(failure.value) == f"Payload retrieval failed for row {row.row_id}: reason=payload_store_os_error"
                     assert ref not in str(failure.value)
-            deployment.damage_file(ref, replacement=b"damaged")
+            deployment.damage_file(ref, replacement=b'{ "x":1}')
             message = f"Payload integrity check failed for row {row.row_id}"
             with pytest.raises(AuditIntegrityError, match=message):
                 repo.get_row_data(row.row_id)

@@ -1469,19 +1469,19 @@ def test_artifact_idempotency_contenders_use_independent_postgres_connections(
 
 
 @pytest.mark.parametrize("object_name", ["auth_events", "run_attributions", "ix_tokens_run_id"])
-def test_additive_gap_is_preserved(postgres_engine: Engine, object_name: str) -> None:
+def test_missing_object_is_preserved(postgres_engine: Engine, object_name: str) -> None:
     init_landscape_schema(postgres_engine)
     with postgres_engine.begin() as conn:
         if object_name.startswith("ix_"):
             conn.exec_driver_sql(f"DROP INDEX {object_name}")
         else:
             conn.exec_driver_sql(f"DROP TABLE {object_name}")
-    assert probe_landscape_schema(postgres_engine) is SchemaState.PARTIAL
+    assert probe_landscape_schema(postgres_engine) is SchemaState.STALE
     before_tables = inspect(postgres_engine).get_table_names()
     before_indexes = inspect(postgres_engine).get_indexes("tokens")
     with pytest.raises(SchemaCompatibilityError, match="Preserve this store unchanged"):
         init_landscape_schema(postgres_engine)
-    assert probe_landscape_schema(postgres_engine) is SchemaState.PARTIAL
+    assert probe_landscape_schema(postgres_engine) is SchemaState.STALE
     assert inspect(postgres_engine).get_table_names() == before_tables
     assert inspect(postgres_engine).get_indexes("tokens") == before_indexes
 
@@ -1694,6 +1694,22 @@ def test_landscape_runtime_role_has_dml_but_no_ddl(postgres_engine: Engine) -> N
         "ALTER TABLE runs ALTER COLUMN config_hash TYPE text",
         "ALTER TABLE runs ALTER COLUMN config_hash DROP NOT NULL",
         "ALTER TABLE runs ALTER COLUMN config_hash SET DEFAULT 'changed'",
+        "DELETE FROM elspeth_schema_identity",
+        "ALTER TABLE rows DROP COLUMN source_read_ordinal",
+        "ALTER TABLE rows ALTER COLUMN source_read_ordinal DROP NOT NULL",
+        "ALTER TABLE rows DROP CONSTRAINT ck_rows_source_read_ordinal",
+        "ALTER TABLE rows DROP CONSTRAINT ck_rows_source_read_ordinal; ALTER TABLE rows ADD CONSTRAINT ck_rows_source_read_ordinal CHECK (source_read_ordinal > 0)",
+        "ALTER TABLE validation_errors ALTER COLUMN node_id DROP NOT NULL",
+        "ALTER TABLE validation_errors DROP COLUMN source_error_ordinal",
+        "ALTER TABLE validation_errors DROP CONSTRAINT ck_validation_errors_source_error_ordinal",
+        "DROP INDEX uq_validation_errors_source_ordinal",
+        "DROP INDEX uq_validation_errors_source_ordinal; CREATE INDEX uq_validation_errors_source_ordinal ON validation_errors (node_id)",
+        "ALTER TABLE run_sources DROP COLUMN input_content_hash",
+        "ALTER TABLE run_sources DROP CONSTRAINT ck_run_sources_input_content_hash_hex",
+        "ALTER TABLE token_outcomes ALTER COLUMN outcome SET NOT NULL",
+        "ALTER TABLE token_outcomes ADD COLUMN is_terminal INTEGER",
+        "ALTER TABLE token_outcomes DROP COLUMN completed CASCADE",
+        "ALTER TABLE token_outcomes DROP COLUMN path CASCADE",
         "DROP INDEX ix_tokens_run_id; CREATE INDEX ix_tokens_run_id ON tokens (row_id)",
         "ALTER TABLE runs DROP CONSTRAINT ck_runs_openrouter_catalog_source",
         "ALTER TABLE calls DROP CONSTRAINT calls_limiter_wait_nonnegative; "

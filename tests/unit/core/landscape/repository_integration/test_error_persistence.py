@@ -9,6 +9,7 @@ SDA-029 implementation for validation error audit trail.
 import pytest
 from sqlalchemy import event as sqlalchemy_event
 from sqlalchemy import select
+from tests.fixtures import landscape
 from tests.fixtures.factories import make_context
 from tests.fixtures.landscape import claim_test_work_item, ingest_quarantine_row_for_test, leader_coordination_token
 
@@ -485,7 +486,7 @@ class TestErrorEventExplainQuery:
             sequence=0,
             schema_config=DYNAMIC_SCHEMA,
         )
-        error_id = factory.data_flow.record_validation_error(
+        error_id = landscape.SourceErrors(factory.data_flow).record(
             coordination_token=leader_coordination_token(factory, run.run_id),
             node_id=source_node.node_id,
             row_data={"raw": "invalid"},

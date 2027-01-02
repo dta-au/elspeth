@@ -1185,7 +1185,11 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # and with it the reopen-resume full history (b5415421... -> 0ce64c06...,
 # measured by the production harness; with the former digest the former value holds).
 # Previous registry pin 5b89a677...
-EXPECTED_CASE_REGISTRY_SHA256 = "0b69c72795f87ffe24ec60084964961f2cb3dc4f1fde82276e064f8b006649fb"
+# Audit exports have format audit-export-v5, the default a run records in its settings: fourteen
+# settings digests move, and with them the reopen-resume full history (0ce64c06... -> 6931271d...,
+# measured by the production harness; with audit-export-v4 put back every former value holds).
+# Previous registry pin 0b69c727...
+EXPECTED_CASE_REGISTRY_SHA256 = "8279cdbf19768843d35f874f771b00ff54eb59f11ba99e85d4b8ab0a3fda51ff"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",

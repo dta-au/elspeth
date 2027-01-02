@@ -23,7 +23,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from elspeth.contracts.database_url import InvalidDatabaseURL, parse_database_url
 from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
 from elspeth.contracts.trust_boundary import observation_boundary
-from elspeth.core.landscape.database import SchemaCompatibilityError, additive_index_upgrade_guidance
+from elspeth.core.landscape.database import SchemaCompatibilityError
 from elspeth.core.payload_ledger.durability import PayloadDurabilityError, postgres_commit_profile
 from elspeth.core.sqlite import install_sqlite_full_sync
 from elspeth.web import aws_rds_trust
@@ -451,10 +451,6 @@ def _inspect_via_engine(
             if label == "landscape_schema" and engine.dialect.name == "postgresql":
                 route_result = landscape_commit_route_check(connection)
             state = probe_fn(connection)
-            if label == "landscape_schema" and state is SchemaState.PARTIAL:
-                guidance = additive_index_upgrade_guidance(connection)
-                if guidance is not None:
-                    return _Inspection(state, ContractCheck(label, False, guidance), tls_result, route_result)
             return _Inspection(state, schema_check(label, state), tls_result, route_result)
     except (SessionSchemaError, SchemaCompatibilityError):
         return _Inspection(SchemaState.STALE, schema_check(label, SchemaState.STALE), tls_result, route_result)

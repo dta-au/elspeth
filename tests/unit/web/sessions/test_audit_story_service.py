@@ -16,7 +16,7 @@ from elspeth.web.sessions.audit_story_service import (
     AuditStoryNotRecordedError,
     AuditStoryService,
 )
-from tests.fixtures.landscape import make_factory, make_landscape_db, register_test_node
+from tests.fixtures.landscape import make_factory, make_landscape_db, recorded_read_ordinal, register_test_node
 
 _STARTED_AT = datetime(2026, 5, 15, tzinfo=UTC)
 
@@ -64,6 +64,7 @@ def _seed_historical_story(
                     row_index=index,
                     source_row_index=index,
                     ingest_sequence=index,
+                    source_read_ordinal=recorded_read_ordinal(),
                     source_data_hash=source_hash,
                     source_data_ref=None,
                     created_at=_STARTED_AT,

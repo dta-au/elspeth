@@ -198,12 +198,13 @@ class PluginAuditWriterAdapter:
 
     def record_validation_error(
         self,
-        node_id: str | None,
+        node_id: str,
         row_data: Any,
         error: str,
         schema_mode: ValidationErrorSchemaMode,
         destination: str,
         *,
+        source_error_ordinal: int,
         coordination_token: CoordinationToken,
         contract_violation: ContractViolation | None = None,
     ) -> str:
@@ -213,6 +214,7 @@ class PluginAuditWriterAdapter:
             error,
             schema_mode,
             destination,
+            source_error_ordinal=source_error_ordinal,
             coordination_token=coordination_token,
             contract_violation=contract_violation,
         )

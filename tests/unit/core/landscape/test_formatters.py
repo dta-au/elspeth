@@ -21,6 +21,7 @@ from elspeth.core.landscape.formatters import (
 from elspeth.core.landscape.lineage_text import LineageTextFormatter
 from elspeth.core.landscape.serialization import dataclass_to_dict as serialization_dataclass_to_dict
 from elspeth.core.landscape.serialization import serialize_datetime as serialization_serialize_datetime
+from tests.fixtures.landscape import recorded_error_ordinals, recorded_read_ordinal
 
 
 class TestFormatterBoundaries:
@@ -221,6 +222,7 @@ class TestDataclassToDict:
                 run_id="run-001",
                 source_node_id="src-node",
                 row_index=0,
+                source_read_ordinal=recorded_read_ordinal(),
                 source_data_hash="abc123",
                 created_at=now,
                 source_data={"id": 1, "seen_at": now},
@@ -610,6 +612,7 @@ class TestLineageTextFormatter:
                 run_id="run-001",
                 source_node_id="src-node",
                 row_index=0,
+                source_read_ordinal=recorded_read_ordinal(),
                 source_data_hash="abc123",
                 created_at=now,
                 source_data={"id": 1, "name": "test"},
@@ -644,6 +647,7 @@ class TestLineageTextFormatter:
                 run_id="run-001",
                 source_node_id="src-node",
                 row_index=0,
+                source_read_ordinal=recorded_read_ordinal(),
                 source_data_hash="abc123",
                 created_at=now,
                 source_data={},
@@ -677,6 +681,7 @@ class TestLineageTextFormatter:
                 run_id="run-001",
                 source_node_id="src-node",
                 row_index=0,
+                source_read_ordinal=recorded_read_ordinal(),
                 source_data_hash="abc123",
                 created_at=now,
                 source_data={"id": 1},
@@ -731,6 +736,7 @@ class TestLineageTextFormatter:
                 run_id="run-001",
                 source_node_id="src-node",
                 row_index=0,
+                source_read_ordinal=recorded_read_ordinal(),
                 source_data_hash="abc123",
                 created_at=now,
                 source_data={"id": 1},
@@ -809,6 +815,7 @@ class TestLineageTextFormatter:
                 run_id="run-001",
                 source_node_id="src-node",
                 row_index=0,
+                source_read_ordinal=recorded_read_ordinal(),
                 source_data_hash="abc123",
                 created_at=now,
                 source_data=None,
@@ -888,6 +895,7 @@ class TestLineageTextFormatter:
             ),
             validation_errors=(
                 ValidationErrorRecord(
+                    source_error_ordinal=recorded_error_ordinals()[0],
                     error_id="val-1",
                     run_id="run-001",
                     node_id="src-node",

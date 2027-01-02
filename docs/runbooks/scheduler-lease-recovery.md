@@ -4,7 +4,7 @@ Diagnose and recover from durable-scheduler lease and run-coordination
 incidents in the ELSPETH token scheduler (ADR-026 durable scheduler; ADR-030
 multi-worker deployment shape).
 
-Current for 0.8.22. This runbook assumes familiarity with the
+Current for 0.8.23. This runbook assumes familiarity with the
 [Landscape schema](../architecture/landscape.md) — in particular the
 `token_work_items` table and, for N>1 deployments, the `run_coordination`,
 `run_workers`, and `run_coordination_events` coordination tables — and with
@@ -518,7 +518,7 @@ workers are operator-spawned.
 
 ### Inspect coordination state
 
-Three tables carry the run's coordination state (Landscape epoch 59):
+Three tables carry the run's coordination state (Landscape epoch 60):
 
 **The leader seat (`run_coordination`)** — exactly one row per run. The seat
 is **live** for admission if it has a leader and `leader_heartbeat_expires_at >= now`:

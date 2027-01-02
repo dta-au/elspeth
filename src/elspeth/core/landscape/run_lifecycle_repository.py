@@ -1471,16 +1471,18 @@ class RunLifecycleRepository:
         lifecycle as run-level singleton columns. This table preserves the
         configuration source name and source node identity for audit queries.
         ``cut_short_error_id`` names the validation error of this source that
-        says why it stopped early; it is required for ``cut_short`` and refused
-        for every other state. The node and refusal existence checks, the upsert
-        decision and the write share one leader-fenced transaction (ADR-048).
+        says why it stopped early. It is required for ``cut_short``, optional
+        for ``interrupted`` and refused otherwise. The node and refusal checks,
+        upsert decision and write share one leader-fenced transaction (ADR-048).
         """
         try:
             lifecycle = RunSourceLifecycleState(lifecycle_state)
         except ValueError as exc:
             allowed = ", ".join(state.value for state in RunSourceLifecycleState)
             raise AuditIntegrityError(f"Invalid run source lifecycle_state={lifecycle_state!r}; expected one of: {allowed}.") from exc
-        if (lifecycle is RunSourceLifecycleState.CUT_SHORT) is not (cut_short_error_id is not None):
+        if lifecycle is not RunSourceLifecycleState.INTERRUPTED and (lifecycle is RunSourceLifecycleState.CUT_SHORT) is not (
+            cut_short_error_id is not None
+        ):
             raise AuditIntegrityError(
                 f"run source {source_name!r} lifecycle_state={lifecycle.value!r}: only a source that was cut short, and every such source, "
                 "names the validation error that says why."

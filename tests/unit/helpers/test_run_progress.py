@@ -9,7 +9,7 @@ from pathlib import Path
 from sqlalchemy import insert, select, update
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.group_lineage import NOW, RUN_ID, SOURCE_NODE_ID, seed_run
-from tests.fixtures.landscape import make_landscape_db
+from tests.fixtures.landscape import make_landscape_db, recorded_read_ordinal
 from tests.fixtures.run_payload_admission import active_run_payload
 from tests.helpers.run_progress import landscape_work_counts
 from tests.unit.core.payload_ledger.test_active_quarantine import refuse
@@ -77,6 +77,7 @@ def test_a_heartbeat_alone_is_not_progress_but_recorded_work_is() -> None:
                 row_index=1,
                 source_row_index=1,
                 ingest_sequence=1,
+                source_read_ordinal=recorded_read_ordinal(),
                 source_data_hash=fake_sha256("hash-row-2"),
                 created_at=NOW,
             )

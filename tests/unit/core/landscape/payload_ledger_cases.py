@@ -101,7 +101,7 @@ def _assert_refused(db: LandscapeDB, expected: LandscapeSchemaShape = LandscapeS
     with pytest.raises(SchemaCompatibilityError) as error:
         LandscapeDB.from_url(db.connection_string)
     assert type(error.value) is SchemaCompatibilityError
-    assert not error.value.additive_index_upgrade
+    assert "CREATE INDEX" not in str(error.value)
     assert probe_schema_shape(db.engine) is expected
 
 

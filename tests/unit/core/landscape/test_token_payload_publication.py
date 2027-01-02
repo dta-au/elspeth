@@ -42,7 +42,7 @@ from elspeth.core.landscape.schema import (
 from elspeth.core.payload_ledger import files
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.runtime import RunPayloadContext, RunPayloadStore
-from tests.fixtures.landscape import make_factory
+from tests.fixtures.landscape import make_factory, recorded_read_ordinal
 from tests.fixtures.payload_files import sqlite_ledger as sqlite_ledger
 from tests.fixtures.run_payload_admission import active_run_payload, promoted, staged
 from tests.helpers.payload_writes import owner_uses
@@ -122,7 +122,7 @@ def _claim(factory: RecorderFactory, leader: CoordinationToken, ref: str) -> tup
     data = {"blob_ref": ref}
     return factory.scheduler.ingest_row_with_initial_claim(
         coordination_token=leader,
-        source=SourceIngestSpec("source", 0, 0, 0, "row", "first", data),
+        source=SourceIngestSpec("source", recorded_read_ordinal(), 0, 0, 0, "row", "first", data),
         data_flow=factory.data_flow,
         execution=factory.execution,
         node_id="gate",
@@ -227,7 +227,7 @@ class SourcePublicationCases:
     def test_source_rejects_prepared_receipt_missing_a_declared_consumer(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         factory, active, leader = _factory(ledger_db, tmp_path)
         active.store(_BLOB)
-        source = SourceIngestSpec("source", 0, 0, 0, "row", "first", {"blob_ref": _REF})
+        source = SourceIngestSpec("source", recorded_read_ordinal(), 0, 0, 0, "row", "first", {"blob_ref": _REF})
         prepared = factory.data_flow.prepare_source_row(coordination_token=leader, source=source)
         partial = tuple(use for use in prepared.uses if use.digest == _KEY)
         assert len(partial) == 1 and len(prepared.uses) == 2
@@ -350,7 +350,7 @@ class SourcePublicationCases:
     ) -> None:
         factory, active, leader = _factory(ledger_db, tmp_path)
         row_id = stable_hash((leader.run_id, "source", 0))[:32]
-        source = SourceIngestSpec("source", 0, 0, 0, row_id, "uncommitted", {"blob_ref": _REF})
+        source = SourceIngestSpec("source", recorded_read_ordinal(), 0, 0, 0, row_id, "uncommitted", {"blob_ref": _REF})
         factory.data_flow.prepare_source_row(coordination_token=leader, source=source)
         with ledger_db.read_only_connection() as conn:
             assert conn.execute(select(rows_table)).all() == []

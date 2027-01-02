@@ -27,8 +27,9 @@ from elspeth.contracts import (
     TokenParent,
 )
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.hashing import canonical_json_loads
+from elspeth.contracts.hashing import canonical_json_loads, stable_hash
 from elspeth.contracts.identity import LineageFrame
+from elspeth.contracts.json_parser import DuplicateJSONKeyError, _reject_duplicate_keys
 from elspeth.contracts.payload_store import IntegrityError as PayloadIntegrityError
 from elspeth.contracts.payload_store import PayloadNotFoundError, PayloadStore
 from elspeth.contracts.row_data import RowDataResult, RowDataState
@@ -142,10 +143,9 @@ class QueryRepository:
             run_id: Run ID
 
         Returns:
-            List of Row models, ordered by row_index
+            List of Row models in ingestion order
         """
-        order_column = rows_table.c.ingest_sequence if "ingest_sequence" in rows_table.c else rows_table.c.row_index
-        query = select(rows_table).where(rows_table.c.run_id == run_id).order_by(order_column)
+        query = select(rows_table).where(rows_table.c.run_id == run_id).order_by(rows_table.c.ingest_sequence)
         db_rows = self._ops.execute_fetchall(query)
         return [self._row_loader.load(r) for r in db_rows]
 
@@ -205,7 +205,7 @@ class QueryRepository:
             rows.extend(self._row_loader.load(row) for row in self._ops.execute_fetchall(query))
         return rows
 
-    def _retrieve_and_parse_payload(self, row: Row, source_data_ref: str) -> dict[str, object]:
+    def _retrieve_and_parse_payload(self, row: Row, source_data_ref: str) -> RowDataResult:
         """Authenticate the row's own reference before loading a source payload."""
         row_id = row.row_id
         if isinstance(self._payload_store, RunPayloadStore | DiagnosticPayloadStore):
@@ -236,32 +236,32 @@ class QueryRepository:
             raise AuditIntegrityError(f"Payload retrieval failed for row {row_id}: reason=payload_store_os_error") from e
 
         try:
-            decoded_data = canonical_json_loads(payload_bytes.decode("utf-8"))
+            decoded_data = canonical_json_loads(payload_bytes.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
+        except DuplicateJSONKeyError:
+            raise AuditIntegrityError(f"Corrupt payload for row {row_id} (ref={source_data_ref}): duplicate JSON key") from None
         except (json.JSONDecodeError, UnicodeDecodeError) as e:
             raise AuditIntegrityError(f"Corrupt payload for row {row_id} (ref={source_data_ref}): {e}") from e
 
         match decoded_data:
+            case ["_repr", str() as representation]:
+                return RowDataResult(RowDataState.REPR_FALLBACK, {"_repr": representation})
             case dict() as data:
-                if (
-                    isinstance(self._payload_store, RunPayloadStore | DiagnosticPayloadStore)
-                    and set(data) != {"_repr"}
-                    and row.source_data_hash != source_data_ref
-                ):
+                if stable_hash(data) != row.source_data_hash:
                     raise AuditIntegrityError("Source row hash differs from its registered payload")
-                return data
+                return RowDataResult(RowDataState.AVAILABLE, data)
             case _:
                 actual_type = type(decoded_data).__name__
                 raise AuditIntegrityError(
                     f"Corrupt payload for row {row_id} (ref={source_data_ref}): expected JSON object, got {actual_type}"
                 )
 
-    def _load_payload_if_present(self, row: Row, source_data_ref: str) -> tuple[dict[str, Any] | None, bool]:
+    def _load_payload_if_present(self, row: Row, source_data_ref: str) -> RowDataResult:
         """Return the source payload and its availability for explanation."""
         try:
-            return self._retrieve_and_parse_payload(row, source_data_ref), True
+            return self._retrieve_and_parse_payload(row, source_data_ref)
         except PayloadNotFoundError as exc:
             logger.debug("Payload missing, continuing without source data", content_hash=exc.content_hash)
-            return None, False
+            return RowDataResult(RowDataState.MISSING, None)
 
     def get_row_data(self, row_id: str) -> RowDataResult:
         """Get the payload data for a row with explicit state.
@@ -285,17 +285,7 @@ class QueryRepository:
         if self._payload_store is None:
             return RowDataResult(state=RowDataState.STORE_NOT_CONFIGURED, data=None)
 
-        try:
-            data = self._retrieve_and_parse_payload(row, row.source_data_ref)
-            # Detect repr-fallback sentinel: quarantined data that couldn't be
-            # canonically serialized is stored as {"_repr": repr(data)}.
-            # Callers must know this is a lossy snapshot, not the real payload.
-            if set(data.keys()) == {"_repr"}:
-                return RowDataResult(state=RowDataState.REPR_FALLBACK, data=data)
-            return RowDataResult(state=RowDataState.AVAILABLE, data=data)
-        except PayloadNotFoundError as exc:
-            logger.debug("Payload missing, returning MISSING state", content_hash=exc.content_hash)
-            return RowDataResult(state=RowDataState.MISSING, data=None)
+        return self._load_payload_if_present(row, row.source_data_ref)
 
     def _load_lineage_paths(self, token_ids: Sequence[str]) -> dict[str, tuple[LineageFrame, ...]]:
         """Batch-load lineage paths from token_lineage_frames, keyed by token_id.
@@ -961,21 +951,27 @@ class QueryRepository:
         if row.run_id != run_id:
             raise AuditIntegrityError(f"Row {row_id} belongs to run {row.run_id}, not {run_id}")
 
-        source_data: dict[str, Any] | None = None
-        payload_available = False
-
+        payload = None
         if row.source_data_ref is not None and self._payload_store is not None:
-            source_data, payload_available = self._load_payload_if_present(row, row.source_data_ref)
+            payload = self._load_payload_if_present(row, row.source_data_ref)
+
+        source_data = payload.data if payload is not None and payload.state is RowDataState.AVAILABLE else None
+        source_repr = None
+        if payload is not None and payload.state is RowDataState.REPR_FALLBACK:
+            assert payload.data is not None
+            source_repr = payload.data["_repr"]
 
         return RowLineage(
             row_id=row.row_id,
             run_id=row.run_id,
             source_node_id=row.source_node_id,
             row_index=row.row_index,
+            source_read_ordinal=row.source_read_ordinal,
             source_row_index=row.source_row_index,
             ingest_sequence=row.ingest_sequence,
             source_data_hash=row.source_data_hash,
             created_at=row.created_at,
             source_data=source_data,
-            payload_available=payload_available,
+            payload_available=source_data is not None,
+            source_repr=source_repr,
         )

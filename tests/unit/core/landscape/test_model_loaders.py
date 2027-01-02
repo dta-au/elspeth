@@ -79,6 +79,7 @@ from elspeth.core.landscape.model_loaders import (
     TransformErrorLoader,
     ValidationErrorLoader,
 )
+from tests.fixtures.landscape import recorded_error_ordinals, recorded_read_ordinal
 
 
 def _make_sa_row(**kwargs: object) -> SARow[Any]:
@@ -446,6 +447,7 @@ class TestRowLoader:
             # to the correct Row field rather than conflating them.
             "source_row_index": 5,
             "ingest_sequence": 17,
+            "source_read_ordinal": recorded_read_ordinal(),
             "source_data_hash": "hash123",
             "created_at": NOW,
             "source_data_ref": "ref://payload/abc",
@@ -462,6 +464,7 @@ class TestRowLoader:
         assert isinstance(result, Row)
         assert result.row_id == "row-1"
         assert result.row_index == 42
+        assert result.source_read_ordinal == sa_row.source_read_ordinal
         assert result.source_row_index == 5
         assert result.ingest_sequence == 17
         assert result.source_data_hash == "hash123"
@@ -1347,6 +1350,7 @@ class TestValidationErrorLoader:
     def test_valid_load(self) -> None:
         sa_row = _make_sa_row(
             error_id="ve-1",
+            source_error_ordinal=recorded_error_ordinals()[0],
             run_id="run-1",
             node_id="node-src",
             row_hash="hash123",
@@ -1380,8 +1384,9 @@ class TestValidationErrorLoader:
     def test_valid_load_with_none_optionals(self) -> None:
         sa_row = _make_sa_row(
             error_id="ve-2",
+            source_error_ordinal=recorded_error_ordinals()[0],
             run_id="run-1",
-            node_id=None,
+            node_id="node-src",
             row_hash="hash456",
             row_id=None,
             error="Type error",
@@ -1397,7 +1402,7 @@ class TestValidationErrorLoader:
         )
         loader = ValidationErrorLoader()
         result = loader.load(sa_row)
-        assert result.node_id is None
+        assert result.node_id == "node-src"
         assert result.row_id is None
         assert result.row_data_json is None
         assert result.violation_type is None

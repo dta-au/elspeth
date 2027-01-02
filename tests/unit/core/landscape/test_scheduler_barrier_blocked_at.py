@@ -35,7 +35,7 @@ from elspeth.core.landscape.schema import (
     tokens_table,
 )
 from tests.fixtures.audit_hashing import fake_sha256
-from tests.fixtures.landscape import assert_stamped_between, landscape_database_now
+from tests.fixtures.landscape import assert_stamped_between, landscape_database_now, recorded_read_ordinal
 
 
 def _make_scheduler_engine() -> Tier1Engine:
@@ -108,6 +108,7 @@ def _seed_run(engine: Tier1Engine, *, run_id: str, tokens: list[tuple[str, str, 
                     row_index=index,
                     source_row_index=index,
                     ingest_sequence=ingest_sequence,
+                    source_read_ordinal=recorded_read_ordinal(),
                     source_data_hash=fake_sha256(f"hash-{row_id}"),
                     created_at=now,
                 )

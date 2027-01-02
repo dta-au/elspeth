@@ -22,7 +22,7 @@ from elspeth.contracts.errors import ExecutionError, OrchestrationInvariantError
 from elspeth.contracts.identity import LineageFrame, innermost_own_frame, truncate_at_closer_frame
 from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.results import RowResult
-from elspeth.contracts.scheduler import BarrierEmission, SourceIngestSpec, TokenWorkItem
+from elspeth.contracts.scheduler import FIRST_SOURCE_READ, BarrierEmission, SourceIngestSpec, TokenWorkItem
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.contracts.types import NodeID, StepResolver
 from elspeth.core.checkpoint.serialization import checkpoint_dumps
@@ -111,6 +111,7 @@ def ingest_source_quarantine(
     scheduler.ingest_quarantine_row_with_pending_sink(
         coordination_token=coordination_token,
         source=SourceIngestSpec(
+            source_read_ordinal=FIRST_SOURCE_READ,
             source_node_id=str(source_node_id),
             row_index=row_index,
             data=pipeline_row.to_dict(),

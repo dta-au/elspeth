@@ -28,7 +28,7 @@ from elspeth.core.landscape.scheduler.work_items import EARLIER_CLAIM_LOST_COLUM
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import nodes_table, rows_table, run_workers_table, token_work_items_table, tokens_table
 from tests.fixtures.audit_hashing import fake_sha256
-from tests.fixtures.landscape import expire_lease, landscape_database_now
+from tests.fixtures.landscape import expire_lease, landscape_database_now, recorded_read_ordinal
 from tests.helpers.sqlite_steps import sqlite_steps
 from tests.unit.core.landscape.test_scheduler_events import _insert_scheduler_prerequisites, _make_scheduler_engine
 
@@ -84,6 +84,7 @@ class RunOfThreeWorkers:
                     row_index=number,
                     source_row_index=number,
                     ingest_sequence=number,
+                    source_read_ordinal=recorded_read_ordinal(),
                     source_data_hash=fake_sha256(f"hash-row-{number}"),
                     created_at=self.now,
                 )

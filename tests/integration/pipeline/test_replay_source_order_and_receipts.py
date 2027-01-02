@@ -125,6 +125,24 @@ def test_sparse_source_row_contracts_survive_replay_and_verify(tmp_path: Path, s
         assert (tmp_path / "output.json").read_bytes() == artifact
 
 
+@pytest.mark.parametrize("data", [{"_repr": "ordinary"}, {"z": 5.0, "a": -0.0, "nested": {"z": 1, "a": 2}}])
+def test_replay_preserves_source_document(tmp_path: Path, data: dict[str, str | float | dict[str, int]]) -> None:
+    settings = _settings(tmp_path)
+    path = tmp_path / "input.json"
+    path.write_text(json.dumps([data]), encoding="utf-8")
+    options = {"path": str(path), "on_validation_failure": "discard", "schema": {"mode": "observed"}, "field_mapping": {"repr": "_repr"}}
+    settings["sources"] = {"primary": {"plugin": "json", "on_success": "source_out", "options": options}}
+    live = _invoke(settings, tmp_path)
+    settings.update(run_mode="replay", replay_from=live["run_id"])
+    with patch.object(JSONSource, "load", side_effect=AssertionError("live read during replay")):
+        replay = _invoke(settings, tmp_path)
+    assert replay["status"] == "completed"
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}", create_tables=False) as db, db.read_only_connection() as conn:
+        for run_id in (live["run_id"], replay["run_id"]):
+            ref = conn.execute(select(rows_table.c.source_data_ref).where(rows_table.c.run_id == run_id)).scalar_one()
+            assert (tmp_path / "payloads" / ref[:2] / ref).read_text() == json.dumps(data, separators=(",", ":"))
+
+
 def test_mixed_pdf_success_and_refusal_replay_and_verify(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
     with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}") as db:

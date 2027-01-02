@@ -99,7 +99,7 @@ from tests.e2e.recovery.harness import (
     _run_workers,
     _work_items_by_token,
 )
-from tests.fixtures.landscape import await_database_time, expire_leader_seat, expire_lease, member_token_for
+from tests.fixtures.landscape import await_database_time, expire_leader_seat, expire_lease, member_token_for, recorded_read_ordinal
 from tests.helpers.run_coordination import make_worker_settings
 
 # The resume() entry guard and can_resume() evaluate seat liveness with the
@@ -155,6 +155,7 @@ class TestMidClaimCrashResume:
             _row, _token, admitted = factory.scheduler.ingest_row_with_initial_claim(
                 coordination_token=old_token,
                 source=SourceIngestSpec(
+                    source_read_ordinal=recorded_read_ordinal(),
                     source_node_id=crashed.source_node_id,
                     row_index=3,
                     data=data,

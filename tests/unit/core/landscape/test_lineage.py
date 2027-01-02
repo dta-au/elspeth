@@ -32,7 +32,7 @@ from elspeth.contracts.identity import LineageFrame
 from elspeth.core.landscape.lineage import LineageIntegrityValidator, LineageResult, explain
 from elspeth.core.landscape.schema import coalesce_effects_table, tokens_table
 from elspeth.testing import make_row
-from tests.fixtures.landscape import RecorderSetup, make_recorder_with_run
+from tests.fixtures.landscape import RecorderSetup, make_recorder_with_run, recorded_read_ordinal
 from tests.fixtures.merged_row import fork_for_merge, record_merge
 
 # ---------------------------------------------------------------------------
@@ -227,6 +227,7 @@ def _make_row_lineage() -> RowLineage:
         row_index=0,
         source_row_index=0,
         ingest_sequence=0,
+        source_read_ordinal=recorded_read_ordinal(),
         source_data_hash="hash-1",
         created_at=datetime(2026, 1, 15, tzinfo=UTC),
         source_data={"id": 1, "name": "test"},
