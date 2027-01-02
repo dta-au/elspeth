@@ -18,6 +18,7 @@ from pydantic import ConfigDict, create_model, model_validator
 from pydantic_core import PydanticCustomError
 
 from elspeth.contracts import PluginSchema
+from elspeth.contracts.data import RowField, create_row_model
 from elspeth.contracts.safe_validation_errors import NESTING_TOO_DEEP_ERROR_TYPE, NON_CANONICAL_NUMBER_ERROR_TYPE
 from elspeth.contracts.schema import FIELD_TYPE_MAP as TYPE_MAP
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
@@ -145,7 +146,8 @@ class _ObservedPluginSchema(PluginSchema):
 
     @model_validator(mode="after")
     def _validate_canonical_values(self) -> _ObservedPluginSchema:
-        _reject_non_canonical_values(dict(self), check_text=isinstance(self, _SourcePluginSchema))
+        # Take the pairs directly so dict never treats a column named keys as a mapping method.
+        _reject_non_canonical_values(dict(iter(self)), check_text=isinstance(self, _SourcePluginSchema))
         return self
 
 
@@ -226,17 +228,17 @@ def _create_explicit_schema(
 
     # Build field definitions for create_model
     # Format: field_name=(type, default) or field_name=(type, ...)
-    field_definitions: dict[str, Any] = {}
+    field_definitions: dict[str, RowField] = {}
 
     for field_def in config.fields:
         python_type = _get_python_type(field_def)
 
         if field_def.required:
             # Required field - use ... (Ellipsis) as default
-            field_definitions[field_def.name] = (python_type, ...)
+            field_definitions[field_def.name] = RowField(python_type, ...)
         else:
             # Optional field - default to None
-            field_definitions[field_def.name] = (python_type, None)
+            field_definitions[field_def.name] = RowField(python_type, None)
 
     # Determine extra field handling
     extra_mode: ExtraMode = "allow" if config.mode == "flexible" else "forbid"
@@ -253,15 +255,12 @@ def _create_explicit_schema(
     # first, with its own field-level error.
     base_class = _SourcePluginSchema if allow_coercion else PluginSchema
 
-    return create_model(
+    return create_row_model(
         name,
-        __base__=base_class,
-        __module__=__name__,
-        __config__=ConfigDict(
-            extra=extra_mode,
-            strict=use_strict,
-        ),
-        **field_definitions,
+        base=base_class,
+        module=__name__,
+        config=ConfigDict(extra=extra_mode, strict=use_strict),
+        fields=field_definitions,
     )
 
 

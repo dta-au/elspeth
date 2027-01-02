@@ -15,17 +15,56 @@ settings (extra="ignore", strict=False, frozen=False) per the three-tier trust
 model (docs/guides/data-trust-and-error-handling.md §The Three-Tier Trust Model).
 """
 
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
-from types import UnionType
-from typing import Annotated, Any, TypeVar, Union, get_args, get_origin
+from itertools import count
+from types import EllipsisType, UnionType
+from typing import Annotated, Any, ClassVar, NamedTuple, TypeVar, Union, cast, get_args, get_origin
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
 from pydantic.fields import FieldInfo
 
 from elspeth.contracts.schema import FIELD_TYPE_MAP
 from elspeth.contracts.schema_contract import declared_type_admits
 
 T = TypeVar("T", bound="PluginSchema")
+
+
+class RowField(NamedTuple):
+    """The type of a declared column and its default: ``...`` if the column is required."""
+
+    annotation: Any
+    default: FieldInfo | EllipsisType | None
+
+
+def create_row_model[Row: BaseModel](
+    name: str,
+    *,
+    base: type[Row],
+    module: str,
+    config: ConfigDict,
+    fields: dict[str, RowField],
+    factory: Callable[..., type[BaseModel]] = create_model,
+) -> type[Row]:
+    """Build a row model with the same public names for validation and serialization.
+
+    Reserve every column before allocating attributes, including columns declared
+    later. Undeclared extras live separately in Pydantic's extra mapping.
+    """
+    reserved = {*dir(base), "Config"}
+    slots = (f"column_{i}" for i in count())
+    result: dict[str, RowField] = {}
+    for key, definition in fields.items():
+        if key.startswith("_") or key in reserved:
+            attribute = next(slot for slot in slots if slot not in fields and slot not in reserved)
+            # Pydantic's generated title turns underscores into spaces and strips them.
+            title = key if not key.strip("_") else None
+            result[attribute] = RowField(definition.annotation, Field(definition.default, alias=key, title=title, repr=False))
+        else:
+            result[key] = definition
+    options: ConfigDict = {**config, "serialize_by_alias": True}
+    # The generated class inherits the supplied base, including its validators.
+    return cast(type[Row], factory(name, __base__=base, __module__=module, __config__=options, **result))
 
 
 class PluginSchema(BaseModel):
@@ -47,7 +86,41 @@ class PluginSchema(BaseModel):
         extra="ignore",  # Rows may have extra fields
         strict=False,  # Allow coercion (e.g., int -> float)
         frozen=False,  # Allow modification
+        serialize_by_alias=False,
     )
+
+    row_fields: ClassVar[dict[str, FieldInfo]] = {}
+    _row_names: ClassVar[dict[str, str]] = {}
+
+    @classmethod
+    def __pydantic_on_complete__(cls) -> None:
+        """Index the finished fields once per model, including inherited overrides."""
+        super().__pydantic_on_complete__()
+        cls._row_names = {
+            name: field.serialization_alias
+            for name, field in cls.model_fields.items()
+            if cls.model_config["serialize_by_alias"] and field.serialization_alias is not None
+        }
+        cls.row_fields = {cls.row_name(name): field for name, field in cls.model_fields.items()} if cls._row_names else cls.model_fields
+
+    @classmethod
+    def row_name(cls, attribute: str) -> str:
+        """The key carried by a row, including the model's serialization policy."""
+        return cls._row_names[attribute] if attribute in cls._row_names else attribute
+
+    def __iter__(self) -> Generator[tuple[str, Any]]:
+        """Expose raw values for source admission before any recursive serialization."""
+        if not type(self)._row_names:
+            return super().__iter__()
+        return self._row_items()
+
+    def _row_items(self) -> Generator[tuple[str, Any]]:
+        aliases = type(self)._row_names
+        for name, value in self.__dict__.items():
+            yield (aliases[name] if name in aliases else name), value
+        extras = self.model_extra
+        if extras:
+            yield from extras.items()
 
     def to_row(self) -> dict[str, Any]:
         """Convert schema instance to row dict."""
@@ -253,8 +326,8 @@ def check_compatibility(
         CompatibilityResult indicating compatibility and any issues
     """
     # Use Pydantic v2 model_fields for accurate field introspection
-    producer_fields = producer_schema.model_fields
-    consumer_fields = consumer_schema.model_fields
+    producer_fields = producer_schema.row_fields
+    consumer_fields = consumer_schema.row_fields
 
     # The extras firewall, missing-arm direction: only a producer that admits
     # undeclared fields can deliver a guaranteed-but-undeclared one.

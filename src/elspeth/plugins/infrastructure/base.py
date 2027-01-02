@@ -173,7 +173,7 @@ def _demote_required_model_fields(
     """
     from pydantic import create_model
 
-    demoted = {name for name in field_names if name in model.model_fields}
+    demoted = {name for name in model.model_fields if model.row_name(name) in field_names}
     if not demoted:
         return model
 
@@ -182,10 +182,8 @@ def _demote_required_model_fields(
         field_info = model.model_fields[name]
         # An unannotated field is already unconstrained; Any keeps that honest.
         annotation: Any = Any if field_info.annotation is None else field_info.annotation
-        if field_info.metadata:
-            # Re-attach constraints pydantic hoisted out of the annotation.
-            annotation = Annotated[(annotation, *field_info.metadata)]
-        overrides[name] = (annotation, None)
+        # Keep the alias and constraints together. Only the default changes.
+        overrides[name] = (Annotated[annotation, field_info], None)
 
     # cast: __base__ is a variable, so mypy's pydantic plugin cannot see that the
     # generated model subclasses `model` and is therefore a PluginSchema.
@@ -1791,7 +1789,7 @@ class BaseTransform(ABC):
         accessor — uses this one quantity so they cannot disagree.
         """
         demote = self.self_created_input_fields - self.consumed_input_fields
-        return frozenset(demote & declared.model_fields.keys())
+        return frozenset(demote & declared.row_fields.keys())
 
     @property
     def input_schema(self) -> type[PluginSchema]:
@@ -2336,7 +2334,7 @@ class BaseSink(ABC, SinkEffectContract):
         Stage-1 mirror and the sink's pre-write validation all read this one
         property.
         """
-        return frozenset(self.input_schema.model_fields) | self.declared_required_fields | self.config_named_input_columns()
+        return frozenset(self.input_schema.row_fields) | self.declared_required_fields | self.config_named_input_columns()
 
     def config_named_input_columns(self) -> frozenset[str]:
         """Row columns this sink's own options name, beyond its schema and required fields.
