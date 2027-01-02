@@ -17,6 +17,8 @@ from elspeth.contracts.coordination import WorkerMembershipToken
 from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, PluginRetryableError
 from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.scheduler import TokenWorkItem
+from elspeth.plugins.infrastructure.clients.base import CallTiming
+from elspeth.plugins.transforms.aws import textract_client
 from elspeth.plugins.transforms.aws.textract_client import (
     TextractClient,
     TextractIdempotencyInvariantError,
@@ -24,7 +26,6 @@ from elspeth.plugins.transforms.aws.textract_client import (
     TextractResponseError,
     TextractServiceError,
     _mapping,
-    _record_send_attempt,
     _replay_error,
     build_textract_sdk_client,
 )
@@ -498,12 +499,12 @@ class AttemptFiringSDK(FakeSDK):
 
     def start_document_analysis(self, **kwargs: Any) -> object:
         for _ in range(self.attempts_per_call):
-            _record_send_attempt(request=object(), event_name="before-send.textract.StartDocumentAnalysis")
+            textract_client._hooks.before_send(request=object(), event_name="before-send.textract.StartDocumentAnalysis")
         return super().start_document_analysis(**kwargs)
 
     def get_document_analysis(self, **kwargs: Any) -> object:
         for _ in range(self.attempts_per_call):
-            _record_send_attempt(request=object(), event_name="before-send.textract.GetDocumentAnalysis")
+            textract_client._hooks.before_send(request=object(), event_name="before-send.textract.GetDocumentAnalysis")
         return super().get_document_analysis(**kwargs)
 
 
@@ -647,7 +648,11 @@ def test_builder_uses_standard_retry_policy_and_explicit_credentials(monkeypatch
     assert kwargs["config"].connect_timeout == 10
     assert kwargs["config"].read_timeout == 30
     assert kwargs["config"].retries == {"mode": "standard", "total_max_attempts": 3}
-    assert registrations == [("before-send.textract", _record_send_attempt)]
+    assert [name for name, _ in registrations] == ["before-send.textract", "before-sign.textract", "response-received.textract"]
+    hooks = textract_client._hooks
+    assert registrations[0] == ("before-send.textract", hooks.before_send)
+    assert registrations[1] == ("before-sign.textract", hooks.before_sign)
+    assert registrations[2] == ("response-received.textract", hooks.response_received)
 
 
 def test_registered_send_event_fires_per_attempt_on_real_botocore() -> None:
@@ -660,11 +665,12 @@ def test_registered_send_event_fires_per_attempt_on_real_botocore() -> None:
         aws_session_token=None,
     )
     try:
-        module._reset_send_attempts()
+        invocation = module._hooks.invocation(None)
         events = built.meta.events  # type: ignore[attr-defined]
-        events.emit("before-send.textract.GetDocumentAnalysis", request=None)
-        events.emit("before-send.textract.GetDocumentAnalysis", request=None)
-        assert module._observed_send_attempts() == 2
+        with invocation.provider_call(CallTiming()):
+            events.emit("before-send.textract.GetDocumentAnalysis", request=None)
+            events.emit("before-send.textract.GetDocumentAnalysis", request=None)
+            assert invocation.count == 2
     finally:
         built.close()
 

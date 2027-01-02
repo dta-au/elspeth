@@ -12,6 +12,7 @@ import pytest
 from elspeth.contracts import ExceptionResult, TokenInfo, TransformResult
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError, SchedulerLeaseLostError
 from elspeth.contracts.limiter_wait import (
+    bind_limiter_waits,
     exclude_limiter_waits,
     measuring_limiter_wait,
     renew_claim_during_limiter_waits,
@@ -261,3 +262,40 @@ def test_only_the_row_that_lost_its_claim_ends_its_limiter_wait() -> None:
                 granted.set()
                 transform.close()
     assert sent == ["kept"]
+
+
+@pytest.mark.timing_sensitive
+def test_cancelling_a_textract_retry_releases_the_worker_within_one_second():
+    from elspeth.contracts.errors import LimiterWaitInterrupted
+    from tests.unit.plugins.transforms.aws import test_textract_client as doc
+    from tests.unit.plugins.transforms.aws.test_sdk_attempts import aws_endpoint, build_sdk
+
+    held, cancel, release = Event(), Event(), Event()
+    trace = []
+
+    def grant(name, weight):
+        if trace:
+            held.set()
+            return release.is_set()
+        return True
+
+    with (
+        aws_endpoint(["InternalServerError"], trace),
+        closing(build_sdk("submit")) as sdk,
+        closing(RateLimiter("textract", requests_per_minute=2)) as limiter,
+        patch.object(limiter._limiter, "try_acquire", grant),
+        ThreadPoolExecutor(1) as pool,
+    ):
+        client, recorder, _, _ = doc._client(sdk)
+        client._limiter = limiter
+        result = pool.submit(bind_limiter_waits(doc._start, cancellations=(cancel,)), client)
+        try:
+            assert held.wait(10)
+            cancel.set()
+            with pytest.raises(LimiterWaitInterrupted):
+                result.result(timeout=1)
+        finally:
+            release.set()
+        assert trace == ["arrival"]
+        (call,) = recorder.calls
+        assert call["response_data"].data["attempts"] == 1
