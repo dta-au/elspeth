@@ -872,7 +872,9 @@ export interface Run {
   accounting_corruption?: RunAccountingCorruption | null;
   error: string | null;
   /** Recovery settled this run; `error` carries the reason to show. */
-  settlement?: "stopped_by_system" | null;
+  settlement?: "stopped_by_system" | "not_started" | null;
+  /** Local only. A status-only response arrived before the terminal list row. */
+  awaitingSettlement?: boolean;
   started_at: string;
   finished_at: string | null;
   composition_version: number;
@@ -985,6 +987,7 @@ export interface RunEventFailed {
 export type RunCounters = RunEventProgress | Record<keyof RunEventProgress, null>;
 
 export type RunProgress = RunCounters & {
+  cancellation?: Pick<Run, "status" | "settlement" | "error" | "awaitingSettlement" | "hold" | "cancel_requested">;
   cancel_requested?: boolean;
   accounting: RunAccounting | null;
   recent_errors: RunEventError[];
@@ -1107,7 +1110,7 @@ export interface RunDiagnostics {
   failure_detail: RunDiagnosticFailureDetail | null;
 }
 
-export interface CancelRunResponse {
+export interface CancelRunResponse extends Partial<Pick<Run, "settlement" | "error">> {
   status: RunStatus;
   cancel_requested: boolean;
 }

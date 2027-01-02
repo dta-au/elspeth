@@ -76,6 +76,7 @@ from tests.unit.web.execution.test_service import _worker_args
 execution_fixture = execution_custody.execution_fixture
 
 _FAILURE_MESSAGE = "Some output files of this run could not be finalized; the problem has been logged for an operator."
+_NOT_STARTED = "Not started. ELSPETH was updated before this run began, and nothing was processed. Start it again."
 _SOURCE = {"plugin": "csv", "on_success": "rows", "options": {"path": "input.csv"}, "on_validation_failure": "discard"}
 
 
@@ -470,7 +471,7 @@ async def test_archived_terminal_cancel_pending_is_not_scanned(world_factory) ->
 @pytest.mark.parametrize(
     ("settled_minutes_ago", "expected_saga", "log_event"),
     [
-        (None, "running", "run_recovery_close_retry"),
+        (None, "cancel_pending", "run_recovery_close_retry"),
         (14, "running", "run_recovery_close_retry"),
         (16, "terminal", "run_recovery_close_abandoned"),
     ],
@@ -509,7 +510,8 @@ async def test_settlement_finalize_failure_is_bounded_by_age(
 
     row = world.row()
     # The settlement's own message stays; the failure text never replaces it.
-    assert (row.status, row.saga_state, row.error) == ("cancelled", expected_saga, BUILD_CHANGED_IMPLEMENTATION.message)
+    expected_message = BUILD_CHANGED_IMPLEMENTATION.message if settled_minutes_ago is not None else _NOT_STARTED
+    assert (row.status, row.saga_state, row.error) == ("cancelled", expected_saga, expected_message)
     assert world.event_count() == 1
     assert [entry["event"] for entry in logs if entry["event"].startswith("run_recovery_close")] == [log_event]
     # Only the first pass reaches the restore (and its refusal); a settled row takes the close.
@@ -540,7 +542,10 @@ async def test_a_settled_run_waits_for_a_file_store_that_gives_no_answer(
     assert recovery_module.file_store_did_not_answer(no_answer.value)
 
     row = world.row()
-    assert (row.status, row.saga_state, row.error) == ("cancelled", "running", BUILD_CHANGED_IMPLEMENTATION.message)
+    if settled_minutes_ago is None:
+        assert (row.status, row.saga_state, row.error) == ("cancelled", "cancel_pending", _NOT_STARTED)
+    else:
+        assert (row.status, row.saga_state, row.error) == ("cancelled", "running", BUILD_CHANGED_IMPLEMENTATION.message)
     assert not [entry for entry in logs if entry["event"].startswith("run_recovery_close")]
 
 
@@ -572,7 +577,7 @@ async def test_late_cancel_never_overrides_a_successful_engine_result(
     run = await actual_sessions.get_run(run_id)
     sessions = Mock(spec=SessionServiceImpl)
     sessions.list_recoverable_run_records = AsyncMock(spec=SessionServiceImpl.list_recoverable_run_records, return_value=(run,))
-    sessions.get_run = AsyncMock(spec=SessionServiceImpl.get_run, return_value=run)
+    sessions.read_recoverable_run_record = AsyncMock(spec=SessionServiceImpl.read_recoverable_run_record, return_value=run)
     sessions.session_operation_authority = observed.authority
     sessions.session_operation_owner_instance_id = "recoverer"
     sessions.session_operation_lease_seconds = 30
@@ -663,7 +668,7 @@ async def test_stuck_user_cancelled_terminal_run_is_closed_by_recover(
     sessions.list_recoverable_run_records = AsyncMock(
         spec=SessionServiceImpl.list_recoverable_run_records, side_effect=actual_sessions.list_recoverable_run_records
     )
-    sessions.get_run = AsyncMock(spec=SessionServiceImpl.get_run, side_effect=actual_sessions.get_run)
+    sessions.read_recoverable_run_record = actual_sessions.read_recoverable_run_record
     sessions.session_operation_authority = observed.authority
     sessions.session_operation_owner_instance_id = "recoverer"
     sessions.session_operation_lease_seconds = 30

@@ -552,9 +552,10 @@ def test_reviewed_terminal_namespace_matches_live_source_and_refuses_new_descrip
         index = [arg.arg for arg in read.args.kwonlyargs].index("through")
         del read.args.kwonlyargs[index]
         del read.args.kw_defaults[index]
-        # A later reader; without it the namespace is exactly the one before get_messages took the bound.
-        later, _ = terminal.find(units[0].tree, terminal.CLASS + ".closed_prompt_file_names")
-        owner.body.remove(later)
+        # Later readers; without them the namespace is exactly the one before get_messages took the bound.
+        for name in (".closed_prompt_file_names", ".has_run_events"):
+            later, _ = terminal.find(units[0].tree, terminal.CLASS + name)
+            owner.body.remove(later)
         assert terminal.namespace_grammar(owner) == "4c04ab17ec4b6d7d9b5a04e0b9ada1e427dea623c5de59d057106450375e2b1c"
     else:
         create, _ = terminal.find(units[0].tree, terminal.CLASS + ".create_session")

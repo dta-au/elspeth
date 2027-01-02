@@ -29,7 +29,7 @@ import {
   type TransformDiscardStageSummary,
 } from "@/types/index";
 import { plural } from "@/utils/plural";
-import { runHoldMessage } from "@/utils/runHold";
+import { runEnding, runHoldMessage } from "@/utils/runHold";
 import { REQUEST_RUN_EVENT } from "@/lib/composer-events";
 import { RunsHistoryDrawer } from "./RunsHistoryDrawer";
 import { terminalRunPhrase } from "./runTerminalPhrases";
@@ -59,6 +59,8 @@ function runSummaryParts(
   progress: RunProgress | null,
   run: Run | null,
 ): string[] {
+  const ending = runEnding(status, run ?? progress?.cancellation);
+  if (ending) return [ending.label];
   const accounting = progress?.accounting ?? run?.accounting ?? null;
   const rows =
     progress?.source_rows_processed ?? accounting?.source.rows_processed ?? null;
@@ -201,7 +203,7 @@ function DiscardSummaryWarning({ run, headlineAnnounced }: {
 
   if (!run || !hasDiscardWarning(run)) return null;
   const headline = isTerminalRunStatus(run.status) ? (
-    <strong aria-hidden={headlineAnnounced || undefined}>{terminalRunPhrase(run.status)}</strong>
+    <strong aria-hidden={headlineAnnounced || undefined}>{runEnding(run.status, run)?.message ?? terminalRunPhrase(run.status)}</strong>
   ) : null;
   if (!summary) {
     // Completion can precede the run list with its node-level breakdown.
@@ -297,7 +299,7 @@ function runPollMode(
   if (progress && isLiveRunStatus(progress.status)) return "live";
   if (activeRunId && activeRunSessionId === sessionId && progress && !progress.accounting) {
     const row = runs.find((run) => run.id === activeRunId);
-    if (!row?.accounting && !row?.accounting_corruption) return "final";
+    if ((row ?? progress.cancellation)?.settlement !== "not_started" && !row?.accounting && !row?.accounting_corruption) return "final";
   }
   return runs.some((run) => (!run.session_id || run.session_id === sessionId) && isLiveRunStatus(run.status))
     ? "live"
@@ -359,7 +361,7 @@ export function InlineRunResults({
   const [expiredRunId, setExpiredRunId] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!activeSessionId || !pollMode) return;
+    if (!activeSessionId || !pollMode || progress?.cancellation?.awaitingSettlement) return;
     // A run can end before it reaches the audit store. Bound retries for
     // missing final counts, but keep checking live runs every three seconds.
     const deadline = pollMode === "final" ? performance.now() + FINAL_COUNTS_WINDOW_MS : Infinity;
@@ -383,7 +385,7 @@ export function InlineRunResults({
     };
     let timer = window.setTimeout(poll, delay);
     return () => window.clearTimeout(timer);
-  }, [activeSessionId, activeRunId, pollMode, loadRuns]);
+  }, [activeSessionId, activeRunId, pollMode, loadRuns, progress?.cancellation?.awaitingSettlement]);
 
   const activeRun = activeRunId
     ? (visibleRuns.find((run) => run.id === activeRunId) ?? null)
@@ -407,6 +409,7 @@ export function InlineRunResults({
   });
   const progressBelongsToActiveRun = activeRunId !== null && progress !== null;
   const displayStatus = progressBelongsToActiveRun ? progress.status : displayRun?.status ?? null;
+  const ending = runEnding(displayStatus, displayRun ?? progress?.cancellation);
   const showProgress = progressBelongsToActiveRun;
   const hold = !showProgress && displayRun && isLiveRunStatus(displayRun.status)
     ? runHoldMessage(displayRun.hold, displayRun.cancel_requested) : null;
@@ -530,7 +533,7 @@ export function InlineRunResults({
           {!isCollapsed && !showProgress && displayRun && isTerminalRunStatus(displayRun.status) &&
             !hasDiscardWarning(displayRun) && (
               <span role="status" className="inline-run-results-summary">
-                {terminalRunPhrase(displayRun.status)}
+                {ending?.message ?? terminalRunPhrase(displayRun.status)}
               </span>
             )}
         </div>
@@ -579,6 +582,7 @@ export function InlineRunResults({
           Show its settlement message here; keyed only on the typed settlement. */}
       {!isCollapsed &&
         !showProgress &&
+        !ending &&
         displayRun?.status === "cancelled" &&
         displayRun.settlement != null &&
         displayRun.error && (
@@ -592,7 +596,7 @@ export function InlineRunResults({
         </div>
       )}
       {showProgress && <ProgressView collapsed={isCollapsed} announcementInAlert={announcement.inAlert} />}
-      {!isCollapsed && outputRunId && <NarrativeResultsBranch runId={outputRunId} />}
+      {!isCollapsed && outputRunId && (displayRun ?? progress?.cancellation)?.settlement !== "not_started" && <NarrativeResultsBranch runId={outputRunId} />}
 
       {showHistory && (
         <RunsHistoryDrawer
