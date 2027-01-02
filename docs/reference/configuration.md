@@ -2408,9 +2408,9 @@ which re-runs every configured field under a new attempt; each call from the
 failed attempt stays recorded against that attempt. Web Composer sessions do
 not expose this option and use the default.
 
-If the AWS library cannot read a malformed response, for example a body
-with invalid UTF-8, the entire run ends. This limit also applies to both
-Textract steps below.
+**Not yet met in 0.8.22:** a malformed response that the AWS library itself
+cannot read, for example a body that is not valid UTF-8, ends the run instead
+of the row. This also holds for the two Textract steps below.
 
 The harmful-content categories required by this AWS plugin do not include
 Azure Content Safety's `self_harm` category. A deployment must not claim Azure
@@ -3820,8 +3820,8 @@ ELSPETH's built-in plugins use these service names for rate limiting:
 | `power_automate` | `power_automate` source and output | Flow requests share one rate |
 | `web_scrape` | `web_scrape` | Page requests to all sites together |
 
-These limits exclude S3 and Azure Blob storage reads and writes, the S3
-bucket region check and database outputs.
+Not yet met: the S3, Azure Blob and database outputs and the S3 and Azure Blob
+sources don't ask the limiter. The S3 bucket region check doesn't either.
 
 Match the plugin's service name exactly. For example, an entry named
 `azure-openai` leaves `azure_openai` on the defaults.
