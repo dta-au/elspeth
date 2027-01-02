@@ -1,7 +1,10 @@
-"""Immutable, path-free rate limit evidence for the run header."""
+"""Run call admission and immutable, path-free policy evidence for the run header."""
 
 from __future__ import annotations
 
+import math
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -9,6 +12,25 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from elspeth.contracts.hashing import canonical_json
 
 DEFAULT_REQUESTS_PER_MINUTE = 200
+
+
+@dataclass(frozen=True, slots=True)
+class RunCallDecision:
+    """One committed grant or the time in seconds until the next expiry."""
+
+    allowed: bool
+    retry_after: float | None
+
+    def __post_init__(self) -> None:
+        delay = self.retry_after
+        if type(self.allowed) is not bool or self.allowed != (delay is None):
+            raise ValueError("Only a refused call has a retry delay")
+        if delay is not None and (type(delay) not in (int, float) or delay <= 0 or not math.isfinite(delay)):
+            raise ValueError("A retry delay must be finite and positive")
+
+
+# Exact service name and resolved requests per minute. Each call asks for one grant.
+type RunCallCounter = Callable[[str, int], RunCallDecision]
 
 
 class ServiceRateLimitPolicy(BaseModel):

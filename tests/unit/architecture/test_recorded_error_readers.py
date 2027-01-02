@@ -224,6 +224,8 @@ _CALL_ERRORS = {
     "core/landscape/execution/calls.py:CallAuditRepository.record_operation_call": "prepared.error_json",
     "core/landscape/export_mappers.py:call_to_export_record": "call.error_json",
     "engine/orchestrator/call_mode_session.py:_retained_error_evidence": "call.error_json",
+    # Compares the whole record with the one constant that the writer of an ended permit wait stores.
+    "web/execution/service.py:_run_token_usage_entries": "calls_table.c.error_json",
 }
 
 

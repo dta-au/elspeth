@@ -256,7 +256,11 @@ LLM plugins include built-in rate limiting:
 - Automatic backoff on 429 responses
 - No silent failures from rate exhaustion
 
-**Not yet met in 0.8.22:** Each worker counts requests separately unless the workers share a rate-limit database.
+Web runs share one rolling allowance per service in Sessions across workers,
+restarts and continuations.
+
+**Not yet met in 0.8.22:** CLI workers count separately unless they share
+the same `rate_limit.persistence_path`.
 
 ---
 

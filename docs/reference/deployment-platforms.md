@@ -161,8 +161,9 @@ External PostgreSQL now stores single-use WebSocket tickets and durable ordered
 run events, allowing an authorized peer to consume a ticket and replay progress
 after reconnect. It also stores renewable Composer request leases, bounded
 progress snapshots and current inflight accounting, plus shared rate-limit
-budgets for auth, writes and Composer/execution work. Adding replicas does not
-multiply those shared budgets. An interrupted provider request is not
+budgets for auth, writes and Composer/execution work. All Web runs and replicas
+share one rolling 60-second allowance per external service in Sessions.
+An interrupted provider request is not
 automatically resumed; visibility of saved progress does not restart its work.
 
 Verification is limited to local PostgreSQL mechanism and integration evidence;

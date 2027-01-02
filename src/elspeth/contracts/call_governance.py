@@ -4,7 +4,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 
+from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.errors import FrameworkBugError
+
+PERMIT_WAIT_ENDED = RawCallPayload({"type": "PermitWaitEnded", "request_sent": False})
 
 
 @dataclass(frozen=True, slots=True)

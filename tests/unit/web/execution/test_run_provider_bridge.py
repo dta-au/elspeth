@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 from collections.abc import Coroutine
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from functools import partial
 from types import SimpleNamespace
 from typing import Any, Never
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
+import respx
 import structlog
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
@@ -21,15 +23,20 @@ from elspeth.contracts import CallStatus, CallType, NodeType
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.chargeable_admission import AdmissionRefusalReason, ChargeableAdmissionPolicy, ChargeableAdmissionRefused
 from elspeth.contracts.chat_parts import ChatMessage
+from elspeth.contracts.config import RuntimeRateLimitConfig
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.landscape.schema import calls_table
+from elspeth.core.rate_limit import RateLimitRegistry
 from elspeth.plugins.infrastructure.clients.llm import AuditedLLMClient
 from elspeth.web.async_workers import run_sync_in_worker
+from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
 from elspeth.web.coordination.lifecycle import SessionOperationLease, SessionStoreWaitEnded
 from elspeth.web.coordination.quota_authority import TokenUsageEntry
+from elspeth.web.coordination.quota_policy_authority import _daily_tokens_on_connection
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
+from elspeth.web.execution.provider_clock import RunProviderAttemptClock
 from elspeth.web.execution.service import ExecutionServiceImpl, _run_token_usage_entries
 from elspeth.web.secrets.wiring_policy import EMPTY_SECRET_WIRING_POLICY
 from elspeth.web.sessions import service as session_service_module
@@ -45,6 +52,9 @@ from tests.fixtures.landscape import leader_coordination_token, make_factory, ma
 from tests.fixtures.mock_audit import mock_audit_authority
 from tests.helpers.fenced_session import seed_token_policies
 from tests.unit.plugins.clients.test_audited_llm_client import FakeExecutionRepository, FakeOpenAIClient, provider_response
+from tests.unit.plugins.llm import test_http_provider_transport_limits as transport
+
+harness = transport.harness
 
 # Bounds a hang in the admission-pause test. The passing path takes milliseconds;
 # the guard only decides how long a genuine hang runs before the test fails.
@@ -61,6 +71,87 @@ class _ForbiddenAsyncBridge:
         self.calls += 1
         coro.close()
         raise AssertionError("run quota entered the async bridge")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["store", "lease"])
+async def test_permit_loss_leaves_an_unsent_attempt_for_reconciliation(tmp_path, harness, reason):
+    engine = create_session_engine(f"sqlite:///{tmp_path / 'sessions.db'}")
+    initialize_session_schema(engine)
+    with engine.begin() as conn:
+        ensure_test_identity(conn, identity_id="alice")
+        grant_test_pipeline_user(conn, identity_id="alice")
+    sessions = SessionServiceImpl(
+        engine,
+        telemetry=build_sessions_telemetry(),
+        log=structlog.get_logger("test.permit_loss"),
+        session_operation_authority=SQLiteLocalSessionOperationAuthority(engine),
+    )
+    session = await sessions.create_session(user_id="alice", title="calls", auth_provider_type="local")
+
+    async def lease(kind):
+        return await SessionOperationLease.acquire(
+            sessions.session_operation_authority,
+            session_id=session.id,
+            operation_kind=kind,
+            owner_instance_id=sessions.session_operation_owner_instance_id,
+            lease_seconds=sessions.session_operation_lease_seconds,
+        )
+
+    async with await lease(SessionOperationKind.COMPOSE) as compose:
+        state = await sessions.save_composition_state(
+            session.id, CompositionStateData(is_valid=True), provenance="session_seed", session_operation_context=compose.context
+        )
+    async with await lease(SessionOperationKind.EXECUTE) as owner:
+        run = await sessions.create_run(session.id, state.id, session_operation_context=owner.context)
+        clock = RunProviderAttemptClock()
+        bridge = SimpleNamespace(_session_service=sessions, _call_async=_ForbiddenAsyncBridge())
+        loss = SessionStoreWaitEnded() if reason == "store" else SessionOperationFenceLost(FenceLossReason.LEASE_EXPIRED)
+        governance = Mock(spec=LLMCallGovernance)
+        governance.before_call = partial(ExecutionServiceImpl._admit_run_llm_call, bridge, run.id, owner, clock=clock)
+        governance.timestamp_for_outcome = clock.timestamp_for_outcome
+        governance.after_call.side_effect = SessionStoreWaitEnded()
+        harness.provider._llm_call_governance = governance
+        pending = []
+
+        def lose_permit(service, rate):
+            with engine.connect() as conn:
+                attempt = conn.execute(select(quota_provider_attempts_table)).one()
+                assert attempt.settled_at is None
+                assert _daily_tokens_on_connection(conn, identity_id="alice", now=attempt.started_at.replace(tzinfo=UTC)) is None
+                pending.append(attempt.attempt_id)
+            raise loss
+
+        with (
+            closing(RateLimitRegistry(RuntimeRateLimitConfig(True, 1, None, {}), counter=lose_permit)) as registry,
+            respx.mock(assert_all_mocked=True) as router,
+            pytest.raises(type(loss)) as ended,
+        ):
+            harness.provider._limiter = registry.get_limiter("model")
+            await run_sync_in_worker(transport._query, harness, [ChatMessage(role="user", content="hello")])
+        assert ended.value is loss
+        assert not router.calls
+        http, model = harness.setup.execution.get_operation_calls(harness.parent.operation_id)
+        assert http.call_type is CallType.HTTP and model.call_type is CallType.LLM
+        evidence = json.loads(http.error_json)
+        assert evidence["request_sent"] is False
+        assert evidence["message"] == type(loss).__name__
+        assert http.latency_ms is http.response_ref is None and http.limiter_wait_ms is not None
+        assert pending == [model.call_id]
+        assert model.status is CallStatus.ERROR and model.limiter_wait_ms is not None
+        assert model.latency_ms is model.response_ref is model.prompt_tokens is model.completion_tokens is None
+        assert json.loads(model.error_json)["request_sent"] is False
+        entries = _run_token_usage_entries(harness.setup.db, landscape_run_id=harness.setup.run_id)
+        assert len(entries) == 1 and entries[0].call_id == model.call_id
+    async with await lease(SessionOperationKind.EXECUTE) as replacement:
+        await sessions.record_token_usage(session_operation_context=replacement.context, source="run", run_id=run.id, entries=entries)
+        with engine.connect() as conn:
+            settled = conn.execute(select(quota_provider_attempts_table)).one()
+            charge = conn.execute(select(token_usage_ledger_table)).one()
+            assert settled.settled_at is not None and settled.ledger_entry_id == charge.entry_id
+            assert (charge.prompt_tokens, charge.completion_tokens) == (0, 0)
+            assert _daily_tokens_on_connection(conn, identity_id="alice", now=entries[0].recorded_at) == 0
+    engine.dispose()
 
 
 @pytest.mark.asyncio

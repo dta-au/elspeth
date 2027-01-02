@@ -55,6 +55,7 @@ from elspeth.plugins.sinks.json_sink import JSONSink
 from elspeth.plugins.transforms.passthrough import PassThrough
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.coordination.lifecycle import SessionOperationLease
+from elspeth.web.coordination.rate_limit_authority import RepositoryRateLimitAuthority
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.execution.progress import ProgressBroadcaster
 from elspeth.web.execution.schemas import ValidationReadiness, ValidationResult
@@ -328,6 +329,7 @@ payload_store:
             web_plugin_policy=web_policy,
             catalog=catalog,
             execution_lease_release_registry=execution_fixture.registry(execution_fixture.loop),
+            rate_limit_authority=RepositoryRateLimitAuthority(session_engine, signing_key=b"profile-rate-limit-test-key-0001"),
         )
     )
     service.set_openrouter_catalog_snapshot(sha256="0" * 64, source="bundled")

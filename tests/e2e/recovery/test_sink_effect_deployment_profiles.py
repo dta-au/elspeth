@@ -50,6 +50,7 @@ from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
 from elspeth.engine.processor import RowProcessor
 from elspeth.plugins.sinks import _local_file_effects
 from elspeth.web.coordination.lifecycle import SessionOperationLease
+from elspeth.web.coordination.rate_limit_authority import RepositoryRateLimitAuthority
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.execution.progress import ProgressBroadcaster
 from elspeth.web.execution.schemas import ValidationReadiness, ValidationResult
@@ -442,6 +443,7 @@ async def _execute_web_leader(run_id: str, settings_path: str) -> None:
                 web_plugin_policy=web_policy,
                 catalog=catalog,
                 execution_lease_release_registry=execution_fixture.registry(asyncio.get_running_loop()),
+                rate_limit_authority=RepositoryRateLimitAuthority(session_engine, signing_key=b"profile-rate-limit-test-key-0001"),
             )
         )
         service.set_openrouter_catalog_snapshot(sha256="0" * 64, source="bundled")

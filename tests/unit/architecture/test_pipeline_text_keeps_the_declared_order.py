@@ -56,6 +56,7 @@ _SORTED_JSON = {
     ("web/execution/diagnostics.py", "_summarize_error_payload_for_llm"): "measured",
     ("web/execution/fanout_guard.py", "annotate_pipeline_yaml_with_fanout_guard"): "a YAML comment",
     ("web/execution/secret_guard.py", "annotate_pipeline_yaml_with_secret_guard"): "a YAML comment",
+    ("web/execution/service.py", "_run_token_usage_entries"): "compared",
     ("web/sessions/service.py", "_deduplicate_private_audit_drafts"): "compared",
     ("web/sessions/service.py", "_read_pipeline_settlement_replay"): "evidence of an accepted proposal, which holds no pipeline",
     ("web/sessions/service.py", "_validate_terminal_graph_review"): "compared",
