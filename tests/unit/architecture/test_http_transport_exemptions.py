@@ -485,6 +485,10 @@ _NON_HTTP_TEXT = {
         "unit": 2,
     },
     "elspeth/web/composer/advisor_prompt_files.py": {"self": 3},
+    # The next one, and visible_tool_event.py below, read RecordedText: a tool call's own arguments, already judged.
+    "elspeth/web/composer/advisor_transcript.py": {
+        "recorded_call_text(value['tool_name'], value['effective_arguments'])": 1,
+    },
     "elspeth/web/composer/call_arguments.py": {"self": 3},
     "elspeth/web/composer/context_budget.py": {"part": 1},
     "elspeth/web/composer/edit_limits.py": {"p": 1},  # A part of the advisor's summary of the draft.
@@ -495,6 +499,7 @@ _NON_HTTP_TEXT = {
     "elspeth/web/composer/tools/blobs.py": {"hint": 1},
     "elspeth/web/composer/tools/sources.py": {"caution": 1},
     "elspeth/web/composer/tools/transforms.py": {"hint": 1},
+    "elspeth/web/composer/visible_tool_event.py": {"recorded": 2},
     "elspeth/web/coordination/identity_authority.py": {"self": 4, "query": 2},
     "elspeth/web/execution/_rendered_pipeline_yaml.py": {"self._source": 1, "self": 2},
     "elspeth/web/sessions/prompt_file_approval.py": {"selected": 1},  # A reviewed file binding from the prompt snapshot.

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ast
 import copy
+import inspect
 import json
 import random
 from collections import Counter
@@ -18,6 +20,7 @@ from elspeth.composer_mcp.server import _recorded_mcp_arguments
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json
+from elspeth.contracts.literal_values import literal_values
 from elspeth.plugins.infrastructure.hookspecs import hookimpl
 from elspeth.plugins.infrastructure.manager import PluginManager
 from elspeth.plugins.infrastructure.secret_declarations import SECRET_CONFIG_FIELD_MARKER
@@ -781,6 +784,15 @@ def test_a_test_registry_gets_a_fresh_schema_view_after_clearing_the_process_cac
         assert set(_plugin_schemas("transform")) == {"cache_first", "cache_second"}
     finally:
         _plugin_schemas.cache_clear()
+
+
+def test_plugin_lookup_covers_exactly_the_plugin_kinds() -> None:
+    tree = ast.parse(inspect.getsource(_plugin_schemas))
+    [lookup] = [node for node in ast.walk(tree) if isinstance(node, ast.Dict) and node.keys]
+    kinds = [ast.literal_eval(key) for key in lookup.keys if key is not None]
+
+    assert len(kinds) == len(lookup.keys)
+    assert sorted(kinds) == sorted(literal_values(recorded_call_module._PluginComponent))
 
 
 def test_option_alias_and_field_name_share_the_declared_secret_rule(monkeypatch: pytest.MonkeyPatch) -> None:
