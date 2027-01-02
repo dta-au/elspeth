@@ -2398,7 +2398,9 @@ positive is blocked even when the top-level Guardrail action is `NONE`, and an
 intervention, service failure, or malformed response also fails closed without
 including provider-generated text in row data or error details.
 
-`row_deadline_seconds` (default `300`, must be positive) bounds how long a row
+Each text part uses one request from the filter's rate limit. Each AWS retry
+uses another. Waiting for capacity does not count towards
+`row_deadline_seconds` (default `300`, must be positive), which bounds how long a row
 may keep starting Guardrail calls. A field still unscanned when the deadline
 passes fails the row closed as `retry_timeout` / `row_deadline_exceeded`.
 Throttling, 5xx and transport failures are handed to the engine retry policy,
@@ -2406,9 +2408,9 @@ which re-runs every configured field under a new attempt; each call from the
 failed attempt stays recorded against that attempt. Web Composer sessions do
 not expose this option and use the default.
 
-**Not yet met in 0.8.22:** a malformed response that the AWS library itself
-cannot read, for example a body that is not valid UTF-8, ends the run instead
-of the row. This also holds for the two Textract steps below.
+If the AWS library cannot read a malformed response, for example a body
+with invalid UTF-8, the entire run ends. This limit also applies to both
+Textract steps below.
 
 The harmful-content categories required by this AWS plugin do not include
 Azure Content Safety's `self_harm` category. A deployment must not claim Azure
@@ -2588,7 +2590,9 @@ object with a principal you know can read it
 succeeds, the file is fine and the pipeline identity's object grant is the
 problem.
 
-**Bounds and polling.** Each document is capped by `max_result_pages`,
+**Bounds and polling.** Submission, each status poll, each further page and
+each AWS retry use one request apiece from the document analysis rate limit.
+Each document is capped by `max_result_pages`,
 `max_blocks`, and `max_result_bytes`, and the job poll is governed by
 `poll_interval_seconds`, `poll_backoff_multiplier`, `poll_max_interval_seconds`,
 `poll_timeout_seconds`, and `batch_wait_timeout_seconds`. The defaults suit
@@ -2637,9 +2641,10 @@ limited to Textract's synchronous ceiling of 15, with page selectors
 restricted to `["1"]` or `["*"]`. Larger, multipage, or already-S3 documents
 belong in `aws_textract_document_analysis`.
 
-**Billing.** Synchronous `AnalyzeDocument` has no idempotency token: botocore's
-standard retries and any engine-level row retry each place another billable
-call. The per-row success metadata records the SDK attempt count as evidence.
+**Billing.** Synchronous `AnalyzeDocument` has no idempotency token. Every
+attempt, including AWS retries and engine retries, uses one request from
+the inline analysis rate limit and may incur a charge. The per-row success
+metadata records the SDK attempt count.
 
 **IAM.** The calling identity needs `textract:AnalyzeDocument` (no ARN-scoped
 resource exists). No S3 access is involved — the document bytes travel in the
@@ -3790,9 +3795,6 @@ like an omitted value. Omitting the global cap or setting it to `null`
 allows an unlimited wait unless the service sets a cap. Use a positive,
 finite number of seconds for a cap. Zero and quoted numbers are invalid.
 
-To keep a service at 60 requests per minute when the default differs,
-set `requests_per_minute: 60` on that service.
-
 ### Built-in Service Names
 
 ELSPETH's built-in plugins use these service names for rate limiting:
@@ -3818,7 +3820,8 @@ ELSPETH's built-in plugins use these service names for rate limiting:
 | `power_automate` | `power_automate` source and output | Flow requests share one rate |
 | `web_scrape` | `web_scrape` | Page requests to all sites together |
 
-Not yet met: the S3, Azure Blob and database outputs and the S3 and Azure Blob sources don't ask the limiter.
+These limits exclude S3 and Azure Blob storage reads and writes, the S3
+bucket region check and database outputs.
 
 Match the plugin's service name exactly. For example, an entry named
 `azure-openai` leaves `azure_openai` on the defaults.
@@ -3843,14 +3846,23 @@ See [Landscape](#landscape-schema-epoch-59) for the complete policy.
 
 The request timeout covers the provider call. Waiting for capacity can
 extend wall time beyond that timeout. A run shutdown interrupts a pending
-wait. Textract's request and polling timeouts no longer cap waits.
+wait. Textract's request and polling timeouts exclude these waits.
 
-If capacity is unavailable within the cap, the current request is never
-sent. The refusal records `request_sent=false`, `refusal_category=rate_limiter`,
+If the wait cap expires before the first request, nothing is sent.
+The refusal records `request_sent=false`, `refusal_category=rate_limiter`,
 `service` and `wait_budget_seconds`. A transform routes `limiter_wait_exceeded`
 through `on_error` without retrying. A preflight or source refusal fails
 the run. Sinks apply their existing failure handling. A provider HTTP 429
 is a separate response to a request that reached the provider.
+
+For Bedrock Guardrails and Textract, the AWS library can make up to three
+attempts per call. Each attempt waits for permission before signing. One
+audit record covers the call, with the number of attempts sent and the
+sum of all waits. If credentials fail before the first request, the record
+still shows at least one attempt. If the wait cap or a credential renewal
+failure stops a retry before dispatch, the row and its replay use the last
+recorded service or transport error to decide whether to retry. The unsent
+retry adds only its wait.
 
 ### Example: Azure LLM Pipeline with Rate Limits
 
@@ -4286,7 +4298,8 @@ the source did not finish.
 **Retry time and the row's lease.** A row's attempts and backoff waits run
 inside one claim, whose lease lasts 300 seconds. The worker renews it at most
 once a minute: after each attempt, during a backoff wait and while it waits
-for a rate limit. It cannot renew it during a call to a plugin. Another worker
+for a rate limit, including during AWS retries. It cannot renew it while
+waiting for the provider's response. Another worker
 therefore takes over the row of a live worker only when the lease has been
 expired for longer than 600 seconds plus the longest time that a transform of
 the pipeline states for one row, for example the `timeout` of a web request or

@@ -15,6 +15,8 @@ This document defines the promises ELSPETH makes to its users and to anyone eval
 
 **Known exceptions in 0.8.22:** This document is the standard ELSPETH is held to. Release 0.8.22 does not yet meet every promise in full. The known exceptions are tracked as bugs, and the promises stay in force until the code meets them.
 
+**Premise:** Every promise in this document assumes that the installed code is the released code. ELSPETH cannot assure anything about an installation whose code has been changed, including what its audit record says was or was not done. Protecting the installed code is the deployment's task ([shared responsibility](../security-assurance/03-shared-responsibility-matrix.md)).
+
 This document is **not** a roadmap, a feature list, or a marketing surface. For
 the inventory of what has shipped, see the root [`CHANGELOG.md`](../../CHANGELOG.md).
 For the high-level capability and assurance posture, see

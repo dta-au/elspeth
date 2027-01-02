@@ -21,7 +21,7 @@ record a risk decision for any installation.
 
 - Use `R-nnn` identifiers. Preserve every risk ID assigned by a source
   document; never renumber or reuse an ID, including after closure.
-- `R-001` through `R-024` are reserved by
+- `R-001` through `R-025` are reserved by
   [04](04-threat-model.md). Create controlled records for every `Residual`
   reference. Record an applicability disposition for every `Deployment`
   reference so each public pointer remains resolvable.
@@ -159,6 +159,7 @@ assuming that silence means there were no findings:
 | Machine access to the Web API | Excluded. Service identities are reserved [EV-104] | Assess any proposed machine integration separately |
 | Optional reference gateway | Applies when deployed [EV-722] | Obtain publication and registry evidence for the chosen digest |
 | Credential checks | Known formats at the Web and Composer boundaries [EV-227] | Retain R-008 for rows, blob contents, runtime model data, telemetry and outputs |
+| Integrity of the installed code | Every deployment. ELSPETH does not check its installed files against the release [EV-331] | Assess R-025 for every assurance the deployment relies on, including outputs and the audit record, and record the controls that protect the installed code |
 
 De-duplicate only after import. A duplicate disposition must name the
 canonical risk ID and preserve every source reference. A finding assigned to
