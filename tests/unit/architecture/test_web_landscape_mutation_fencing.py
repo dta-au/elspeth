@@ -723,7 +723,7 @@ def _verb_authority_scope(path: str, method: str) -> str:
 # writes its prepared associations and obligations in publication._write_staged_on.
 # The members of a source pin are inserted by pins.store_drafted_pin_on, before the namespace
 # is locked; those of a share pin still by pins._issue.
-_EXPECTED_DML_COUNT = 189
+_EXPECTED_DML_COUNT = 190
 # D8.1 (P4-D8 elspeth-43ddb79074): 6ca139a7… → 504d39e2…. Count 139 and the write set
 # unchanged; twelve construction FINGERPRINTS moved because the constructions
 # themselves were rewritten to fence first / execute once: the eleven
@@ -904,7 +904,10 @@ _EXPECTED_DML_COUNT = 189
 # The insert of a validation error also writes its position in the source: 6c0c1061e377e33d -> 671ddabff988e3d8.
 # record_source_boundary_failure also interrupts a source that was cut short: 4a45f2d0d1ad10f1 -> 5cebc6bf9a6500e2.
 # Measured by scripts/fencing_inventory.py against an archive of the base: two moved, 189 remain, write set unchanged.
-_EXPECTED_DML_INVENTORY_SHA256 = "5e32fa8507ea7698f2db400dea31852be003997fa514033ee0c6a209a574e013"
+# begin_attempt also stores the attempt's position within its effect: de9fcbdb8fd6ca13 -> 3cbd9aa06dc7cdcf.
+# stamp_landscape_identity writes the one installation state row of a new store: one arrived, cbc17a4cf6e3ed6d.
+# Measured by scripts/fencing_inventory.py against an archive of the base: 189 -> 190, one new write shape.
+_EXPECTED_DML_INVENTORY_SHA256 = "c8e662769509363c4711fe535a9dc30324fe7221ce1546b669e5b3c9e148ed71"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -979,6 +982,7 @@ _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
         ("sink_effect_streams", "update"),
         ("sink_effects", "insert"),
         ("sink_effects", "update"),
+        ("system_state", "insert"),
         ("token_lineage_frames", "insert"),
         ("token_outcomes", "insert"),
         ("token_parents", "insert"),
@@ -1307,7 +1311,7 @@ _EXPECTED_PRODUCTION_CALLER_SHA256 = "90cf68c0ebb70c03ea7fc6aad48ed5f7263b2e4846
 # LedgerStore.record_file_failure.save calls record_coordination_event on the ledger's fenced connection.
 # SinkEffectLifecycle.begin_attempt has one call of _insert_call instead of two, inside the same
 # fenced transaction: d9ced9702559ad8b (ordinal 1) departs.
-_EXPECTED_SUBORDINATE_EDGE_COUNT = 196
+_EXPECTED_SUBORDINATE_EDGE_COUNT = 198
 # Export retry repair: 154 edges remain; _reserve_export -> _lock_stream moves
 # 30cdda6842ae896d -> 79fef0a1995bd81d because create excludes existing winners.
 # Measured by the gate's scanner against 49c184508: one moved, no arrivals/departures.
@@ -1362,7 +1366,9 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 196
 # their own connection: eight arrived, one departed, 189 -> 196.
 # The insert of a validation error also writes its position in the source, on the same connection:
 # 5ff2a8bc4b934d9c -> 4b4052a4f3c160c2. One moved, no arrivals or departures.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "544dc45f1f16af996050c5d532d2a5900fd4b695187e984db831fe7635676f18"
+# Both initializers of a new store call stamp_landscape_identity on their own connection, which now also writes
+# the installation state row: two arrived, none departed, 196 -> 198.
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "b17610c76d462bf0a188f0420a163b3aab80a957c212977b5449c00ee638fe53"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -11271,7 +11277,8 @@ _reserve_SINK_OWNER_DIGESTS = {
     # Pipeline claims inspect afresh. A recorded commit can keep a write on hold before restaging.
     # The same fenced begin_attempt checks first publication for both scopes.
     # A sink can request terminal paths. Accepted predecessors use the shared outcome read. Reservation is unchanged.
-    "SinkEffectCoordinator": "8fcb8769eaa99aa33a8a72783aa27c931c5e113824e9920cc00d9d0beb5eb609",
+    # Reviewed: an answer counts after a lost commit by its attempt number, not by its clock time. Reservation, authority and renewal calls are unchanged.
+    "SinkEffectCoordinator": "dcd9da5b813b24211e2aaf1a3020bcfc14b3675965dc0deed7ddf27d127fe8ff",
 }
 # Every member the coordinator keeps, with the value its constructor gives it.
 _reserve_SINK_COORDINATOR_MEMBERS = (
@@ -16303,7 +16310,8 @@ def _raw_attribute_collector(unit: SourceUnit, units: tuple[SourceUnit, ...]) ->
 _NEW_LANDSCAPE_STAMP_SOURCES = {
     # The shared URL parser and read-only inspection engine leave occupancy and epoch writes intact.
     # The state of a store that lacks only additive objects is gone: such a store is refused. Nothing else changed.
-    "src/elspeth/web/schema_probe.py": "a96d03ce8954582f8202dbf5afc6fefb7352678b7f740e4006eacf411bcde146",
+    # The identity and the first installation state are written by one shared function, still on a MISSING store only.
+    "src/elspeth/web/schema_probe.py": "81a78bac05016c6728f54cbb640ddef733cde1ba6725f830b19e6e4dc805e298",
     # 6f8ac51139..e9c13618ff moves synchronous from NORMAL to FULL in the connect
     # listener and both invariant tuples. Locked EMPTY admission, occupancy and stamping are unchanged.
     # Landscape startup failure now closes resources around the existing schema checks.
@@ -16343,7 +16351,9 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # SQLite created the same empty file there. Locked EMPTY admission and stamping are unchanged.
     # The creation of additive indexes on an existing store is gone, with its guidance, and the source order of rows and
     # refusals joins the required entries. The number is stamped on an empty target only; any other number is refused.
-    "src/elspeth/core/landscape/database.py": "32dbf3b72092595526fba9530a3a22a32d7a7e2970f0f4f7f93191345dff1d4c",
+    # The stamp also writes the single installation state row, at the database time, in the same transaction. Both openings
+    # check that row, and its table and the attempt numbers join the required entries. The stamp conditions are unchanged.
+    "src/elspeth/core/landscape/database.py": "a5edffa41545aaf5b9315955e0c796e3ab2670222986dec7bc5fefa4396a6f74",
     # PostgreSQL reflects restored varchar arrays with per-literal casts. Empty-target admission and stamping are unchanged.
     # No index may be missing any more: the parameter that allowed it is gone. Empty-target admission is unchanged.
     "src/elspeth/core/schema_shape.py": "c08df0733472039fd9c98d0a93481e8fc06127f87fa994f6f8a8f87cc497e051",
@@ -18302,6 +18312,108 @@ _NON_RUN_DML_WRITERS = {
 }
 
 
+# A new store gets its identity and its one installation state row before any run exists, so no token can fence
+# that write. This one function is admitted by its body, its single insert and its two callers, and each caller by
+# the statements that lead to the call. The two identity functions it rests on are bound by their bodies.
+_STORE_STAMP = (_LANDSCAPE_PREFIX + "database.py", "stamp_landscape_identity")
+_STORE_STAMP_DIGEST = "c1bb7805851044ab546cac1c"
+_STORE_STAMP_IDENTITY = {
+    ("src/elspeth/core/schema_identity.py", "insert_schema_identity"): "e731bc3e2937f5ea9c941342",
+    ("src/elspeth/core/schema_identity.py", "read_schema_identities"): "6bea091b42a8a09cbc0a9516",
+}
+# The start of the block that holds the call, and where its names must come from.
+_STORE_STAMP_CALLERS = {
+    (_LANDSCAPE_PREFIX + "database.py", "LandscapeDB._sync_schema_identity"): (
+        """\
+with begin_write(self.engine) as conn:
+    rows = read_schema_identities(conn, schema_identity_table)
+    if not rows:
+        stamp_landscape_identity(conn)
+        return
+""",
+        {
+            "begin_write": "elspeth.core.landscape.database.begin_write",
+            "read_schema_identities": "elspeth.core.schema_identity.read_schema_identities",
+            "schema_identity_table": "elspeth.core.landscape.schema.schema_identity_table",
+        },
+    ),
+    ("src/elspeth/web/schema_probe.py", "init_landscape_schema.body"): (
+        """\
+def body(conn: Connection) -> None:
+    state = probe_landscape_schema(conn)
+    if state is SchemaState.CURRENT:
+        return
+    if state is SchemaState.MISSING:
+        _create_landscape_tables(bind=conn, checkfirst=True)
+        stamp_landscape_identity(conn)
+        if conn.dialect.name == "sqlite":
+            conn.exec_driver_sql(f"PRAGMA user_version = {SQLITE_SCHEMA_EPOCH}")
+        return
+""",
+        {
+            "probe_landscape_schema": "elspeth.web.schema_probe.probe_landscape_schema",
+            "SchemaState": "elspeth.web.schema_probe.SchemaState",
+            "_create_landscape_tables": "elspeth.core.landscape.database._create_landscape_tables",
+        },
+    ),
+}
+
+
+def _store_stamp_block(caller: ast.FunctionDef | ast.AsyncFunctionDef, caller_key: tuple[str, str]) -> ast.AST | None:
+    """The block of ``caller`` that starts exactly as reviewed, so the call is reached for a store without an identity only."""
+    source, names = _STORE_STAMP_CALLERS[caller_key]
+    expected = ast.parse(source).body[0]
+    assert isinstance(expected, (ast.With, ast.FunctionDef))
+    if isinstance(expected, ast.FunctionDef):
+        blocks: list[ast.With | ast.FunctionDef | ast.AsyncFunctionDef] = [caller]
+    else:
+        opening = [stable_ast_dump(item) for item in expected.items]
+        blocks = [
+            child for child in caller.body if isinstance(child, ast.With) and [stable_ast_dump(item) for item in child.items] == opening
+        ]
+    if len(blocks) != 1:
+        return None
+    block = blocks[0]
+    head = [stable_ast_dump(statement) for statement in block.body[: len(expected.body)]]
+    if head != [stable_ast_dump(statement) for statement in expected.body]:
+        return None
+    resolver = _resolver_for_node(caller)
+    for node in ast.walk(block):
+        if isinstance(node, ast.Name) and node.id in names and resolver.qualified_name(node, use=node) != names[node.id]:
+            return None
+    return block
+
+
+def _store_stamp_violation(
+    units: Sequence[SourceUnit],
+    index: Mapping[tuple[str, str], ast.FunctionDef | ast.AsyncFunctionDef],
+    dml: Sequence[DmlIdentity],
+    callers: set[tuple[str, str]],
+) -> str | None:
+    """What holds for the stamp whoever calls it."""
+    writes = Counter((site.table, site.operation) for site in dml if (site.path, site.symbol) == _STORE_STAMP)
+    if writes != Counter({("system_state", "insert"): 1}):
+        return f"store stamp writes {sorted(writes.items())!r} instead of one insert into system_state"
+    if not _reviewed_writer(index[_STORE_STAMP], _STORE_STAMP_DIGEST):
+        return "store stamp body changed"
+    for key, digest in _STORE_STAMP_IDENTITY.items():
+        if key not in index or not _reviewed_writer(index[key], digest):
+            return f"store stamp rests on a changed {key[1]}"
+    if callers != set(_STORE_STAMP_CALLERS):
+        return f"store stamp callers changed: {sorted(callers ^ set(_STORE_STAMP_CALLERS))!r}"
+    # The name may be used for the two calls and the one import only: no alias, no callback.
+    name = _STORE_STAMP[1]
+    for unit in units:
+        called = {id(node.func) for node in ast.walk(unit.tree) if isinstance(node, ast.Call)}
+        for node in ast.walk(unit.tree):
+            if isinstance(node, ast.alias) and node.name == name and (node.asname or unit.path != "src/elspeth/web/schema_probe.py"):
+                return f"store stamp is imported in {unit.path}"
+            spelled = node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else None
+            if spelled == name and id(node) not in called:
+                return f"store stamp is passed on in {unit.path}"
+    return None
+
+
 def _heartbeat_fence_implementation_violations(units: tuple[SourceUnit, ...]) -> tuple[str, ...]:
     """The heartbeat context is trusted only in its seat-before-member form."""
     qualified = "elspeth.core.landscape.run_coordination_repository.fenced_heartbeat_transaction"
@@ -18551,7 +18663,9 @@ _REVIEWED_REGISTRY_MODULES = {
     # The import and those two calls are the whole difference. They open no connection and run no statement.
     # Both writable constructors no longer create additive indexes, and the schema check lost its upgrade guidance and
     # its checks for older shapes. Guard installation and order, journal, write intent and clock issuance are unchanged.
-    "src/elspeth/core/landscape/database.py": "0d7c88faf35c7f106323db4e510505f4f529c068f103445b5134a3031afed24e",
+    # The stamp also writes the single installation state row at the database time, and both openings read and check it.
+    # Guard installation and order, journal, write intent and the issue of deadlines are unchanged.
+    "src/elspeth/core/landscape/database.py": "6cd158864fb1ebc6cd230132e289a7500abf5335b19d89a2f6c53818438f2bc5",
     # ed3327b4… -> the value below: a confirmation read that has an arbitration budget of
     # its own is repeated in a loop inside the confirmation. The guard, the commit route
     # checks, the independent transaction and the required lookup are unchanged, and the
@@ -24390,6 +24504,20 @@ def _transaction_order_violations(
             if not run_subjects_bound(calls[0], helper, bound_to=lambda value: _dotted_name(value) == "auth.run_id"):
                 return "does not forward the authorized run"
             return None
+        if helper_key == _STORE_STAMP:
+            callers = {(edge.caller_path, edge.caller_symbol) for edge in edges if (edge.helper_path, edge.helper_symbol) == helper_key}
+            if reason := _store_stamp_violation(unit_list, index, dml, callers):
+                return reason
+            caller = index[caller_key]
+            block = _store_stamp_block(caller, caller_key)
+            if block is None:
+                return "no longer reaches the store stamp for a store without an identity only"
+            calls = helper_calls_in(caller, caller_key[0], helper_key)
+            if reason := call_site_violation(calls, transaction_scope=block, caller=caller):
+                return reason
+            if not exact_connection_argument(calls[0], index[helper_key], "conn"):
+                return "store stamp does not receive the connection of the check before it"
+            return None
         if helper_key == (coordination_path, "_check_run_payloads"):
             # Only the four reviewed establishment bodies call this readback.
             # The closed recipes require existing=True and the original conn.
@@ -26051,6 +26179,140 @@ def test_new_landscape_stamp_refuses_incomplete_or_foreign_authority(fault: str)
         call = next(node for node in ast.walk(unit.tree) if isinstance(node, ast.Call) and stable_ast_dump(node) == stable_ast_dump(call))
         units = (unit, *units[1:])
     assert not _new_landscape_schema_stamp_is_proven(unit, call, units)
+
+
+_STORE_STAMP_PATHS = (_STORE_STAMP[0], "src/elspeth/web/schema_probe.py", "src/elspeth/core/schema_identity.py")
+_STORE_STAMP_INSERT = "system_state_table.insert().values(singleton_id=1, generation=0, changed_at=read_landscape_decision_time(conn))"
+
+
+def _store_stamp_control(path: str, before: str, after: str) -> tuple[str, ...]:
+    units = []
+    for relative in _STORE_STAMP_PATHS:
+        source = (_repo_root() / relative).read_text()
+        if relative == path:
+            assert source.count(before) == 1
+            source = source.replace(before, after)
+        units.append(_parse_source(relative, source))
+    violations = _transaction_order_violations(units, scan_dml_identities(units))
+    return tuple(violation for violation in violations if "stamp" in violation or "system_state" in violation or "intruder" in violation)
+
+
+def test_store_stamp_admission_is_bound_to_its_file() -> None:
+    """The same function and callers under another path are an ordinary unfenced write."""
+    units = []
+    for relative in _STORE_STAMP_PATHS:
+        source = (_repo_root() / relative).read_text()
+        units.append(_parse_source(relative, source))
+        if relative == _STORE_STAMP[0]:
+            units.append(_parse_source(_LANDSCAPE_PREFIX + "other_database.py", source))
+    violations = _transaction_order_violations(units, scan_dml_identities(units))
+    other = f"{_LANDSCAPE_PREFIX}other_database.py:{_STORE_STAMP[1]} "
+    assert any(violation.startswith(other) and "is not fenced" in violation for violation in violations), violations
+
+
+def test_store_stamp_is_admitted_as_written() -> None:
+    assert _store_stamp_control(_STORE_STAMP[0], "def stamp_landscape_identity(", "def stamp_landscape_identity(") == ()
+
+
+@pytest.mark.parametrize(
+    ("path", "before", "after", "reason"),
+    [
+        pytest.param(
+            _STORE_STAMP[0],
+            _STORE_STAMP_INSERT,
+            _STORE_STAMP_INSERT.replace("system_state_table", "schema_identity_table"),
+            "instead of one insert into system_state",
+            id="another-table",
+        ),
+        pytest.param(
+            _STORE_STAMP[0],
+            f"    conn.execute({_STORE_STAMP_INSERT})",
+            f"    conn.execute({_STORE_STAMP_INSERT})\n    conn.execute({_STORE_STAMP_INSERT})",
+            "instead of one insert into system_state",
+            id="second-write",
+        ),
+        pytest.param(
+            _STORE_STAMP[0],
+            _STORE_STAMP_INSERT,
+            "system_state_table.update().values(generation=0)",
+            "instead of one insert into system_state",
+            id="update",
+        ),
+        pytest.param(
+            _STORE_STAMP[0],
+            "singleton_id=1, generation=0, changed_at",
+            "singleton_id=1, generation=1, changed_at",
+            "body changed",
+            id="body",
+        ),
+        pytest.param(
+            _STORE_STAMP[0],
+            "def _valid_system_state(",
+            "def intruder(conn: Connection) -> None:\n    stamp_landscape_identity(conn)\n\n\ndef _valid_system_state(",
+            "callers changed",
+            id="third-caller",
+        ),
+        pytest.param(
+            _STORE_STAMP[0],
+            "def _valid_system_state(",
+            "intruder = stamp_landscape_identity\n\n\ndef _valid_system_state(",
+            "is passed on",
+            id="alias",
+        ),
+        pytest.param(
+            _STORE_STAMP[0],
+            "            if not rows:\n                stamp",
+            "            if True:\n                stamp",
+            "for a store without an identity only",
+            id="unchecked-identity",
+        ),
+        pytest.param(
+            _STORE_STAMP[0],
+            "            rows = read_schema_identities(conn, schema_identity_table)\n            if not rows:",
+            "            if not rows:",
+            "for a store without an identity only",
+            id="identity-not-read-again",
+        ),
+        pytest.param(
+            _STORE_STAMP[0],
+            "        with begin_write(self.engine) as conn:\n            rows = read_schema",
+            "        with self.engine.connect() as conn:\n            rows = read_schema",
+            "for a store without an identity only",
+            id="no-write-transaction",
+        ),
+        pytest.param(
+            _STORE_STAMP[0],
+            "def _valid_system_state(",
+            "def read_schema_identities(conn: Connection, table: Table) -> tuple[()]:\n    return ()\n\n\ndef _valid_system_state(",
+            "for a store without an identity only",
+            id="another-identity-read",
+        ),
+        pytest.param(
+            "src/elspeth/web/schema_probe.py",
+            "        state = probe_landscape_schema(conn)\n        if state is SchemaState.CURRENT:\n            return\n        if state is SchemaState.MISSING:",
+            "        state = probe_landscape_schema(conn)\n        if state is SchemaState.CURRENT:\n            return\n        if state is not SchemaState.STALE:",
+            "for a store without an identity only",
+            id="unchecked-state",
+        ),
+        pytest.param(
+            "src/elspeth/web/schema_probe.py",
+            "            stamp_landscape_identity(conn)",
+            "            stamp_landscape_identity(engine.connect())",
+            "for a store without an identity only",
+            id="another-connection",
+        ),
+        pytest.param(
+            "src/elspeth/core/schema_identity.py",
+            "def read_schema_identities(connection: Connection, table: Table) -> tuple[SchemaIdentity, ...]:\n",
+            "def read_schema_identities(connection: Connection, table: Table) -> tuple[SchemaIdentity, ...]:\n    return ()\n",
+            "changed read_schema_identities",
+            id="blind-read",
+        ),
+    ],
+)
+def test_store_stamp_admission_refuses_every_other_form(path: str, before: str, after: str, reason: str) -> None:
+    violations = _store_stamp_control(path, before, after)
+    assert any(reason in violation for violation in violations), violations
 
 
 def _establishment_test_call(source: str, method: str, *, path: str = "src/elspeth/engine/orchestrator/join_admission.py") -> ast.Call:

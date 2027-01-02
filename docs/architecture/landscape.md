@@ -21,7 +21,9 @@ unstamped target or the exact current schema. A fresh Landscape has one
 `system_state` row at generation zero. A null `closed_at` means open.
 The row is excluded from audit exports and MCP queries.
 
-Epoch 61 records which reading
+Epoch 61 numbers the attempts of each output effect in their order.
+
+Epoch 60 records which reading
 of a source produced each row and the order of refusals within each source.
 The stored text of an accepted row keeps field order and number forms.
 

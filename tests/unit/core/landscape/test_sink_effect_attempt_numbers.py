@@ -18,7 +18,7 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.schema import sink_effect_attempts_table
 from elspeth.core.landscape.sink_effect_diagnostics import attempt_reference
-from tests.fixtures.landscape import leader_coordination_token, make_factory, make_landscape_db
+from tests.fixtures.landscape import expire_sink_effect_lease, leader_coordination_token, make_factory, make_landscape_db
 from tests.helpers.sqlite_steps import sqlite_steps
 from tests.unit.core.landscape.test_sink_effect_finalization import _prepared
 from tests.unit.core.landscape.test_sink_effect_lifecycle_integrity import _commit_result, _return
@@ -95,6 +95,31 @@ def test_each_member_and_body_keeps_its_open_intent(db_factory) -> None:
     assert len({attempt.attempt_id for attempt in begun.values()}) == len(requests)
     for request in reversed(requests):
         assert _begin(factory, effect, request) == begun[request]
+
+
+def test_an_open_intent_belongs_to_its_action_and_its_kind_of_call(db_factory) -> None:
+    _db, factory = db_factory
+    effect, _, lease = _prepared(factory, count=1)
+    write = _request(effect, lease)
+    begun = _begin(factory, effect, write)
+    check = _begin(factory, effect, replace(write, action=SinkEffectAttemptAction.RECONCILE))
+    assert (check.action, check.attempt_ordinal) == (SinkEffectAttemptAction.RECONCILE, 1)
+    assert _begin(factory, effect, write) == begun
+    with pytest.raises(LandscapeRecordError, match=f"{begun.attempt_id} is stored for another request"):
+        _begin(factory, effect, replace(write, call_kind=CallType.HTTP))
+
+
+def test_a_new_owner_never_gets_the_open_attempt_of_the_earlier_one(db_factory) -> None:
+    db, factory = db_factory
+    effect, _, lease = _prepared(factory, count=1)
+    write = _request(effect, lease)
+    left_open = _begin(factory, effect, write)
+    expire_sink_effect_lease(db.engine, effect.effect_id)
+    taken = factory.execution.sink_effects.takeover_expired(
+        effect.effect_id, owner="later", ttl=timedelta(seconds=30), coordination_token=leader_coordination_token(factory, effect.run_id)
+    )
+    begun = _begin(factory, effect, replace(write, generation=taken.generation))
+    assert (begun.attempt_ordinal, begun.generation) == (left_open.attempt_ordinal + 1, lease.generation + 1)
 
 
 def test_the_last_lost_write_is_the_one_in_doubt(db_factory) -> None:
@@ -204,7 +229,7 @@ def test_identity_is_checked_on_all_loaded_attempts(db_factory, damage: str) -> 
             conn.execute(change.values(attempt_ordinal=7))
         else:
             conn.execute(change.values(attempt_id="invalid" if damage == "malformed" else "0" * 64))
-    with pytest.raises(LandscapeRecordError):
+    with pytest.raises(LandscapeRecordError, match=f"of effect {effect.effect_id} is stored for another"):
         factory.execution.sink_effects.get_attempts(effect.effect_id)
     if damage != "older_closed":
         with pytest.raises(LandscapeRecordError):

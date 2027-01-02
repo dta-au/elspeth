@@ -23,6 +23,7 @@ from typing import Literal
 import pytest
 from sqlalchemy import Table
 
+from elspeth.core.landscape import schema as landscape_schema
 from elspeth.web.sessions import models as session_models
 from elspeth.web.sessions.models import metadata as sessions_metadata
 from elspeth_lints.core.ast_dump import stable_ast_dump
@@ -43,6 +44,16 @@ class TablePolicy:
         if site.authority == self.authority:
             return True
         return any(site.authority == authority and site.operation in operations for authority, operations in self.operation_authorities)
+
+
+@dataclass(frozen=True)
+class LandscapeWrite:
+    """A write this inventory leaves to the Landscape write gate, in the terms of that gate's own inventory."""
+
+    path: str
+    symbol: str
+    table: str
+    operation: str
 
 
 @dataclass(frozen=True)
@@ -5026,12 +5037,13 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         connection_escape=False,
     ),
     # A store that lacks a table or an index counts as divergent now. The reads themselves are unchanged.
+    # The second connection also reads the installation state row. Neither writes.
     WriterIdentity(
         path="src/elspeth/core/landscape/database.py",
         symbol="probe_schema_shape",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="5fd2f8ab78c79d94",
+        fingerprint="49b3a1ccf420387b",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -5041,7 +5053,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="probe_schema_shape",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="17e8110156ed678c",
+        fingerprint="47b1f53ae5cbd4e9",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -6403,7 +6415,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="init_landscape_schema.body",
         table="elspeth_schema_identity",
         operation="stamp_sqlite_sentinel",
-        fingerprint="b887ed3ea6657001",
+        # The identity and the first installation state are written by one shared function on the same connection.
+        fingerprint="e343f9acd5c76881",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -6515,7 +6528,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "LandscapeDB._sync_schema_identity",
         "<non-session-write-connection>",
         "write_connection",
-        "bca7301699f0abd0",
+        # The stamp moved into a function that both initializers share. This read is unchanged.
+        "3baddb5b74fe3a9c",
         1,
         None,
     ),
@@ -6527,7 +6541,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "LandscapeDB._sync_schema_identity",
         "<non-session-write-connection>",
         "write_connection",
-        "dc8b3ee57e650e2d",
+        # The same transaction now also writes the first installation state row.
+        "3e2fded9c160e5f2",
         1,
         None,
         connection_escape=True,
@@ -6537,7 +6552,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "LandscapeDB._get_sqlite_schema_epoch",
         "<non-session-write-connection>",
         "write_connection",
-        "4644a6cc893b4d09",
+        # Only the description of this read changed.
+        "489c1f09d8c4a471",
         1,
         None,
     ),
@@ -6548,7 +6564,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "write_connection",
         # Schema diagnostics use the configured descriptor. The shared trigger check reads the same Landscape connection.
         # The guidance that read indexes and views on this connection is gone. Only the trigger check uses it now.
-        "dea61a9eacc28f37",
+        # The installation state row is read and checked on it too.
+        "99770cc5da01aad7",
         1,
         None,
     ),
@@ -7140,6 +7157,17 @@ _TABLE_IDENTIFIERS = {
 }
 _SESSION_TABLE_MODULE = "elspeth.web.sessions.models"
 _LANDSCAPE_TABLE_MODULE = "elspeth.core.landscape.schema"
+# The tables that exist in the Landscape store only, by the name their schema module binds them to, read from
+# the live objects. Both stores have a ``runs`` and an ``elspeth_schema_identity`` table: a write to one of
+# those could reach either store, so their names are left out and such a write stays unresolved.
+_LANDSCAPE_ONLY_TABLES = {
+    name: table.name
+    for name, table in vars(landscape_schema).items()
+    if isinstance(table, Table)
+    and landscape_schema.metadata.tables.get(table.name) is table
+    and table.metadata is landscape_schema.metadata
+    and table.name not in sessions_metadata.tables
+}
 _SESSION_ENGINE_FACTORIES = frozenset({"elspeth.web.sessions.engine.create_session_engine"})
 # Decorators that return a callable of the SAME signature, so a name-matched
 # call can be sized against the decorated definition (``_call_shape_binds``):
@@ -7625,6 +7653,8 @@ class _ProductionWriterCollector(ast.NodeVisitor):
         self.sites: list[WriterIdentity] = []
         self.write_connection_calls: dict[int, tuple[ast.Call, bool]] = {}
         self.classified_execution_calls: set[int] = set()
+        # A list only when the caller asked to leave the writes of Landscape-only tables to the Landscape gate.
+        self.landscape_writes: list[LandscapeWrite] | None = None
         self._dependent_write_context_cache: dict[int, tuple[list[ast.stmt], list[ast.Call]]] = {}
         # ``with wrapper(...) as conn`` where ``wrapper`` is a same-scope
         # ``@contextmanager`` whose yield resolves to an acquisition: the
@@ -9741,6 +9771,76 @@ class _ProductionWriterCollector(ast.NodeVisitor):
                 return provenances.pop()
         return None
 
+    def _landscape_only_table(self, expression: ast.expr) -> str | None:
+        """The SQL name when ``expression`` is a plain name that one import binds to a table of the Landscape store only.
+
+        The name must resolve to the live object's own module and be bound once on the way there: an alias, a
+        parameter, a second binding in any enclosing scope or a ``global`` of that name leaves it unproven.
+        """
+        if not isinstance(expression, ast.Name):
+            return None
+        module, _, attribute = (self._imported_qualified_name(expression) or "").rpartition(".")
+        if module != _LANDSCAPE_TABLE_MODULE or attribute not in _LANDSCAPE_ONLY_TABLES:
+            return None
+        name = expression.id
+        imports = 0
+        scope: ast.AST | None = self._lexical_scope(expression)
+        while scope is not None:
+            key = (id(scope), name)
+            if (
+                key in self.assignment_bindings
+                or key in self.definition_bindings
+                or key in self.shadowed_names
+                or self._scope_has_parameter(scope, name)
+            ):
+                return None
+            imports += len(self.import_bindings.get(key, ()))
+            scope = self._next_lookup_scope(scope)
+        if imports != 1:
+            return None
+        for node in ast.walk(self.tree):
+            if isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names:
+                return None
+            if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name == name:
+                return None
+            if isinstance(node, ast.MatchMapping) and node.rest == name:
+                return None
+        return _LANDSCAPE_ONLY_TABLES[attribute]
+
+    def _landscape_only_write(self, statement: ast.expr | None) -> tuple[str, str] | None:
+        """Table and operation when ``statement`` is, as written, one insert, update or delete of such a table.
+
+        Only ``values`` and ``where`` may follow. Another statement or raw text inside it leaves it unproven.
+        """
+        expression = statement
+        while (
+            isinstance(expression, ast.Call) and isinstance(expression.func, ast.Attribute) and expression.func.attr in {"values", "where"}
+        ):
+            expression = expression.func.value
+        if not isinstance(expression, ast.Call) or expression.keywords:
+            return None
+        provenance = self._dml_callable_provenance(expression.func)
+        if provenance is None:
+            return None
+        operation = provenance[2]
+        if not expression.args and isinstance(expression.func, ast.Attribute) and expression.func.attr == operation:
+            target = expression.func.value
+        elif len(expression.args) == 1 and provenance[:2] == ("unknown", None):
+            target = expression.args[0]
+        else:
+            return None
+        table = self._landscape_only_table(target)
+        if table is None:
+            return None
+        for node in ast.walk(statement):
+            if not isinstance(node, ast.Call) or node is expression:
+                continue
+            spelled = node.func.attr if isinstance(node.func, ast.Attribute) else None
+            imported = (self._imported_qualified_name(node.func) or "").rpartition(".")[2]
+            if self._dml_callable_provenance(node.func) is not None or {spelled, imported} & {"add_cte", "cte", "text"}:
+                return None
+        return table, operation
+
     def _classify_non_session_execution(self, node: ast.AST) -> None:
         for execution in self._write_executions_for(node):
             statement = execution.args[0] if execution.args else None
@@ -11626,6 +11726,21 @@ class _ProductionWriterCollector(ast.NodeVisitor):
                     for acquisition in acquisitions:
                         self._record_connection(acquisition, escapes=False)
                     continue
+                landscape_write = (
+                    self._landscape_only_write(statement) if self.landscape_writes is not None and func.attr == "execute" else None
+                )
+                on_sessions = any(self._connection_origin_database_domain(acquisition) == "sessions" for acquisition in acquisitions)
+                if landscape_write is not None and connection_domain == "unknown" and not on_sessions:
+                    # The statement names a table that only the Landscape store has, so it is no Sessions write
+                    # even where one opener serves both stores. The Landscape write gate owns it, and
+                    # test_every_write_left_to_the_landscape_gate_is_in_its_inventory holds the two together.
+                    # On a connection opened from the Sessions engine the same statement is a mistake and stays red
+                    # below. Its origin is asked for, because the statement itself makes the merged domain unknown.
+                    self.landscape_writes.append(LandscapeWrite(self.path, _symbol(call), *landscape_write))
+                    self.classified_execution_calls.add(id(call))
+                    for acquisition in acquisitions:
+                        self._record_connection(acquisition, escapes=False)
+                    continue
                 if statement_domain == "non_sessions":
                     self._append_site(
                         call,
@@ -11822,7 +11937,13 @@ class _ProductionWriterCollector(ast.NodeVisitor):
         return result
 
 
-def scan_production_writers(files: Iterable[Path], *, anchor: Path) -> list[WriterIdentity]:
+def scan_production_writers(
+    files: Iterable[Path],
+    *,
+    anchor: Path,
+    landscape_writes: list[LandscapeWrite] | None = None,
+) -> list[WriterIdentity]:
+    """Every production writer. With ``landscape_writes``, those of Landscape-only tables go to that list instead."""
     collected: list[tuple[_ProductionWriterCollector, list[WriterIdentity]]] = []
     for source_file in sorted(files):
         relative_path = source_file.resolve().relative_to(anchor.resolve())
@@ -11845,6 +11966,7 @@ def scan_production_writers(files: Iterable[Path], *, anchor: Path) -> list[Writ
     peers = {collector.path: collector for collector, _ in collected}
     for collector, _ in collected:
         collector.peers = peers
+        collector.landscape_writes = landscape_writes
     collected = [(collector, collector.collect()) for collector, _ in collected]
     proven = _CallerSideProof(collected).proven_site_indexes()
     contained = _WrapperContainmentProof(collected).contained_site_indexes()
@@ -22677,7 +22799,7 @@ def test_live_connection_domain_classification_is_exact() -> None:
             "probe_schema_shape",
             "<sessions-write-connection>",
             "write_connection",
-            "5fd2f8ab78c79d94",
+            "49b3a1ccf420387b",
             1,
             None,
         ),
@@ -22686,7 +22808,7 @@ def test_live_connection_domain_classification_is_exact() -> None:
             "probe_schema_shape",
             "<sessions-write-connection>",
             "write_connection",
-            "17e8110156ed678c",
+            "47b1f53ae5cbd4e9",
             1,
             None,
         ),
@@ -22859,7 +22981,8 @@ class KnownDrift:
 def whole_tree_drift(root: Path) -> dict[DriftCategory, list[WriterIdentity]]:
     """Return every production writer that is not exactly reviewed, by category."""
 
-    scanned = scan_production_writers(iter_gate_files(root / "src" / "elspeth"), anchor=root)
+    left_to_the_landscape_gate: list[LandscapeWrite] = []
+    scanned = scan_production_writers(iter_gate_files(root / "src" / "elspeth"), anchor=root, landscape_writes=left_to_the_landscape_gate)
     sessions_domain, stale_non_session_connections = subtract_reviewed_identities(scanned, _REVIEWED_NON_SESSION_CONNECTIONS)
     live, stale_read_connections = subtract_reviewed_read_identities(sessions_domain, _REVIEWED_READ_CONNECTIONS)
     unexpected, stale = inventory_drift(live, _REVIEWED_WRITERS)
@@ -23172,14 +23295,6 @@ _KNOWN_SESSIONS_WRITER_DRIFT: tuple[KnownDrift, ...] = (
         "<sessions-write-connection>",
         "write_connection",
         1,
-    ),
-    KnownDrift(
-        "unexpected_writer",
-        "src/elspeth/core/landscape/run_coordination_repository.py",
-        "RunCoordinationRepository.worker_heartbeat",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        2,
     ),
     KnownDrift(
         "unexpected_writer",
@@ -23605,14 +23720,6 @@ _KNOWN_SESSIONS_WRITER_DRIFT: tuple[KnownDrift, ...] = (
     ),
     KnownDrift(
         "unresolved_write",
-        "src/elspeth/core/landscape/run_coordination_repository.py",
-        "RunCoordinationRepository.worker_heartbeat",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        2,
-    ),
-    KnownDrift(
-        "unresolved_write",
         "src/elspeth/core/landscape/scheduler/events.py",
         "SchedulerEventStore.record",
         "<unresolved-session-write>",
@@ -23815,6 +23922,137 @@ def test_all_production_sessions_writers_are_reviewed_typed_authorities() -> Non
         + f"\nFIXED drift, lower or delete the pinned entry ({len(below)}; count shown is the live count, 0 = delete):\n"
         + "\n".join(f"  {entry}" for entry in below)
     )
+
+
+_LANDSCAPE_ONLY_WRITER = """\
+from sqlalchemy import insert, text, update
+from elspeth.core.landscape.schema import runs_table, system_state_table
+from elspeth.web.sessions.models import sessions_table
+
+def write(conn):
+    conn.execute(system_state_table.insert().values(singleton_id=1))
+"""
+
+
+def _scan_landscape_only_writer(tmp_path: Path, source: str) -> tuple[list[tuple[str, str]], list[LandscapeWrite]]:
+    module = tmp_path / "writer.py"
+    module.write_text(source)
+    left: list[LandscapeWrite] = []
+    sites = scan_production_writers([module], anchor=tmp_path, landscape_writes=left)
+    return [(site.table, site.operation) for site in sites if site.operation != "write_connection"], left
+
+
+def test_a_write_to_a_landscape_only_table_is_left_to_the_landscape_gate(tmp_path: Path) -> None:
+    written = "system_state_table.insert()"
+    for spelling, operation in (
+        (written, "insert"),
+        ("insert(system_state_table)", "insert"),
+        ("update(system_state_table).where(system_state_table.c.singleton_id == 1)", "update"),
+    ):
+        source = _LANDSCAPE_ONLY_WRITER.replace(written, spelling)
+        assert _scan_landscape_only_writer(tmp_path, source) == ([], [LandscapeWrite("writer.py", "write", "system_state", operation)])
+
+
+_UNRESOLVED = ("<unresolved-session-write>", "unknown_execute")
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "expected"),
+    [
+        pytest.param(
+            "import runs_table, system_state_table\nfrom elspeth.web.sessions.models import sessions_table",
+            "import runs_table\nfrom elspeth.web.sessions.models import sessions_table as system_state_table",
+            [("sessions", "insert")],
+            id="sessions-table-under-that-name",
+        ),
+        pytest.param(
+            "def write(conn):\n", "def write(conn):\n    system_state_table = other()\n", [_UNRESOLVED], id="bound-again-in-the-function"
+        ),
+        pytest.param(
+            "def write(conn):\n", "system_state_table = other()\ndef write(conn):\n", [_UNRESOLVED], id="bound-again-in-the-module"
+        ),
+        pytest.param(
+            "def write(conn):\n",
+            "def swap():\n    global system_state_table\n    system_state_table = other()\ndef write(conn):\n",
+            [_UNRESOLVED],
+            id="bound-again-through-global",
+        ),
+        pytest.param(
+            "from elspeth.core.landscape.schema import",
+            "system_state_table = other()\nfrom elspeth.core.landscape.schema import",
+            [_UNRESOLVED],
+            id="bound-before-the-import",
+        ),
+        pytest.param(
+            "    conn.execute(system_state_table.", "    table = system_state_table\n    conn.execute(table.", [_UNRESOLVED], id="alias"
+        ),
+        pytest.param("def write(conn):\n", "def write(conn, system_state_table):\n", [_UNRESOLVED], id="parameter"),
+        pytest.param(
+            "def write(conn):\n    conn",
+            "def outer(system_state_table):\n  def write(conn):\n    conn",
+            [_UNRESOLVED],
+            id="outer-parameter",
+        ),
+        pytest.param(
+            "system_state_table.insert()",
+            "(system_state_table if conn else sessions_table).insert()",
+            [_UNRESOLVED],
+            id="chosen-at-runtime",
+        ),
+        pytest.param("system_state_table.insert()", 'metadata.tables["system_state"].insert()', [_UNRESOLVED], id="looked-up-by-name"),
+        pytest.param("system_state_table.insert()", "runs_table.insert()", [_UNRESOLVED], id="table-name-in-both-stores"),
+        pytest.param(
+            "def write(conn):\n",
+            "def write(conn):\n    conn.execute(sessions_table.insert())\n",
+            [("sessions", "insert")],
+            id="sessions-table-in-the-same-function",
+        ),
+        pytest.param(
+            "system_state_table.insert().values(singleton_id=1)",
+            'text("INSERT INTO system_state VALUES (1)")',
+            [_UNRESOLVED],
+            id="raw-sql",
+        ),
+        pytest.param("values(singleton_id=1)", 'values(singleton_id=text("(DELETE FROM sessions)"))', [_UNRESOLVED], id="raw-sql-inside"),
+        pytest.param("values(singleton_id=1)", "values(singleton_id=update(unknown).cte())", [_UNRESOLVED], id="second-statement-inside"),
+        pytest.param(
+            "def write(conn):\n    conn",
+            "from elspeth.web.sessions.engine import create_session_engine\n"
+            "def write(url):\n  with create_session_engine(url).begin() as conn:\n    conn",
+            [_UNRESOLVED],
+            id="sessions-connection",
+        ),
+        pytest.param(
+            "conn.execute(system_state_table.insert().values(singleton_id=1))", "conn.execute(build())", [_UNRESOLVED], id="opaque"
+        ),
+    ],
+)
+def test_a_write_that_is_not_provably_landscape_only_stays_in_this_inventory(
+    tmp_path: Path, before: str, after: str, expected: list[tuple[str, str]]
+) -> None:
+    assert _LANDSCAPE_ONLY_WRITER.count(before) == 1
+    sites, left = _scan_landscape_only_writer(tmp_path, _LANDSCAPE_ONLY_WRITER.replace(before, after))
+    assert sites == expected
+    assert [write for write in left if write.table != "system_state"] == []
+    assert len(left) == ("sessions_table.insert())" in after)
+
+
+def test_every_write_left_to_the_landscape_gate_is_in_its_inventory() -> None:
+    """No write may fall between the two gates: what this inventory leaves out, the Landscape write gate counts."""
+    from tests.unit.architecture import test_web_landscape_mutation_fencing as landscape_gate
+
+    root = _repo_root()
+    left: list[LandscapeWrite] = []
+    scan_production_writers(iter_gate_files(root / "src" / "elspeth"), anchor=root, landscape_writes=left)
+    owned = Counter(
+        LandscapeWrite(site.path, site.symbol, site.table, site.operation)
+        for site in landscape_gate.scan_dml_identities(landscape_gate._production_units())
+    )
+    stamp = LandscapeWrite("src/elspeth/core/landscape/database.py", "stamp_landscape_identity", "system_state", "insert")
+    assert Counter(left)[stamp] == 1
+    assert Counter(left) - owned == Counter()
+    # Control: a write missing from the other inventory, or counted there once less, is reported.
+    assert Counter(left) - (owned - Counter([stamp])) == Counter([stamp])
 
 
 def test_known_drift_ratchet_flags_new_and_fixed_drift_by_count(tmp_path: Path) -> None:

@@ -126,8 +126,8 @@ _PINS: dict[str, dict[str, dict[str, object]]] = {
                 "commits": (95, 11),
                 "core.canonical.canonical_json": (23, 16),
                 "core.canonical.stable_hash": (15, 14),
-                "contracts.hashing.canonical_json": (127, 111),
-                "contracts.hashing.stable_hash": (37, 64),
+                "contracts.hashing.canonical_json": (143, 111),
+                "contracts.hashing.stable_hash": (53, 64),
             },
             "sql_buckets": _bucket_pins("""
 BEGIN <expression> 107 11
@@ -219,8 +219,8 @@ WITH <expression> 1 0
                 "commits": (104, 55),
                 "core.canonical.canonical_json": (27, 56),
                 "core.canonical.stable_hash": (19, 23),
-                "contracts.hashing.canonical_json": (135, 338),
-                "contracts.hashing.stable_hash": (41, 218),
+                "contracts.hashing.canonical_json": (151, 338),
+                "contracts.hashing.stable_hash": (57, 218),
             },
             "sql_buckets": _bucket_pins("""
 BEGIN <expression> 122 63
@@ -323,8 +323,8 @@ WITH <expression> 1 0
                 "commits": (95, 11),
                 "core.canonical.canonical_json": (23, 16),
                 "core.canonical.stable_hash": (15, 14),
-                "contracts.hashing.canonical_json": (127, 111),
-                "contracts.hashing.stable_hash": (37, 64),
+                "contracts.hashing.canonical_json": (143, 111),
+                "contracts.hashing.stable_hash": (53, 64),
             },
             "sql_buckets": {
                 "DELETE checkpoints": (1, 0),
@@ -413,8 +413,8 @@ WITH <expression> 1 0
                 "commits": (104, 55),
                 "core.canonical.canonical_json": (27, 56),
                 "core.canonical.stable_hash": (19, 23),
-                "contracts.hashing.canonical_json": (135, 338),
-                "contracts.hashing.stable_hash": (41, 218),
+                "contracts.hashing.canonical_json": (151, 338),
+                "contracts.hashing.stable_hash": (57, 218),
             },
             "sql_buckets": {
                 "DELETE checkpoints": (1, 0),

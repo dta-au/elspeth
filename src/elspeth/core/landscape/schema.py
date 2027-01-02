@@ -537,6 +537,7 @@ def _optional_enum_in_check(column_name: str, enum_type: type[StrEnum]) -> str:
 #   59 → Secret accesses have a committed begin and exactly one terminal settlement.
 #        Calls record the admitted request, its effect and the time of settlement.
 #   60 → Source rows and validation errors carry durable order within the input.
+#   61 → Output attempts carry their order within the effect. The installation has one state row.
 SQLITE_SCHEMA_EPOCH = 61
 
 schema_identity_table = create_schema_identity_table(metadata)

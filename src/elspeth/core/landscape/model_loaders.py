@@ -828,7 +828,9 @@ class SinkEffectAttemptLoader:
             ordinal=row.attempt_ordinal,
         )
         if row.attempt_id != expected:
-            raise LandscapeRecordError("sink effect attempt is stored for another request or ordinal")
+            raise LandscapeRecordError(
+                f"sink effect attempt {row.attempt_id} of effect {row.effect_id} is stored for another request or ordinal"
+            )
 
     def load(self, row: SARow[Any]) -> SinkEffectAttempt:
         self.require_identity(row)

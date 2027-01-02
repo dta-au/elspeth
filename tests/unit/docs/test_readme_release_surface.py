@@ -93,7 +93,8 @@ def test_current_schema_details_stay_in_the_operator_references() -> None:
     assert "Sessions records the current version separately from unfinished Composer edits" in architecture
     assert "Epoch 58 records the order in which a step emits siblings." in architecture
     assert "Epoch 59 records each declared secret access." in architecture
-    assert f"Epoch {SQLITE_SCHEMA_EPOCH} records which reading of a source produced each row" in architecture
+    assert "Epoch 60 records which reading of a source produced each row" in architecture
+    assert f"Epoch {SQLITE_SCHEMA_EPOCH} numbers the attempts of each output effect in their order." in architecture
 
 
 def test_readme_current_release_covers_the_last_published_upgrade() -> None:

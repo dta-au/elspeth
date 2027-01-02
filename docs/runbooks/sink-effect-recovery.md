@@ -99,10 +99,10 @@ is not written again.
    ordered attempts. A commit attempt left at `intent` after process loss is
    converted to `response_lost` only under **leader-token authority**.
    `mark_response_lost` is leader-fenced
-   like every other sink-effect verb (ADR-048). Read the attempts by
-   `generation` first and `started_at` within it: `started_at` is a process
-   wall-clock and attempts change hands between workers on takeover, so across
-   generations the raw timestamp order can invert.
+   like every other sink-effect verb (ADR-048). Read the attempts in the order
+   of `attempt_ordinal` (`attempt_index` in the history and in the export).
+   `started_at` only says what the worker's clock showed. Attempts change hands
+   between workers on takeover, so that time can run backwards between two of them.
 5. Check the target using its native immutable metadata or **target-side
    ledger**. Do not infer absence from a network timeout, an empty cache, or a
    different credential view.

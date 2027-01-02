@@ -63,9 +63,10 @@ stays in the commit history.
 9. In the same Web pipelines, a model step whose later question reads an
    earlier answer is refused. Make two model steps and put the check between
    them. A run of a pipeline refused under 8 or 9 cannot be resumed unchanged.
-10. For the Web, save your pipelines and uploaded files outside the
-    application first. Provision a fresh Sessions database (epoch 90)
-    alongside the audit database and payload directory in step 18.
+10. Provision a new Sessions database for the Web (epoch 90). An earlier one is
+    refused, and there is no migration. Save your pipelines and uploaded files
+    outside the application first. Renew the audit database and the payload
+    directory with it, see 18.
 11. Rename every output and every connection between steps that is called
     `discard`. The name is refused now; as a destination it always drops the
     row. Branches of a fork, a coalesce or a row union may keep it.
@@ -95,8 +96,9 @@ stays in the commit history.
     once with 143, as it does outside one. If your platform sets its own
     entrypoint, switch on its init process, for example `initProcessEnabled`
     on ECS.
-18. Provision one fresh Landscape audit database (epoch 61) and an empty
-    payload directory. ELSPETH refuses noncurrent stores unchanged.
+18. The Landscape database now uses epoch 61 and ELSPETH refuses earlier
+    databases without changing them. Provision a new one and an empty payload
+    directory.
     Use `source_read_ordinal` to identify the reading that produced a row
     and `source_error_ordinal` to order validation errors within a source.
     Use `attempt_index` to order attempts within each output effect, even
@@ -251,6 +253,8 @@ stays in the commit history.
   prompt shield too. A shield reads text fields only.
 - After a run or a resume, the CLI names each local output that got no rows and
   still has its earlier file.
+- The diagnosis of an output that finished after a lost answer no longer tells
+  you to check the target first. It names the finished result.
 
 ---
 

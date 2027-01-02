@@ -976,17 +976,16 @@ What skew still affects is **forensics, not correctness**. Some `run_coordinatio
 `sink_effect_attempts.started_at` use the process clock. For the coordination ledger that is already handled — order it by
 `seq`, not `recorded_at`, as the ledger section above says.
 
-**`sink_effect_attempts` has no such sequence column.** Its primary key is a
-hash, both readers order by `started_at`
-(`sink_effect_lifecycle.py`, `sink_effect_diagnostics.py`), and attempts
-change hands between workers whenever a lease is taken over. Skew can therefore
-misorder attempts *across generations* when you reconstruct a sink-effect
-timeline. Order by `generation` first and then by `started_at`, as in
-[Sink Effect Recovery](sink-effect-recovery.md#diagnose).
+`sink_effect_attempts` has its own sequence too: order the attempts of an
+effect by `attempt_ordinal` (`attempt_index` in the history and in the export),
+as in [Sink Effect Recovery](sink-effect-recovery.md#diagnose). `started_at`
+only says what the worker's clock showed. Attempts change hands between workers
+whenever a lease is taken over, so that time can run backwards between two of
+them.
 
-So keep pack members' clocks roughly aligned — ordinary NTP is ample — so
-attempt timelines reconstruct correctly. Nothing in the engine probes or
-requires it, and no eviction, lease or barrier decision depends on it.
+Ordinary NTP keeps the recorded times readable. Nothing in the engine probes or
+requires aligned clocks, and no eviction, lease or barrier decision depends on
+them.
 
 ### Quick reference: leader vs follower death
 
