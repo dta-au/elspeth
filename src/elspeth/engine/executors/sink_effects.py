@@ -1206,7 +1206,7 @@ class SinkEffectCoordinator:
                 else history,
                 action=SinkEffectAttemptAction.RECONCILE,
                 request_hash=reconcile_hash,
-                started_after=None if latest_lost_commit is None else latest_lost_commit.started_at,
+                after_ordinal=None if latest_lost_commit is None else latest_lost_commit.attempt_ordinal,
                 member_ordinal=member.ordinal,
             )
             first_only = False
@@ -2076,7 +2076,7 @@ class SinkEffectCoordinator:
             [attempt for attempt, verdict in verdicts if verdict in standing],
             action=SinkEffectAttemptAction.RECONCILE,
             request_hash=request_hash,
-            started_after=None if latest_lost_commit is None else latest_lost_commit.started_at,
+            after_ordinal=None if latest_lost_commit is None else latest_lost_commit.attempt_ordinal,
         )
         if returned is not None:
             result, attempt = returned
@@ -2311,7 +2311,7 @@ class SinkEffectCoordinator:
         *,
         action: Literal[SinkEffectAttemptAction.INSPECT],
         request_hash: str,
-        started_after: datetime | None = None,
+        after_ordinal: int | None = None,
         member_ordinal: int | None = None,
     ) -> tuple[SinkEffectInspection, SinkEffectAttempt] | None: ...
 
@@ -2322,7 +2322,7 @@ class SinkEffectCoordinator:
         *,
         action: Literal[SinkEffectAttemptAction.COMMIT],
         request_hash: str,
-        started_after: datetime | None = None,
+        after_ordinal: int | None = None,
         member_ordinal: int | None = None,
     ) -> tuple[SinkEffectCommitResult, SinkEffectAttempt] | None: ...
 
@@ -2333,7 +2333,7 @@ class SinkEffectCoordinator:
         *,
         action: Literal[SinkEffectAttemptAction.RECONCILE],
         request_hash: str,
-        started_after: datetime | None = None,
+        after_ordinal: int | None = None,
         member_ordinal: int | None = None,
     ) -> tuple[SinkEffectReconcileResult, SinkEffectAttempt] | None: ...
 
@@ -2343,7 +2343,7 @@ class SinkEffectCoordinator:
         *,
         action: SinkEffectAttemptAction,
         request_hash: str,
-        started_after: datetime | None = None,
+        after_ordinal: int | None = None,
         member_ordinal: int | None = None,
     ) -> tuple[SinkEffectReturnedResult, SinkEffectAttempt] | None:
         winners = [
@@ -2353,7 +2353,7 @@ class SinkEffectCoordinator:
             and attempt.member_ordinal == member_ordinal
             and attempt.request_hash == request_hash
             and attempt.state is SinkEffectAttemptState.RETURNED
-            and (started_after is None or self._utc(attempt.started_at) > self._utc(started_after))
+            and (after_ordinal is None or attempt.attempt_ordinal > after_ordinal)
         ]
         if not winners:
             return None

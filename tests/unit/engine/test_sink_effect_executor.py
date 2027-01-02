@@ -38,9 +38,11 @@ from elspeth.contracts.sink_effects import (
     SinkEffectReconcileResult,
     SinkEffectState,
 )
+from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution import sink_effect_lifecycle
 from elspeth.core.landscape.execution.sink_effect_attempt_results import encode_sink_effect_returned_result
+from elspeth.core.landscape.execution.sink_effect_chain import decode_sink_effect_plan
 from elspeth.core.landscape.execution.sink_effect_finalization import SinkEffectFinalizationMember
 from elspeth.core.landscape.execution.sink_effect_identity import compute_pipeline_effect_identity, resolve_sink_effect_members
 from elspeth.core.landscape.execution.sink_effect_lifecycle import SinkEffectAttemptRequest, SinkEffectAttemptResult, _plan_json
@@ -71,6 +73,7 @@ from tests.fixtures.landscape import (
 from tests.fixtures.sink_effects import DuplicateObservableSink, DuplicateObservableTarget
 from tests.fixtures.stores import MockPayloadStore
 from tests.helpers.tree_gate import iter_gate_files
+from tests.unit.core.landscape.test_sink_effect_lifecycle_integrity import _return
 from tests.unit.core.landscape.test_sink_effect_reservation import _pipeline_members, _pipeline_request
 
 _ROOT = Path(__file__).parents[3]
@@ -1828,6 +1831,74 @@ def test_retry_inspects_again_after_preparation_fails_before_delivery() -> None:
         db.close()
 
 
+@pytest.mark.parametrize("member", [False, True])
+@pytest.mark.parametrize("path", ["same", "takeover", "resume", "cutoff"])
+def test_retry_reads_history_before_sending(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, member: bool, path: str) -> None:
+    class MemberSink(_CumulativeObservableSink, MemberSinkEffectCapability):
+        def reconcile_member_effect(self, plan, member, effect_input, ctx):
+            return self.reconcile_effect(plan, ctx)
+
+        def commit_member_effect(self, plan, member, effect_input, ctx):
+            return self.commit_effect(plan, ctx)
+
+    def stop(seam: SinkEffectExecutionSeam) -> None:
+        if seam is SinkEffectExecutionSeam.BEFORE_EFFECT:
+            raise SinkEffectInjectedFault(seam)
+
+    url = f"sqlite:///{tmp_path / 'audit.db'}"
+    db = LandscapeDB.from_url(url)
+    try:
+        factory = make_factory(db)
+        run_id, sink_id, members = _pipeline_members(factory, 1)
+        request = _execution_request(run_id, sink_id, members)
+        token = leader_token_for(db, run_id)
+        sink = (MemberSink if member else _CumulativeObservableSink)(_CumulativeTarget())
+        with pytest.raises(SinkEffectInjectedFault):
+            SinkEffectCoordinator(factory=factory, worker_id="a", fault_hook=stop, coordination_token=token).execute(request, sink)
+        repo = factory.execution.sink_effects
+        (effect,) = repo.get_open_pipeline_effects(run_id)
+        check, commit = repo.get_attempts(effect.effect_id)[-2:]
+        assert commit.state is SinkEffectAttemptState.INTENT and commit.action is SinkEffectAttemptAction.COMMIT
+        assert commit.member_ordinal == (0 if member else None)
+        if path == "cutoff":
+            repo.mark_response_lost(commit.attempt_id, coordination_token=token)
+            monkeypatch.setattr(sink_effect_lifecycle, "now", lambda: commit.started_at - timedelta(days=1))
+        later = repo.begin_attempt(
+            SinkEffectAttemptRequest(
+                effect.effect_id, check.member_ordinal, check.generation, check.action, CallType.FILESYSTEM, check.request_hash
+            ),
+            coordination_token=token,
+        )
+        assert later.attempt_ordinal > commit.attempt_ordinal
+        if path == "cutoff":
+            descriptor = decode_sink_effect_plan(effect.plan_json).expected_descriptor
+            _return(factory, effect, later, SinkEffectReconcileResult.applied(descriptor, evidence={}))
+            result = SinkEffectCoordinator(factory=factory, worker_id="a", coordination_token=token).execute(request, sink)
+            assert result.effect.state is SinkEffectState.FINALIZED
+        else:
+            with db.write_connection() as conn:
+                conn.execute(
+                    update(sink_effect_attempts_table)
+                    .where(sink_effect_attempts_table.c.attempt_id == commit.attempt_id)
+                    .values(request_hash="0" * 64)
+                )
+            if path != "same":
+                expire_sink_effect_lease(db.engine, effect.effect_id)
+            if path == "resume":
+                db.close()
+                db = LandscapeDB.from_url(url)
+                factory = make_factory(db)
+            retry = SinkEffectCoordinator(factory=factory, worker_id="a" if path == "same" else "b", coordination_token=token)
+            repo = factory.execution.sink_effects
+            with patch.object(repo, "mark_response_lost", wraps=repo.mark_response_lost) as close_attempt:
+                with pytest.raises(LandscapeRecordError, match="request or ordinal"):
+                    (retry.execute_with_lease_wait if path == "resume" else retry.execute)(request, sink)
+                close_attempt.assert_not_called()
+        assert (sink.reconcile_calls, sink.commit_calls) == (1, 0)
+    finally:
+        db.close()
+
+
 def test_same_generation_retry_closes_abandoned_commit_intent_before_new_call() -> None:
     db = make_landscape_db()
     try:
@@ -1854,7 +1925,7 @@ def test_same_generation_retry_closes_abandoned_commit_intent_before_new_call() 
             commits = conn.execute(
                 sink_effect_attempts_table.select()
                 .where(sink_effect_attempts_table.c.action == "commit")
-                .order_by(sink_effect_attempts_table.c.started_at, sink_effect_attempts_table.c.attempt_id)
+                .order_by(sink_effect_attempts_table.c.effect_id, sink_effect_attempts_table.c.attempt_ordinal)
             ).fetchall()
         # Generation 1 is consumed by the preparation claim; the execution
         # lease (and thus both commit attempts) run at generation 2.

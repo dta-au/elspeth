@@ -72,7 +72,7 @@ def test_current_epoch_and_required_landscape_shape() -> None:
     # Epoch 56 records a source that was not read to its end as cut_short.
     # Epoch 57 records immutable payload use/refusal and damaged file events.
     # Epoch 58 records insertion order. Epoch 59 records declared secret accesses and call settlement.
-    assert SQLITE_SCHEMA_EPOCH == 60
+    assert SQLITE_SCHEMA_EPOCH == 61
     assert {("calls", "settled_at"), ("calls", "effect_class")} <= set(_REQUIRED_COLUMNS)
     assert {("calls", "calls_settlement"), ("calls", "calls_effect_class")} <= set(_REQUIRED_CHECK_CONSTRAINTS)
     assert ("token_work_items", "creation_seq") in _REQUIRED_COLUMNS

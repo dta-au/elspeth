@@ -684,7 +684,7 @@ def _stable_audit_records(
         assert effect_key is not None
         attempt_keys[str(record["attempt_id"])] = f"{effect_key}|{int(record['attempt_index'])}"
 
-    calls_by_operation_index: dict[tuple[str, int], str] = {}
+    calls_by_operation_id: dict[tuple[str, str], str] = {}
     for record in (record for record in records if record.get("record_type") == "call"):
         operation_key = _stable_ref(
             operation_keys,
@@ -704,7 +704,7 @@ def _stable_audit_records(
             )
         key = f"{parent_key}|{int(record['call_index'])}"
         if operation_key is not None:
-            calls_by_operation_index[(operation_key, int(record["call_index"]))] = key
+            calls_by_operation_id[(operation_key, str(record["call_id"]))] = key
         operation = operation_records_by_id.get(str(record.get("operation_id")))
         sink_effect_call = operation is not None and operation.get("sink_effect_id") is not None
         add(
@@ -878,7 +878,7 @@ def _stable_audit_records(
         assert effect_key is not None
         key = attempt_keys[str(record["attempt_id"])]
         operation_key = sink_operation_by_effect.get(str(record["effect_id"]))
-        call_key = calls_by_operation_index.get((operation_key, int(record["attempt_index"]))) if operation_key is not None else None
+        call_key = calls_by_operation_id.get((operation_key, str(record["attempt_id"]))) if operation_key is not None else None
         add(
             "sink_effect_attempt",
             key,
@@ -1764,7 +1764,8 @@ def _validate_durable_sink_effect_material(records: list[dict[str, Any]]) -> Non
     members = _record_index(records, record_type="sink_effect_member", key_fields=("effect_id", "ordinal"), source=source)
     attempts = _record_index(records, record_type="sink_effect_attempt", key_fields=("effect_id", "attempt_index"), source=source)
     operations = _record_index(records, record_type="operation", key_fields=("operation_id",), source=source)
-    calls = _record_index(records, record_type="call", key_fields=("operation_id", "call_index"), source=source)
+    _record_index(records, record_type="call", key_fields=("operation_id", "call_index"), source=source)
+    calls = _record_index(records, record_type="call", key_fields=("operation_id", "call_id"), source=source)
 
     operation_by_effect = {
         str(operation["sink_effect_id"]): operation for operation in operations.values() if operation.get("sink_effect_id") is not None
@@ -1868,12 +1869,12 @@ def _validate_durable_sink_effect_material(records: list[dict[str, Any]]) -> Non
             expected=member_effect.get("result_descriptor_hash"),
         )
 
-    for (effect_id_value, attempt_index_value), attempt in attempts.items():
+    for (effect_id_value, _), attempt in attempts.items():
         effect_id = str(effect_id_value)
         operation = operation_by_effect.get(effect_id)
         if operation is None:
             raise AssertionError(f"DAG corpus durable sink_effect_attempt integrity: {effect_id} has no sink-effect operation")
-        call = calls.get((operation.get("operation_id"), attempt_index_value))
+        call = calls.get((operation.get("operation_id"), attempt["attempt_id"]))
         if call is None:
             raise AssertionError(f"DAG corpus durable sink_effect_attempt integrity: {effect_id} has no matching operation call")
         _validate_durable_sink_effect_attempt_call_material(
@@ -2503,7 +2504,7 @@ def _public_durable_records(db: LandscapeDB, *, run_id: str, payload_store: File
             "evidence_json",
         )
         attempt_rows = connection.execute(
-            select(*(sink_effect_attempts_table.c[field] for field in attempt_fields))
+            select(sink_effect_attempts_table.c.attempt_ordinal, *(sink_effect_attempts_table.c[field] for field in attempt_fields))
             .where(
                 sink_effect_attempts_table.c.effect_id.in_(
                     select(sink_effects_table.c.effect_id).where(sink_effects_table.c.run_id == run_id)
@@ -2511,20 +2512,15 @@ def _public_durable_records(db: LandscapeDB, *, run_id: str, payload_store: File
             )
             .order_by(
                 sink_effect_attempts_table.c.effect_id,
-                sink_effect_attempts_table.c.started_at,
-                sink_effect_attempts_table.c.attempt_id,
+                sink_effect_attempts_table.c.attempt_ordinal,
             )
         ).mappings()
-        attempt_index_by_effect: defaultdict[str, int] = defaultdict(int)
         for attempt_row in attempt_rows:
-            effect_id = str(attempt_row["effect_id"])
-            attempt_index = attempt_index_by_effect[effect_id]
-            attempt_index_by_effect[effect_id] += 1
             record = {
                 "record_type": "sink_effect_attempt",
                 "run_id": run_id,
                 **{field: attempt_row[field] for field in attempt_fields[:-1]},
-                "attempt_index": attempt_index,
+                "attempt_index": attempt_row["attempt_ordinal"],
                 "_evidence_json": attempt_row["evidence_json"],
             }
             records.append(record)
@@ -4017,7 +4013,7 @@ def _sink_effect_snapshot(
                             select(sink_effect_attempts_table).where(sink_effect_attempts_table.c.effect_id.in_(effect_ids))
                         ).mappings()
                     ),
-                    key=lambda row: str(row["attempt_id"]),
+                    key=lambda row: (row["effect_id"], row["attempt_ordinal"]),
                 )
             )
             if effect_ids

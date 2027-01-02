@@ -79,6 +79,7 @@ def _audit_snapshot(db: LandscapeDB) -> tuple[tuple[tuple[object, ...], ...], ..
         "attempt-future-generation",
         "attempt-wrong-action",
         "attempt-hash",
+        "attempt-ordinal",
         "request-reconcile-kind",
         "request-virtual",
         "missing-operation",
@@ -131,6 +132,8 @@ def test_first_finalization_refuses_corruption_atomically(
             conn.execute(update(sink_effect_attempts_table).where(attempt_where).values(action="reconcile"))
         elif corruption == "attempt-hash":
             conn.execute(update(sink_effect_attempts_table).where(attempt_where).values(evidence_hash="0" * 64))
+        elif corruption == "attempt-ordinal":
+            conn.execute(update(sink_effect_attempts_table).where(attempt_where).values(attempt_ordinal=7))
         elif corruption == "request-reconcile-kind":
             request = replace(request, reconcile_kind=SinkEffectReconcileKind.APPLIED_WITH_EXACT_DESCRIPTOR)
         elif corruption == "request-virtual":
@@ -158,6 +161,7 @@ def test_first_finalization_refuses_corruption_atomically(
         "artifact-missing",
         "artifact-path",
         "artifact-hash",
+        "attempt-ordinal",
         "state-missing",
         "outcome-missing",
     ],
@@ -174,6 +178,8 @@ def test_finalized_retry_requires_unchanged_winner_evidence(
     with db.engine.begin() as conn:
         if corruption == "generation":
             request = replace(request, generation=lease.generation + 1)
+        elif corruption == "attempt-ordinal":
+            conn.execute(update(sink_effect_attempts_table).values(attempt_ordinal=7))
         elif corruption == "descriptor-hash":
             conn.execute(
                 update(sink_effects_table).where(sink_effects_table.c.effect_id == effect.effect_id).values(result_descriptor_hash="0" * 64)

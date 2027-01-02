@@ -126,7 +126,7 @@ migration, reset or downgrade.
 Follow the [0.8.23 upgrade notes](CHANGELOG.md#0823-unreleased).
 Finish or abandon interrupted runs. Export pipelines and save uploaded
 files with the old application before upgrading. Preserve that installation
-with its databases and files. Provision a fresh Landscape database (epoch 60)
+with its databases and files. Provision a fresh Landscape database (epoch 61)
 and an empty payload folder. For the Web, also provision a fresh Sessions
 store (epoch 90). Earlier stores are refused. There is no migration.
 

@@ -1332,7 +1332,7 @@ through root-running ECS Exec beside uvicorn.
 ### Bound release/schema compatibility record
 
 For this candidate, provision fresh stores and an empty payload directory. Use
-session epoch 90 and Landscape epoch 60 in the candidate record.
+session epoch 90 and Landscape epoch 61 in the candidate record.
 
 Before either storage provisioner or schema initializer runs for a fresh
 Scenario A, the database operator supplies a protected mode-0600 JSON record
@@ -1358,7 +1358,7 @@ approvals, not invented evidence:
   "rollback_doctor_task_definition": "",
   "previous_package_version": "",
   "schema_facts": {
-    "candidate": {"session_epoch": 90, "landscape_epoch": 60, "run_web_plugin_policy_present": true},
+    "candidate": {"session_epoch": 90, "landscape_epoch": 61, "run_web_plugin_policy_present": true},
     "previous": null,
     "structural_changes": "initial_create",
     "semantics_only_changes": "none",
@@ -1386,7 +1386,7 @@ It makes no forward-migration claim. `backward_compatible` and
 
 The controller binds the record to the manifest, image digest, exact task
 and doctor definitions, candidate and previous package/image identities,
-the candidate's session epoch, Landscape epoch 60 and `run_web_plugin_policy` presence,
+the candidate's session epoch, Landscape epoch 61 and `run_web_plugin_policy` presence,
 change/reset facts, decision, two distinct approvals, and expiry. It
 stores only a sanitized receipt and document hash. Reopen and revalidate the
 raw record before init-capable doctor, ordinary doctor, candidate deploy, and

@@ -1,4 +1,4 @@
-"""Closed PostgreSQL 16 syntax admission for the audit query APIs.
+"""Audit query relation scope and PostgreSQL 16 syntax admission.
 
 This is only the grammar half of admission. The executing connection must also
 pass ``postgres_profile``: a raw parse tree does not resolve executable objects.
@@ -9,18 +9,21 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Callable, Mapping, Set
+import sqlite3
+from collections.abc import Callable, Iterator, Mapping, Set
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import cast
 
-from sqlalchemy import text
+from sqlalchemy import Connection, text
 from sqlalchemy.dialects.postgresql.base import PGDialect
 from sqlalchemy.dialects.postgresql.psycopg import PGDialect_psycopg
 from sqlalchemy.dialects.postgresql.psycopg2 import PGDialect_psycopg2
+from sqlalchemy.exc import DBAPIError
 
-from elspeth.core.landscape.schema import metadata
+from elspeth.core.landscape.schema import metadata, system_state_table
 
 SQL_BYTES = 64 * 1024
 AST_NODES = 8192
@@ -61,6 +64,49 @@ _psycopg2_dialect = cast(Callable[[], PGDialect_psycopg2], PGDialect_psycopg2)
 
 class SQLPolicyError(ValueError):
     """Caller SQL or an execution dependency is outside the qualified policy."""
+
+
+def in_query_scope(table: str) -> bool:
+    """Installation state is independent of the audit histories."""
+    return table != system_state_table.name
+
+
+@contextmanager
+def query_scope(conn: Connection) -> Iterator[None]:
+    """SQLite resolves table names while preparing a statement. PostgreSQL uses the parsed relations."""
+    if conn.dialect.name != "sqlite":
+        yield
+        return
+
+    raw = conn.connection.driver_connection
+    if isinstance(raw, sqlite3.Connection):
+        driver_error = sqlite3.Error
+    else:
+        import sqlcipher3
+
+        if not isinstance(raw, sqlcipher3.Connection):
+            raise SQLPolicyError("Unsupported SQLite query driver")
+        driver_error = sqlcipher3.Error
+
+    denied = False
+
+    def authorize(action: int, table: str | None, _column: str | None, _db: str | None, _source: str | None) -> int:
+        nonlocal denied
+        # SQLite folds ASCII identifiers but may report the caller's spelling for a column-free read.
+        if action == sqlite3.SQLITE_READ and (table is None or not in_query_scope(table.lower() if table.isascii() else table)):
+            denied = True
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    raw.set_authorizer(authorize)
+    try:
+        yield
+    except (DBAPIError, driver_error) as exc:
+        if denied:
+            raise SQLPolicyError("Relation is outside the Landscape query scope") from exc
+        raise
+    finally:
+        raw.set_authorizer(None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -340,7 +386,7 @@ class _Policy:
             if "relpersistence" in body and body["relpersistence"] != "p":
                 raise SQLPolicyError("Temporary PostgreSQL relations are not supported")
             if "schemaname" in body or name not in ctes:
-                if name not in self.tables or name not in metadata.tables:
+                if name not in self.tables or name not in metadata.tables or not in_query_scope(name):
                     raise SQLPolicyError("PostgreSQL relation is outside the Landscape query scope")
                 self.relations.add(name)
                 columns = tuple(column.name for column in metadata.tables[name].columns)
@@ -464,7 +510,8 @@ class _Policy:
             self.functions.add(name)
             if "args" in body:
                 args = _list(body["args"])
-                if len(args) not in ((1, 2) if name == "round" else (1,)):
+                two_arguments = name == "round" or (self.stored_expression and name == "btrim")
+                if len(args) not in ((1, 2) if two_arguments else (1,)):
                     raise SQLPolicyError("Unsupported PostgreSQL function arity")
                 for arg in args:
                     self.expression(arg, ctes)

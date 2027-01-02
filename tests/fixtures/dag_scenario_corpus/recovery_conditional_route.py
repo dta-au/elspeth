@@ -226,10 +226,7 @@ def _interrupted_facts(
                     sink_effect_attempts_table.c.evidence_hash,
                 )
                 .where(sink_effect_attempts_table.c.effect_id == context.interrupted_effect.effect_id)
-                .order_by(
-                    sink_effect_attempts_table.c.started_at,
-                    sink_effect_attempts_table.c.attempt_id,
-                )
+                .order_by(sink_effect_attempts_table.c.attempt_ordinal)
             ).mappings()
         )
         artifact_count = int(

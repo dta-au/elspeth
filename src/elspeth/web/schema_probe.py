@@ -22,10 +22,9 @@ from elspeth.core.landscape.database import (
     SchemaCompatibilityError,
     _create_landscape_tables,
     probe_schema_shape,
+    stamp_landscape_identity,
 )
 from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH
-from elspeth.core.landscape.schema import schema_identity_table as landscape_schema_identity_table
-from elspeth.core.schema_identity import insert_schema_identity
 from elspeth.web.sessions.models import metadata as session_metadata
 from elspeth.web.sessions.schema import (
     SessionSchemaError,
@@ -355,17 +354,12 @@ def init_landscape_schema(engine: Engine) -> None:
             return
         if state is SchemaState.MISSING:
             _create_landscape_tables(bind=conn, checkfirst=True)
-            insert_schema_identity(
-                conn,
-                landscape_schema_identity_table,
-                store_kind="landscape",
-                schema_epoch=SQLITE_SCHEMA_EPOCH,
-            )
+            stamp_landscape_identity(conn)
             if conn.dialect.name == "sqlite":
                 conn.exec_driver_sql(f"PRAGMA user_version = {SQLITE_SCHEMA_EPOCH}")
             return
         raise SchemaCompatibilityError(
-            "Landscape database schema is partial, stale or foreign; pre-1.0 schemas are not migrated in place. "
+            "Landscape database schema is partial, stale or foreign. "
             "Preserve this store unchanged and configure an explicitly new Landscape database."
         )
 

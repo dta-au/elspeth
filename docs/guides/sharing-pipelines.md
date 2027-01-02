@@ -70,7 +70,7 @@ See [payload storage and capacity](../runbooks/database-maintenance.md#payload-r
 
 ## First-deploy operator action
 
-ELSPETH 0.8.23 expects `SESSION_SCHEMA_EPOCH=90` and `SQLITE_SCHEMA_EPOCH=60`.
+ELSPETH 0.8.23 expects `SESSION_SCHEMA_EPOCH=90` and `SQLITE_SCHEMA_EPOCH=61`.
 Follow the [store cutover procedure](../runbooks/staging-session-db-recreation.md#current-procedure).
 Keep existing stores with their application. Set the signing key before starting
 Web on new stores. Issue new review links and republish required library entries.

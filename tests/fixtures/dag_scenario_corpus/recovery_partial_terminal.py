@@ -209,7 +209,7 @@ def _capture_interrupted_state(
                     sink_effect_attempts_table.c.state,
                 )
                 .where(sink_effect_attempts_table.c.effect_id.in_(effect_ids))
-                .order_by(sink_effect_attempts_table.c.effect_id, sink_effect_attempts_table.c.started_at)
+                .order_by(sink_effect_attempts_table.c.effect_id, sink_effect_attempts_table.c.attempt_ordinal)
             ).mappings()
         )
 
@@ -396,12 +396,10 @@ def _read_recovery_attempt_timing(
                         sink_effect_attempts_table.c.action,
                         sink_effect_attempts_table.c.state,
                         sink_effect_attempts_table.c.started_at,
+                        sink_effect_attempts_table.c.attempt_ordinal,
                     )
                     .where(sink_effect_attempts_table.c.effect_id == interrupted.survivor_effect.effect_id)
-                    .order_by(
-                        sink_effect_attempts_table.c.started_at,
-                        sink_effect_attempts_table.c.attempt_id,
-                    )
+                    .order_by(sink_effect_attempts_table.c.attempt_ordinal)
                 ).mappings()
             )
     finally:
@@ -416,8 +414,6 @@ def _read_recovery_attempt_timing(
     interrupted_started_at = interrupted_attempt[0]["started_at"]
     if not isinstance(interrupted_started_at, datetime):
         raise AssertionError("partial-terminal interrupted commit attempt lacks a typed start time")
-    if interrupted_started_at.tzinfo is None:
-        interrupted_started_at = interrupted_started_at.replace(tzinfo=UTC)
 
     recovery_attempts: list[datetime] = []
     for row in rows:
@@ -429,15 +425,14 @@ def _read_recovery_attempt_timing(
         if (
             str(row["attempt_id"]) != interrupted.survivor_commit_intent_id
             and row["action"] in {"reconcile", "commit"}
-            and started_at > interrupted_started_at
+            and row["attempt_ordinal"] > interrupted_attempt[0]["attempt_ordinal"]
         ):
             recovery_attempts.append(started_at)
     if not recovery_attempts:
         raise AssertionError("partial-terminal recovery recorded no post-interruption reconcile or commit attempt")
-    first_recovery_attempt_started_at = min(recovery_attempts)
-    if first_recovery_attempt_started_at < interrupted.survivor_lease_expires_at:
+    if any(started_at < interrupted.survivor_lease_expires_at for started_at in recovery_attempts):
         raise AssertionError("partial-terminal recovery superseded the interrupted effect before its live lease expired")
-    return interrupted_state_after, first_recovery_attempt_started_at
+    return interrupted_state_after, recovery_attempts[0]
 
 
 def run_partial_terminal_recovery_case(

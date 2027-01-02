@@ -65,13 +65,14 @@ and the audit-write flow in
 
 ### 1.2 Landscape inventory
 
-A new SQLite Landscape database for 0.8.23 has **57 tables** at schema
-epoch **60**, 237 CHECK constraints and 115 foreign keys. Of those keys,
-66 are composite. The SQLAlchemy metadata declares 240 CHECK constraints,
-including three alternatives used only on PostgreSQL [EV-301].
+A new SQLite Landscape database for 0.8.23 has **58 tables** at schema
+epoch **61**, 247 CHECK constraints and 115 foreign keys. Of those keys,
+66 are composite. The SQLAlchemy metadata declares 252 CHECK constraints,
+including five alternatives used only on PostgreSQL [EV-301].
 
 | Purpose | Tables |
 |---|---|
+| Installation state | `system_state` |
 | Run metadata and admission | `runs`, `run_attributions`, `run_sources`, `run_prompt_inputs`, `preflight_results`, `run_web_plugin_policy`, `run_start_admissions`, `elspeth_schema_identity` |
 | Security events | `auth_events`, `secret_resolutions` |
 | Static graph | `nodes`, `edges` |
@@ -331,7 +332,7 @@ Audit data is Tier 1 ([02 § 2](02-data-flows-and-trust-boundaries.md#2-trust-ti
 The product refuses to write, or to present, an inconsistent record rather
 than repair it:
 
-- **Schema constraints.** The 237 SQLite CHECK constraints close enumerations
+- **Schema constraints.** The 247 SQLite CHECK constraints close enumerations
   (run mode, event types, outcomes, providers), including 69 whose compiled SQLite
   expression contains the 64-character lower-case hexadecimal predicate
   (including nullable forms), and bind related fields (for example a call's

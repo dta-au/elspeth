@@ -1191,9 +1191,9 @@ def query(
 
     from elspeth.core.landscape.schema import metadata
     from elspeth.mcp.postgres_profile import admit_postgres_profile
-    from elspeth.mcp.sql_policy import admit_postgres_sql
+    from elspeth.mcp.sql_policy import admit_postgres_sql, query_scope
 
-    with db.read_only_connection() as conn, control.monitor(conn) if control is not None else nullcontext():
+    with db.read_only_connection() as conn, control.monitor(conn) if control is not None else nullcontext(), query_scope(conn):
         if conn.dialect.name == "postgresql":
             admitted = admit_postgres_sql(sql, params, frozenset(metadata.tables))
             admit_postgres_profile(conn, frozenset(metadata.tables))

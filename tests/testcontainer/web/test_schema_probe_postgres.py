@@ -465,6 +465,40 @@ def test_postgres_fresh_schema_stamps_cross_dialect_identity(postgres_engine: En
     assert row.schema_epoch == expected_epoch
 
 
+@pytest.mark.parametrize("web", [True, False])
+def test_postgres_installation_state_survives_reopen(postgres_engine: Engine, web: bool) -> None:
+    url = postgres_engine.url.render_as_string(hide_password=False)
+    if web:
+        init_landscape_schema(postgres_engine)
+    else:
+        LandscapeDB.from_url(url).close()
+    state = landscape_metadata.tables["system_state"]
+    init_landscape_schema(postgres_engine)
+    with LandscapeDB.from_url(url) as db, db.connection() as conn:
+        row = conn.execute(select(state)).one()
+        assert (row.singleton_id, row.generation, row.closed_at) == (1, 0, None)
+        assert row.changed_at.tzinfo is not None
+    for field, value in (("generation", -1), ("maintenance_id", " \t"), ("changed_by", "\u2003"), ("note", "n" * 501)):
+        with pytest.raises(DBAPIError) as raised, postgres_engine.begin() as conn:
+            conn.execute(state.update().values({field: value}))
+        assert raised.value.orig.sqlstate == ("22001" if field == "note" else "23514")
+    with postgres_engine.connect() as conn:
+        conn.exec_driver_sql("ALTER TABLE system_state DROP CONSTRAINT ck_system_state_generation")
+        conn.exec_driver_sql("ALTER TABLE system_state ADD CONSTRAINT ck_system_state_generation CHECK (generation >= -1)")
+        assert probe_landscape_schema(conn) is SchemaState.STALE
+        conn.rollback()
+    assert probe_landscape_schema(postgres_engine) is SchemaState.CURRENT
+    with postgres_engine.begin() as conn:
+        conn.execute(state.delete())
+    assert probe_landscape_schema(postgres_engine) is SchemaState.STALE
+    with pytest.raises(SchemaCompatibilityError):
+        init_landscape_schema(postgres_engine)
+    with pytest.raises(SchemaCompatibilityError):
+        LandscapeDB.from_url(url).close()
+    with postgres_engine.connect() as conn:
+        assert conn.execute(select(state)).all() == []
+
+
 @pytest.mark.parametrize("construction", ["constructor", "from_url"])
 def test_landscape_database_construction_stamps_postgres_identity(postgres_engine: Engine, construction: str) -> None:
     url = postgres_engine.url.render_as_string(hide_password=False)

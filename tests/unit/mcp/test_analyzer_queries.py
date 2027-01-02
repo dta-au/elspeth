@@ -2231,6 +2231,9 @@ class TestQueryResultLimit:
 
             dialect = SimpleNamespace(name="sqlite")
 
+            def __init__(self) -> None:
+                self.connection = real.connection
+
             def __enter__(self) -> FakeConnection:
                 return self
 
@@ -2244,7 +2247,8 @@ class TestQueryResultLimit:
             def read_only_connection(self) -> FakeConnection:
                 return FakeConnection()
 
-        results = query(cast(Any, FakeDB()), cast(Any, object()), "SELECT value FROM rows", limit=2)
+        with make_landscape_db() as db, db.read_only_connection() as real:
+            results = query(cast(Any, FakeDB()), cast(Any, object()), "SELECT value FROM rows", limit=2)
 
         assert results == [{"value": 1}, {"value": 2}]
         assert closed == [True]

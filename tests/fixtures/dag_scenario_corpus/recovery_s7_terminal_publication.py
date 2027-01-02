@@ -332,10 +332,7 @@ def run_s7_terminal_publication_recovery_case(
                         sink_effect_attempts_table.c.state,
                     )
                     .where(sink_effect_attempts_table.c.effect_id == effect.effect_id)
-                    .order_by(
-                        sink_effect_attempts_table.c.started_at,
-                        sink_effect_attempts_table.c.attempt_id,
-                    )
+                    .order_by(sink_effect_attempts_table.c.attempt_ordinal)
                 ).mappings()
             )
         commit_intents = tuple(row for row in attempt_rows if row["action"] == "commit" and row["state"] == "intent")
@@ -441,10 +438,7 @@ def run_s7_terminal_publication_recovery_case(
                         sink_effect_attempts_table.c.effect_id == interrupted.effect_id,
                         sink_effect_attempts_table.c.action == "commit",
                     )
-                    .order_by(
-                        sink_effect_attempts_table.c.started_at,
-                        sink_effect_attempts_table.c.attempt_id,
-                    )
+                    .order_by(sink_effect_attempts_table.c.attempt_ordinal)
                 ).mappings()
             )
     finally:

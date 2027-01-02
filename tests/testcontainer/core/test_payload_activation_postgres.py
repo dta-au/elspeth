@@ -45,7 +45,7 @@ def test_postgres_cold_enrollment_binds_one_empty_target_but_cannot_attest_resto
     with postgres_test_target(driver="psycopg") as url:
         with target.provision(url, root) as cold, LandscapeDB.from_url(url) as db:
             with db.read_only_connection() as conn:
-                assert conn.scalar(select(schema_identity_table.c.schema_epoch)) == 60
+                assert conn.scalar(select(schema_identity_table.c.schema_epoch)) == 61
             binding = provision_payload_root(db, root)
             cold.bind(binding)
         with target.launch() as active:
