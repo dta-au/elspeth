@@ -739,6 +739,7 @@ class GatewayLLMProvider:
             raise exc from failure
         except BaseException as exc:
             primary_error = exc
+            audit.record_wait_loss(exc)
             raise
         finally:
             cleanup_failures: list[BaseException] = []

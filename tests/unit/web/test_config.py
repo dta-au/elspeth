@@ -2128,6 +2128,8 @@ def test_settings_from_env_reads_execution_rate_limit_block(monkeypatch: pytest.
         pytest.param('{"default_requests_per_minute": 0}', ValidationError, id="zero-rate"),
         pytest.param('{"default_limiter_wait_seconds": 0}', ValidationError, id="zero-wait-cap"),
         pytest.param('{"services":{"api":{"limiter_wait_seconds": -1}}}', ValidationError, id="negative-service-wait-cap"),
+        pytest.param('{"persistence_path":"counter.db"}', ValidationError, id="web-counter-path"),
+        pytest.param('{"enabled":false,"persistence_path":"counter.db"}', ValidationError, id="disabled-web-counter-path"),
         pytest.param('{"bogus": 1}', ValidationError, id="unknown-key"),
     ],
 )

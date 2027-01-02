@@ -200,7 +200,7 @@ Defaults measured from the Web settings model at the review baseline
 | Advisor input proxy / completion tokens and timeout | advisor settings | 4,000 configured input units / 16,384 completion tokens (reasoning included); 180 seconds, capped by the turn time left |
 | Identical rejected planner calls | fixed | 6 |
 | Daily tokens | user/container quota settings | Off unless configured |
-| External calls from Web runs | `execution_rate_limit` | 200 per minute per service |
+| External calls from Web runs | `execution_rate_limit` | 200 per rolling minute per service across all Web runs and replicas |
 | LLM profile timeout and output tokens | profile settings | 60 seconds for OpenRouter and gateway profiles, the only ones with a configurable timeout. Output tokens follow provider defaults unless set |
 
 The [advisor input allowance](../reference/environment-variables.md#advisor-input-allowance)

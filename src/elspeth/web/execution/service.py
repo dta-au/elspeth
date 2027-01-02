@@ -47,7 +47,7 @@ from elspeth.contracts.auth import AuthProviderType
 from elspeth.contracts.aws_s3 import S3ProfiledAuditIdentities
 from elspeth.contracts.aws_textract import TextractProfiledAuditIdentities
 from elspeth.contracts.blobs_inline import is_widened_blob_ref
-from elspeth.contracts.call_governance import LLMCallGovernance
+from elspeth.contracts.call_governance import PERMIT_WAIT_ENDED, LLMCallGovernance
 from elspeth.contracts.chargeable_admission import ChargeableAdmissionDecision, ChargeableAdmissionRefused, ChargeableOperation
 from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.cli import ProgressEvent
@@ -67,11 +67,13 @@ from elspeth.contracts.errors import (
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.generation import ModelCheckRefused
 from elspeth.contracts.hashing import canonical_json_loads, stable_hash
+from elspeth.contracts.limiter_wait import limiter_cancellations, limiter_wait_renewal
 from elspeth.contracts.payload_identity import PayloadAssociation, PayloadBinding, PayloadLedgerError, PayloadRunMode
 from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.payload_store import PayloadStore
 from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence
 from elspeth.contracts.plugin_semantics import SemanticOutcome, UnknownSemanticPolicy
+from elspeth.contracts.rate_limit import RunCallCounter, RunCallDecision
 from elspeth.contracts.run_prompt_input import RunPromptInputEvidence
 from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.contracts.secret_scrub import scrub_text_for_audit
@@ -155,6 +157,7 @@ from elspeth.web.coordination.approval_authority import (
 from elspeth.web.coordination.contracts import RecoveryRequiredReason, SessionOperationFenceLost
 from elspeth.web.coordination.lifecycle import SessionOperationLease, SessionStoreWaitEnded, release_ended_run_leases
 from elspeth.web.coordination.quota_authority import RUN_TOKEN_USAGE_PAGE, TokenUsageEntry
+from elspeth.web.coordination.rate_limit_authority import RepositoryRateLimitAuthority
 from elspeth.web.deployment_contract import resolve_deployment_state_mode
 from elspeth.web.execution import settlement
 from elspeth.web.execution._semantic_helpers import semantic_affected_component_id
@@ -804,6 +807,37 @@ class _BridgedRun:
     left_as_it_is: bool | None = None
 
 
+def _run_counter(authority: RepositoryRateLimitAuthority, lease: SessionOperationLease, stop: threading.Event) -> RunCallCounter:
+    """Retry only the request for permission. A lost reply can spend an extra grant."""
+    from elspeth.core.rate_limit.registry import combine_shutdown_events
+
+    def ask_for_run_call(service: str, rate: int) -> RunCallDecision:
+        signal: threading.Event | None = stop
+        for cancellation in limiter_cancellations():
+            signal = combine_shutdown_events(signal, cancellation)
+        renew = limiter_wait_renewal()
+
+        def check(prove: Callable[[], None]) -> None:
+            lease.raise_if_lost()
+            if lease.closed or (signal is not None and signal.is_set()):
+                raise InterruptedError
+            left = lease.seconds_left()
+            if left is None or left <= 0:
+                prove()
+
+        def ask() -> RunCallDecision:
+            check(lease.guard_external_effect)
+            return authority.admit_run_call(service, rate, stop=signal)
+
+        answer = lease.until_answered(ask, before_retry=renew)
+        check(lease.guard_running_pipeline)
+        if renew is not None:
+            renew()
+        return answer
+
+    return ask_for_run_call
+
+
 def _lease_holds(raise_if_lost: Callable[[], None], seconds_left: Callable[[], float | None]) -> bool:
     """By this process's own knowledge: no renewal has failed and the lease's end has not come. Never blocks."""
     try:
@@ -1420,6 +1454,7 @@ def _run_token_usage_entries(
         wanted.append(calls_table.c.call_id == call_id)
     measures = (
         calls_table.c.call_id,
+        (calls_table.c.error_json == hashing.canonical_json(PERMIT_WAIT_ENDED.to_dict())).label("unsent"),
         calls_table.c.created_at,
         calls_table.c.settled_at,
         calls_table.c.prompt_tokens,
@@ -1464,8 +1499,8 @@ def _run_token_usage_entries(
         entries.append(
             TokenUsageEntry(
                 model=model,
-                prompt_tokens=row.prompt_tokens,
-                completion_tokens=row.completion_tokens,
+                prompt_tokens=0 if row.unsent else row.prompt_tokens,
+                completion_tokens=0 if row.unsent else row.completion_tokens,
                 cached_prompt_tokens=row.cached_prompt_tokens,
                 reasoning_tokens=row.reasoning_tokens,
                 call_id=row.call_id,
@@ -1805,6 +1840,7 @@ class ExecutionServiceImpl:
         web_plugin_policy: WebPluginPolicy | None,
         catalog: CatalogService,
         session_engine: Engine | None = None,
+        rate_limit_authority: RepositoryRateLimitAuthority | None = None,
         principal_is_active: Callable[[str], bool] | None = None,
         _composition_root: object | None = None,
     ) -> None:
@@ -1823,6 +1859,7 @@ class ExecutionServiceImpl:
         self._settings = settings
         self._session_service = session_service
         self._session_engine = session_engine
+        self._rate_limit_authority = rate_limit_authority
         self._yaml_generator = yaml_generator
         self._telemetry = telemetry
         self._blob_service = blob_service
@@ -5706,7 +5743,12 @@ class ExecutionServiceImpl:
             checkpoint_config = RuntimeCheckpointConfig.from_settings(settings.checkpoint)
             telemetry_config = RuntimeTelemetryConfig.from_settings(settings.telemetry)
 
-            rate_limit_registry = RateLimitRegistry(rate_limit_config)
+            counter = None
+            if self._rate_limit_authority is not None:
+                counter = _run_counter(self._rate_limit_authority, session_operation_lease, shutdown_event)
+            elif not self._trained_operator_mode and rate_limit_config.enabled:
+                raise AuditIntegrityError("Web execution requires the Sessions rate limit authority")
+            rate_limit_registry = RateLimitRegistry(rate_limit_config, counter=counter)
             if self._settings.deployment_target == "aws-ecs":
                 from elspeth.web.operator_telemetry import record_operator_pipeline_event
 

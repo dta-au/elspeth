@@ -197,7 +197,7 @@ a target.
 | `ELSPETH_WEB__COMPOSER_MAX_DISCOVERY_TURNS` | Required positive maximum for Composer discovery turns. The standalone Docker example uses `10`. |
 | `ELSPETH_WEB__COMPOSER_TIMEOUT_SECONDS` | Required positive Composer timeout in seconds. The standalone Docker example uses `300.0`. |
 | `ELSPETH_WEB__COMPOSER_RATE_LIMIT_PER_MINUTE` | Required positive per-user Composer request limit. The standalone Docker example uses `60`. |
-| `ELSPETH_WEB__EXECUTION_RATE_LIMIT` | Optional JSON object controlling external calls during Web pipeline runs. Uses the [rate limit settings](configuration.md#rate-limit-settings) shape, for example `{"default_requests_per_minute":120,"services":{"openrouter":{"limiter_wait_seconds":10}}}`. The operator supplies this policy independently of the per-user Composer request limit. |
+| `ELSPETH_WEB__EXECUTION_RATE_LIMIT` | Optional [rate limit settings](configuration.md#rate-limit-settings) JSON, for example `{"default_requests_per_minute":120,"services":{"openrouter":{"limiter_wait_seconds":10}}}`. Sessions counts external calls per service across all Web runs, independently of the per-user Composer limit. Omit `persistence_path` even when limiting is disabled. |
 | `WEB_CONCURRENCY` | Web worker count. Set exactly `1` for every supported deployment. |
 
 For local SQLite files, any overrides of `ELSPETH_WEB__SESSION_DB_URL`

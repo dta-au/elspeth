@@ -614,14 +614,7 @@ class WebSettings(BaseModel):
     azure_search_profiles: tuple[AzureSearchProfileSettings, ...] = ()
     orphan_run_max_age_seconds: int = Field(default=3600, ge=60)
     orphan_run_check_interval_seconds: int = Field(default=300, ge=30)
-    # External-call rate limits for web-executed runs: the same block a CLI
-    # pipeline sets as ``rate_limit:`` in settings.yaml. A composition cannot
-    # carry run-execution settings, so without this every web run was pinned to
-    # the engine default (200 calls/minute per service) with no operator
-    # override. Operator-owned, never author-settable. Limiters are keyed by
-    # provider type (``openrouter``, ``azure_openai``, ``bedrock``,
-    # ``gateway``), so one ``services`` entry covers every LLM profile that
-    # shares that provider.
+    # Operator-owned. All Web runs share one Sessions count per service.
     execution_rate_limit: RateLimitSettings = Field(default_factory=RateLimitSettings)
 
     # Execution infrastructure — defaults derive from data_dir when not explicitly set
@@ -814,6 +807,13 @@ class WebSettings(BaseModel):
         if not v.strip():
             raise ValueError("must not be blank (omit the field or set to a non-empty value)")
         return v
+
+    @field_validator("execution_rate_limit")
+    @classmethod
+    def _web_rate_limit(cls, value: RateLimitSettings) -> RateLimitSettings:
+        if value.persistence_path is not None:
+            raise ValueError("Sessions owns the Web call count. Remove persistence_path from execution_rate_limit.")
+        return value
 
     @field_validator("trusted_proxy_hosts")
     @classmethod

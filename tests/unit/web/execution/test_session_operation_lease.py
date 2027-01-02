@@ -3898,6 +3898,7 @@ def _caller_lease_escapes(member: _FunctionNode) -> bool:
         "self._send_usage_page": 1,
         "self._admit_run_llm_call": 1,
         "self._settle_run_llm_call": 1,
+        "_run_counter": 1,
     }
     keyword_consumers = {
         "self._append_run_event",
@@ -4146,6 +4147,25 @@ def _execution_effect_findings(owner: ast.ClassDef) -> _ExecutionEffectFindings:
         escaped_local_helpers=escaped_local_helpers,
         escaped_class_helpers=escaped_class_helpers,
     )
+
+
+def _run_counter_lease_uses(function: _FunctionNode) -> tuple[frozenset[str], int]:
+    """The members of the lease that the call counter uses, and how often it hands the lease itself on."""
+    parents = {child: node for node in ast.walk(function) for child in ast.iter_child_nodes(node)}
+    uses = [parents[node] for node in ast.walk(function) if isinstance(node, ast.Name) and node.id == "lease"]
+    members = frozenset(use.attr for use in uses if isinstance(use, ast.Attribute) and isinstance(use.ctx, ast.Load))
+    return members, sum(not (isinstance(use, ast.Attribute) and isinstance(use.ctx, ast.Load)) for use in uses)
+
+
+@pytest.mark.parametrize("mutation", ["none", "passed_on", "rebound", "released"])
+def test_the_run_call_counter_only_questions_the_transferred_lease(mutation: str) -> None:
+    function = ast.parse(textwrap.dedent(inspect.getsource(execution_service_module._run_counter))).body[0]
+    assert isinstance(function, ast.FunctionDef)
+    added = {"none": "", "passed_on": "keep(lease)", "rebound": "lease = other", "released": "lease.release()"}[mutation]
+    function.body[1:1] = ast.parse(added).body
+    questions = frozenset({"raise_if_lost", "closed", "seconds_left", "guard_external_effect", "guard_running_pipeline", "until_answered"})
+    members, handed_on = _run_counter_lease_uses(function)
+    assert ((members, handed_on) == (questions, 0)) is (mutation == "none")
 
 
 @pytest.mark.parametrize("mutation", ["none", "lease", "constructor", "clock", "timestamp", "clock_constructor"])

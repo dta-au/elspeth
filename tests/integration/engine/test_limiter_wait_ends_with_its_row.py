@@ -13,7 +13,7 @@ import sqlite3
 from collections import Counter
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from threading import Event, Lock
@@ -31,6 +31,7 @@ from elspeth.contracts.config import RuntimeRateLimitConfig
 from elspeth.contracts.enums import NodeStateStatus
 from elspeth.contracts.payload_store import PayloadStore
 from elspeth.contracts.plugin_context import PluginContext
+from elspeth.contracts.rate_limit import RunCallDecision
 from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.core.config import RateLimitSettings
@@ -140,7 +141,7 @@ class _Handover:
 
 
 def _hand_over_during_a_wait(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, queries: int, pool_size: int, in_flight: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, queries: int, pool_size: int, in_flight: bool, shared: bool = False
 ) -> _Handover:
     """The first worker loses its claim during a limiter wait. The second takes the row and completes it."""
     ours = _llm(queries, pool_size)
@@ -183,10 +184,23 @@ def _hand_over_during_a_wait(
         return renew(self, **kwargs)
 
     monkeypatch.setattr(TokenSchedulerRepository, "heartbeat_lease", renew_too_late)
-    with _registry() as registry, _registry() as others_registry, respx.mock as router:
+
+    def ask(service: str, rate: int) -> RunCallDecision:
+        assert service == "openrouter"
+        return RunCallDecision(True, None) if held.try_acquire(service, weight=1) else RunCallDecision(False, 60)
+
+    with (
+        _registry() as local,
+        closing(RateLimitRegistry(RuntimeRateLimitConfig.from_settings(RateLimitSettings()), counter=ask))
+        if shared
+        else nullcontext(local) as registry,
+        _registry() as others_registry,
+        respx.mock as router,
+    ):
         router.post(_URL).mock(side_effect=reply)
-        held = _HeldLimiter(registry, free=1 if queries else 0, on_hold=renewal_is_due)
-        monkeypatch.setattr(held._bucket, "try_acquire", held.try_acquire)
+        held = _HeldLimiter(local, free=1 if queries else 0, on_hold=renewal_is_due)
+        if not shared:
+            monkeypatch.setattr(held._bucket, "try_acquire", held.try_acquire)
         follower, ctx = _worker(run, ours, "worker:first", registry)
         try:
             assert follower._processor.drain_follower_ready_work(ctx) == []
@@ -230,6 +244,15 @@ def test_a_worker_that_loses_the_row_while_it_waits_for_the_limiter_sends_nothin
 _QUERIES = pytest.mark.parametrize(
     ("pool_size", "in_flight"), [(1, False), (2, False), (2, True)], ids=["sequential", "pooled", "pooled-call-in-flight"]
 )
+
+
+@_QUERIES
+def test_shared_wait_ends_when_the_parent_loses_its_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pool_size: int, in_flight: bool
+) -> None:
+    handover = _hand_over_during_a_wait(tmp_path, monkeypatch, queries=2, pool_size=pool_size, in_flight=in_flight, shared=True)
+    assert Counter(handover.second) == {"Score q0 0": 1, "Score q1 0": 1}
+    assert len(handover.first) == 1
 
 
 @_QUERIES

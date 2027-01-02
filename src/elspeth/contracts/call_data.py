@@ -860,6 +860,7 @@ class HTTPCallError:
     until then, and ``body_limit`` if it exceeded a size limit.
     """
 
+    interruption_messages = (LimiterWaitInterrupted.message, "SessionStoreWaitEnded", "SessionOperationFenceLost")
     type: str
     message: str
     status_code: int | None = None
@@ -915,7 +916,7 @@ class HTTPCallError:
             raise ValueError("invalid HTTP body refusal")
         if self.type == "InterruptedError" and self.request_sent is False:
             if (
-                self.message != LimiterWaitInterrupted.message
+                self.message not in self.interruption_messages
                 or self.service is not None
                 or self.refusal_category is not None
                 or self.wait_budget_seconds is not None
@@ -951,8 +952,8 @@ class HTTPCallError:
         return cls(type=InvalidHTTPHeaderValue.code, message=InvalidHTTPHeaderValue.message, request_sent=False)
 
     @classmethod
-    def interrupted_before_send(cls) -> HTTPCallError:
-        return cls(type="InterruptedError", message=LimiterWaitInterrupted.message, request_sent=False)
+    def interrupted_before_send(cls, message: str = LimiterWaitInterrupted.message) -> HTTPCallError:
+        return cls(type="InterruptedError", message=message, request_sent=False)
 
     @classmethod
     def from_limiter_refusal(cls, exc: LimiterWaitExceeded) -> HTTPCallError:

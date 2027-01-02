@@ -1,11 +1,14 @@
 """Admission of new engine work at cooperative shutdown boundaries."""
 
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from threading import Event, Lock
 
 from elspeth.contracts.coordination import StopCause
-from elspeth.contracts.errors import OrchestrationInvariantError
+from elspeth.contracts.errors import GracefulShutdownError, LimiterWaitInterrupted, OrchestrationInvariantError
+from elspeth.contracts.limiter_wait import uncapped_run_calls
+from elspeth.contracts.source_cancellation import SourceShutdownRequested
 from elspeth.engine._tier_1_chain import raise_keeping_own_links
 
 
@@ -187,6 +190,22 @@ def confirm_user_stop(check_coordination_latch: Callable[[], None] | None) -> No
     """
     if check_coordination_latch is not None:
         check_coordination_latch()
+
+
+@contextmanager
+def uncapped_calls(run_id: str | None = None, latch: Callable[[], None] | None = None) -> Iterator[None]:
+    """Hand an interrupted read back to the source loop, or stop startup before the first row."""
+    with uncapped_run_calls.set(True):
+        try:
+            yield
+        except LimiterWaitInterrupted as exc:
+            if run_id is None and latch is not None:
+                latch()
+                raise
+            if run_id is None:
+                raise SourceShutdownRequested from exc
+            confirm_user_stop(latch)
+            raise GracefulShutdownError(rows_processed=0, run_id=run_id) from exc
 
 
 def user_stop_requested(shutdown_event: Event | None, *, check_coordination_latch: Callable[[], None] | None) -> bool:

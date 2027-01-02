@@ -77,9 +77,19 @@ class LimiterWaitClock:
         with self._lock:
             return (self._started if self._active else time.monotonic()) - self._total
 
+    @contextmanager
+    def pause(self) -> Iterator[None]:
+        """Exclude an unanswered counter request for every waiter on this clock."""
+        self._enter()
+        try:
+            yield
+        finally:
+            self._leave(granted=True)
+
 
 _budgets: ContextVar[tuple[LimiterWaitClock, ...]] = ContextVar("limiter_wait_budgets", default=())
 _cancellations: ContextVar[tuple[Event, ...]] = ContextVar("limiter_wait_cancellations", default=())
+uncapped_run_calls: ContextVar[bool] = ContextVar("uncapped_run_calls", default=False)
 
 # Not carried to other threads by bind_limiter_waits: only the thread that
 # holds the row's claim may renew its lease.
@@ -163,13 +173,16 @@ def bind_limiter_waits[**P, R](worker: Callable[P, R], *, cancellations: tuple[E
     """Carry only limiter budgets and cancellation signals across a worker handoff."""
     budgets = _budgets.get()
     signals = (*_cancellations.get(), *cancellations)
+    uncapped = uncapped_run_calls.get()
 
     def bound(*args: P.args, **kwargs: P.kwargs) -> R:
         token = _budgets.set(budgets)
         signal_token = _cancellations.set(signals)
+        cap_token = uncapped_run_calls.set(uncapped)
         try:
             return worker(*args, **kwargs)
         finally:
+            uncapped_run_calls.reset(cap_token)
             _cancellations.reset(signal_token)
             _budgets.reset(token)
 
