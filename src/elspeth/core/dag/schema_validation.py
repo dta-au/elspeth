@@ -511,8 +511,8 @@ def validate_forgiven_field_ancestor_types(graph: ExecutionGraph) -> None:
             continue  # extras firewall: a closed producer forwards nothing undeclared
         forgiven_candidates = [
             (field_name, consumer_field)
-            for field_name, consumer_field in consumer_schema.model_fields.items()
-            if field_name not in producer_schema.model_fields
+            for field_name, consumer_field in consumer_schema.row_fields.items()
+            if field_name not in producer_schema.row_fields
         ]
         if not forgiven_candidates:
             continue
@@ -609,7 +609,7 @@ def validate_observed_producer_declared_types(graph: ExecutionGraph) -> None:
         producer_schema = get_effective_producer_schema(graph, from_id, _cache=schema_cache)
         if producer_schema is not None and producer_schema.model_fields:
             continue  # typed producer: check_compatibility + the forgiven pass own this edge
-        for field_name, consumer_field in consumer_schema.model_fields.items():
+        for field_name, consumer_field in consumer_schema.row_fields.items():
             if not consumer_field.is_required() and field_name not in walk_effective_guaranteed_fields(graph, from_id, guarantee_cache):
                 continue
             resolved = resolve_guaranteed_field_type(graph, from_id, field_name, cache=type_cache)
@@ -707,7 +707,7 @@ def _validate_locked_consumer_guaranteed_extras(
     # (elspeth-15c72686f2). The walk is additive over the presence answer, so
     # every rejection this function made before it still fires, unchanged.
     producer_guaranteed = get_definite_emitted_fields(graph, from_node_id, definite_emits_caches)
-    extras = producer_guaranteed - frozenset(consumer_schema.model_fields)
+    extras = producer_guaranteed - frozenset(consumer_schema.row_fields)
     if not extras:
         return
 
@@ -731,7 +731,7 @@ def _validate_locked_consumer_guaranteed_extras(
     extras_report = (
         f"Schema contract violation: edge '{from_node_id}' → '{to_node_id}'\n"
         f"  Consumer ({to_info.plugin_name}) input is locked (mode: fixed) and accepts: "
-        f"{sorted(consumer_schema.model_fields)}\n"
+        f"{sorted(consumer_schema.row_fields)}\n"
         f"  Producer ({from_info.plugin_name}) guarantees fields: {sorted(producer_guaranteed)}\n"
         f"  Extra fields rejected by consumer input contract: {sorted(extras)}\n"
         f"\n"
@@ -1475,8 +1475,8 @@ def validate_sink_required_fields(graph: ExecutionGraph) -> None:
                     missing = diverted_missing(required, get_effective_producer_schema_config(graph, origin), fields)
                     if schema is not None:
                         if schema.model_config["extra"] == "forbid":
-                            extras = fields.difference(schema.model_fields)
-                        for name, field in schema.model_fields.items():
+                            extras = fields.difference(schema.row_fields)
+                        for name, field in schema.row_fields.items():
                             if name not in fields:
                                 continue
                             resolved = resolve_guaranteed_field_type(graph, origin, name, cache=type_cache)

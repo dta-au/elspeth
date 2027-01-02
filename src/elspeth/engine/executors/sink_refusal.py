@@ -21,7 +21,7 @@ def schema_refusal(exc: ValidationError, schema: type[PluginSchema]) -> tuple[Ou
     locations = [error["loc"] for error in errors if error["type"] in _TYPE_ERRORS]
     if locations:
         # Only top-level schema names are safe. Nested locations can contain row keys.
-        fields = {loc[0] for loc in locations if loc and isinstance(loc[0], str) and loc[0] in schema.model_fields}
+        fields = {loc[0] for loc in locations if loc and isinstance(loc[0], str) and loc[0] in schema.row_fields}
         return OutputRefusalKind.WRONG_TYPE, tuple(sorted(fields))
     if any(error["type"] == "missing" for error in errors):
         return OutputRefusalKind.MISSING_FIELD, ()

@@ -29,6 +29,7 @@ import {
   type TransformDiscardStageSummary,
 } from "@/types/index";
 import { plural } from "@/utils/plural";
+import { runHoldMessage } from "@/utils/runHold";
 import { REQUEST_RUN_EVENT } from "@/lib/composer-events";
 import { RunsHistoryDrawer } from "./RunsHistoryDrawer";
 import { terminalRunPhrase } from "./runTerminalPhrases";
@@ -291,6 +292,7 @@ function runPollMode(
   sessionId: string | null,
 ): "live" | "final" | null {
   if (!sessionId) return null;
+  if (state.holdConflict?.sessionId === sessionId) return "live";
   const { activeRunId, activeRunSessionId, progress, runs } = state;
   if (progress && isLiveRunStatus(progress.status)) return "live";
   if (activeRunId && activeRunSessionId === sessionId && progress && !progress.accounting) {
@@ -389,14 +391,14 @@ export function InlineRunResults({
   const mostRecentRun = !activeRunId ? (visibleRuns[0] ?? null) : null;
   const displayRun = activeRun ?? mostRecentRun;
   const damagedMessage = displayRun !== null ? damagedRunMessage(displayRun) : null;
-  // Drawer contents: all terminal runs, including the one already displayed,
+  // Drawer contents: all terminal and held runs, including the one already displayed,
   // PLUS any live (pending/running) run this browser tab is NOT attached to.
   // An attached live run already exposes Cancel through ProgressView in the
   // persistent Run artifact; an unattached one (reload where rehydration
   // raced, run started from another browser tab) must reach history so its
   // REST-backed Cancel is the guaranteed fallback (elspeth-90db33baac).
   const drawerRuns = visibleRuns.filter((run) => {
-    if (isTerminalRunStatus(run.status)) {
+    if (isTerminalRunStatus(run.status) || run.hold != null) {
       return true;
     }
     const attachedToThisTab =
@@ -406,6 +408,8 @@ export function InlineRunResults({
   const progressBelongsToActiveRun = activeRunId !== null && progress !== null;
   const displayStatus = progressBelongsToActiveRun ? progress.status : displayRun?.status ?? null;
   const showProgress = progressBelongsToActiveRun;
+  const hold = !showProgress && displayRun && isLiveRunStatus(displayRun.status)
+    ? runHoldMessage(displayRun.hold, displayRun.cancel_requested) : null;
   // Only an alert present at the transition can own the headline. Later
   // discard details must not repeat an outcome already spoken by progress.
   const outcome = showProgress && isTerminalRunStatus(progress.status)
@@ -555,6 +559,7 @@ export function InlineRunResults({
         </div>
       </div>
 
+      {hold && <div role="status" className="progress-ws-banner">{hold}</div>}
       {displayRun?.resume_notice && (
         <div role="status" className="discard-summary-warning">{displayRun.resume_notice}</div>
       )}

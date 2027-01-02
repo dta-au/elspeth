@@ -1862,6 +1862,9 @@ class ExecutionServiceImpl:
         # Runs whose stored record recovery last found damaged, with the
         # failure that showed it; replaced as a whole.
         self._damaged_runs: Mapping[str, str] = {}
+        # Event loop only. None owns recovery observations. A worker report
+        # carries the pass token so a list already in flight cannot erase it.
+        self._run_holds: dict[str, tuple[settlement.RecoveryPassOwner | None, settlement.RunHold]] = {}
         # Runs whose worker failed without an ending, with the failure that was
         # logged, and whether as the run's failure. Each recovery pass may
         # start such a run again.
@@ -2662,6 +2665,37 @@ class ExecutionServiceImpl:
         """
         return _run_on_loop(coro, self._loop, self._telemetry.execution_loop_bridge_slow_total)
 
+    def set_start_hold(self, run_id: str, hold: settlement.RunHold | None, owner: settlement.RecoveryPassOwner) -> None:
+        if hold is None:
+            self._run_holds.pop(run_id, None)
+        else:
+            self._run_holds[run_id] = (owner, hold)
+
+    def publish_run_holds(
+        self, holds: Mapping[str, settlement.RunHold | None], postponed: set[str], start_owner: settlement.RecoveryPassOwner
+    ) -> None:
+        """Keep new starts and observations the early pass deliberately left for a periodic visit."""
+        current: dict[str, tuple[settlement.RecoveryPassOwner | None, settlement.RunHold]] = {
+            key: (None, hold) for key, hold in holds.items() if hold is not None
+        }
+        for key, (owner, hold) in self._run_holds.items():
+            if key in holds and (owner is not start_owner or holds[key] != hold):
+                continue
+            if owner is start_owner or key in postponed:
+                current[key] = (owner, hold)
+        self._run_holds = current
+
+    def run_hold(self, run: RunRecord) -> settlement.RunHold | None:
+        key = str(run.id)
+        if run.status in SESSION_TERMINAL_RUN_STATUS_VALUES:
+            self._run_holds.pop(key, None)
+            return None
+        with self._shutdown_events_lock:
+            if key in self._shutdown_events or key in self._damaged_runs:
+                return None
+        entry = self._run_holds.get(key)
+        return settlement.hold_that_applies(run, entry[1] if entry else None)
+
     def set_damaged_runs(self, damaged_runs: Mapping[str, str]) -> None:
         """Take over from recovery which runs have a damaged stored record now, each with the error type that showed it."""
         self._damaged_runs = damaged_runs
@@ -3285,7 +3319,9 @@ class ExecutionServiceImpl:
         # B6: One active run per session (AC #17: via SessionService)
         active = await self._session_service.get_active_run(session_id)
         if active is not None:
-            raise RunAlreadyActiveError(str(session_id))
+            raise RunAlreadyActiveError(
+                str(session_id), run_id=str(active.id), hold=self.run_hold(active), cancel_requested=active.cancel_requested_at is not None
+            )
 
         if state_id is not None:
             # Filter visibility before effective hydration. Missing and foreign
@@ -4514,6 +4550,7 @@ class ExecutionServiceImpl:
             accounting=accounting,
             error=run.error,
             settlement=stored_recovery_settlement(status=run.status, cancellation_source=run.cancellation_source),
+            hold=self.run_hold(run),
             landscape_run_id=run.landscape_run_id,
             cancel_requested=cancel_requested,
         )

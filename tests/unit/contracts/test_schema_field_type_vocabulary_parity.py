@@ -28,7 +28,7 @@ def test_schema_contract_factory_type_map_covers_supported_types() -> None:
 
 @pytest.mark.parametrize("field_type", sorted(SUPPORTED_TYPES))
 def test_field_pattern_accepts_every_supported_type(field_type: str) -> None:
-    match = FIELD_PATTERN.match(f"amount: {field_type}")
+    match = FIELD_PATTERN.fullmatch(f"amount: {field_type}")
     assert match is not None
     assert match.group(2) == field_type
 
@@ -36,4 +36,5 @@ def test_field_pattern_accepts_every_supported_type(field_type: str) -> None:
 def test_field_pattern_rejects_a_type_outside_the_vocabulary() -> None:
     """Probe validity: the pattern discriminates, so the parametrized pass means something."""
     assert "decimal" not in SUPPORTED_TYPES
-    assert FIELD_PATTERN.match("amount: decimal") is None
+    assert FIELD_PATTERN.fullmatch("amount: decimal") is None
+    assert FIELD_PATTERN.fullmatch("amount: stray") is None

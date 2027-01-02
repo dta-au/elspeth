@@ -86,7 +86,7 @@ def _alias_heads(alias: str | AliasPath | AliasChoices | None) -> set[str]:
 def _declared_names(schema: type[PluginSchema]) -> frozenset[str]:
     """Every top-level name the schema declares: field names and their aliases."""
     names: set[str] = set()
-    for field_name, field in schema.model_fields.items():
+    for field_name, field in schema.row_fields.items():
         names.add(field_name)
         names |= _alias_heads(field.alias)
         names |= _alias_heads(field.validation_alias)

@@ -73,9 +73,11 @@ from elspeth.web.execution.service import (
 )
 from elspeth.web.execution.settlement import (
     CONTINUATIONS_USED_UP,
+    DEFERRAL_HOLDS,
     ENDED_IN_AUDIT,
     MID_READ,
     RecoveryDeferralCause,
+    RecoveryPassOwner,
     RecoverySettlement,
     RunRecoveryDeferred,
     select_recovery_settlement,
@@ -828,9 +830,11 @@ class RunRecoveryCoordinator:
         self._undecided_now: set[str] = set()
         # The runs that the pass in progress left without a full look, so what is remembered about them stays.
         self._keeps_logged_state: set[str] = set()
+        self._left_for_periodic: set[str] = set()
         # Every run that recovery left as it is, and why: found by the pass
         # in progress, and as logged so far.
         self._found_on_hold: dict[str, RunOnHold] = {}
+        self._start_owner = RecoveryPassOwner()
         self._on_hold: dict[str, RunOnHold] = {}
         # For each run this process handed over for continuation: the leader
         # epoch observed at the last hand-over and how many hand-overs in a
@@ -903,6 +907,7 @@ class RunRecoveryCoordinator:
             owner_instance_id=self._sessions.session_operation_owner_instance_id,
         )
         # Read before the list: a run that a worker leaves open from here on is not forgotten by this pass.
+        self._start_owner = RecoveryPassOwner()
         left_open = self._execution.get_left_open_runs()
         try:
             listed = await self._sessions.list_recoverable_run_records()
@@ -916,6 +921,7 @@ class RunRecoveryCoordinator:
         candidates = [entry for entry in listed if not isinstance(entry, UnnamedRunRowError)]
         self._report_unnamed_rows(len(listed) - len(candidates))
         self._undecided_now = set()
+        self._left_for_periodic = set()
         self._found_on_hold = {}
         self._found_damaged = set()
         candidate_ids = {
@@ -952,6 +958,14 @@ class RunRecoveryCoordinator:
         self._keep_damaged_runs({run_id: error_type for run_id, error_type in self._damaged_runs.items() if run_id not in sound})
         for run_id in self._on_hold.keys() - self._found_on_hold.keys() - self._keeps_logged_state:
             self._log_hold_ended(run_id, self._on_hold.pop(run_id))
+        holds = {run_id: DEFERRAL_HOLDS[hold.cause] for run_id, hold in self._found_on_hold.items()}
+        for run_id in self._undecided_now - holds.keys():
+            holds[run_id] = "waiting"
+        # Closing work can still need a visit after the run has ended.
+        for candidate in candidates:
+            if isinstance(candidate, RunRecord) and candidate.status in SESSION_TERMINAL_RUN_STATUS_VALUES:
+                holds.pop(str(candidate.id), None)
+        self._execution.publish_run_holds(holds, self._left_for_periodic, self._start_owner)
         return frozenset(self._undecided_now)
 
     def _report_refused_list(self, error_type: str | None) -> None:
@@ -1064,13 +1078,15 @@ class RunRecoveryCoordinator:
         Each of them can be put right, so none of them uses up the run's
         continuations, however long it lasts. A worker that had the seat
         already moved the run to a new epoch, where the count starts again.
-        Called on the event loop.
+        On the event loop, publish the reason the worker gave. Without a
+        specific cause, report that the run is waiting for recovery.
         """
         if run_id in self._handed_over:
             at_epoch, count = self._handed_over[run_id]
             self._handed_over[run_id] = (at_epoch, max(0, count - 1))
         if cause is not None:
             self._leave_for_next_pass(run_id, RunRecoveryDeferred(cause))
+        self._execution.set_start_hold(run_id, "waiting" if cause is None else DEFERRAL_HOLDS[cause], self._start_owner)
 
     async def _observe(self, run_id: str) -> RecoveryObservation:
         """Observe one run on its own connection; an audit store that gives no answer defers that run."""
@@ -1838,11 +1854,14 @@ class RunRecoveryCoordinator:
             tried_here = str(run.id) in self._on_hold or str(run.id) in self._execution.get_left_open_runs()
             if early and ((observation.status is None and tried_here) or (goes_on and str(run.id) in self._handed_over_since_periodic)):
                 self._keeps_logged_state.add(str(run.id))
+                self._left_for_periodic.add(str(run.id))
                 slog.info("run_recovery_left_to_the_periodic_pass", run_id=str(run.id), leader_epoch=observation.leader_epoch)
                 return
             # A run whose audit header is still PREPARED restarts unless its
             # envelope is refused, and then ends the same way.
             transferred = await self._reconcile_or_transfer(run, observation, lease, goes_on=goes_on, settle_drift=True)
+            if transferred:
+                self._execution.set_start_hold(str(run.id), None, self._start_owner)
             if transferred and not goes_on:
                 self._keeps_logged_state.add(str(run.id))
             if transferred and goes_on:

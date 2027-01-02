@@ -11,6 +11,7 @@ import { useExecutionStore } from "@/stores/executionStore";
 import { useSessionStore } from "@/stores/sessionStore";
 import { useShowAdvanced } from "@/stores/preferencesStore";
 import { useFocusTrap } from "@/hooks/useFocusTrap";
+import { runHoldMessage } from "@/utils/runHold";
 import { makePhraseFor } from "@/lib/validationHumaniser";
 import { UNKNOWN_COMPONENT_PHRASE } from "@/components/chat/pipelineGloss";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
@@ -383,6 +384,7 @@ export function RunsHistoryDrawer({ onClose, runsOverride }: RunsHistoryDrawerPr
             {numberedRuns.map(({ run, ordinal }) => {
               const runLabel = labelRun(run, ordinal);
               const damagedMessage = damagedRunMessage(run);
+              const hold = isTerminalRunStatus(run.status) ? null : runHoldMessage(run.hold, run.cancel_requested);
               return (
               <li key={run.id} className="runs-history-item">
                 <div className="runs-history-item-summary">
@@ -400,6 +402,7 @@ export function RunsHistoryDrawer({ onClose, runsOverride }: RunsHistoryDrawerPr
                       {run.status.replace(/_/g, " ")}
                     </StatusBadge>
                   )}
+                  {hold && <span className="runs-history-settlement">{hold}</span>}
                   {run.status === "cancelled" && run.settlement != null && run.error && (
                     <span className="runs-history-settlement">{run.error}</span>
                   )}

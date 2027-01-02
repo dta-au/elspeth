@@ -70,7 +70,7 @@ def _locate_in_rows(rows: Sequence[PipelineRow], declared_fields: Collection[str
 
 def _locate(result: TransformResult, output_schema: type[PluginSchema]) -> str:
     rows = [result.row] if result.row is not None else list(result.rows or ())
-    return _locate_in_rows(rows, output_schema.model_fields)
+    return _locate_in_rows(rows, output_schema.row_fields)
 
 
 def non_canonical_output_violation(

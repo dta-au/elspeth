@@ -93,6 +93,7 @@ from elspeth.web.plugin_policy.protection_routes import (
     added_content_protection_shared_outputs,
     authored_protection_route_message,
 )
+from elspeth.web.schema_patterns import SchemaValidator
 from elspeth.web.secrets.wiring_policy import SecretWiringPolicy
 from elspeth.web.sessions.protocol import SessionOperationAuthority
 
@@ -649,7 +650,7 @@ def _schema_tool_argument_error(tool_name: str, errors: list[ValidationError], s
 
 
 def _schema_errors(tool_name: str, arguments: object) -> list[ValidationError]:
-    return _errors_against(Draft202012Validator(_closed_root_schema(tool_name)), arguments)
+    return _errors_against(SchemaValidator(_closed_root_schema(tool_name)), arguments)
 
 
 def _errors_against(validator: Draft202012Validator, arguments: object) -> list[ValidationError]:

@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from elspeth.core.clock import MonotonicClock
 
 # Pattern for valid rate limiter names (used in SQL table names)
-_VALID_NAME_PATTERN = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]*$")
+VALID_LIMITER_NAME = re.compile(r"[a-zA-Z][a-zA-Z0-9_]*")
 
 # Thread idents registered for exception suppression during cleanup.
 # We track by thread ident (not name) to avoid accidental suppression of
@@ -401,7 +401,7 @@ class RateLimiter(_FifoLimiter):
             ValueError: If name is invalid or rate limit is not positive.
         """
         # Validate name - used in SQL table names, so must be safe
-        if not _VALID_NAME_PATTERN.match(name):
+        if not VALID_LIMITER_NAME.fullmatch(name):
             msg = (
                 f"Invalid rate limiter name: {name!r}. "
                 "Name must start with a letter and contain only "
